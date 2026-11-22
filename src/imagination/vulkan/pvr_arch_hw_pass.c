@@ -275,8 +275,13 @@ static uint32_t pvr_get_accum_format_bitsize(VkFormat vk_format)
    if (util_format_has_depth(vk_format_description(vk_format)))
       return vk_format_get_blocksizebits(vk_format);
 
-   if (!vk_format_has_stencil(vk_format))
+   if (!vk_format_has_stencil(vk_format)) {
+      /* apple-g4p: 8 / 16-bit float and normalised targets take f16 pairs (two output registers, 9.60) */
+      if (pvr_apple_f16_outputs && vk_format_is_color(vk_format) && !vk_format_is_int(vk_format) &&
+          vk_format_get_blocksize(vk_format) <= 8 && pvr_get_pbe_accum_format_size_in_bytes(vk_format) * 8 < 64)
+         return 64;
       return pvr_get_pbe_accum_format_size_in_bytes(vk_format) * 8;
+   }
 
    return 0;
 }

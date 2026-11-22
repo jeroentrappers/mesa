@@ -12,6 +12,8 @@
 #include "pvr_csb.h"
 #include "pvr_device.h"
 #include "pvr_formats.h"
+#include "util/log.h"
+#include <stdlib.h>
 #include "pvr_image.h"
 #include "pvr_mrt.h"
 #include "pvr_pass.h"
@@ -47,6 +49,10 @@ struct pvr_mrt_alloc_ctx {
 
 static uint32_t pvr_get_accum_format_bitsize(VkFormat vk_format)
 {
+   /* apple-g4p: 8 / 16-bit float and normalised targets take f16 pairs (two output registers, 9.60) */
+   if (pvr_apple_f16_outputs && vk_format_is_color(vk_format) && !vk_format_is_int(vk_format) &&
+       vk_format_get_blocksize(vk_format) <= 8 && pvr_get_pbe_accum_format_size_in_bytes(vk_format) * 8 < 64)
+      return 64;
    return pvr_get_pbe_accum_format_size_in_bytes(vk_format) * 8;
 }
 
@@ -104,6 +110,8 @@ void pvr_arch_init_mrt_desc(VkFormat format, struct usc_mrt_desc *desc)
    }
 
    desc->intermediate_size = DIV_ROUND_UP(pixel_size_in_bits, CHAR_BIT);
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: mrt desc: format %u, %u bits", format, pixel_size_in_bits);
 
    pixel_size_in_chunks = DIV_ROUND_UP(pixel_size_in_bits, 32U);
    for (uint32_t j = 0U; j < pixel_size_in_chunks; j++)
@@ -482,8 +490,9 @@ pvr_mrt_add_missing_output_register_write(struct usc_mrt_setup *setup,
    mrt_resources[last].type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
    mrt_resources[last].reg.output_reg = 0U;
    mrt_resources[last].reg.offset = 0U;
-   mrt_resources[last].intermediate_size = 4U;
-   mrt_resources[last].mrt_desc.intermediate_size = 4U;
+   /* apple-g4p: two output registers (f16 pairs) even for the placeholder target (9.60) */
+   mrt_resources[last].intermediate_size = pvr_apple_f16_outputs ? 8U : 4U;
+   mrt_resources[last].mrt_desc.intermediate_size = mrt_resources[last].intermediate_size;
    mrt_resources[last].mrt_desc.priority = 0U;
    mrt_resources[last].mrt_desc.valid_mask[0U] = ~0;
    mrt_resources[last].mrt_desc.valid_mask[1U] = ~0;

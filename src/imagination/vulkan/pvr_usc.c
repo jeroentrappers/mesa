@@ -1058,6 +1058,12 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
       unsigned accum_size_dwords =
          DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(vk_format),
                       sizeof(uint32_t));
+      /*
+       * apple-g4p: loads write f16 pairs, two output registers (9.60); clears keep Mesa's packed constants, which
+       * the winsys's own background program reads
+       */
+      if (pvr_apple_f16_outputs && !is_clear && !vk_format_is_int(vk_format) && !vk_format_is_uint(vk_format))
+         accum_size_dwords = MAX2(accum_size_dwords, 2);
 
       const glsl_type *type;
       if (is_clear) {

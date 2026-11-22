@@ -573,8 +573,9 @@ static inline VkResult pvr_render_add_missing_output_register_write(
    mrt_resources[last].type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
    mrt_resources[last].reg.output_reg = 0U;
    mrt_resources[last].reg.offset = 0U;
-   mrt_resources[last].intermediate_size = 4U;
-   mrt_resources[last].mrt_desc.intermediate_size = 4U;
+   /* apple-g4p: two output registers (f16 pairs) even for the placeholder target (9.60) */
+   mrt_resources[last].intermediate_size = pvr_apple_f16_outputs ? 8U : 4U;
+   mrt_resources[last].mrt_desc.intermediate_size = mrt_resources[last].intermediate_size;
    mrt_resources[last].mrt_desc.priority = 0U;
    mrt_resources[last].mrt_desc.valid_mask[0U] = ~0;
    mrt_resources[last].mrt_desc.valid_mask[1U] = ~0;

@@ -1463,6 +1463,8 @@ static void set_var(pco_range *allocation_list,
       .start = to,
       .count = slots * dwords_each,
    };
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: set_var location %d: %u slots x %u dwords at %u", var->data.location, slots, dwords_each, to);
 }
 
 static void allocate_var(pco_range *allocation_list,

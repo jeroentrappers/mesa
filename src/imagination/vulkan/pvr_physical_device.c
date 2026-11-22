@@ -1290,6 +1290,8 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    pvr_physical_device_get_supported_extensions(&supported_extensions, instance);
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
+   if (ws->features.apple_usc)
+      pvr_apple_f16_outputs = true;
    if (ws->features.apple_usc) {
       /*
        * apple-g4p: dynamic colour write enables are emulated with a framebuffer read (the pixel output registers),

@@ -695,6 +695,9 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
 
    assert(location < ARRAY_SIZE(fs_data->outputs));
    const pco_range *range = &fs_data->outputs[location];
+   if (component >= range->count)
+      mesa_loge("pco: store_output location %u component %u, range %u+%u", location, component, range->start,
+                range->count);
    assert(component < range->count);
 
    unsigned idx = location - FRAG_RESULT_DATA0;

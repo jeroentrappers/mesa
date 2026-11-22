@@ -358,6 +358,8 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    return flags;
 }
 
+bool pvr_apple_f16_outputs;
+
 const uint8_t *pvr_get_format_swizzle(VkFormat vk_format)
 {
    const struct util_format_description *vf = vk_format_description(vk_format);
