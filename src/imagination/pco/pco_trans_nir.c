@@ -1315,8 +1315,16 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
          /* byte offsets (the vectoriser runs after pco_nir_lower_io) */
          const unsigned dw = nir_src_as_uint(intr->src[1]) / 4;
          assert(dw + chans <= bd->apple_ubo.count);
-         return pco_mbyp(&tctx->b, dest, pco_ref_hwreg_vec(bd->apple_ubo.start + dw, PCO_REG_CLASS_SHARED, chans),
-                         .rpt = chans);
+         if (chans <= 4)
+            return pco_mbyp(&tctx->b, dest, pco_ref_hwreg_vec(bd->apple_ubo.start + dw, PCO_REG_CLASS_SHARED, chans),
+                            .rpt = chans);
+         /* repeats of at most 4: one move per word into a vector */
+         pco_ref comps[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < chans; c++) {
+            comps[c] = pco_ref_new_ssa32(tctx->func);
+            pco_mbyp(&tctx->b, comps[c], pco_ref_hwreg(bd->apple_ubo.start + dw + c, PCO_REG_CLASS_SHARED));
+         }
+         return pco_vec(&tctx->b, dest, chans, comps);
       }
    }
 

@@ -1061,7 +1061,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
-   data->common.apple_fs_ubo = nir->info.stage == MESA_SHADER_FRAGMENT && ctx->apple_usc && !nir->info.internal &&
+   /* (vertex programs too: no address arithmetic, no null guard; 9.60) */
+   data->common.apple_fs_ubo = (nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX) &&
+                               ctx->apple_usc && !nir->info.internal &&
                                !getenv("G4P_NOFSUBO");
    if (data->common.apple_fs_ubo) { /* constant UBO offsets visible to the robustness filter and the scan */
       NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -1095,7 +1097,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       unsigned nd_opts = pco_nir_lower_null_descriptor_all;
       if (ctx->apple_usc && !nir->info.internal && !getenv("G4P_NULLGUARD")) {
          nd_opts &= ~pco_nir_lower_null_descriptor_texture;
-         if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         if (nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX)
             nd_opts &= ~pco_nir_lower_null_descriptor_ubo;
       }
       NIR_PASS(_,
