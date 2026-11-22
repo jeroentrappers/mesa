@@ -523,21 +523,47 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       return true;
    }
    case PCO_OP_LD: {
-      /* ld dest, drc, count 1, address vector: r2 <- [r0:r1] (8.75), wait for it here (the wdf after is dropped) */
+      /*
+       * ld dest, drc, count, address vector (9.53): per word `2510 (0x0500 | 2d) (0x0100 | 2a) 0020` (iOS corpus:
+       * any destination / address pair), address + 4i for word i (no carry), one wait for all of them at the end
+       * (the wdf after is dropped). Not through r0..r2 any more: vertex programs keep values there.
+       */
       const pco_ref addr = group_src(igrp, instr->src[2]);
-      const uint16_t dst = dst_word(e, group_src(igrp, instr->dest[0]));
-      if (!ref_const(instr->src[1], &k) || k != 1 || !dst || ref_has_mods(addr))
+      const pco_ref dref = group_src(igrp, instr->dest[0]);
+      const unsigned d = hw_reg(e, dref);
+      if (!ref_const(instr->src[1], &k) || !k || k > 4 || d == ~0U || d + k > APPLE_MAX_REG + 1 ||
+          ref_has_mods(addr))
          return false;
       const unsigned lo = hw_reg(e, addr);
       if (lo == ~0U || lo + 1 > APPLE_MAX_REG)
          return false;
-      e->max_temp = MAX2(e->max_temp, lo + 2);
-      enc_alu2(e, REG(0), lo, lo, ALU_OR);
-      enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
-      EMIT(e, 0x2510, 0x0504, 0x0100, 0x0020, 0x004d);
-      enc_alu2(e, dst, 2, 2, ALU_OR);
-      if ((dst & 0xff) / 2 < 64)
-         e->kmask &= ~(1ull << ((dst & 0xff) / 2));
+      e->max_temp = MAX2(e->max_temp, MAX2(lo + 2, d + k));
+      /* the address may be among the destinations (ld r0..3 <- [r1:r2]): word i's address comes from a copy */
+      unsigned base = lo, t = ~0U, four = ~0U;
+      if (k > 1) {
+         base = new_scratch(e);
+         const unsigned b1 = new_scratch(e);
+         t = new_scratch(e);
+         const unsigned t1 = new_scratch(e);
+         four = new_scratch(e);
+         if (e->failed || b1 != base + 1 || t1 != t + 1)
+            return false;
+         enc_alu2(e, REG(base), lo, lo, ALU_OR);
+         enc_alu2(e, REG(base + 1), lo + 1, lo + 1, ALU_OR);
+         enc_alu2(e, REG(t + 1), lo + 1, lo + 1, ALU_OR);
+      }
+      for (unsigned i = 0; i < k; i++) {
+         unsigned a = base;
+         if (i) {
+            enc_mov_imm(e, REG(four), 4 * i);
+            enc_alu2(e, REG(t), base, four, ALU_IADD);
+            a = t;
+         }
+         EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * (d + i)), (uint16_t)(0x0100 | 2 * a), 0x0020);
+         if (d + i < 64)
+            e->kmask &= ~(1ull << (d + i));
+      }
+      EMIT(e, 0x004d);
       return true;
    }
    case PCO_OP_ST: {
@@ -1133,8 +1159,9 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_SHIFT:
       case PCO_OP_ADD64_32:
       case PCO_OP_ST:
-         /* compute only: vertex-program uniform loads with these forms read nothing useful yet (9.53) */
-         if (!e->cs || igrp->hdr.end || !enc_int(e, igrp, instr))
+         /* compute; vertex programs: loads and their 64-bit address adds (bank 3 as compute, 9.53), not shifts / stores */
+         if (e->fs || (!e->cs && instr->op != PCO_OP_LD && instr->op != PCO_OP_ADD64_32) || igrp->hdr.end ||
+             !enc_int(e, igrp, instr))
             unsupported(e, pco_op_info[instr->op].str, instr->op);
          if (e->failed)
             return;
@@ -1346,6 +1373,27 @@ static void fs_mask_op(struct apple_enc *e, uint16_t op, bool imm_src, bool last
       EMIT(e, 0x01c8, (uint16_t)(0x0100 | h), (uint16_t)(0x0100 | 2 * h | (last ? 0x80 : 0)), op);
 }
 
+/*
+ * Skip when no lane is active (iOS vs-if / compute frame: `0900 (0x0100 | bytes) 0000` right after a push, the
+ * offset in bytes from the skip to its target): needed because memory loads issue even with every lane masked
+ * off (9.54: Zink's null-descriptor guard faulted at address 0). Offsets past 254 bytes use the backward jump's bit
+ * layout (0101; not seen with 0900 yet).
+ */
+static unsigned enc_skip(struct apple_enc *e)
+{
+   const unsigned at = enc_halfwords(e);
+   EMIT(e, 0x0900, 0x0100, 0x0000);
+   return at;
+}
+
+static void enc_skip_patch(struct apple_enc *e, unsigned at)
+{
+   const uint32_t off = 2 * (enc_halfwords(e) - at);
+   uint16_t *w = (uint16_t *)e->buf->data + at;
+   w[1] = (uint16_t)((off & 0xfe) | ((off >> 8) & 1) | 0x100 | (off & 0xfe00));
+   w[2] = (uint16_t)(((off >> 16) & 0xff) | ((off >> 24) & 0x7f) << 9);
+}
+
 static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
 {
    const unsigned c = if_cond_reg(e, pif);
@@ -1361,10 +1409,14 @@ static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsign
    EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008); /* p = 0 < c */
    fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
    e->fs_depth++;
+   unsigned skip = enc_skip(e);
    enc_cf_list(e, &pif->then_body, scratch, depth + 1);
+   enc_skip_patch(e, skip); /* to the else (or the pop) */
    if (!list_is_empty(&pif->else_body)) {
       fs_mask_op(e, 0x46d4, false, false);
+      skip = enc_skip(e);
       enc_cf_list(e, &pif->else_body, scratch, depth + 1);
+      enc_skip_patch(e, skip);
    }
    e->fs_depth--;
    fs_mask_op(e, 0x46d2, false, e->fs_depth == 0);
