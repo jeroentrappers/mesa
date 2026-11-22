@@ -23,7 +23,7 @@
  * Highest register for the operand forms used here. (The r8 hang of 9.27 was the vertex register window, sized by
  * VDM_STATE5 vs_usc_unified_size, not the operand field: 9.28.)
  */
-#define APPLE_MAX_REG 31
+#define APPLE_MAX_REG 63 /* 6-bit operand fields (r << 2 in a byte); 9.57: glmark2 shaders need > 32 */
 
 struct apple_enc {
    struct util_dynarray *buf;
@@ -195,7 +195,7 @@ static unsigned src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scrat
 {
    pco_ref base = ref;
 
-   if (e->fs || ref.oneminus || ref.clamp || (ref.elem && ref.elem != 0xf) || scratch > 31)
+   if (e->fs || ref.oneminus || ref.clamp || (ref.elem && ref.elem != 0xf) || scratch > APPLE_MAX_REG)
       return ~0U;
    base.flr = base.abs = base.neg = false;
    unsigned r = src_to_reg(e, base, scratch);
@@ -226,7 +226,7 @@ static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
       e->max_temp = MAX2(e->max_temp, r + 1);
       return r;
    }
-   if (!pco_ref_is_reg(ref) || ref_has_mods(ref) || scratch > 31)
+   if (!pco_ref_is_reg(ref) || ref_has_mods(ref) || scratch > APPLE_MAX_REG)
       return ~0U;
    e->max_temp = MAX2(e->max_temp, scratch + 1);
    if (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_CONST &&
@@ -268,7 +268,7 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
    if (r != ~0U) {
       e->max_temp = MAX2(e->max_temp, r + 1);
       if (e->fs) {
-         if (r > 31)
+         if (r > APPLE_MAX_REG)
             return false;
          EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), 0x0154, 0x0038); /* bank-1 move (9.33) */
       } else {
@@ -410,7 +410,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           * (0x0100 | n << 2) 04f4`, arithmetic `3199 d [v n] 00fc` */
          const unsigned v = int_src(e, igrp->srcs.s[1]);
          const unsigned n = int_src(e, group_src(igrp, instr->src[1]));
-         if (v > 31 || n > 31)
+         if (v > APPLE_MAX_REG || n > APPLE_MAX_REG)
             return false;
          if (sop == PCO_SHIFTOP_SHR)
             EMIT(e, 0x199a, dst, (uint16_t)(0x01 | (0x01 | v << 2) << 8), 0x0120, (uint16_t)(0x0100 | n << 2), 0x04f4);
@@ -678,7 +678,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const uint16_t dst = dst_word(e, igrp->dests.w[0]);
       const unsigned rs = int_src(e, group_src(igrp, instr->src[0]));
       const unsigned fmt = pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT);
-      if (!dst || rs > 31 || (fmt != PCO_PCK_FMT_U32 && fmt != PCO_PCK_FMT_S32) || igrp->hdr.rpt > 1)
+      if (!dst || rs > APPLE_MAX_REG || (fmt != PCO_PCK_FMT_U32 && fmt != PCO_PCK_FMT_S32) || igrp->hdr.rpt > 1)
          return false;
       EMIT(e, e->fs ? 0x0199 : 0x1199, dst, (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x15 : 0x17) | (0x01 | rs << 2) << 8),
            0x0120, 0x0468);
@@ -785,7 +785,7 @@ static bool enc_minmax_group(struct apple_enc *e, pco_igrp *igrp)
    const unsigned sc = e->ring_blocks ? e->ring_base + 3 * (e->ring_pos++ % e->ring_blocks) : e->nscratch;
    const unsigned ra = src_to_reg(e, group_src(igrp, a->src[0]), sc);
    const unsigned rb = src_to_reg(e, group_src(igrp, b->src[0]), sc + 1);
-   if (!dst || ra == ~0U || rb == ~0U || ra > 31 || rb > 31 || igrp->hdr.end)
+   if (!dst || ra == ~0U || rb == ~0U || ra > APPLE_MAX_REG || rb > APPLE_MAX_REG || igrp->hdr.end)
       return false;
    if (!e->ring_blocks)
       e->nscratch = MAX2(e->nscratch, sc + 2);
@@ -934,7 +934,7 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
       return false;
    const unsigned regx = movc_reg(e, rx, zx, sc + 3), regy = movc_reg(e, ry, zy, sc + 4);
    unsigned rega = movc_reg(e, ra, za, sc + 1), regb = movc_reg(e, rb, zb, sc + 2);
-   if (regx > 31 || regy > 31 || rega > 31 || regb > 31)
+   if (regx > APPLE_MAX_REG || regy > APPLE_MAX_REG || rega > APPLE_MAX_REG || regb > APPLE_MAX_REG)
       return false;
    if (xr) { /* a == b <=> (a ^ b) == 0 */
       enc_alu2(e, reg_word(e, sc + 1), rega, regb, ALU_XOR);
@@ -1068,6 +1068,27 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             unsupported(e, "end on a move", instr->op);
          break;
       }
+      case PCO_OP_FRCP:
+      case PCO_OP_FRSQ:
+      case PCO_OP_FLOG:
+      case PCO_OP_FEXP: {
+         /*
+          * one-source float ops (iOS corpus 2198 / 219c family; g4psel FLOATIN exact, 9.57): `219c d (0x0100 |
+          * s << 2) op`, op 0080 rcp, 0081 rsqrt, 0084 log2, 0085 exp2. Bank 3 (compute / vertex) only so far.
+          */
+         const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+         const unsigned sc = e->ring_blocks ? e->ring_base + 3 * (e->ring_pos++ % e->ring_blocks) : e->nscratch;
+         const unsigned r = dst && !e->fs && p == PCO_OP_PHASE_0 ? src_to_reg(e, group_src(igrp, instr->src[0]), sc)
+                                                                   : ~0U;
+         if (r > APPLE_MAX_REG || igrp->hdr.end) {
+            unsupported(e, pco_op_info[instr->op].str, instr->op);
+            return;
+         }
+         const uint16_t op = instr->op == PCO_OP_FRCP ? 0x0080 : instr->op == PCO_OP_FRSQ ? 0x0081 :
+                             instr->op == PCO_OP_FLOG ? 0x0084 : 0x0085;
+         EMIT(e, 0x219c, dst, (uint16_t)(0x0100 | r << 2), op);
+         break;
+      }
       case PCO_OP_MIN:
       case PCO_OP_MAX:
       case PCO_OP_FADD:
@@ -1094,7 +1115,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          }
          if (instr->op == PCO_OP_FMAD) {
             /* no fused form known yet: d = a * b + c as a multiply into a scratch register and an add */
-            if (sc > 31) {
+            if (sc > APPLE_MAX_REG) {
                unsupported(e, "fmad scratch", instr->op);
                return;
             }
@@ -1409,7 +1430,7 @@ static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsign
 {
    const unsigned c = if_cond_reg(e, pif);
 
-   if (!e->fs_mask || depth > 7 || c > 31) {
+   if (!e->fs_mask || depth > 7 || c > APPLE_MAX_REG) {
       unsupported(e, "fragment if", depth);
       return;
    }
@@ -1445,7 +1466,7 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
 
    const unsigned c2 = if_cond_reg(e, pif);
    c = c2;
-   if (!e->cs || !e->cs_frame || depth > 7 || c > 31) {
+   if (!e->cs || !e->cs_frame || depth > 7 || c > APPLE_MAX_REG) {
       unsupported(e, "if", depth);
       return;
    }
@@ -1484,7 +1505,7 @@ static void enc_break(struct apple_enc *e, pco_if *pif)
 
    if (!e->cs) { /* fragment and vertex programs: the mask on a half register (9.47, 9.50) */
       const unsigned sc = fs_cmp_scratch(e);
-      if (c > 31 || sc == ~0U) {
+      if (c > APPLE_MAX_REG || sc == ~0U) {
          unsupported(e, "fragment break", c);
          return;
       }
@@ -1494,7 +1515,7 @@ static void enc_break(struct apple_enc *e, pco_if *pif)
       return;
    }
 
-   if (c > 31) {
+   if (c > APPLE_MAX_REG) {
       unsupported(e, "break condition", c);
       return;
    }
