@@ -11,6 +11,7 @@
  */
 
 #include "pvr_instance.h"
+#include "g4p/pvr_g4p_public.h"
 
 #include <fcntl.h>
 #include <xf86drm.h>
@@ -110,6 +111,7 @@ pvr_drm_device_is_compatible(drmDevicePtr drm_dev)
    }
 
    is_pvr = !strcmp(version->name, PVR_DRM_DRIVER_NAME);
+   is_pvr |= !strcmp(version->name, PVR_G4P_DRIVER_NAME);
 
 #if defined(PVR_SUPPORT_SERVICES_DRIVER)
    is_pvr |= !strcmp(version->name, PVR_SRV_DRIVER_NAME);

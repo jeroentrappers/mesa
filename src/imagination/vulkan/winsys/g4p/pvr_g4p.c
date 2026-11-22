@@ -20,6 +20,7 @@
  */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -44,6 +45,7 @@
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
 #include "vk_sync.h"
+#include "util/log.h"
 
 #define G4P_CODE_BASE 0x300000000ULL
 #define G4P_STATIC_VA APPLE_G4P_CODE_VA_START
@@ -71,7 +73,6 @@ struct g4p_bo {
    struct pvr_winsys_bo base;
    uint32_t handle;
    uint64_t mmap_offset;
-   bool bound;
 };
 
 struct g4p_vma {
@@ -93,7 +94,8 @@ struct g4p_free_list {
 struct g4p_rt_dataset {
    struct pvr_winsys_rt_dataset base;
    uint32_t width, height;
-   uint32_t scratch_handle;
+   struct pvr_winsys_bo *scratch;
+   struct pvr_winsys_vma *scratch_vma;
    uint64_t scratch_va;
 };
 
@@ -116,7 +118,9 @@ static VkResult g4p_ioctl(int fd, unsigned long req, void *arg, VkResult err)
    do
       ret = ioctl(fd, req, arg);
    while (ret == -1 && (errno == EINTR || errno == EAGAIN));
-   return ret ? vk_errorf(NULL, err, "apple-g4p ioctl %#lx: %s", req, strerror(errno)) : VK_SUCCESS;
+   if (ret)
+      mesa_loge("apple-g4p: ioctl %#lx failed: %s", req, strerror(errno));
+   return ret ? vk_error(NULL, err) : VK_SUCCESS;
 }
 
 /* ---------------------------------------------------------------- buffers */
@@ -231,6 +235,7 @@ static void g4p_buffer_destroy(struct pvr_winsys_bo *pbo)
 static VkResult g4p_buffer_get_fd(struct pvr_winsys_bo *pbo, int *const fd_out)
 {
    /* apple-g4p does not export its buffers yet */
+   mesa_loge("apple-g4p: buffer export not supported");
    return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
@@ -289,35 +294,42 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
                             pvr_dev_addr_t *dev_addr_out)
 {
    struct g4p_bo *bo = to_g4p_bo(pbo);
+   const uint64_t page = vma->heap->page_size;
+   const uint64_t virt_offset = offset & (page - 1);
+   const uint64_t aligned_size = ALIGN_POT(virt_offset + size, page);
+   /* 9.22: a range mapping of the pages that hold [offset, offset + size) */
    struct drm_apple_g4p_vm_bind b = {
       .handle = bo->handle,
       .op = APPLE_G4P_VM_BIND_MAP,
       .gpu_va = vma->dev_addr.addr,
+      .offset = offset - virt_offset,
+      .size = aligned_size,
    };
    VkResult result;
 
-   /* VM_BIND places a whole buffer, once (8.71) */
-   if (offset || size != pbo->size || bo->bound)
-      return vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "apple-g4p: partial or second mapping of a buffer");
+   if (ALIGN_POT(offset + size, page) > pbo->size || aligned_size > vma->size) {
+      mesa_loge("apple-g4p: vma_map offset %#" PRIx64 " size %#" PRIx64 " does not fit (buffer %#" PRIx64
+                ", vma %#" PRIx64 ")", offset, size, pbo->size, vma->size);
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+   }
    result = g4p_ioctl(pbo->ws->render_fd, DRM_IOCTL_APPLE_G4P_VM_BIND, &b, VK_ERROR_MEMORY_MAP_FAILED);
    if (result != VK_SUCCESS)
       return result;
-   bo->bound = true;
    vma->bo = pbo;
-   vma->bo_offset = 0;
-   vma->mapped_size = size;
+   vma->bo_offset = offset;
+   vma->mapped_size = aligned_size;
    if (dev_addr_out)
-      *dev_addr_out = vma->dev_addr;
+      *dev_addr_out = PVR_DEV_ADDR_OFFSET(vma->dev_addr, virt_offset);
    return VK_SUCCESS;
 }
 
 static void g4p_vma_unmap(struct pvr_winsys_vma *vma)
 {
    struct g4p_bo *bo = to_g4p_bo(vma->bo);
-   struct drm_apple_g4p_vm_bind b = { .handle = bo->handle, .op = APPLE_G4P_VM_BIND_UNMAP };
+   struct drm_apple_g4p_vm_bind b = { .handle = bo->handle, .op = APPLE_G4P_VM_BIND_UNMAP,
+                                      .gpu_va = vma->dev_addr.addr };
 
    g4p_ioctl(vma->bo->ws->render_fd, DRM_IOCTL_APPLE_G4P_VM_BIND, &b, VK_ERROR_UNKNOWN);
-   bo->bound = false;
    vma->bo = NULL;
    vma->mapped_size = 0;
 }
@@ -397,35 +409,56 @@ static void g4p_free_list_destroy(struct pvr_winsys_free_list *fl)
    vk_free(fl->ws->alloc, container_of(fl, struct g4p_free_list, base));
 }
 
+static VkResult g4p_heap_alloc(struct pvr_winsys_heap *heap, uint64_t size, uint64_t alignment,
+                               struct pvr_winsys_vma **vma_out);
+static void g4p_heap_free(struct pvr_winsys_vma *vma);
+static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pbo, uint64_t offset, uint64_t size,
+                            pvr_dev_addr_t *dev_addr_out);
+static void g4p_vma_unmap(struct pvr_winsys_vma *vma);
+
 static VkResult g4p_rt_dataset_create(struct pvr_winsys *ws, const struct pvr_winsys_rt_dataset_create_info *info,
                                       const struct pvr_device_info *dev_info,
                                       struct pvr_winsys_rt_dataset **const rt_out)
 {
    struct g4p_rt_dataset *rt = vk_zalloc(ws->alloc, sizeof(*rt), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   uint64_t mmap_offset;
+   pvr_dev_addr_t addr;
    VkResult result;
 
    if (!rt)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-   /* the kernel maps it at a VA of its choice in the user range; zero-filled (9.00: scratch) */
-   result = g4p_bo_new(to_g4p_ws(ws), SCR_SIZE, APPLE_G4P_BO_SEPARATE, &rt->scratch_handle, &mmap_offset,
-                       &rt->scratch_va);
-   if (result != VK_SUCCESS) {
-      vk_free(ws->alloc, rt);
-      return result;
-   }
+   /* the TA / 3D scratch buffers (9.00): a buffer of ours in the general heap, zero-filled by the kernel */
+   result = g4p_buffer_create(ws, SCR_SIZE, ws->page_size, PVR_WINSYS_BO_TYPE_GPU, 0, &rt->scratch);
+   if (result != VK_SUCCESS)
+      goto err_free;
+   result = g4p_heap_alloc(&to_g4p_ws(ws)->general_heap, SCR_SIZE, ws->page_size, &rt->scratch_vma);
+   if (result != VK_SUCCESS)
+      goto err_bo;
+   result = g4p_vma_map(rt->scratch_vma, rt->scratch, 0, SCR_SIZE, &addr);
+   if (result != VK_SUCCESS)
+      goto err_vma;
+   rt->scratch_va = addr.addr;
    rt->base.ws = ws;
    rt->width = info->width;
    rt->height = info->height;
    *rt_out = &rt->base;
    return VK_SUCCESS;
+
+err_vma:
+   g4p_heap_free(rt->scratch_vma);
+err_bo:
+   g4p_buffer_destroy(rt->scratch);
+err_free:
+   vk_free(ws->alloc, rt);
+   return result;
 }
 
 static void g4p_rt_dataset_destroy(struct pvr_winsys_rt_dataset *prt)
 {
    struct g4p_rt_dataset *rt = to_g4p_rt(prt);
 
-   g4p_gem_close(to_g4p_ws(prt->ws), rt->scratch_handle);
+   g4p_vma_unmap(rt->scratch_vma);
+   g4p_heap_free(rt->scratch_vma);
+   g4p_buffer_destroy(rt->scratch);
    vk_free(prt->ws->alloc, rt);
 }
 
@@ -718,14 +751,16 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
                                    const struct pvr_winsys_compute_submit_info *info,
                                    const struct pvr_device_info *dev_info, struct vk_sync *signal_sync)
 {
-   return vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "apple-g4p: compute submission not implemented yet");
+   mesa_loge("apple-g4p: compute submission not implemented yet");
+   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
 static VkResult g4p_transfer_submit(const struct pvr_winsys_transfer_ctx *ctx,
                                     const struct pvr_winsys_transfer_submit_info *info,
                                     const struct pvr_device_info *dev_info, struct vk_sync *signal_sync)
 {
-   return vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "apple-g4p: transfer submission not implemented yet");
+   mesa_loge("apple-g4p: transfer submission not implemented yet");
+   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
 static VkResult g4p_null_job_submit(struct pvr_winsys *ws, struct vk_sync_wait *waits, uint32_t wait_count,
