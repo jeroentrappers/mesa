@@ -4291,7 +4291,11 @@ zink_render_rdev(int fd, int64_t *dev_major, int64_t *dev_minor)
       return -1;
 
    if(!(dev->available_nodes & (1 << DRM_NODE_RENDER))) {
-      ret = -1;
+      /*
+       * A display-only device (iPhone 6: adp-t7000, the GPU is a separate apple-g4p device): no render node to
+       * match, use the default Vulkan device; buffers reach KMS as dma-bufs imported on this fd.
+       */
+      ret = 0;
       goto free_device;
    }
 
