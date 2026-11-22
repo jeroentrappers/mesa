@@ -138,6 +138,10 @@ struct pvr_render_job {
    uint64_t pr_pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                             [ROGUE_NUM_PBESTATE_REG_WORDS];
 
+   /* The first emit's PBE state words (for winsyses that need them, see frag_stream_pbe_state_tail). */
+   uint32_t pbe_cs_words0[ROGUE_NUM_PBESTATE_STATE_WORDS];
+   bool has_pbe_cs_words0;
+
    struct pvr_view_state {
       struct {
          uint32_t pds_pixel_event_data_offset;

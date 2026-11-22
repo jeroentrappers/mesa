@@ -468,6 +468,8 @@ struct pvr_winsys {
 
    struct {
       bool supports_threaded_submit : 1;
+      /* apple-g4p: append the first emit's PBE state words to the fragment stream (pvr_frag_state_stream_init) */
+      bool frag_stream_pbe_state_tail : 1;
    } features;
 
    const struct pvr_winsys_ops *ops;

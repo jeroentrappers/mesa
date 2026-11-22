@@ -1747,6 +1747,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       memcpy(job->pbe_reg_words,
              emit_state.pbe_reg_words,
              sizeof(job->pbe_reg_words));
+      job->has_pbe_cs_words0 = emit_state.emit_count > 0;
+      if (job->has_pbe_cs_words0)
+         memcpy(job->pbe_cs_words0,
+                emit_state.pbe_cs_words[0],
+                sizeof(job->pbe_cs_words0));
    }
 
    if (sub_cmd->barrier_load) {

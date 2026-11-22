@@ -1275,6 +1275,14 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
       stream_ptr++;
    }
 
+   /* apple-g4p (frag_stream_pbe_state_tail): {"G4P" | 2, state word 0, state word 1} after the stream */
+   if (device->ws->features.frag_stream_pbe_state_tail && job->has_pbe_cs_words0 &&
+       (uint8_t *)(stream_ptr + 3) <= state->fw_stream + ARRAY_SIZE(state->fw_stream)) {
+      *stream_ptr++ = 0x47345000U | 2U;
+      *stream_ptr++ = job->pbe_cs_words0[0];
+      *stream_ptr++ = job->pbe_cs_words0[1];
+   }
+
    state->fw_stream_len = (uint8_t *)stream_ptr - (uint8_t *)state->fw_stream;
    assert(state->fw_stream_len <= ARRAY_SIZE(state->fw_stream));
 

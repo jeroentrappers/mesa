@@ -61,6 +61,28 @@
 #define ST_TA_DATA 0x0480
 #define ST_TA_TASK 0x0500
 #define ST_TA_USC 0x0580
+/* 9.24: Apple-encoded per-tile programs (as the 9.10 replay: task blocks are small PDS programs) */
+#define ST_BG_TASK 0x0600 /* background: USC task block */
+#define ST_BG_USC 0x0680  /*   shared register 0 -> output 0 (32-bit), emit one register */
+#define ST_BG_CODE 0x0700 /*   one DOUTD (with end) from Mesa's background data segment */
+#define ST_EOT_TASK 0x0780
+#define ST_EOT_USC 0x0800  /* the emit alone (9.08) */
+#define ST_EOT_CODE 0x0880 /* three DOUTDs of the PBE state block from T0 */
+#define ST_PBK 0x0900      /* target program (3D +0x3bc / +0x674 / +0x688) */
+#define ST_HLT 0x0980      /* halt block (3D +0x3d4) */
+#define ST_TAU 0x0a00      /* T40's one-instruction USC program */
+#define ST_PBE 0x1000      /* per submission: Apple PBE state block (9.09) */
+#define ST_BGD 0x1200      /*   background DMA table: Mesa's, address without flag bits */
+#define ST_BG_USC2 0x1300  /*   background program with the clear colour as immediates (f16 pairs, 9.08) */
+/* 9.24: the cover draw (9.11: every tile gets geometry), then a link to Mesa's VDM stream */
+#define ST_CV_VS 0x2000   /* vertex program: r0..r3 -> outputs 0..3 */
+#define ST_CV_VSC 0x2080  /* vertex PDS code */
+#define ST_CV_VSD 0x20c0  /* vertex PDS data */
+#define ST_CV_VB 0x2100   /* three vertices */
+#define ST_CV_PPP 0x2200  /* PPP chunks, 0x40 apart */
+#define ST_CV_STREAM 0x2600
+#define ST_T0 0x1100       /*   DMA table of the end of tile */
+#define ST_T40 0x1180      /*   DMA table of the target program */
 
 #define G4P_MAX_MAPS 4096
 
@@ -564,6 +586,44 @@ static void g4p_signal_syncs(struct pvr_winsys *ws, struct vk_sync *const *syncs
 
 /* ---------------------------------------------------------------- render submission */
 
+/* ---- Apple USC encodings proven on the hardware (linux-on-iphone6 tools/g4pisa/g4pasm.py, 8.52, 9.08) */
+static uint16_t g4p_f16(float x)
+{
+   uint32_t u, sign, e, m;
+
+   memcpy(&u, &x, 4);
+   sign = (u >> 16) & 0x8000;
+   e = (u >> 23) & 0xff;
+   m = u & 0x7fffff;
+   if (e == 0xff)
+      return sign | 0x7c00 | (m ? 0x200 : 0);
+   if (e < 113)
+      return sign; /* small values flush to zero (colours in 0..1 only need normals) */
+   if (e > 142)
+      return sign | 0x7c00;
+   uint32_t h = (e - 112) << 10 | m >> 13, rem = m & 0x1fff;
+   h += rem > 0x1000 || (rem == 0x1000 && (h & 1));
+   return sign | h;
+}
+
+/* r = imm (32-bit form), destination word @dst (0x0100 | 2r: output registers, 16-bit indexed) */
+static unsigned g4p_mov_imm(uint16_t *o, uint16_t dst, uint32_t imm)
+{
+   unsigned n = 0;
+
+   o[n++] = 0x0198 | ((imm >> 9) & 1) << 13;
+   o[n++] = dst;
+   o[n++] = 0x0101 | (imm & 0x3f) << 1;
+   o[n++] = 0x0120 | ((imm >> 6) & 7) << 1 | ((imm >> 10) & 1) << 4 | ((imm >> 14) & 3) << 6 | ((imm >> 11) & 7) << 12;
+   if (imm >= 0x10000) {
+      o[n - 1] |= 1 | ((imm >> 24) & 1) << 15;
+      o[n++] = 0x0100 | ((imm >> 16) & 0xff) | ((imm >> 25) & 0x7f) << 9;
+   }
+   o[n++] = 0x0154;
+   o[n++] = 0x0038;
+   return n;
+}
+
 /* CPU address of GPU VA @va in a mapped (CPU) buffer of ours, NULL if none */
 static void *g4p_cpu_ptr(struct g4p_winsys *g, uint64_t va)
 {
@@ -670,6 +730,20 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    rd32(&c); /* VIEW_IDX */
    eot_data = rd32(&c);
    (void)eot_info;
+   /* the first emit's PBE state words, appended by Mesa (frag_stream_pbe_state_tail) */
+   uint32_t pbe_state[2] = { 0 };
+   bool have_state = false;
+   {
+      const uint32_t *f = (const uint32_t *)info->fragment.fw_stream;
+      const unsigned n = info->fragment.fw_stream_len / 4;
+      /* Mesa may append quirk extension words after it: look in the last few words */
+      for (unsigned i = n >= 12 ? n - 12 : 0; i + 3 <= n && !have_state; i++)
+         if (f[i] == (0x47345000U | 2U)) {
+            pbe_state[0] = f[i + 1];
+            pbe_state[1] = f[i + 2];
+            have_state = true;
+         }
+   }
 
    /* TA command body (9.03, 9.10; the kernel fills the firmware words) */
    w32(ta, 0x004, 2);
@@ -799,16 +873,190 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x68c, 0x202);
    w64(td, 0x498, scr + SCR_70);
    w64(td, 0x4a8, scr + SCR_68);
-   /* end of tile: Mesa's pixel event program (code from the static buffer, Mesa's data segment) [M] */
-   w32(td, 0x5f4, eot_data ? sbase + ST_EOT_CODE : 0);
-   w32(td, 0x600, eot_data);
-   w32(td, 0x608, 0x1800000);
-   w32(td, 0x60c, 0x800000);
+   /*
+    * 9.24: the per-tile programs as Apple runs them (9.10), Apple-encoded and the winsys's own, fed with Mesa's
+    * data: background = task block + one DOUTD of Mesa's clear-colour DMA; end of tile = PBE state block (built from
+    * Mesa's PBE state / register words) loaded by three DOUTDs + the emit; the target program and the halt block.
+    * Written as an r32 pass-through target: the background writes Mesa's packed colour as one 32-bit output.
+    */
+   if (have_state && !(dbg && strstr(dbg, "mesaeot"))) {
+      struct g4p_winsys *g = to_g4p_ws(ws);
+      uint8_t *m = g->static_map;
+      const uint64_t base = G4P_STATIC_VA;
+      const uint64_t addr = ((uint64_t)(pbe_state[1] & 0x3f) << 32 | pbe_state[0]) << 2;
+      const uint32_t hi0 = (uint32_t)(pbe[0][0] >> 32);
+      const bool linear = !(hi0 & 3);
+      const uint32_t pitch_px = linear ? ((hi0 >> 2) & 0xffff) * 8 / 4 + 2 : 0; /* linestride = pitch / 8 - 1 */
+      const uint64_t aw = (addr >> 2) << 16 | (linear ? pitch_px - 1 : 1) | (uint64_t)linear << 60;
+      uint32_t *pb = (uint32_t *)(m + ST_PBE);
+      uint32_t *t0 = (uint32_t *)(m + ST_T0), *t40 = (uint32_t *)(m + ST_T40);
+      const uint64_t pbe_va = base + ST_PBE;
+
+      bool rgba8 = false;
+      memset(pb, 0, 0x60);
+      pb[0] = linear ? 0xc0002d84 : 0xc0002d81; /* r32 (9.24) */
+      pb[1] = (h - 1) << 16 | (w - 1) * 4;
+      pb[2] = (uint32_t)aw;
+      pb[3] = (uint32_t)(aw >> 32);
+      pb[4] = 0xfff;
+      pb[5] = 0x02022400;
+      pb[8] = pb[11] = 0x3f800000;
+      pb[18] = (uint32_t)addr;
+      pb[19] = (uint32_t)(addr >> 32);
+      pb[20] = 2;
+      const uint32_t t0w[12] = { (uint32_t)pbe_va, (uint32_t)(pbe_va >> 32), (uint32_t)(pbe_va + 0x10),
+                                 (uint32_t)((pbe_va + 0x10) >> 32), (uint32_t)(pbe_va + 0x20),
+                                 (uint32_t)((pbe_va + 0x20) >> 32), 0x10000004, 0, 0x10008004, 0, 0x90010006, 0 };
+      memcpy(t0, t0w, sizeof(t0w));
+      const uint32_t t40w[8] = { (uint32_t)(pbe_va + 0x48), (uint32_t)((pbe_va + 0x48) >> 32), 0x90000004, 0,
+                                 sbase + ST_TAU, 0x10, 0, 0 };
+      memcpy(t40, t40w, sizeof(t40w));
+      __sync_synchronize();
+
+      /* Mesa's background data: {address (flags in bits 62..63), DMA control}: the address bits only (iOS's form) */
+      uint32_t bg_data = (uint32_t)(pds_bgnd[1] >> 32);
+      const uint32_t *mbg = g4p_cpu_ptr(g, G4P_CODE_BASE + bg_data);
+      if (mbg) {
+         uint32_t *bgd = (uint32_t *)(m + ST_BGD);
+         const uint64_t src = ((uint64_t)mbg[1] << 32 | mbg[0]) & 0xffffffffffULL;
+         const uint32_t *col = g4p_cpu_ptr(g, src);
+         bgd[0] = (uint32_t)src;
+         bgd[1] = (uint32_t)(src >> 32);
+         bgd[2] = (mbg[2] & ~0xfffu) | 4; /* iOS loads 4 dwords (T30: 0x90000004) */
+         bgd[3] = 0;
+         bg_data = sbase + ST_BGD;
+         if (col && !(dbg && strstr(dbg, "r32"))) {
+            /* RGBA8 unorm packed (Mesa's clear colour) -> two moves of f16 pairs into the outputs, emit two */
+            float c4[4];
+            uint16_t prog[32];
+            unsigned n = 0;
+            for (unsigned k = 0; k < 4; k++)
+               c4[k] = ((*col >> (8 * k)) & 0xff) / 255.0f;
+            n += g4p_mov_imm(prog + n, 0x0100, g4p_f16(c4[0]) | (uint32_t)g4p_f16(c4[1]) << 16);
+            n += g4p_mov_imm(prog + n, 0x0102, g4p_f16(c4[2]) | (uint32_t)g4p_f16(c4[3]) << 16);
+            prog[n++] = 0x211c;
+            prog[n++] = 0x0900;
+            prog[n++] = 0x8200;
+            prog[n++] = 0x8000;
+            memcpy(m + ST_BG_USC2, prog, 2 * n);
+            uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
+            t[0] = sbase + ST_BG_USC2;
+            static const uint16_t eot2[] = { 0x211c, 0x0900, 0x8200, 0x8000 };
+            memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
+            rgba8 = true;
+         }
+         if (dbg && strstr(dbg, "dumpcmd"))
+            mesa_loge("g4p: clear colour DMA from %#" PRIx64 " ctl %08x: %08x", src, mbg[2], col ? *col : 0xdeadbeef);
+      }
+      const uint64_t bg0 = (uint64_t)(sbase + ST_BG_CODE) << 32 | (sbase + ST_BG_TASK);
+      w64(td, 0x0b0, bg0);
+      w32(td, 0x0b8, 0);
+      w32(td, 0x0c0, bg_data); /* the clear-colour DMA */
+      w64(td, 0x0c8, 0x0080000000800000ULL);
+      w64(td, 0x5c0, bg0);
+      w32(td, 0x5c8, 0);
+      w32(td, 0x5d0, bg_data);
+      w64(td, 0x5d8, 0x0080000000800000ULL);
+      w32(td, 0x5f0, sbase + ST_EOT_TASK);
+      w32(td, 0x5f4, sbase + ST_EOT_CODE);
+      w32(td, 0x600, sbase + ST_T0);
+      w32(td, 0x608, 0x1800000);
+      w32(td, 0x60c, 0x800000);
+      if (rgba8)
+         pb[0] = linear ? 0x60000a64 : 0x60000a61; /* RGBA8 unorm from f16 outputs (iOS clearfmt-rgba8) */
+      for (unsigned sl = 0; sl < 3; sl++) {
+         static const unsigned slots[3] = { 0x118, 0x4c0, 0x540 };
+         w32(td, slots[sl], rgba8 ? 0x68800000 : 0x96800000);
+      }
+      pixel_output_ctrl = 2;
+      mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
+   } else {
+      w32(td, 0x5f4, eot_data ? sbase + ST_EOT_CODE : 0);
+      w32(td, 0x600, eot_data);
+      w32(td, 0x608, 0x1800000);
+      w32(td, 0x60c, 0x800000);
+   }
+   /* 9.24: the TA starts with the cover draw (region clip / viewport for this size), then links to Mesa's stream */
+   if (!(dbg && strstr(dbg, "nocover"))) {
+      struct g4p_winsys *g = to_g4p_ws(ws);
+      uint8_t *m = g->static_map;
+      uint32_t *st = (uint32_t *)(m + ST_CV_STREAM);
+      unsigned n = 0, nc = 0;
+      float fw = w, fh = h;
+      uint32_t vp[9] = { 0x00000c00, 0x80000000 | (tx - 1), ty - 1 };
+      memcpy(&vp[3], &(float){ fw / 2 }, 4);
+      memcpy(&vp[4], &(float){ fw / 2 }, 4);
+      memcpy(&vp[5], &(float){ fh / 2 }, 4);
+      memcpy(&vp[6], &(float){ -fh / 2 }, 4);
+      memcpy(&vp[7], &(float){ 0.0f }, 4);
+      memcpy(&vp[8], &(float){ 1.0f }, 4);
+      const uint32_t c_var[] = { 0x001c0000, 0, 0, 0 };
+      const uint32_t c_pds[] = { 0x000000c0, sbase + ST_BG_TASK, sbase + ST_BG_CODE, 0x00800000, 0x00800000,
+                                 sbase + ST_HLT + 0x40 };
+      const uint32_t c_out[] = { 0x00020000, 0x04010000 };
+      const uint32_t c_isp[] = { 0x0000001f, 0x03c40000, 0x00100000, 0x0000ff00, 0x00100000, 0x0000ff00 };
+      const uint32_t c_ctl[] = { 0x00210000, 0x1e3ce508, 0x000006a0 };
+      const uint32_t c_dbs[] = { 0x00000020, 0 };
+      const struct { const uint32_t *w; unsigned n; } ch[] = {
+         { c_var, 4 }, { c_pds, 6 }, { c_out, 2 }, { c_isp, 6 }, { vp, 9 }, { c_ctl, 3 }, { c_dbs, 2 },
+      };
+      uint64_t cva[ARRAY_SIZE(ch)];
+      for (nc = 0; nc < ARRAY_SIZE(ch); nc++) {
+         memcpy(m + ST_CV_PPP + 0x40 * nc, ch[nc].w, 4 * ch[nc].n);
+         cva[nc] = G4P_STATIC_VA + ST_CV_PPP + 0x40 * nc;
+      }
+#define PPPW(i) st[n++] = ch[i].n << 8 | (uint32_t)(cva[i] >> 32), st[n++] = (uint32_t)cva[i]
+      st[n++] = 0x44002f80; st[n++] = sbase + ST_CV_VSC; st[n++] = 4; st[n++] = 0x842;
+      PPPW(0);
+      st[n++] = 0x48002f80; st[n++] = sbase + ST_CV_VSD;
+      for (unsigned i = 1; i < ARRAY_SIZE(ch); i++)
+         PPPW(i);
+#undef PPPW
+      st[n++] = 0x6e000600; st[n++] = 3; st[n++] = 0; st[n++] = 0; /* TRI_LIST 3 */
+      st[n++] = 4U << 29 | (uint32_t)(vdm_stream >> 32);           /* STREAM_LINK to Mesa's stream */
+      st[n++] = (uint32_t)vdm_stream & ~3U;
+      __sync_synchronize();
+      w64(ta, 0x0a0, G4P_STATIC_VA + ST_CV_STREAM);
+   }
+
+   /* the target program and the halt block (9.10) */
+   w32(td, 0x3bc, sbase + ST_PBK);
+   w32(td, 0x3c0, sbase + ST_T40);
+   w32(td, 0x670, sbase + ST_T40);
+   w32(td, 0x674, sbase + ST_PBK);
+   w32(td, 0x684, sbase + ST_T40);
+   w32(td, 0x688, sbase + ST_PBK);
+   w32(td, 0x3d4, sbase + ST_HLT);
    w32(td, 0x6a0, pixel_output_ctrl);
    w32(td, 0x858, 1);
    w32(td, 0x87c, 0x10);
    w32(td, 0x8a0, 0x22b);
 
+   if (dbg && strstr(dbg, "dumpcmd")) {
+      mesa_loge("g4p: state words %s %08x %08x (fragment stream %u bytes, cursor at %u, last %08x %08x %08x)",
+                have_state ? "yes" : "no", pbe_state[0], pbe_state[1], info->fragment.fw_stream_len,
+                (unsigned)((const uint8_t *)c.p - info->fragment.fw_stream),
+                ((const uint32_t *)info->fragment.fw_stream)[info->fragment.fw_stream_len / 4 - 3],
+                ((const uint32_t *)info->fragment.fw_stream)[info->fragment.fw_stream_len / 4 - 2],
+                ((const uint32_t *)info->fragment.fw_stream)[info->fragment.fw_stream_len / 4 - 1]);
+      for (unsigned k = 0; k < 2; k++) {
+         const uint32_t *b = k ? td : ta;
+         const unsigned n = k ? APPLE_G4P_3D_CMD_SIZE / 4 : APPLE_G4P_TA_CMD_SIZE / 4;
+         char line[1024];
+         unsigned len = 0;
+         for (unsigned i = 0; i < n; i++) {
+            if (!b[i])
+               continue;
+            len += snprintf(line + len, sizeof(line) - len, " %x:%x", 4 * i, b[i]);
+            if (len > sizeof(line) - 32) {
+               mesa_loge("g4p: %s%s", k ? "3D" : "TA", line);
+               len = 0;
+            }
+         }
+         if (len)
+            mesa_loge("g4p: %s%s", k ? "3D" : "TA", line);
+      }
+   }
    result = g4p_wait_syncs(ws, waits, 2);
    if (result != VK_SUCCESS)
       return result;
@@ -911,6 +1159,51 @@ static VkResult g4p_static_setup(struct g4p_winsys *g)
       usc[i] = 0xc000;
    usc[32] = 0x015e;
    usc[33] = 0xa000;
+
+   const uint32_t sb = (uint32_t)(G4P_STATIC_VA - G4P_CODE_BASE);
+   static const uint16_t bg_usc[] = { 0x0198, 0x0100, 0x0181, 0x4100, 0x0154, 0x0038, /* mov o0, sh0 */
+                                      0x111c, 0x0900, 0x8200, 0x8000 };                 /* emit, end */
+   static const uint16_t eot_usc[] = { 0x111c, 0x0900, 0x8200, 0x8000 };
+   static const uint32_t bg_code[] = { 0xf4020000, 0xd3000000 };
+   static const uint32_t eot_code[] = { 0xf0060000, 0xf0080100, 0xf40a0200, 0xd3000000 };
+   static const uint32_t pbk[17] = { 0xf0020000, 0xf4000202, 0xd3000000, [16] = 0xc0 };
+   static const uint32_t hlt[17] = { 0x80, [16] = 0xd3000000 };
+   uint16_t tau[33] = { 0x011e, 0x7000, 0x0100, 0x013c, 0x0000 };
+
+   for (unsigned i = 5; i < 32; i++)
+      tau[i] = 0xc000;
+   tau[32] = 0x8000;
+   memcpy(m + ST_BG_USC, bg_usc, sizeof(bg_usc));
+   memcpy(m + ST_EOT_USC, eot_usc, sizeof(eot_usc));
+   memcpy(m + ST_BG_CODE, bg_code, sizeof(bg_code));
+   memcpy(m + ST_EOT_CODE, eot_code, sizeof(eot_code));
+   memcpy(m + ST_PBK, pbk, sizeof(pbk));
+   memcpy(m + ST_HLT, hlt, sizeof(hlt));
+   memcpy(m + ST_TAU, tau, sizeof(tau));
+   {
+      static const uint16_t vs[] = { 0x141e, 0x151e, 0x0102, 0x0001, 0x151e, 0x0104, 0x0002, 0x0100, 0x0132, 0x0000 };
+      uint16_t *v = (uint16_t *)(m + ST_CV_VS);
+      memcpy(v, vs, sizeof(vs));
+      for (unsigned i = ARRAY_SIZE(vs); i < 32; i++)
+         v[i] = 0xc000;
+      v[32] = 0x155e; /* r3 -> output 3, end */
+      v[33] = 0xc106;
+      v[34] = 0x0003;
+      const uint64_t vb = G4P_STATIC_VA + ST_CV_VB;
+      const uint32_t vsc[] = { 0xe0180002, 0xfc000102, 0xd3000000 };
+      const uint32_t vsd[] = { (uint32_t)vb, (uint32_t)(vb >> 32), sb + ST_CV_VS, 0x10, 0x80000004, 0, 0x10, 0 };
+      static const float cover[3][4] = { { -1, -1, 0, 1 }, { 3, -1, 0, 1 }, { -1, 3, 0, 1 } };
+      memcpy(m + ST_CV_VSC, vsc, sizeof(vsc));
+      memcpy(m + ST_CV_VSD, vsd, sizeof(vsd));
+      memcpy(m + ST_CV_VB, cover, sizeof(cover));
+   }
+   for (unsigned k = 0; k < 2; k++) {
+      uint32_t *t = (uint32_t *)(m + (k ? ST_EOT_TASK : ST_BG_TASK));
+      t[0] = sb + (k ? ST_EOT_USC : ST_BG_USC);
+      t[1] = 0x10;
+      t[8] = 0xf4000002;
+      t[16] = 0xc0;
+   }
    return VK_SUCCESS;
 }
 
@@ -962,6 +1255,7 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    g->base.syncobj_type = vk_drm_syncobj_get_type(render_fd);
    g->base.sync_types[0] = &g->base.syncobj_type;
    g->base.sync_types[1] = NULL;
+   g->base.features.frag_stream_pbe_state_tail = true;
 
    /*
     * No BVNC entry for the A8's GX6450-class core yet: the 6XT GX6250 (4.40.2.51) is the closest Mesa knows.
