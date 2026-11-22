@@ -333,7 +333,9 @@ static unsigned int_src(struct apple_enc *e, pco_ref ref)
    return r;
 }
 
-#define REG(r) (uint16_t)(0x0300 | 2 * (r))
+/* a register in the program's bank (fragment programs: bank 1, 9.27); REG3: compute's bank 3 */
+#define REG(r)  reg_word(e, r)
+#define REG3(r) (uint16_t)(0x0300 | 2 * (r))
 
 /* d = s << k, as k doublings (no shift encoding known yet) */
 static void enc_shl(struct apple_enc *e, unsigned d, unsigned s, unsigned k)
@@ -1070,11 +1072,17 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          if (e->failed)
             return;
          break;
+      case PCO_OP_IADD32:
+      case PCO_OP_IMADD32:
+         /* integer adds (ALU forms with the bank of the program): every stage */
+         if (igrp->hdr.end || !enc_int(e, igrp, instr))
+            unsupported(e, pco_op_info[instr->op].str, instr->op);
+         if (e->failed)
+            return;
+         break;
       case PCO_OP_LOGICAL:
       case PCO_OP_LD:
       case PCO_OP_SHIFT:
-      case PCO_OP_IADD32:
-      case PCO_OP_IMADD32:
       case PCO_OP_ADD64_32:
       case PCO_OP_ST:
          if (!e->cs || igrp->hdr.end || !enc_int(e, igrp, instr))
@@ -1266,6 +1274,7 @@ static bool if_is_break(pco_if *pif)
 static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned scratch, unsigned depth);
 static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth);
 static void enc_break(struct apple_enc *e, pco_if *pif);
+static unsigned fs_cmp_scratch(struct apple_enc *e);
 
 /*
  * An if (9.42): p = 0 < cond (u32 compare 61b6 into a scratch register: p is the compare's truth); `21c8 m m 46d1`
@@ -1296,12 +1305,9 @@ static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsign
       unsupported(e, "fragment if", depth);
       return;
    }
-   const unsigned sc = e->ring_blocks ? e->ring_base : e->nscratch;
-   if (sc + 2 > APPLE_MAX_REG + 1) {
-      unsupported(e, "fragment if scratch", sc);
+   const unsigned sc = fs_cmp_scratch(e);
+   if (sc == ~0U)
       return;
-   }
-   e->max_temp = MAX2(e->max_temp, sc + 2);
    enc_mov_imm(e, reg_word(e, sc), 0);
    EMIT(e, 0x0199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008); /* p = 0 < c */
    fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
@@ -1347,9 +1353,34 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
 }
 
 /* a loop break (9.44): the lanes with cond != 0 leave the loop: p = 0 < cond, `21c8 m m a6d7` */
+/* fragment: a scratch pair (constant zero, compare result) at the ring / scratch start */
+static unsigned fs_cmp_scratch(struct apple_enc *e)
+{
+   const unsigned sc = e->ring_blocks ? e->ring_base : e->nscratch;
+
+   if (sc + 2 > APPLE_MAX_REG + 1) {
+      unsupported(e, "fragment control-flow scratch", sc);
+      return ~0U;
+   }
+   e->max_temp = MAX2(e->max_temp, sc + 2);
+   return sc;
+}
+
 static void enc_break(struct apple_enc *e, pco_if *pif)
 {
    const unsigned m = e->cs_scratch - 1, c = if_cond_reg(e, pif);
+
+   if (e->fs) {
+      const unsigned sc = fs_cmp_scratch(e);
+      if (c > 31 || sc == ~0U) {
+         unsupported(e, "fragment break", c);
+         return;
+      }
+      enc_mov_imm(e, reg_word(e, sc), 0);
+      EMIT(e, 0x0199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008);
+      fs_mask_op(e, 0xa6d7, false, false);
+      return;
+   }
 
    if (c > 31) {
       unsupported(e, "break condition", c);
@@ -1371,10 +1402,59 @@ static void enc_break(struct apple_enc *e, pco_if *pif)
  * off[23:16] | off[30:24] << 9; `21c8 m m 86d2`. pco's prologue / interlogue / epilogue (Rogue's predicate bookkeeping
  * and branches) are not encoded. Not nested in other loops or ifs.
  */
+static void enc_jump_back(struct apple_enc *e, unsigned start)
+{
+   const int32_t off = 2 * ((int32_t)start - (int32_t)enc_halfwords(e));
+   /* W1 = off[7:1] | off[8] (bit 0) | 0x100 | off[15:9]; W2 = off[23:16] | off[30:24] << 9 */
+   EMIT(e, 0x0101, (uint16_t)((off & 0xfe) | ((off >> 8) & 1) | 0x100 | (off & 0xfe00)),
+        (uint16_t)(((off >> 16) & 0xff) | ((off >> 24) & 0x7f) << 9));
+}
+
+/*
+ * A fragment loop (iOS fs-loop, 9.49): the mask ops on the fragment mask half; outside any if, iOS opens a push
+ * with an immediate source around the loop: here p = 0 < 1 (every pixel), push, loop, last pop.
+ */
+static void enc_loop_fs(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth)
+{
+   const bool wrap = e->fs_depth == 0;
+
+   if (!e->fs_mask || depth > 7) {
+      unsupported(e, "fragment loop", depth);
+      return;
+   }
+   if (wrap) {
+      const unsigned sc = fs_cmp_scratch(e);
+      if (sc == ~0U)
+         return;
+      enc_mov_imm(e, reg_word(e, sc), 0);
+      enc_mov_imm(e, reg_word(e, sc + 1), 1);
+      EMIT(e, 0x0199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8), 0x61b6, 0x0008);
+      fs_mask_op(e, 0x46d1, true, false);
+   }
+   e->fs_depth++;
+   fs_mask_op(e, 0x86d0, false, false);
+   const unsigned start = enc_halfwords(e);
+   const bool outer_loop = e->in_loop;
+   e->in_loop = true;
+   enc_cf_list(e, &lp->body, scratch, depth + 1);
+   e->in_loop = outer_loop;
+   if (e->failed)
+      return;
+   enc_jump_back(e, start);
+   fs_mask_op(e, 0x86d2, false, false);
+   e->fs_depth--;
+   if (wrap)
+      fs_mask_op(e, 0x46d2, false, true);
+}
+
 static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth)
 {
    const unsigned m = e->cs_scratch - 1;
 
+   if (e->fs) {
+      enc_loop_fs(e, lp, scratch, depth);
+      return;
+   }
    if (!e->cs || !e->cs_frame || depth > 7) {
       unsupported(e, "loop", depth);
       return;
@@ -1387,10 +1467,7 @@ static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsign
    e->in_loop = outer_loop;
    if (e->failed)
       return;
-   const int32_t off = 2 * ((int32_t)start - (int32_t)enc_halfwords(e));
-   /* W1 = off[7:1] | off[8] (bit 0) | 0x100 | off[15:9]; W2 = off[23:16] | off[30:24] << 9 */
-   EMIT(e, 0x0101, (uint16_t)((off & 0xfe) | ((off >> 8) & 1) | 0x100 | (off & 0xfe00)),
-        (uint16_t)(((off >> 16) & 0xff) | ((off >> 24) & 0x7f) << 9));
+   enc_jump_back(e, start);
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
 }
 
@@ -1487,10 +1564,10 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          EMIT(&e, 0x01c8, 0, 0x0101, 0x0120, 0x46d1);
       }
       if (e.cs) {
-         EMIT(&e, 0x3199, REG(CS_LID), 0x0100, ALU_OR); /* r5 = r0 | r0: the local index */
+         EMIT(&e, 0x3199, REG3(CS_LID), 0x0100, ALU_OR); /* r5 = r0 | r0: the local index */
          EMIT(&e, 0x1516, 0x0004, 0x004d);               /* r2..r4 = workgroup ID (8.74), wait */
          for (unsigned i = 0; i < 3; i++)
-            enc_alu2(&e, REG(CS_WGID + i), 2 + i, 2 + i, ALU_OR);
+            enc_alu2(&e, REG3(CS_WGID + i), 2 + i, 2 + i, ALU_OR);
       }
       pco_foreach_func_in_shader (func, shader) {
          if (func->type != PCO_FUNC_TYPE_ENTRYPOINT) {
@@ -1515,8 +1592,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
    if (e.cs && !e.failed && mask_at) {
       const unsigned m = e.cs_scratch - 1; /* reserved before the groups' scratch registers */
-      ((uint16_t *)shader->binary.data)[mask_at] = REG(m);
-      EMIT(&e, 0x21c8, REG(m), 0x0180 | 4 * m, 0x46d2); /* pop the mask */
+      ((uint16_t *)shader->binary.data)[mask_at] = REG3(m);
+      EMIT(&e, 0x21c8, REG3(m), 0x0180 | 4 * m, 0x46d2); /* pop the mask */
    }
    if (e.cs && !e.failed) {
       enc_jump_to_block_end(&e); /* the end word at a 64-byte boundary (8.62; no frame needed: g4pframe) */
