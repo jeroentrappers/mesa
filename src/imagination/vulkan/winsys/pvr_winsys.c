@@ -28,6 +28,7 @@
 
 #include "powervr/pvr_drm_public.h"
 #include "pvr_winsys.h"
+#include "g4p/pvr_g4p_public.h"
 #include "vk_log.h"
 
 #if defined(PVR_SUPPORT_SERVICES_DRIVER)
@@ -97,6 +98,8 @@ VkResult pvr_winsys_create(const char *render_path,
 
    if (strcmp(version->name, PVR_DRM_DRIVER_NAME) == 0) {
       result = pvr_drm_winsys_create(render_fd, display_fd, version, alloc, ws_out);
+   } else if (strcmp(version->name, PVR_G4P_DRIVER_NAME) == 0) {
+      result = pvr_g4p_winsys_create(render_fd, display_fd, alloc, ws_out);
 #if defined(PVR_SUPPORT_SERVICES_DRIVER)
    } else if (strcmp(version->name, PVR_SRV_DRIVER_NAME) == 0) {
       result = pvr_srv_winsys_create(render_fd, display_fd, alloc, ws_out);

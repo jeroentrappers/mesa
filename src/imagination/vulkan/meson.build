@@ -36,6 +36,7 @@ pvr_files = files(
   'winsys/powervr/pvr_drm_job_null.c',
   'winsys/powervr/pvr_drm_job_render.c',
   'winsys/powervr/pvr_drm_job_transfer.c',
+  'winsys/g4p/pvr_g4p.c',
   'winsys/pvr_winsys.c',
   'winsys/pvr_winsys_helper.c',
   'pvr_bo.c',
