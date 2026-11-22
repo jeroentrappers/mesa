@@ -1802,8 +1802,10 @@ wsi_display_image_init(struct wsi_swapchain *drv_chain,
    for (unsigned int i = 0; i < image->base.num_planes; i++) {
       int ret = drmPrimeFDToHandle(wsi->fd, image->base.dma_buf_fd,
                                    &image->buffer[i]);
-      if (ret < 0)
+      if (ret < 0) {
+         mesa_loge("wsi/display: PRIME import of dma-buf %d failed: %s", image->base.dma_buf_fd, strerror(errno));
          goto fail_handle;
+      }
       drm_modifier[i] = image->base.drm_modifier;
    }
 
@@ -1831,8 +1833,12 @@ wsi_display_image_init(struct wsi_swapchain *drv_chain,
                                         &image->fb_id,
                                         fb_flags);
 
-   if (ret)
+   if (ret) {
+      mesa_loge("wsi/display: AddFB2 %ux%u format %.4s pitch %u offset %u modifier %#" PRIx64 " flags %#x: %s",
+                create_info->imageExtent.width, create_info->imageExtent.height, (const char *)&drm_format,
+                image->base.row_pitches[0], image->base.offsets[0], drm_modifier[0], fb_flags, strerror(errno));
       goto fail_fb;
+   }
 
    return VK_SUCCESS;
 
@@ -3534,6 +3540,8 @@ wsi_display_surface_create_swapchain(
       if (result == VK_SUCCESS) {
          ret = drm_atomic_commit(display_mode->connector, &chain->images[image], true);
          if (ret != 0) {
+            mesa_loge("wsi/display: atomic check %ux%u pitch %u failed: %s", create_info->imageExtent.width,
+                      create_info->imageExtent.height, chain->images[image].base.row_pitches[0], strerror(-errno));
             wsi_display_debug("Atomic commit check for %dx%d %s, failed: %s\n",
                create_info->imageExtent.width,
                create_info->imageExtent.height,

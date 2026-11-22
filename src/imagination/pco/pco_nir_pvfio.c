@@ -356,6 +356,7 @@ static bool lower_pfo_store(nir_builder *b,
          c[u] = sw <= PIPE_SWIZZLE_W ? nir_channel(b, input, sw)
                                      : nir_imm_float(b, sw == PIPE_SWIZZLE_1 ? 1.0f : 0.0f);
       }
+
       nir_def *v = nir_vec(b, c, 4);
       bool is_const = true;
       for (unsigned u = 0; u < 4; ++u)

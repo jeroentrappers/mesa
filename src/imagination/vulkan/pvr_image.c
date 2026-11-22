@@ -304,6 +304,13 @@ void pvr_image_init(struct pvr_device *device,
 {
    unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
 
+   /*
+    * Apple A8 (apple-g4p): its PBE takes any pixel pitch, but linear images may go to the display (adp-t7000 wants
+    * 64-byte pitches): 16 pixels
+    */
+   if (device->ws->features.apple_usc)
+      pbe_stride_align = MAX2(pbe_stride_align, 16);
+
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
 

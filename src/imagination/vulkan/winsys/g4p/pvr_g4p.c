@@ -47,6 +47,7 @@
 #include "vk_log.h"
 #include "vk_sync.h"
 #include "util/log.h"
+#include "util/os_file.h"
 
 #define G4P_CODE_BASE 0x300000000ULL
 #define G4P_STATIC_VA APPLE_G4P_CODE_VA_START
@@ -102,6 +103,9 @@ struct g4p_bo {
    struct pvr_winsys_bo base;
    uint32_t handle;
    uint64_t mmap_offset;
+   int dmabuf_fd;           /* imported buffers: the dma-buf, for export (-1: none) */
+   uint32_t display_handle; /* display buffers: the dumb buffer's handle on display_fd, kept open (0: none) */
+   int display_fd;
 };
 
 struct g4p_vma {
@@ -139,6 +143,13 @@ struct g4p_ctx {
 #define to_g4p_ws(ws) container_of((ws), struct g4p_winsys, base)
 #define to_g4p_bo(bo) container_of((bo), struct g4p_bo, base)
 #define to_g4p_rt(rt) container_of((rt), struct g4p_rt_dataset, base)
+
+/*
+ * The display fd the WSI imports scanout buffers through: the first winsys's (the physical device's). The logical
+ * device's winsys opens the display node again; its dumb buffers would not be in the WSI file's PRIME cache, and
+ * adp-t7000 has no import of dma-bufs (only that cache resolves its own buffers).
+ */
+static int g4p_wsi_display_fd = -1;
 
 static VkResult g4p_ioctl(int fd, unsigned long req, void *arg, VkResult err)
 {
@@ -189,6 +200,7 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
    bo = vk_zalloc(ws->alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!bo)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+   bo->dmabuf_fd = -1;
 
    if (type == PVR_WINSYS_BO_TYPE_DISPLAY && ws->display_fd >= 0) {
       /* a scanout buffer of the display driver, imported (9.15: one contiguous range) */
@@ -196,17 +208,34 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
       struct drm_prime_handle ex = { .flags = DRM_CLOEXEC | DRM_RDWR };
       struct drm_prime_handle im = { 0 };
 
-      result = pvr_winsys_helper_display_buffer_create(ws, size, &dhandle);
+      const int dfd = g4p_wsi_display_fd >= 0 ? g4p_wsi_display_fd : ws->display_fd;
+      struct drm_mode_create_dumb cd = { .height = 1, .width = size, .bpp = 8 };
+      result = g4p_ioctl(dfd, DRM_IOCTL_MODE_CREATE_DUMB, &cd, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       if (result != VK_SUCCESS)
          goto err_free;
+      dhandle = cd.handle;
       ex.handle = dhandle;
-      result = g4p_ioctl(ws->display_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ex, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      result = g4p_ioctl(dfd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ex, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       if (result == VK_SUCCESS) {
          im.fd = ex.fd;
          result = g4p_ioctl(ws->render_fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &im, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         close(ex.fd);
+         if (result == VK_SUCCESS)
+            bo->dmabuf_fd = ex.fd; /* kept: the WSI exports the image again to hand it to KMS */
+         else
+            close(ex.fd);
       }
-      pvr_winsys_helper_display_buffer_destroy(ws, dhandle);
+      /*
+       * The dumb handle stays open: the display driver (adp-t7000) has no import of dma-bufs, so the WSI's
+       * PRIME import of this buffer back into the display fd only works through the file's PRIME cache, i.e. while
+       * the exporting handle exists.
+       */
+      if (result == VK_SUCCESS) {
+         bo->display_handle = dhandle;
+         bo->display_fd = dfd;
+      } else {
+         struct drm_mode_destroy_dumb dd = { .handle = dhandle };
+         ioctl(dfd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+      }
       if (result != VK_SUCCESS)
          goto err_free;
       bo->handle = im.handle;
@@ -220,6 +249,9 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
    }
    bo->base.ws = ws;
    bo->base.size = size;
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: bo create type %d size %#" PRIx64 " -> handle %u%s", type, size, bo->handle,
+                bo->dmabuf_fd >= 0 ? " (display)" : "");
    *bo_out = &bo->base;
    return VK_SUCCESS;
 
@@ -249,6 +281,7 @@ static VkResult g4p_buffer_create_from_fd(struct pvr_winsys *ws, int fd, struct 
    bo->base.size = size;
    bo->base.is_imported = true;
    bo->handle = im.handle;
+   bo->dmabuf_fd = os_dupfd_cloexec(fd);
    *bo_out = &bo->base;
    return VK_SUCCESS;
 }
@@ -258,13 +291,28 @@ static void g4p_buffer_destroy(struct pvr_winsys_bo *pbo)
    struct g4p_bo *bo = to_g4p_bo(pbo);
 
    g4p_gem_close(to_g4p_ws(pbo->ws), bo->handle);
+   if (bo->dmabuf_fd >= 0)
+      close(bo->dmabuf_fd);
+   if (bo->display_handle) {
+      struct drm_mode_destroy_dumb dd = { .handle = bo->display_handle };
+      ioctl(bo->display_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+   }
    vk_free(pbo->ws->alloc, bo);
 }
 
 static VkResult g4p_buffer_get_fd(struct pvr_winsys_bo *pbo, int *const fd_out)
 {
-   /* apple-g4p does not export its buffers yet */
-   mesa_loge("apple-g4p: buffer export not supported");
+   struct g4p_bo *bo = to_g4p_bo(pbo);
+
+   /* imported buffers (display / PRIME): their dma-buf; apple-g4p's own buffers have no export yet */
+   if (bo->dmabuf_fd >= 0) {
+      *fd_out = os_dupfd_cloexec(bo->dmabuf_fd);
+      if (*fd_out < 0)
+         return vk_error(NULL, VK_ERROR_TOO_MANY_OBJECTS);
+      return VK_SUCCESS;
+   }
+   mesa_loge("apple-g4p: export of a non-imported buffer (handle %u, size %#" PRIx64 ") not supported", bo->handle,
+             pbo->size);
    return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
@@ -342,8 +390,11 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
       return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
    }
    result = g4p_ioctl(pbo->ws->render_fd, DRM_IOCTL_APPLE_G4P_VM_BIND, &b, VK_ERROR_MEMORY_MAP_FAILED);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      mesa_loge("apple-g4p: vm_bind handle %u va %#" PRIx64 " offset %#" PRIx64 " size %#" PRIx64 "%s", bo->handle,
+                (uint64_t)b.gpu_va, (uint64_t)b.offset, (uint64_t)b.size, pbo->is_imported ? " (imported)" : "");
       return result;
+   }
    vma->bo = pbo;
    vma->bo_offset = offset;
    vma->mapped_size = aligned_size;
@@ -365,7 +416,9 @@ static void g4p_vma_unmap(struct pvr_winsys_vma *vma)
    struct drm_apple_g4p_vm_bind b = { .handle = bo->handle, .op = APPLE_G4P_VM_BIND_UNMAP,
                                       .gpu_va = vma->dev_addr.addr };
 
-   g4p_ioctl(vma->bo->ws->render_fd, DRM_IOCTL_APPLE_G4P_VM_BIND, &b, VK_ERROR_UNKNOWN);
+   if (g4p_ioctl(vma->bo->ws->render_fd, DRM_IOCTL_APPLE_G4P_VM_BIND, &b, VK_ERROR_UNKNOWN) != VK_SUCCESS)
+      mesa_loge("apple-g4p: vm unbind handle %u va %#" PRIx64 "%s", bo->handle, (uint64_t)b.gpu_va,
+                vma->bo->is_imported ? " (imported)" : "");
    {
       struct g4p_winsys *g = to_g4p_ws(vma->bo->ws);
       pthread_mutex_lock(&g->maps_lock);
@@ -835,16 +888,17 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    eot_data = rd32(&c);
    (void)eot_info;
    /* the first emit's PBE state words, appended by Mesa (frag_stream_pbe_state_tail) */
-   uint32_t pbe_state[2] = { 0 };
+   uint32_t pbe_state[2] = { 0 }, pbe_flags = 0;
    bool have_state = false;
    {
       const uint32_t *f = (const uint32_t *)info->fragment.fw_stream;
       const unsigned n = info->fragment.fw_stream_len / 4;
       /* Mesa may append quirk extension words after it: look in the last few words */
-      for (unsigned i = n >= 12 ? n - 12 : 0; i + 3 <= n && !have_state; i++)
-         if (f[i] == (0x47345000U | 2U)) {
+      for (unsigned i = n >= 12 ? n - 12 : 0; i + 4 <= n && !have_state; i++)
+         if (f[i] == (0x47345000U | 3U)) {
             pbe_state[0] = f[i + 1];
             pbe_state[1] = f[i + 2];
+            pbe_flags = f[i + 3];
             have_state = true;
          }
    }
@@ -1036,6 +1090,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             unsigned n = 0;
             for (unsigned k = 0; k < 4; k++)
                c4[k] = ((*col >> (8 * k)) & 0xff) / 255.0f;
+
             n += g4p_mov_imm(prog + n, 0x0100, g4p_f16(c4[0]) | (uint32_t)g4p_f16(c4[1]) << 16);
             n += g4p_mov_imm(prog + n, 0x0102, g4p_f16(c4[2]) | (uint32_t)g4p_f16(c4[3]) << 16);
             prog[n++] = 0x211c;
@@ -1066,11 +1121,18 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       w32(td, 0x600, sbase + ST_T0);
       w32(td, 0x608, 0x1800000);
       w32(td, 0x60c, 0x800000);
+      /*
+       * 8-bit unorm targets from f16 outputs in RGBA order (iOS clearfmt-rgba8 / -bgra8): Mesa keeps BGRA targets
+       * as RGBA in the shader and swaps in the PBE (flagged in the stream tail); on the A8 the 3D PBE slot word
+       * does it, 0x60a00000 BGRA8 against 0x68800000 (9.05, 9.29). The page's format word does not affect the
+       * stored order.
+       */
+      const bool bgra = pbe_flags & 1;
       if (rgba8)
-         pb[0] = linear ? 0x60000a64 : 0x60000a61; /* RGBA8 unorm from f16 outputs (iOS clearfmt-rgba8) */
+         pb[0] = bgra ? (linear ? 0x60008864 : 0x60008861) : (linear ? 0x60000a64 : 0x60000a61);
       for (unsigned sl = 0; sl < 3; sl++) {
          static const unsigned slots[3] = { 0x118, 0x4c0, 0x540 };
-         w32(td, slots[sl], rgba8 ? 0x68800000 : 0x96800000);
+         w32(td, slots[sl], !rgba8 ? 0x96800000 : bgra ? 0x60a00000 : 0x68800000);
       }
       pixel_output_ctrl = 2;
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
@@ -1301,8 +1363,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             }
          }
       }
-      mesa_loge("g4p: state words %s %08x %08x (fragment stream %u bytes, cursor at %u, last %08x %08x %08x)",
-                have_state ? "yes" : "no", pbe_state[0], pbe_state[1], info->fragment.fw_stream_len,
+      mesa_loge("g4p: state words %s %08x %08x flags %x (fragment stream %u bytes, cursor at %u, last %08x %08x %08x)",
+                have_state ? "yes" : "no", pbe_state[0], pbe_state[1], pbe_flags, info->fragment.fw_stream_len,
                 (unsigned)((const uint8_t *)c.p - info->fragment.fw_stream),
                 ((const uint32_t *)info->fragment.fw_stream)[info->fragment.fw_stream_len / 4 - 3],
                 ((const uint32_t *)info->fragment.fw_stream)[info->fragment.fw_stream_len / 4 - 2],
@@ -1372,6 +1434,9 @@ static VkResult g4p_null_job_submit(struct pvr_winsys *ws, struct vk_sync_wait *
 static void g4p_destroy(struct pvr_winsys *ws)
 {
    struct g4p_winsys *g = to_g4p_ws(ws);
+
+   if (ws->display_fd >= 0 && ws->display_fd == g4p_wsi_display_fd)
+      g4p_wsi_display_fd = -1;
 
    if (g->static_map)
       munmap(g->static_map, G4P_STATIC_SIZE);
@@ -1517,6 +1582,10 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    pthread_mutex_init(&g->maps_lock, NULL);
    g->base.render_fd = render_fd;
    g->base.display_fd = display_fd;
+   if (display_fd >= 0 && g4p_wsi_display_fd < 0)
+      g4p_wsi_display_fd = display_fd;
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: render fd %d, display fd %d", render_fd, display_fd);
    g->base.alloc = alloc;
    g->base.page_size = getpagesize();
    g->base.log2_page_size = util_logbase2(g->base.page_size);

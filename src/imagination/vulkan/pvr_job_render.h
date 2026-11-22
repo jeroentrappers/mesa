@@ -141,6 +141,7 @@ struct pvr_render_job {
    /* The first emit's PBE state words (for winsyses that need them, see frag_stream_pbe_state_tail). */
    uint32_t pbe_cs_words0[ROGUE_NUM_PBESTATE_STATE_WORDS];
    bool has_pbe_cs_words0;
+   bool pbe_swap_rb0; /* apple-g4p: first emit is a BGRA format */
 
    struct pvr_view_state {
       struct {
