@@ -264,6 +264,10 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    if (pdevice->ws->features.apple_usc && vk_format_has_depth(vk_format) && vk_format != VK_FORMAT_D32_SFLOAT &&
        vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
       return 0;
+   /* apple-g4p: no 3-byte texel formats (the image state has none; GL falls back to RGBA8 with alpha 1, 9.59) */
+   if (pdevice->ws->features.apple_usc && !vk_format_is_depth_or_stencil(vk_format) &&
+       vk_format_get_blocksize(vk_format) % 2 && vk_format_get_blocksize(vk_format) > 1)
+      return 0;
 
    assert(pvr_format->bind != 0);
 
@@ -395,15 +399,6 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
 
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
    if (!pvr_format)
-      return 0;
-
-   /*
-    * apple-g4p: the depth buffer path is D32F (9.17: the background depth value and the ZLS words are float; Metal
-    * on the A8 has only Depth32Float and Depth32Float_Stencil8): D16 / D24 would be cleared with their unorm
-    * encodings (0xffffff = ~0.0f), not offered (9.58)
-    */
-   if (pdevice->ws->features.apple_usc && vk_format_has_depth(vk_format) && vk_format != VK_FORMAT_D32_SFLOAT &&
-       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
       return 0;
 
    assert(pvr_format->bind != 0);

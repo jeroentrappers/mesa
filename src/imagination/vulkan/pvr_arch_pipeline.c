@@ -1360,7 +1360,23 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
       dest += 2;
    }
 
-   u_foreach_bit64 (varying, varyings_used) {
+   /*
+    * Iterators in the order of their coefficient destinations: the A8 places the coefficients one iterator after
+    * the other (a float varying allocated before a vec2 in the fragment shader but after it in the vertex
+    * shader came out wrong, re/GPU-BRINGUP.md 9.59); the explicit destinations stay as they are.
+    */
+   unsigned order[64], norder = 0;
+   u_foreach_bit64 (varying, varyings_used)
+      order[norder++] = varying;
+   for (unsigned a = 1; a < norder; a++)
+      for (unsigned b = a; b > 0 && fs_data->varyings[order[b - 1]].start > fs_data->varyings[order[b]].start; b--) {
+         const unsigned t = order[b];
+         order[b] = order[b - 1];
+         order[b - 1] = t;
+      }
+
+   for (unsigned oi = 0; oi < norder; oi++) {
+      const unsigned varying = order[oi];
       nir_variable *var =
          nir_find_variable_with_location(fs, nir_var_shader_in, varying);
       assert(var);
@@ -1425,6 +1441,10 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
          douti_src.size = ROGUE_PDSINST_DOUTI_SIZE_1D + count - 1;
       }
 
+      if (getenv("G4P_WSIDBG"))
+         mesa_loge("g4p: varying %u: vs out %u..+%u (offset %u), cf %u..+%u, interp %u", varying,
+                   vtxout_range->start, vtxout_range->count, vtxout, cf_range->start, cf_range->count,
+                   var->data.interpolation);
       frag_coeff_program->destination[fpu++] =
          cf_range->start / ROGUE_USC_COEFFICIENT_SET_SIZE;
    }
@@ -1786,6 +1806,17 @@ static void pvr_alloc_fs_varyings(pco_data *data, nir_shader *nir)
                      false,
                      0,
                      ROGUE_USC_COEFFICIENT_SET_SIZE);
+
+   /*
+    * apple-g4p (9.59): an odd component count is iterated as a pair, which reads the next coefficient set: one
+    * set of room past the last one
+    */
+   nir_foreach_variable_with_modes (v, nir, nir_var_shader_in) {
+      if (glsl_get_components(v->type) % 2) {
+         data->common.coeffs += ROGUE_USC_COEFFICIENT_SET_SIZE;
+         break;
+      }
+   }
 }
 
 static void

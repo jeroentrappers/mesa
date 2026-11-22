@@ -253,6 +253,42 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    }
 }
 
+struct apple_img_span {
+   pvr_dev_addr_t addr; /* first texel of the first layer */
+   uint32_t pitch;      /* bytes per row */
+   uint64_t layer;      /* bytes per layer */
+};
+static bool apple_img_span(const struct pvr_image *img, const VkImageSubresourceLayers *sub, VkOffset3D off,
+                           struct apple_img_span *out);
+
+/*
+ * apple-g4p (9.59): blits as compute rectangle copies (no transfer jobs on the A8 yet): same format, 4-byte texels,
+ * no flips, the same size (a copy) or exactly 2:1 in both axes (mipmap generation: nearest, the even texel).
+ * True when done here.
+ */
+static bool apple_blit_region(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_image *src,
+                              const struct pvr_image *dst, const VkImageBlit2 *r, VkResult *result)
+{
+   const int32_t sw = r->srcOffsets[1].x - r->srcOffsets[0].x, sh = r->srcOffsets[1].y - r->srcOffsets[0].y;
+   const int32_t dw = r->dstOffsets[1].x - r->dstOffsets[0].x, dh = r->dstOffsets[1].y - r->dstOffsets[0].y;
+   struct apple_img_span s, d;
+
+   if (!cmd_buffer->device->ws->features.apple_usc || src->vk.format != dst->vk.format ||
+       vk_format_get_blocksize(src->vk.format) != 4 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+       !((sw == dw && sh == dh) || ((sw == 2 * dw || (sw == 1 && dw == 1)) && (sh == 2 * dh || (sh == 1 && dh == 1)))) ||
+       r->srcOffsets[1].z - r->srcOffsets[0].z != 1 || r->dstOffsets[1].z - r->dstOffsets[0].z != 1 ||
+       !apple_img_span(src, &r->srcSubresource, r->srcOffsets[0], &s) ||
+       !apple_img_span(dst, &r->dstSubresource, r->dstOffsets[0], &d))
+      return false;
+   const uint32_t xstep = sw == dw ? 1 : 2, ystep = sh == dh ? 1 : 2;
+   const uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
+   *result = VK_SUCCESS;
+   for (uint32_t l = 0; l < layers && *result == VK_SUCCESS; l++)
+      *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_OFFSET(s.addr, l * s.layer), s.pitch * ystep,
+                                       PVR_DEV_ADDR_OFFSET(d.addr, l * d.layer), d.pitch, dw * 4, dh, 0, xstep);
+   return true;
+}
+
 void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                              const VkBlitImageInfo2 *pBlitImageInfo)
 {
@@ -271,6 +307,13 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0U; i < pBlitImageInfo->regionCount; i++) {
       const VkImageBlit2 *region = &pBlitImageInfo->pRegions[i];
+      VkResult apple_result;
+
+      if (apple_blit_region(cmd_buffer, src, dst, region, &apple_result)) {
+         if (apple_result != VK_SUCCESS)
+            return;
+         continue;
+      }
 
       const uint32_t layer_count =
          vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
@@ -834,11 +877,7 @@ static bool pvr_can_merge_ds_regions(const struct pvr_image *src_image,
  * same texel size are strided rectangle copies, run as compute jobs (pvr_arch_apple_rect_op). Single-plane colour
  * images, depth 1, rows and addresses in 4-byte multiples; false when that does not hold (the transfer path then).
  */
-struct apple_img_span {
-   pvr_dev_addr_t addr; /* first texel of the first layer */
-   uint32_t pitch;      /* bytes per row */
-   uint64_t layer;      /* bytes per layer */
-};
+
 
 static bool apple_img_span(const struct pvr_image *img,
                            const VkImageSubresourceLayers *sub,
@@ -884,7 +923,8 @@ static bool apple_copy_layers(struct pvr_cmd_buffer *cmd_buffer,
                                        dst_pitch,
                                        row_bytes,
                                        rows,
-                                       0);
+                                       0,
+                                       1);
    return true;
 }
 
@@ -1516,7 +1556,7 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
                                                   mip->offset);
          if ((base.addr | mip->pitch) & 3)
             return a == 0 && l == 0 ? false : (*result = VK_ERROR_FORMAT_NOT_SUPPORTED, true);
-         *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_INVALID, 0, base, mip->pitch, w * 4, h, packed);
+         *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_INVALID, 0, base, mip->pitch, w * 4, h, packed, 1);
       }
    }
    return true;

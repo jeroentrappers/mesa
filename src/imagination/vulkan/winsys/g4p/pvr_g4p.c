@@ -1232,6 +1232,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                unsigned k = 1 + ((b >> 28) & 1) + ((b >> 27) & 1) + 3 * ((b >> 26) & 1);
                if ((b >> 26) & 1)
                   vs_outputs = ms[i + k - 2] & 0xff;
+               if (getenv("G4P_WSIDBG"))
+                  mesa_loge("g4p: VDM state %08x: vs outputs %u (words %u)", b, vs_outputs, k);
                /* our chunks go in before the draw's vertex state */
                const uint32_t c_out2[] = { 0x00020000, vs_outputs << 24 | 0x00010000 };
                memcpy(m + ST_CV_PPP + 0x40 * 7, c_out2, sizeof(c_out2));

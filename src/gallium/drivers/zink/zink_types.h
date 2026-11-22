@@ -1649,6 +1649,7 @@ struct zink_screen {
    bool have_X8_D24_UNORM_PACK32;
    bool have_D24_UNORM_S8_UINT;
    bool have_D32_SFLOAT_S8_UINT;
+   bool no_texture_swizzle; /* iPhone 6 (A8 behind the pvr driver): constant swizzles (X8 formats) cannot be sampled */
    bool have_triangle_fans;
    bool have_dynamic_state_vertex_input_binding_stride;
    bool need_decompose_attrs;

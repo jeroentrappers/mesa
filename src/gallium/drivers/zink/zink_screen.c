@@ -1396,6 +1396,10 @@ zink_is_format_supported(struct pipe_screen *pscreen,
    if (storage_sample_count && !screen->info.feats.features.shaderStorageImageMultisample && bind & PIPE_BIND_SHADER_IMAGE)
       return false;
 
+   /* no constant swizzles: X8 formats are left to the state tracker's RGBA fallbacks (alpha written as 1) */
+   if (screen->no_texture_swizzle && zink_format_is_voidable_rgba_variant(format))
+      return false;
+
    if (format == PIPE_FORMAT_NONE)
       return screen->info.props.limits.framebufferNoAttachmentsSampleCounts &
              vk_sample_count_flags(sample_count);
@@ -3876,6 +3880,8 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
                                               VK_FORMAT_X8_D24_UNORM_PACK32);
    screen->have_D24_UNORM_S8_UINT = zink_is_depth_format_supported(screen,
                                               VK_FORMAT_D24_UNORM_S8_UINT);
+   /* the iPhone 6's A8 reports the placeholder GX6250 through the pvr fork; its texture state has no constant swizzle */
+   screen->no_texture_swizzle = strstr(screen->info.props.deviceName, "PowerVR Rogue GX6250") != NULL;
    screen->have_D32_SFLOAT_S8_UINT = zink_is_depth_format_supported(screen,
                                               VK_FORMAT_D32_SFLOAT_S8_UINT);
    screen->have_dynamic_state_vertex_input_binding_stride = true;

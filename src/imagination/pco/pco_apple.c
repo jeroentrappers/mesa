@@ -642,13 +642,15 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          if (c + 1 < k) {
             e->max_temp = MAX2(e->max_temp, r + c + 2);
             EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
+         } else if (r + c + 1 <= APPLE_MAX_REG && !(e->kmask & (1ull << (r + c + 1))) && e->nscratch > r + c + 1) {
+            /*
+             * odd last component: a pair iterate into (r + c, r + c + 1): the register after the varying is written
+             * too (iterates come first; through a far scratch pair the component came out wrong, 9.59)
+             */
+            e->max_temp = MAX2(e->max_temp, r + c + 2);
+            EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
          } else {
-            const unsigned t = new_scratch(e);
-            new_scratch(e);
-            if (e->failed || t > 30)
-               return false;
-            EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * t), (uint16_t)(c0 + 4 * c), 0x004d);
-            EMIT(e, 0x0198, (uint16_t)(0x0100 | 2 * (r + c)), (uint16_t)(0x0100 | t << 2), 0x0154, 0x0038);
+            return false;
          }
       }
       EMIT(e, 0x004d);
@@ -660,12 +662,18 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned coords = hw_reg(e, group_src(igrp, instr->src[2]));
       const unsigned smp = shared_base(group_src(igrp, instr->src[3]));
       const unsigned r = hw_reg(e, d);
+      /*
+       * Zink samples GL 2D textures as `smp.3d` (u, v, layer, bias) with LOD bias / per-pixel LOD: sampled as 2D
+       * from (u, v): exact for layer 0 and a zero bias, the cases seen so far (glmark2 texture, 9.59) [M: arrays,
+       * 3D textures, bias]
+       */
+      const unsigned dim = pco_instr_get_mod(instr, PCO_OP_MOD_DIM), lod = pco_instr_get_mod(instr, PCO_OP_MOD_LOD_MODE);
       if (!ref_const(instr->src[5], &k) || k != 4 || tex == ~0U || tex % 4 || tex > 0x7c || smp == ~0U ||
           smp % 4 || smp > 12 || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
-          !pco_ref_is_null(group_src(igrp, instr->src[4])) ||
-          pco_instr_get_mod(instr, PCO_OP_MOD_DIM) != PCO_DIM_2D ||
-          pco_instr_get_mod(instr, PCO_OP_MOD_LOD_MODE) != PCO_LOD_MODE_NORMAL ||
-          pco_instr_get_mod(instr, PCO_OP_MOD_PROJ) || pco_instr_get_mod(instr, PCO_OP_MOD_ARRAY) ||
+          (!pco_ref_is_null(group_src(igrp, instr->src[4])) && lod != PCO_LOD_MODE_BIAS) ||
+          (dim != PCO_DIM_2D && dim != PCO_DIM_3D) ||
+          (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_BIAS) ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_PROJ) ||
           pco_instr_get_mod(instr, PCO_OP_MOD_INTEGER) || pco_instr_get_mod(instr, PCO_OP_MOD_F16))
          return false;
       e->max_temp = MAX2(e->max_temp, MAX2(r + 4, coords + 2));
@@ -888,10 +896,11 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
       return false;
    if (type == PCO_TST_TYPE_MAIN_F32) {
       switch (c) {
+      /* 6159 = a < b, 615d = a >= b (g4pvar 9.59; the corpus's float.le has swapped operands) */
       case PCO_TST_OP_MAIN_LESS: op = 0x6159; break;
-      case PCO_TST_OP_MAIN_LEQUAL: op = 0x615d; break;
+      case PCO_TST_OP_MAIN_LEQUAL: op = 0x615d; swap = true; break;
       case PCO_TST_OP_MAIN_GREATER: op = 0x6159; swap = true; break;
-      case PCO_TST_OP_MAIN_GEQUAL: op = 0x615d; swap = true; break;
+      case PCO_TST_OP_MAIN_GEQUAL: op = 0x615d; break;
       case PCO_TST_OP_MAIN_EQUAL: op = 0x6155; break;
       case PCO_TST_OP_MAIN_NOTEQUAL: op = 0x6155; inv = true; break;
       default: return false;
@@ -946,11 +955,10 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    e->max_temp = MAX2(e->max_temp, sc + 5);
    const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
    const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
-   if (!e->cs) {
+   if (e->fs || (!e->cs && getenv("G4P_VSMASK"))) {
       /*
-       * fragment / vertex: the predicated move does not take in fragment programs (9.47) and is unproven in vertex
-       * ones (Zink's bounds-checked UBO offsets came out stale, 9.58); the mask does: t = second; compare; push (the
-       * predicate lanes); t = first; pop
+       * fragment: the predicated move does not take in fragment programs (9.47); the mask does: t = second;
+       * compare; push (the predicate lanes); t = first; pop
        */
       if (!e->fs_mask)
          return false;

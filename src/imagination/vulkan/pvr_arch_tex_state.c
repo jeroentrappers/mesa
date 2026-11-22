@@ -178,6 +178,45 @@ static VkResult pvr_pack_tex_state_apple(struct pvr_device *device,
       fmt = 0x60000a64;
       break;
    }
+   /*
+    * View swizzle (9.59): the channel map (word 0 bits 15:4) has alpha's source in its low 3 bits; formats without
+    * alpha (R8, RG8, 565) carry 0 there and read alpha as 1. Alpha = ONE (Zink's GL_RGB as RGBA8) clears it.
+    * [M: the other swizzles]
+    */
+   {
+      /*
+       * view swizzle by permuting the channel map: word 0 bits 15:13 / 12:10 / 9:7 / 6:4 = the sources of R / G / B
+       * / A (2-bit channel << 1, BGRA8: 4 2 0 6); no constant sources (a "one" alpha works only for formats without
+       * alpha, which read 1 there anyway)
+       */
+      static const unsigned pos[4] = { 13, 10, 7, 4 };
+      /* info->swizzle is composed with the format's own swizzle (which the word already encodes): undo that */
+      const uint8_t *fs = pvr_get_format_swizzle(info->format);
+      uint32_t map = 0;
+      bool unsupported_swz = false;
+      for (unsigned c = 0; c < 4; c++) {
+         const unsigned sw = info->swizzle[c];
+         unsigned field = (fmt >> pos[c]) & 7, k = 4;
+         for (unsigned j = 0; j < 4 && sw <= PIPE_SWIZZLE_W; j++)
+            if (fs[j] == sw) {
+               k = j;
+               break;
+            }
+         if (k < 4)
+            field = (fmt >> pos[k]) & 7;
+         else if (sw != fs[c])
+            unsupported_swz = true; /* a constant the format does not supply there itself */
+         map |= field << pos[c];
+      }
+      if (unsupported_swz)
+         mesa_logw_once("apple-g4p: texture swizzle %u%u%u%u with constants not supported", info->swizzle[0],
+                        info->swizzle[1], info->swizzle[2], info->swizzle[3]);
+      fmt = (fmt & ~0xfff0u) | map;
+   }
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: tex state: format %u, %ux%u, stride %u, swizzle %u%u%u%u -> word0 %08x", info->format,
+                info->extent.width, info->extent.height, info->stride, info->swizzle[0], info->swizzle[1],
+                info->swizzle[2], info->swizzle[3], fmt);
    if (info->mem_layout != PVR_MEMLAYOUT_LINEAR)
       mesa_logw_once("apple-g4p: non-linear texture layout %u sampled as linear", info->mem_layout);
    const uint32_t w = MAX2(info->extent.width, 1), h = MAX2(info->extent.height, 1);
