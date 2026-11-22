@@ -38,6 +38,7 @@ struct apple_enc {
    unsigned ring_base, ring_blocks, ring_pos;
    unsigned cs_scratch; /* compute: scratch registers are live within one group only; reset to this per group */
    bool cs_frame;       /* compute: the program starts with iOS's frame (mask register cs_scratch - 1) */
+   bool in_loop;        /* encoding a loop body (ifs that only break are breaks) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -356,7 +357,21 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    case PCO_OP_SHIFT: {
       /* shift group (pco_map.py): value in s1 through bbyp0bm, amount = SRC(1) in s4, result w0 */
       const uint16_t dst = dst_word(e, igrp->dests.w[0]);
-      if (pco_instr_get_mod(instr, PCO_OP_MOD_SHIFTOP) != PCO_SHIFTOP_LSL || !dst ||
+      const unsigned sop = pco_instr_get_mod(instr, PCO_OP_MOD_SHIFTOP);
+      if (dst && (sop == PCO_SHIFTOP_SHR || (sop >= PCO_SHIFTOP_ASR_TWB && sop <= PCO_SHIFTOP_ASR_FTB))) {
+         /* right shifts by a register (iOS uint.shr / int.shr): logical `199a d (0x01 | (0x01 | v << 2) << 8) 0120
+          * (0x0100 | n << 2) 04f4`, arithmetic `3199 d [v n] 00fc` */
+         const unsigned v = int_src(e, igrp->srcs.s[1]);
+         const unsigned n = int_src(e, group_src(igrp, instr->src[1]));
+         if (v > 31 || n > 31)
+            return false;
+         if (sop == PCO_SHIFTOP_SHR)
+            EMIT(e, 0x199a, dst, (uint16_t)(0x01 | (0x01 | v << 2) << 8), 0x0120, (uint16_t)(0x0100 | n << 2), 0x04f4);
+         else
+            enc_alu2(e, dst, v, n, 0x00fc);
+         return true;
+      }
+      if (sop != PCO_SHIFTOP_LSL || !dst ||
           !ref_const(group_src(igrp, instr->src[1]), &k) || k > 31)
          return false;
       const unsigned s = int_src(e, igrp->srcs.s[1]);
@@ -444,6 +459,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          op = ALU_AND;
          break;
       case PCO_LOGIOP_XOR:
+      case PCO_LOGIOP_XNOR:
          op = ALU_XOR;
          break;
       default:
@@ -457,6 +473,16 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned b = int_src(e, group_src(igrp, instr->src[3]));
       if (a == ~0U || b == ~0U)
          return false;
+      if (pco_instr_get_mod(instr, PCO_OP_MOD_LOGIOP) == PCO_LOGIOP_XNOR) {
+         /* ~(a ^ b): xor into a scratch register, then xor with ~0 */
+         const unsigned t = new_scratch(e), ones = new_scratch(e);
+         if (e->failed)
+            return false;
+         enc_alu2(e, REG(t), a, b, ALU_XOR);
+         enc_mov_imm(e, REG(ones), 0xffffffff);
+         enc_alu2(e, dst, t, ones, ALU_XOR);
+         return true;
+      }
       enc_alu2(e, dst, a, b, op);
       return true;
    }
@@ -768,6 +794,11 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    } else if (!movc_operand(igrp, t->src[1], &rb, &zb, 0)) {
       return false;
    }
+   {
+      uint32_t kv;
+      if (!zb && ref_const(rb, &kv) && !kv)
+         zb = true; /* a constant 0 (sc0) */
+   }
    const unsigned type = pco_instr_get_mod(t, PCO_OP_MOD_TST_TYPE_MAIN);
    const unsigned cond = pco_instr_get_mod(t, PCO_OP_MOD_TST_OP_MAIN);
    /* unary conditions against zero as binary ones */
@@ -799,9 +830,10 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
       case PCO_TST_OP_MAIN_LEQUAL: swap = true; inv = true; break;
       case PCO_TST_OP_MAIN_EQUAL:
       case PCO_TST_OP_MAIN_NOTEQUAL:
-         /* only against zero, unsigned: a == 0 <=> !(0 < a) */
-         if (type != PCO_TST_TYPE_MAIN_U32 || !zb)
+         /* only against zero (a bit test, the same for s32): a == 0 <=> !(0 <u a) */
+         if (!zb)
             return false;
+         op = 0x61b6;
          swap = true;
          inv = c == PCO_TST_OP_MAIN_EQUAL;
          break;
@@ -1114,26 +1146,17 @@ static bool apple_cs_padded(pco_shader *shader)
 static bool cf_list_has_if(struct list_head *list)
 {
    list_for_each_entry (pco_cf_node, node, list, link) {
-      if (node->type == PCO_CF_NODE_TYPE_IF)
+      if (node->type == PCO_CF_NODE_TYPE_IF || node->type == PCO_CF_NODE_TYPE_LOOP)
          return true;
    }
    return false;
 }
 
-static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned scratch, unsigned depth);
-
-/*
- * An if (9.42): p = 0 < cond (u32 compare 61b6 into a scratch register: p is the compare's truth); `21c8 m m 46d1`
- * leaves the p lanes active, then-body, `46d4` the other lanes, else-body, `46d2` restores. The prologue,
- * interlogue and epilogue hold Rogue's predicated-execution bookkeeping (cndst / cndef / cndend / br): not encoded.
- * One level deep (the frame's mask register m).
- */
-static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
+/* an if's condition register: the prologue's `tst.u32.z p0 = (cond == 0)` (the then-lanes: cond != 0) */
+static unsigned if_cond_reg(struct apple_enc *e, pco_if *pif)
 {
-   const unsigned m = e->cs_scratch - 1;
    unsigned c = ~0U;
 
-   /* the condition register: the prologue's `tst.u32.z p0 = (cond == 0)` (then: the !p0 lanes = cond != 0) */
    list_for_each_entry (pco_cf_node, node, &pif->prologue, link) {
       if (node->type != PCO_CF_NODE_TYPE_BLOCK)
          continue;
@@ -1146,6 +1169,51 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
             c = hw_reg(e, cr);
       }
    }
+   return c;
+}
+
+/* whether an if is a loop break: its then-body only masks the lanes off (cndsm), no else */
+static bool if_is_break(pco_if *pif)
+{
+   bool sm = false;
+
+   if (!list_is_empty(&pif->else_body))
+      return false;
+   list_for_each_entry (pco_cf_node, node, &pif->then_body, link) {
+      if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+         return false;
+      pco_foreach_igrp_in_block (igrp, pco_cf_node_as_block(node)) {
+         for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++) {
+            const pco_instr *instr = igrp->instrs[ph];
+            if (!instr)
+               continue;
+            if (instr->op == PCO_OP_CNDSM)
+               sm = true;
+            else if (instr->op != PCO_OP_NOP)
+               return false;
+         }
+      }
+   }
+   return sm;
+}
+
+static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned scratch, unsigned depth);
+static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth);
+static void enc_break(struct apple_enc *e, pco_if *pif);
+
+/*
+ * An if (9.42): p = 0 < cond (u32 compare 61b6 into a scratch register: p is the compare's truth); `21c8 m m 46d1`
+ * leaves the p lanes active, then-body, `46d4` the other lanes, else-body, `46d2` restores. The prologue,
+ * interlogue and epilogue hold Rogue's predicated-execution bookkeeping (cndst / cndef / cndend / br): not encoded.
+ * One level deep (the frame's mask register m).
+ */
+static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
+{
+   const unsigned m = e->cs_scratch - 1;
+   unsigned c;
+
+   const unsigned c2 = if_cond_reg(e, pif);
+   c = c2;
    if (!e->cs || !e->cs_frame || depth > 0 || c > 31) {
       unsupported(e, "if", depth);
       return;
@@ -1165,6 +1233,53 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x46d2);
 }
 
+/* a loop break (9.44): the lanes with cond != 0 leave the loop: p = 0 < cond, `21c8 m m a6d7` */
+static void enc_break(struct apple_enc *e, pco_if *pif)
+{
+   const unsigned m = e->cs_scratch - 1, c = if_cond_reg(e, pif);
+
+   if (c > 31) {
+      unsupported(e, "break condition", c);
+      return;
+   }
+   e->nscratch = e->cs_scratch;
+   const unsigned one = new_scratch(e), t = new_scratch(e);
+   if (e->failed)
+      return;
+   /* p = 0 < cond (the lanes that break); a6d7 drops the predicate lanes from the loop (measured: 9.44) */
+   enc_mov_imm(e, REG(one), 0);
+   EMIT(e, 0x3199, REG(t), (uint16_t)(one << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008);
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0xa6d7);
+}
+
+/*
+ * A loop (iOS mem.while, 9.44): `21c8 m m 86d0`; the body (breaks: enc_break); a jump back to the body while any
+ * lane is active: `0101 W1 W2`, byte offset from the jump, W1 = off[7:1] | off[8] | 0x100 | off[15:9], W2 =
+ * off[23:16] | off[30:24] << 9; `21c8 m m 86d2`. pco's prologue / interlogue / epilogue (Rogue's predicate bookkeeping
+ * and branches) are not encoded. Not nested in other loops or ifs.
+ */
+static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth)
+{
+   const unsigned m = e->cs_scratch - 1;
+
+   if (!e->cs || !e->cs_frame || depth > 0 || e->in_loop) {
+      unsupported(e, "loop", depth);
+      return;
+   }
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d0);
+   const unsigned start = enc_halfwords(e);
+   e->in_loop = true;
+   enc_cf_list(e, &lp->body, scratch, depth);
+   e->in_loop = false;
+   if (e->failed)
+      return;
+   const int32_t off = 2 * ((int32_t)start - (int32_t)enc_halfwords(e));
+   /* W1 = off[7:1] | off[8] (bit 0) | 0x100 | off[15:9]; W2 = off[23:16] | off[30:24] << 9 */
+   EMIT(e, 0x0101, (uint16_t)((off & 0xfe) | ((off >> 8) & 1) | 0x100 | (off & 0xfe00)),
+        (uint16_t)(((off >> 16) & 0xff) | ((off >> 24) & 0x7f) << 9));
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
+}
+
 static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned scratch, unsigned depth)
 {
    list_for_each_entry (pco_cf_node, node, list, link) {
@@ -1181,8 +1296,16 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
          }
          break;
       }
-      case PCO_CF_NODE_TYPE_IF:
-         enc_if(e, pco_cf_node_as_if(node), scratch, depth);
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_if *pif = pco_cf_node_as_if(node);
+         if (e->in_loop && if_is_break(pif))
+            enc_break(e, pif);
+         else
+            enc_if(e, pif, scratch, depth);
+         break;
+      }
+      case PCO_CF_NODE_TYPE_LOOP:
+         enc_loop(e, pco_cf_node_as_loop(node), scratch, depth);
          break;
       default:
          unsupported(e, "cf node", node->type);
