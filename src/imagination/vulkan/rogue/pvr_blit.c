@@ -42,6 +42,8 @@
 #include "pvr_physical_device.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
+#include "util/format/u_format.h"
+#include "vk_format.h"
 #include "pvr_utrace.h"
 #include "util/bitscan.h"
 #include "util/list.h"
@@ -881,7 +883,8 @@ static bool apple_copy_layers(struct pvr_cmd_buffer *cmd_buffer,
                                        PVR_DEV_ADDR_OFFSET(dst, l * dst_layer),
                                        dst_pitch,
                                        row_bytes,
-                                       rows);
+                                       rows,
+                                       0);
    return true;
 }
 
@@ -1478,6 +1481,47 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+/*
+ * apple-g4p: clears of linear 4-byte-texel colour images are fills of the rectangle of each level and layer
+ * (pvr_arch_apple_rect_op with an invalid source); true when done here
+ */
+static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
+                                    const struct pvr_image *img,
+                                    const VkClearColorValue *color,
+                                    const VkImageSubresourceRange *range,
+                                    VkResult *result)
+{
+   const enum pipe_format pf = vk_format_to_pipe_format(img->vk.format);
+   uint32_t packed = 0;
+
+   if (!cmd_buffer->device->ws->features.apple_usc || vk_format_get_blocksize(img->vk.format) != 4 ||
+       img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 || vk_format_is_compressed(img->vk.format) ||
+       vk_format_is_depth_or_stencil(img->vk.format) || img->vk.image_type == VK_IMAGE_TYPE_3D)
+      return false;
+   if (util_format_is_pure_integer(pf))
+      util_format_pack_rgba(pf, &packed, color->uint32, 1);
+   else
+      util_format_pack_rgba(pf, &packed, color->float32, 1);
+   *result = VK_SUCCESS;
+   const uint32_t levels = vk_image_subresource_level_count(&img->vk, range);
+   const uint32_t layers = vk_image_subresource_layer_count(&img->vk, range);
+   for (uint32_t l = 0; l < levels && *result == VK_SUCCESS; l++) {
+      const struct pvr_image_plane *plane = &img->planes[0];
+      const struct pvr_mip_level *mip = &plane->mip_levels[range->baseMipLevel + l];
+      const uint32_t w = u_minify(img->vk.extent.width, range->baseMipLevel + l);
+      const uint32_t h = u_minify(img->vk.extent.height, range->baseMipLevel + l);
+      for (uint32_t a = 0; a < layers && *result == VK_SUCCESS; a++) {
+         const pvr_dev_addr_t base =
+            PVR_DEV_ADDR_OFFSET(img->dev_addr, plane->offset + (uint64_t)(range->baseArrayLayer + a) * plane->layer_size +
+                                                  mip->offset);
+         if ((base.addr | mip->pitch) & 3)
+            return a == 0 && l == 0 ? false : (*result = VK_ERROR_FORMAT_NOT_SUPPORTED, true);
+         *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_INVALID, 0, base, mip->pitch, w * 4, h, packed);
+      }
+   }
+   return true;
+}
+
 void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
                                   VkImage _image,
                                   VkImageLayout imageLayout,
@@ -1489,6 +1533,12 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_image, image, _image);
 
    for (uint32_t i = 0; i < rangeCount; i++) {
+      VkResult apple_result;
+      if (apple_clear_color_range(cmd_buffer, image, pColor, &pRanges[i], &apple_result)) {
+         if (apple_result != VK_SUCCESS)
+            return;
+         continue;
+      }
       const VkResult result =
          pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], 0);
       if (result != VK_SUCCESS)

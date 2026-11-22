@@ -770,14 +770,15 @@ VkResult PVR_PER_ARCH(apple_buffer_op)(struct pvr_cmd_buffer *cmd_buffer,
 
 #   define pvr_arch_apple_buffer_op PVR_PER_ARCH(apple_buffer_op)
 
-/* apple-g4p: a strided rectangle copy (rows of row_bytes, 4-byte multiples) as a compute job */
+/* apple-g4p: a strided rectangle copy, or fill (src_addr invalid), of rows of row_bytes (4-byte multiples) as a compute job */
 VkResult PVR_PER_ARCH(apple_rect_op)(struct pvr_cmd_buffer *cmd_buffer,
                                      pvr_dev_addr_t src_addr,
                                      uint32_t src_pitch,
                                      pvr_dev_addr_t dst_addr,
                                      uint32_t dst_pitch,
                                      uint32_t row_bytes,
-                                     uint32_t rows);
+                                     uint32_t rows,
+                                     uint32_t fill_data);
 
 #   define pvr_arch_apple_rect_op PVR_PER_ARCH(apple_rect_op)
 
