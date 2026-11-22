@@ -6583,9 +6583,14 @@ static void pvr_compute_update_kernel_apple(
       .usc_common_size =
          MAX2(1, DIV_ROUND_UP(PVR_DW_TO_BYTES(coeff_regs), ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_UNIT_SIZE)),
       .global_size = { global_workgroup_size[0], global_workgroup_size[1], global_workgroup_size[2] },
-      .local_size = { work_size, 1, 1 },
-      .max_instances = work_size % ROGUE_MAX_INSTANCES_PER_TASK ? work_size % ROGUE_MAX_INSTANCES_PER_TASK
-                                                                : ROGUE_MAX_INSTANCES_PER_TASK,
+      /*
+       * up to one task: the exact size; more: whole tasks, padded (a partial last task hangs the CDM, 9.30), the
+       * shader's frame masks the extra instances (pco_encode_ir_apple)
+       */
+      .local_size = { work_size <= ROGUE_MAX_INSTANCES_PER_TASK ? work_size
+                                                                : ALIGN_POT(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
+                      1, 1 },
+      .max_instances = MIN2(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
    };
 
    pvr_compute_generate_control_stream(&sub_cmd->control_stream, sub_cmd, &info);

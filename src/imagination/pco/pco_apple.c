@@ -33,6 +33,9 @@ struct apple_enc {
    unsigned nscratch; /* first scratch register (above everything the shader uses) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool failed;
+   /* pco registers (A8 numbering) whose value is a known constant, set by an immediate move in this block */
+   uint64_t kmask;
+   uint32_t kval[64];
 };
 
 /* ALU forms (8.55): rd = a op b, 32-bit; sources r << 2 (bit 7 = last use: left clear, 8.74) */
@@ -40,6 +43,8 @@ struct apple_enc {
 #define ALU_FMUL 0x0048
 #define ALU_OR 0x00ce
 #define ALU_IADD 0x00a1
+#define ALU_AND 0x00c8
+#define ALU_XOR 0x00c6
 
 /*
  * Compute register layout. At entry r0 = the instance's index in its workgroup (8.74); the prologue copies it to
@@ -69,8 +74,12 @@ static void emit(struct apple_enc *e, const uint16_t *w, unsigned n)
 
 static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
 {
-   if (!e->failed)
-      mesa_logd("pco/apple: %s (%u) not encodable yet: shader left in Rogue encoding", what, arg);
+   /* Mesa's internal shaders (clears, copies, ...) are not all encodable yet: only the application's are errors */
+   if (!e->failed && !e->shader->is_internal)
+      mesa_loge("pco/apple: %s (%u) not encodable yet: shader left in Rogue encoding (does not run on the A8)", what,
+                arg);
+   else if (!e->failed)
+      mesa_logd("pco/apple: internal shader: %s (%u) not encodable yet", what, arg);
    e->failed = true;
 }
 
@@ -257,6 +266,20 @@ static bool ref_const(pco_ref ref, uint32_t *val)
           pco_const_reg_value(pco_ref_get_reg_index(ref), val);
 }
 
+/* a constant source, or a register holding a known constant (kval) */
+static bool ref_known(struct apple_enc *e, pco_ref ref, uint32_t *val)
+{
+   const unsigned r = hw_reg(e, ref);
+
+   if (ref_const(ref, val))
+      return true;
+   if (r < 64 && !ref_has_mods(ref) && (e->kmask >> r) & 1) {
+      *val = e->kval[r];
+      return true;
+   }
+   return false;
+}
+
 static unsigned new_scratch(struct apple_enc *e)
 {
    const unsigned r = e->nscratch++;
@@ -330,8 +353,8 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       uint32_t m;
       if (!dst)
          return false;
-      if (!ref_const(b, &m)) {
-         if (!ref_const(a, &m))
+      if (!ref_known(e, b, &m)) {
+         if (!ref_known(e, a, &m))
             return false;
          a = b;
       }
@@ -373,6 +396,60 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       enc_alu2(e, d0, t, t, ALU_OR);
       return !e->failed;
    }
+   case PCO_OP_BBYP0BM_IMM32: {
+      /* w0 = immediate (src 1) */
+      const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+      if (!dst || igrp->instrs[PCO_OP_PHASE_2] || !ref_const(instr->src[1], &k))
+         return false;
+      enc_mov_imm(e, dst, k);
+      return true;
+   }
+   case PCO_OP_LOGICAL: {
+      /* logical group (pco_map.py): w0 = s2 (through bbyp0s1 -> ft2) op s3 */
+      const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+      uint16_t op;
+      switch (pco_instr_get_mod(instr, PCO_OP_MOD_LOGIOP)) {
+      case PCO_LOGIOP_OR:
+         op = ALU_OR;
+         break;
+      case PCO_LOGIOP_AND:
+         op = ALU_AND;
+         break;
+      case PCO_LOGIOP_XOR:
+         op = ALU_XOR;
+         break;
+      default:
+         return false;
+      }
+      if (!dst || !igrp->instrs[PCO_OP_PHASE_0] || igrp->instrs[PCO_OP_PHASE_0]->op != PCO_OP_BBYP0S1 ||
+          !pco_ref_is_null(instr->src[0]) || !pco_ref_is_null(instr->src[2]) || !pco_ref_is_io(instr->src[1]) ||
+          pco_ref_get_io(instr->src[1]) != PCO_IO_FT2)
+         return false;
+      const unsigned a = int_src(e, igrp->srcs.s[2]);
+      const unsigned b = int_src(e, group_src(igrp, instr->src[3]));
+      if (a == ~0U || b == ~0U)
+         return false;
+      enc_alu2(e, dst, a, b, op);
+      return true;
+   }
+   case PCO_OP_LD: {
+      /* ld dest, drc, count 1, address vector: r2 <- [r0:r1] (8.75), wait for it here (the wdf after is dropped) */
+      const pco_ref addr = group_src(igrp, instr->src[2]);
+      const uint16_t dst = dst_word(e, group_src(igrp, instr->dest[0]));
+      if (!ref_const(instr->src[1], &k) || k != 1 || !dst || ref_has_mods(addr))
+         return false;
+      const unsigned lo = hw_reg(e, addr);
+      if (lo == ~0U || lo + 1 > APPLE_MAX_REG)
+         return false;
+      e->max_temp = MAX2(e->max_temp, lo + 2);
+      enc_alu2(e, REG(0), lo, lo, ALU_OR);
+      enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
+      EMIT(e, 0x2510, 0x0504, 0x0100, 0x0020, 0x004d);
+      enc_alu2(e, dst, 2, 2, ALU_OR);
+      if ((dst & 0xff) / 2 < 64)
+         e->kmask &= ~(1ull << ((dst & 0xff) / 2));
+      return true;
+   }
    case PCO_OP_ST: {
       /* st data (s0), size, drc, count 1, address vector (lo, hi, ...): r2 -> [r0:r1] (8.52) */
       const pco_ref addr = group_src(igrp, instr->src[4]);
@@ -394,7 +471,29 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    }
 }
 
+static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch);
+
+/* encode a group, then update the known-constant registers from its destinations */
 static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
+{
+   uint32_t k;
+
+   enc_igrp_ops(e, igrp, scratch);
+   for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
+      const unsigned r = hw_reg(e, igrp->dests.w[i]);
+      if (r < 64)
+         e->kmask &= ~(1ull << r);
+   }
+   const pco_instr *p0 = igrp->instrs[PCO_OP_PHASE_0];
+   const unsigned r = hw_reg(e, igrp->dests.w[0]);
+   if (p0 && p0->op == PCO_OP_BBYP0BM_IMM32 && !igrp->instrs[PCO_OP_PHASE_2] && r < 64 &&
+       ref_const(p0->src[1], &k)) {
+      e->kmask |= 1ull << r;
+      e->kval[r] = k;
+   }
+}
+
+static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT && !e->failed; p++) {
       pco_instr *instr = igrp->instrs[p];
@@ -482,6 +581,17 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             return;
          }
          break;
+      case PCO_OP_BBYP0S1:
+         /* the logical group's bypass of its first operand (s2): part of PCO_OP_LOGICAL */
+         if (!e->cs || p != PCO_OP_PHASE_0 || !igrp->instrs[PCO_OP_PHASE_1] ||
+             igrp->instrs[PCO_OP_PHASE_1]->op != PCO_OP_LOGICAL) {
+            unsupported(e, "bbyp0s1 form", instr->op);
+            return;
+         }
+         break;
+      case PCO_OP_BBYP0BM_IMM32:
+      case PCO_OP_LOGICAL:
+      case PCO_OP_LD:
       case PCO_OP_SHIFT:
       case PCO_OP_IADD32:
       case PCO_OP_IMADD32:
@@ -594,9 +704,25 @@ static bool enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
    return true;
 }
 
+/* compute: instances per workgroup, and whether the dispatch pads them (more than one task, not whole tasks) */
+static unsigned apple_cs_size(pco_shader *shader)
+{
+   const pco_cs_data *cs = &shader->data.cs;
+
+   return cs->workgroup_size[0] * cs->workgroup_size[1] * cs->workgroup_size[2];
+}
+
+static bool apple_cs_padded(pco_shader *shader)
+{
+   const unsigned n = apple_cs_size(shader);
+
+   return n > 32 && n % 32;
+}
+
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
    struct apple_enc e = { .buf = &shader->binary, .shader = shader, .cs = shader->stage == MESA_SHADER_COMPUTE };
+   unsigned mask_at = 0;
    regs_count(shader, &e.nvtx, &e.nscratch);
    if (e.cs) {
       e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
@@ -612,6 +738,19 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    } else if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT && !e.cs) {
       e.failed = true; /* other stages: not yet (quietly) */
    } else {
+      if (e.cs && apple_cs_padded(shader)) {
+         /*
+          * The dispatch pads this workgroup to whole 32-instance tasks (pvr_compute_update_kernel_apple): iOS's
+          * frame masks the instances from the count on (r0 >= count), tested with g4pframe (9.30): prologue with
+          * the count as an immediate, mask push into register M (inside the register window: patched below, once
+          * the program's registers are known), pop at the end. No skip branch (its offset reaches 255 bytes).
+          */
+         const unsigned count = apple_cs_size(shader);
+         EMIT(&e, 0x1181, 0x0101 | (count & 0x3f) << 1, 0x0120 | ((count >> 6) & 7) << 1 | ((count >> 10) & 1) << 4,
+              0xacb7);
+         mask_at = enc_halfwords(&e) + 1;
+         EMIT(&e, 0x01c8, 0, 0x0101, 0x0120, 0x46d1);
+      }
       if (e.cs) {
          EMIT(&e, 0x3199, REG(CS_LID), 0x0100, ALU_OR); /* r5 = r0 | r0: the local index */
          EMIT(&e, 0x1516, 0x0004, 0x004d);               /* r2..r4 = workgroup ID (8.74), wait */
@@ -626,6 +765,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          shader->data.common.entry_offset = 0;
          func->enc_offset = 0;
          pco_foreach_block_in_func (block, func) {
+            e.kmask = 0; /* known constants hold within a block only */
             pco_foreach_igrp_in_block (igrp, block) {
                enc_igrp(&e, igrp, scratch);
                if (e.failed)
@@ -633,6 +773,11 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
             }
          }
       }
+   }
+   if (e.cs && !e.failed && mask_at) {
+      const unsigned m = new_scratch(&e);
+      ((uint16_t *)shader->binary.data)[mask_at] = REG(m);
+      EMIT(&e, 0x21c8, REG(m), 0x0180 | 4 * m, 0x46d2); /* pop the mask */
    }
    if (e.cs && !e.failed) {
       enc_jump_to_block_end(&e); /* the end word at a 64-byte boundary (8.62; no frame needed: g4pframe) */
