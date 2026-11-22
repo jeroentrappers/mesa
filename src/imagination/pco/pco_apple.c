@@ -32,6 +32,7 @@ struct apple_enc {
    unsigned nvtx;     /* vertex input registers: they come first in the A8's register window, pco's temps after */
    unsigned nscratch; /* first scratch register (above everything the shader uses) */
    bool cs;           /* compute: fixed register layout (CS_*) */
+   bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
    /* pco registers (A8 numbering) whose value is a known constant, set by an immediate move in this block */
    uint64_t kmask;
@@ -54,6 +55,14 @@ struct apple_enc {
 #define CS_LID 5
 #define CS_WGID 6
 #define CS_TEMPS 9
+
+/*
+ * Fragment register layout (9.33): iOS's fragment programs keep everything in register bank 1 (operand words
+ * 0x01xx: the iterate's and the sample's registers, the output registers 0.. that the emit reads); bank 3 (0x03xx) is
+ * another file. pco's temporaries go to bank 1 above the output registers; moves are `0198 d (0x0100 | s << 2) 0154
+ * 0038`, two-source ALU ops the bank-1 form (W0 bit 12 clear: 0x0199) and packs `0189`.
+ */
+#define FS_TEMPS 8
 
 static unsigned enc_halfwords(struct apple_enc *e)
 {
@@ -108,7 +117,13 @@ static void enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
 
 static void enc_alu2(struct apple_enc *e, uint16_t dst, unsigned ra, unsigned rb, uint16_t op)
 {
-   EMIT(e, 0x3199, dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), op);
+   EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), op);
+}
+
+/* a register's destination word in the stage's register bank */
+static uint16_t reg_word(struct apple_enc *e, unsigned r)
+{
+   return (e->fs ? 0x0100 : 0x0300) | 2 * r;
 }
 
 /* the A8 register of a pco vertex input / temporary, ~0 for anything else */
@@ -163,11 +178,11 @@ static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
    e->max_temp = MAX2(e->max_temp, scratch + 1);
    if (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_CONST &&
        pco_const_reg_value(pco_ref_get_reg_index(ref), &val)) {
-      enc_mov_imm(e, 0x0300 | 2 * scratch, val);
+      enc_mov_imm(e, reg_word(e, scratch), val);
       return scratch;
    }
    if (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED && pco_ref_get_reg_index(ref) < 32) {
-      EMIT(e, 0x0198, 0x0300 | 2 * scratch, 0x0181 | pco_ref_get_reg_index(ref) << 2, 0x4100, 0x0154, 0x0038);
+      EMIT(e, 0x0198, reg_word(e, scratch), 0x0181 | pco_ref_get_reg_index(ref) << 2, 0x4100, 0x0154, 0x0038);
       return scratch;
    }
    return ~0U;
@@ -182,7 +197,7 @@ static uint16_t dst_word(struct apple_enc *e, pco_ref ref)
       return 0;
    if (r != ~0U && r < 64) {
       e->max_temp = MAX2(e->max_temp, r + 1);
-      return 0x0300 | 2 * r;
+      return reg_word(e, r);
    }
    if (pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_PIXOUT && pco_ref_get_reg_index(ref) < 64)
       return 0x0100 | 2 * pco_ref_get_reg_index(ref);
@@ -199,7 +214,13 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
       return false;
    if (r != ~0U) {
       e->max_temp = MAX2(e->max_temp, r + 1);
-      enc_alu2(e, dst, r, r, ALU_OR);
+      if (e->fs) {
+         if (r > 31)
+            return false;
+         EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), 0x0154, 0x0038); /* bank-1 move (9.33) */
+      } else {
+         enc_alu2(e, dst, r, r, ALU_OR);
+      }
       return true;
    }
    if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_CONST && pco_const_reg_value(pco_ref_get_reg_index(src), &val)) {
@@ -471,6 +492,82 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    }
 }
 
+/* a shared-register vector's first register, ~0 if @ref is not one */
+static unsigned shared_base(pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_SHARED || ref_has_mods(ref))
+      return ~0U;
+   return pco_ref_get_reg_index(ref);
+}
+
+/*
+ * Fragment varyings and textures (re/GPU-BRINGUP.md 9.13, 9.33):
+ * - iterate N components into registers d..: `X118 (0x8100 | 2d) <coefficient start>` + wait (X = 1: 2 components,
+ *   the only count checked as a register destination);
+ * - sample: `W0 W1 W2 W3 W4 W5` + wait. W0 = 0x191a | sampler shared offset / 4 << 14 | f32 result (4 registers)
+ *   << 13; W1 = 0x4100 | 2 x destination; W2 = 0x0100 | 2 x image state shared offset; W3 = 0x0188 (2D, normalised);
+ *   W4 = 0x0100 | 2 x coordinate register; W5 = 0x8000;
+ * - pack two f32 into an f16 pair: per half `1189 (0x0300 | 2d + half) (0x01 | (0x01 | rs << 2) << 8) 01a0 0b44 0070` (f32 -> f16
+ *   add of 0, the iOS pack_half2 kernel; source byte 0x01 | r << 2).
+ */
+static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
+{
+   uint32_t k;
+
+   switch (instr->op) {
+   case PCO_OP_FITRP: {
+      const pco_ref d = group_src(igrp, instr->dest[0]), cf = group_src(igrp, instr->src[1]);
+      const pco_ref w = group_src(igrp, instr->src[2]);
+      const unsigned r = hw_reg(e, d);
+      if (e->shader->stage != MESA_SHADER_FRAGMENT || !ref_const(instr->src[3], &k) || k != 2 || r > APPLE_MAX_REG ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE) != PCO_ITR_MODE_PIXEL ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_SAT) || !pco_ref_is_reg(cf) ||
+          pco_ref_get_reg_class(cf) != PCO_REG_CLASS_COEFF || !pco_ref_is_reg(w) ||
+          pco_ref_get_reg_class(w) != PCO_REG_CLASS_COEFF || pco_ref_get_reg_index(w) != 0 ||
+          pco_ref_get_reg_index(cf) > 0xff)
+         return false;
+      e->max_temp = MAX2(e->max_temp, r + 2);
+      EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * r), (uint16_t)pco_ref_get_reg_index(cf), 0x004d);
+      return true;
+   }
+   case PCO_OP_SMP: {
+      const pco_ref d = group_src(igrp, instr->dest[0]);
+      const unsigned tex = shared_base(group_src(igrp, instr->src[1]));
+      const unsigned coords = hw_reg(e, group_src(igrp, instr->src[2]));
+      const unsigned smp = shared_base(group_src(igrp, instr->src[3]));
+      const unsigned r = hw_reg(e, d);
+      if (!ref_const(instr->src[5], &k) || k != 4 || tex == ~0U || tex % 4 || tex > 0x7c || smp == ~0U ||
+          smp % 4 || smp > 12 || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
+          !pco_ref_is_null(group_src(igrp, instr->src[4])) ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_DIM) != PCO_DIM_2D ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_LOD_MODE) != PCO_LOD_MODE_NORMAL ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_PROJ) || pco_instr_get_mod(instr, PCO_OP_MOD_ARRAY) ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_INTEGER) || pco_instr_get_mod(instr, PCO_OP_MOD_F16))
+         return false;
+      e->max_temp = MAX2(e->max_temp, MAX2(r + 4, coords + 2));
+      EMIT(e, (uint16_t)(0x391a | (smp / 4) << 14), (uint16_t)(0x4100 | 2 * r), (uint16_t)(0x0100 | 2 * tex), 0x0188,
+           (uint16_t)(0x0100 | 2 * coords), 0x8000, 0x004d);
+      return true;
+   }
+   case PCO_OP_PCK: {
+      const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+      const unsigned rs = hw_reg(e, igrp->srcs.s[2]);
+      if (pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT) != PCO_PCK_FMT_F16F16 ||
+          igrp->hdr.rpt != 2 || pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) || !dst || rs > APPLE_MAX_REG - 1 ||
+          pco_ref_get_chans(igrp->srcs.s[2]) < 2)
+         return false;
+      /* halves: dest word 0x?3xx | 2d (+1 for the high half), the 16-bit index of the 32-bit register d */
+      for (unsigned h = 0; h < 2; h++)
+         EMIT(e, e->fs ? 0x0189 : 0x1189, (uint16_t)(dst + h), (uint16_t)(0x01 | (0x01 | (rs + h) << 2) << 8), 0x01a0,
+              0x0b44, 0x0070);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
 static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch);
 
 /* encode a group, then update the known-constant registers from its destinations */
@@ -564,7 +661,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                return;
             }
             e->max_temp = MAX2(e->max_temp, sc + 1);
-            enc_alu2(e, 0x0300 | 2 * sc, r[0], r[1], ALU_FMUL);
+            enc_alu2(e, reg_word(e, sc), r[0], r[1], ALU_FMUL);
             enc_alu2(e, dst, sc, r[2], ALU_FADD);
             sc++;
          } else {
@@ -598,6 +695,14 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_ADD64_32:
       case PCO_OP_ST:
          if (!e->cs || igrp->hdr.end || !enc_int(e, igrp, instr))
+            unsupported(e, pco_op_info[instr->op].str, instr->op);
+         if (e->failed)
+            return;
+         break;
+      case PCO_OP_FITRP:
+      case PCO_OP_SMP:
+      case PCO_OP_PCK:
+         if (!enc_tex(e, igrp, instr))
             unsupported(e, pco_op_info[instr->op].str, instr->op);
          if (e->failed)
             return;
@@ -728,6 +833,12 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
       e.nvtx = CS_TEMPS;
       e.max_temp = CS_TEMPS;
+   }
+   e.fs = shader->stage == MESA_SHADER_FRAGMENT;
+   if (e.fs) {
+      e.nscratch = FS_TEMPS + (e.nscratch - e.nvtx);
+      e.nvtx = FS_TEMPS;
+      e.max_temp = FS_TEMPS;
    }
    /* scratch registers for constants: the first ones the shader does not use */
    const unsigned scratch = e.nscratch;

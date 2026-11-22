@@ -32,6 +32,7 @@
 #include "pvr_formats.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vk_format.h"
@@ -111,6 +112,44 @@ static uint32_t setup_pck_info(VkFormat vk_format)
    return pck_info;
 }
 
+/*
+ * Apple A8 image state (linux-on-iphone6 re/GPU-BRINGUP.md 9.14, 9.32, 9.33): the PBE page's word format, 4 dwords:
+ * format word (low nibble 4: linear), (h - 1) << 16 | (w - 1) << 2, then 64 bits of (VA >> 2) << 16 | (pitch in
+ * pixels - 1) | 1 << 60. Only the formats seen in iOS's captures; level 0 of 2D linear images.
+ */
+static VkResult pvr_pack_tex_state_apple(struct pvr_device *device,
+                                         const struct pvr_texture_state_info *info,
+                                         struct pvr_image_descriptor *state)
+{
+   uint32_t fmt;
+
+   switch (info->format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+      fmt = 0x60000a64;
+      break;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      fmt = 0xe0000a64;
+      break;
+   case VK_FORMAT_R8_UNORM:
+      fmt = 0x00002d84;
+      break;
+   default:
+      mesa_logw_once("apple-g4p: texture format %u sampled as RGBA8", info->format);
+      fmt = 0x60000a64;
+      break;
+   }
+   if (info->mem_layout != PVR_MEMLAYOUT_LINEAR)
+      mesa_logw_once("apple-g4p: non-linear texture layout %u sampled as linear", info->mem_layout);
+   const uint32_t w = MAX2(info->extent.width, 1), h = MAX2(info->extent.height, 1);
+   const uint32_t pitch = info->stride ? info->stride : w;
+   const uint64_t a = (info->addr.addr >> 2) << 16 | (pitch - 1) | 1ULL << 60;
+
+   memset(state, 0, sizeof(*state));
+   state->words[0] = (uint64_t)((h - 1) << 16 | (w - 1) << 2) << 32 | fmt;
+   state->words[1] = a;
+   return VK_SUCCESS;
+}
+
 VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
                                  const struct pvr_texture_state_info *info,
                                  struct pvr_image_descriptor *state)
@@ -120,6 +159,9 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       vk_format_get_ycbcr_info(info->format);
    enum pvr_memlayout mem_layout;
    VkImageViewType iview_type;
+
+   if (device->ws->features.apple_usc)
+      return pvr_pack_tex_state_apple(device, info, state);
 
    if (info->type == VK_IMAGE_VIEW_TYPE_1D &&
        info->mem_layout == PVR_MEMLAYOUT_LINEAR) {

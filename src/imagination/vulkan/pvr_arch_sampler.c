@@ -231,6 +231,23 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
           &sampler->descriptor.words[1],
           sizeof(sampler->descriptor.words[1]));
 
+   if (device->ws->features.apple_usc) {
+      /*
+       * Apple A8 sampler state (9.14, iOS captures): {0xfff, mode, 0, 0}; mode 0x02000000 | clamp to edge u 0x400 /
+       * v 0x2000 (repeat: 0) | linear filtering 0x50
+       */
+      uint32_t mode = 0x02000000;
+      if (pCreateInfo->addressModeU != VK_SAMPLER_ADDRESS_MODE_REPEAT)
+         mode |= 0x400;
+      if (pCreateInfo->addressModeV != VK_SAMPLER_ADDRESS_MODE_REPEAT)
+         mode |= 0x2000;
+      if (pCreateInfo->magFilter == VK_FILTER_LINEAR || pCreateInfo->minFilter == VK_FILTER_LINEAR)
+         mode |= 0x50;
+      sampler->descriptor.words[0] = (uint64_t)mode << 32 | 0xfff;
+      sampler->descriptor.words[1] = 0;
+      memcpy(sampler->descriptor.gather_words, sampler->descriptor.words, sizeof(sampler->descriptor.words));
+   }
+
    *pSampler = pvr_sampler_to_handle(sampler);
 
    return VK_SUCCESS;

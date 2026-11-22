@@ -325,6 +325,12 @@ void pvr_image_init(struct pvr_device *device,
    }
 
    pvr_image_init_memlayout(image);
+   /*
+    * Apple A8: images are linear (re/GPU-BRINGUP.md 9.32: the TPU samples linear images with the PBE's linear words;
+    * the twiddle order of Mesa's TWIDDLED layout is not checked against the A8's yet), so uploads are row copies
+    */
+   if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format))
+      image->memlayout = PVR_MEMLAYOUT_LINEAR;
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
 }
