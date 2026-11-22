@@ -2229,6 +2229,41 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    if (!smp_flags.wrt)
       smp->dest[0] = *dest;
 
+   /*
+    * apple-g4p (9.60): the data vector cut to its defined words (the rest are undef padding to 16, which would take
+    * half the A8's 32 registers per sample)
+    */
+   if (tctx->pco_ctx->apple_usc && !tctx->shader->is_internal && pco_ref_is_ssa(data) &&
+       intr->src[0].ssa->num_components > pco_ref_get_chans(data) && intr->intrinsic == nir_intrinsic_smp_pco) {
+      nir_instr *dvi = nir_def_instr(intr->src[0].ssa);
+      nir_alu_instr *dv = dvi->type == nir_instr_type_alu ? nir_instr_as_alu(dvi) : NULL;
+      /* the words the sample reads (pco_emit_nir_smp: range) */
+      unsigned n = dv && nir_op_is_vec(dv->op) ? MIN2(nir_intrinsic_range(intr), nir_op_infos[dv->op].num_inputs) : 0;
+
+      if (n && n < 16) {
+         const unsigned nv = n;
+         if (nv <= 8) {
+            pco_ref comps[8];
+            /* from the vec's own sources: the 16-word vector then dies */
+            for (unsigned c = 0; c < nv; c++) {
+               const nir_def *sd = dv->src[c].src.ssa;
+               if (c >= n) {
+                  comps[c] = pco_ref_new_ssa32(tctx->func);
+                  pco_movi32(&tctx->b, comps[c], pco_ref_imm32(0));
+               } else if (sd->num_components == 1) {
+                  comps[c] = pco_ref_nir_def(sd);
+               } else {
+                  comps[c] = pco_ref_new_ssa32(tctx->func);
+                  pco_comp(&tctx->b, comps[c], pco_ref_nir_def(sd), pco_ref_val16(dv->src[c].swizzle[0]));
+               }
+            }
+            pco_ref nd = pco_ref_new_ssa(tctx->func, pco_ref_get_bits(data), nv);
+            pco_vec(&tctx->b, nd, nv, comps);
+            data = nd;
+         }
+      }
+   }
+
    smp->src[0] = pco_ref_drc(PCO_DRC_0);
    smp->src[1] = tex_state;
    smp->src[2] = data;

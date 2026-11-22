@@ -13,7 +13,9 @@
  * \brief PCO register allocator.
  */
 
+#include <stdlib.h>
 #include "hwdef/rogue_hw_utils.h"
+#include "util/log.h"
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
@@ -1157,6 +1159,16 @@ bool pco_ra(pco_shader *shader)
 
    unsigned max_temps = rogue_get_temps(shader->ctx->dev_info);
    unsigned opt_temps = rogue_get_optimal_temps(shader->ctx->dev_info);
+   if (shader->ctx->apple_usc && !shader->is_internal) {
+      /*
+       * apple-g4p: 5-bit register fields (32 registers); the encoder adds the pixel output base, the mask, the
+       * position and per-group scratch in fragment programs, the ALU ring in vertex ones (9.60)
+       */
+      const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
+                           shader->stage == MESA_SHADER_FRAGMENT ? 22 : 24;
+      max_temps = MIN2(max_temps, lim);
+      opt_temps = MIN2(opt_temps, lim);
+   }
    bool alloc_max = PCO_DEBUG(RA_SKIP_OPT);
 
    /* If any vertex input registers are already used, round up to the nearest
@@ -1248,5 +1260,8 @@ bool pco_ra(pco_shader *shader)
    }
 
    shader->data.common.spilled_temps = ctx.spilled_temps;
+   if (shader->ctx->apple_usc && ctx.spilled_temps)
+      mesa_loge("pco/apple: %u temps spilled (stage %d): memory spills do not work on the A8 yet",
+                ctx.spilled_temps, shader->stage);
    return progress;
 }

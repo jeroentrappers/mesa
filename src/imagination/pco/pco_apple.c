@@ -1102,6 +1102,9 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
    e->nscratch = e->cs ? e->cs_scratch : e->grp_scratch;
    if (enc_discard_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp))
       return;
+   if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && getenv("G4P_WSIDBG"))
+      mesa_loge("pco/apple: select not encoded: fs %d fs_mask %u nscratch %u grp_scratch %u dst %04x", e->fs,
+                e->fs_mask, e->nscratch, e->grp_scratch, dst_word(e, igrp->dests.w[0]));
    for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT && !e->failed; p++) {
       pco_instr *instr = igrp->instrs[p];
       if (!instr)

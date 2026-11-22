@@ -1087,10 +1087,21 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (data->common.null_descriptor) {
+      /*
+       * apple-g4p (9.60): the guards (an if around every access, with copies) cost registers the A8 does not have
+       * (32): none for textures (TODO: a dummy texture state for null image descriptors; Zink requires
+       * nullDescriptor) nor for the fragment shader's uniform buffers (PDS-loaded from a valid address when null)
+       */
+      unsigned nd_opts = pco_nir_lower_null_descriptor_all;
+      if (ctx->apple_usc && !nir->info.internal && !getenv("G4P_NULLGUARD")) {
+         nd_opts &= ~pco_nir_lower_null_descriptor_texture;
+         if (nir->info.stage == MESA_SHADER_FRAGMENT)
+            nd_opts &= ~pco_nir_lower_null_descriptor_ubo;
+      }
       NIR_PASS(_,
                nir,
                pco_nir_lower_null_descriptors,
-               pco_nir_lower_null_descriptor_all);
+               (pco_nir_lower_null_descriptor_options)nd_opts);
    }
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
