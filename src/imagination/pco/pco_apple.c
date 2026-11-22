@@ -39,6 +39,8 @@ struct apple_enc {
    unsigned cs_scratch; /* compute: scratch registers are live within one group only; reset to this per group */
    bool cs_frame;       /* compute: the program starts with iOS's frame (mask register cs_scratch - 1) */
    bool in_loop;        /* encoding a loop body (ifs that only break are breaks) */
+   unsigned fs_mask;    /* fragment: the register whose high half holds the mask (9.47), 0 = none */
+   unsigned fs_depth;   /* fragment: mask pushes open (0: the next push takes an immediate source) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -775,6 +777,8 @@ static unsigned movc_reg(struct apple_enc *e, pco_ref ref, bool zero, unsigned s
  * false); d = t. Compares known: f32 lt 6159 / le 615d / eq 6155, u32 lt 61b6, s32 lt 61be (others: swaps and
  * inversions).
  */
+static void fs_mask_op(struct apple_enc *e, uint16_t op, bool imm_src, bool last);
+
 static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
 {
    const pco_instr *t = igrp->instrs[PCO_OP_PHASE_2_TST], *m = igrp->instrs[PCO_OP_PHASE_2_MOV];
@@ -866,12 +870,24 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    e->max_temp = MAX2(e->max_temp, sc + 5);
    const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
    const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
-   /* t = first; compare (into a scratch register); t = second if the compare was false; d = t */
-   if (e->fs)
+   if (e->fs) {
+      /*
+       * fragment: the predicated move does not take there (9.47); the mask does: t = second; compare; push (the
+       * predicate lanes); t = first; pop
+       */
+      if (!e->fs_mask)
+         return false;
+      EMIT(e, 0x0198, reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
+      EMIT(e, 0x0199, reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
+      fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
       EMIT(e, 0x0198, reg_word(e, tt), (uint16_t)(0x0100 | first << 2), 0x0154, 0x0038);
-   else
-      enc_alu2(e, reg_word(e, tt), first, first, ALU_OR);
-   EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
+      fs_mask_op(e, 0x46d2, false, e->fs_depth == 0);
+      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
+      return true;
+   }
+   /* t = first; compare (into a scratch register); t = second if the compare was false; d = t */
+   enc_alu2(e, reg_word(e, tt), first, first, ALU_OR);
+   EMIT(e, 0x3199, reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
    EMIT(e, 0x21f8, reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
    if (e->fs)
       EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
@@ -1207,10 +1223,57 @@ static void enc_break(struct apple_enc *e, pco_if *pif);
  * interlogue and epilogue hold Rogue's predicated-execution bookkeeping (cndst / cndef / cndend / br): not encoded.
  * One level deep (the frame's mask register m).
  */
+/*
+ * Fragment programs (9.47, iOS fs-loop + g4pvar): mask ops are `01c8` (bank 1) on a 16-bit half register h (inside the
+ * register window): destination byte h, source byte 2h; no frame, so the outermost push takes an immediate source
+ * (`01c8 h 0101 0120 op`).
+ */
+static void fs_mask_op(struct apple_enc *e, uint16_t op, bool imm_src, bool last)
+{
+   const unsigned h = 2 * e->fs_mask + 1;
+
+   if (imm_src)
+      EMIT(e, 0x01c8, (uint16_t)(0x0100 | h), 0x0101, 0x0120, op);
+   else
+      EMIT(e, 0x01c8, (uint16_t)(0x0100 | h), (uint16_t)(0x0100 | 2 * h | (last ? 0x80 : 0)), op);
+}
+
+static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
+{
+   const unsigned c = if_cond_reg(e, pif);
+
+   if (!e->fs_mask || depth > 7 || c > 31) {
+      unsupported(e, "fragment if", depth);
+      return;
+   }
+   const unsigned sc = e->ring_blocks ? e->ring_base : e->nscratch;
+   if (sc + 2 > APPLE_MAX_REG + 1) {
+      unsupported(e, "fragment if scratch", sc);
+      return;
+   }
+   e->max_temp = MAX2(e->max_temp, sc + 2);
+   enc_mov_imm(e, reg_word(e, sc), 0);
+   EMIT(e, 0x0199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008); /* p = 0 < c */
+   fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
+   e->fs_depth++;
+   enc_cf_list(e, &pif->then_body, scratch, depth + 1);
+   if (!list_is_empty(&pif->else_body)) {
+      fs_mask_op(e, 0x46d4, false, false);
+      enc_cf_list(e, &pif->else_body, scratch, depth + 1);
+   }
+   e->fs_depth--;
+   fs_mask_op(e, 0x46d2, false, e->fs_depth == 0);
+}
+
 static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
 {
    const unsigned m = e->cs_scratch - 1;
    unsigned c;
+
+   if (e->fs) {
+      enc_if_fs(e, pif, scratch, depth);
+      return;
+   }
 
    const unsigned c2 = if_cond_reg(e, pif);
    c = c2;
@@ -1336,6 +1399,14 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.nscratch = FS_TEMPS + (e.nscratch - e.nvtx);
       e.nvtx = FS_TEMPS;
       e.max_temp = FS_TEMPS;
+      bool cf = false;
+      pco_foreach_func_in_shader (f, shader)
+         cf |= cf_list_has_if(&f->body);
+      (void)cf;
+      { /* the mask's register (its high half): ifs and selects */
+         e.fs_mask = e.nscratch++;
+         e.max_temp = MAX2(e.max_temp, e.nscratch);
+      }
    }
    if (!e.cs && e.nscratch + 6 <= APPLE_MAX_REG + 1) {
       e.ring_base = e.nscratch;
@@ -1377,7 +1448,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          }
          shader->data.common.entry_offset = 0;
          func->enc_offset = 0;
-         if (e.cs) {
+         if (e.cs || e.fs) {
             enc_cf_list(&e, &func->body, scratch, 0);
          } else {
             pco_foreach_block_in_func (block, func) {
