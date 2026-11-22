@@ -921,6 +921,7 @@ struct pvr_pds_descriptor_set {
 #define PVR_BUFFER_TYPE_SCRATCH_INFO (13)
 #define PVR_BUFFER_TYPE_SAMPLE_LOCATIONS (14)
 #define PVR_BUFFER_TYPE_GLOBAL_SHMEM (15)
+#define PVR_BUFFER_TYPE_APPLE_SMP (17) /* apple-g4p: 4 sampler words from a descriptor set (data: set | dword << 8) */
 #define PVR_BUFFER_TYPE_APPLE_UBO (16) /* apple-g4p: a uniform buffer's contents (data: set | binding << 16) */
 #define PVR_BUFFER_TYPE_INVALID (~0)
 

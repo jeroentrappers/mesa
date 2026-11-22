@@ -205,6 +205,16 @@ typedef struct _pco_common_data {
    /** apple-g4p: an A8 fragment shader, its constant-offset uniform buffer loads read from shareds (9.60). */
    bool apple_fs_ubo;
 
+   /**
+    * apple-g4p: sampler states copied to shareds 0 / 4 / 8 / 12 (the sample's sampler field is 2 bits of shared
+    * offset / 4, 9.60), DMA'd from descriptor set `set` at dword src_dw.
+    */
+   struct {
+      uint8_t set, binding;
+      uint16_t elem, src_dw, start;
+   } apple_smp[4];
+   unsigned apple_smp_count;
+
    /** System value mappings. */
    pco_range sys_vals[SYSTEM_VALUE_MAX];
 

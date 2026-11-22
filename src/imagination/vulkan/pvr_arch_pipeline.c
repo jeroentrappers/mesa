@@ -537,6 +537,16 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       goto err_free_static_consts;
    }
 
+   for (unsigned u = 0; u < data->common.apple_smp_count; u++) {
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_APPLE_SMP,
+         .size_in_dwords = ROGUE_NUM_TEXSTATE_DWORDS,
+         .destination = data->common.apple_smp[u].start,
+         .desc_set = data->common.apple_smp[u].set,
+         .source_offset = data->common.apple_smp[u].src_dw,
+      };
+   }
+
    for (unsigned desc_set = 0; data->common.apple_fs_ubo && desc_set < PVR_MAX_DESCRIPTOR_SETS; ++desc_set) {
       const pco_descriptor_set_data *dsd = &data->common.desc_sets[desc_set];
       for (unsigned binding = 0; binding < dsd->binding_count; ++binding) {
@@ -2610,6 +2620,62 @@ static void pvr_postprocess_shader_data(pco_data *data,
                                         struct usc_mrt_setup *mrt_setup)
 {
    const VkGraphicsPipelineCreateInfo *pGraphicsCreateInfo = pCreateInfo;
+
+   /*
+    * apple-g4p (9.60): the fragment shader's sampler states first, at shareds 0 / 4 / 8 / 12 (the sample's sampler
+    * field is 2 bits of shared offset / 4); up to four distinct ones at constant indices, else none
+    */
+   data->common.apple_smp_count = 0;
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && data->common.apple_fs_ubo && !getenv("G4P_NOSMPLOW")) {
+      bool ok = true;
+      nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_smp_state_pco)
+                  continue;
+               if (nir_intrinsic_flags(intr) || !nir_src_is_const(intr->src[0])) {
+                  ok = false;
+                  continue;
+               }
+               const unsigned set = nir_intrinsic_desc_set(intr), binding = nir_intrinsic_binding(intr);
+               const unsigned elem = nir_src_as_uint(intr->src[0]);
+               bool seen = false;
+               for (unsigned u = 0; u < data->common.apple_smp_count; u++)
+                  seen |= data->common.apple_smp[u].set == set && data->common.apple_smp[u].binding == binding &&
+                          data->common.apple_smp[u].elem == elem;
+               if (seen)
+                  continue;
+               if (data->common.apple_smp_count == 4 || set >= layout->set_count) {
+                  ok = false;
+                  continue;
+               }
+               const struct pvr_descriptor_set_layout *sl =
+                  vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+               if (binding >= sl->binding_count || sl->bindings[binding].offset == ~0u) {
+                  ok = false;
+                  continue;
+               }
+               const struct pvr_descriptor_set_layout_binding *lb = &sl->bindings[binding];
+               unsigned dw = (lb->offset + elem * lb->stride) / 4;
+               if (lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                  dw += ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT;
+               const unsigned u = data->common.apple_smp_count++;
+               data->common.apple_smp[u].set = set;
+               data->common.apple_smp[u].binding = binding;
+               data->common.apple_smp[u].elem = elem;
+               data->common.apple_smp[u].src_dw = dw;
+            }
+         }
+      }
+      if (!ok || data->common.shareds)
+         data->common.apple_smp_count = 0;
+      for (unsigned u = 0; u < data->common.apple_smp_count; u++)
+         data->common.apple_smp[u].start = 4 * u;
+      data->common.shareds += 4 * data->common.apple_smp_count;
+   }
 
    if (data->common.uses.preamble) {
       data->common.preamble.start = data->common.shareds;

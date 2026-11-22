@@ -225,6 +225,18 @@ static unsigned src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scrat
    return r;
 }
 
+/*
+ * a shared register move `0198 d ss (0x4100 | n >> 5 << 1) 0154 0038`, ss = 0x0181 | (n & 31) << 2 (iOS: sh0..11;
+ * sh32..127: word 3 bits 2:1, g4pvk TRI=F with the UBO at sh36 / 64 / 100, 9.60)
+ */
+static bool enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
+{
+   if (n >= 128)
+      return false;
+   EMIT(e, 0x0198, dst, (uint16_t)(0x0181 | (n & 31) << 2), (uint16_t)(0x4100 | (n >> 5) << 1), 0x0154, 0x0038);
+   return true;
+}
+
 static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
 {
    uint32_t val;
@@ -245,10 +257,9 @@ static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
       enc_mov_imm(e, reg_word(e, scratch), val);
       return scratch;
    }
-   if (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED && pco_ref_get_reg_index(ref) < 32) {
-      EMIT(e, 0x0198, reg_word(e, scratch), 0x0181 | pco_ref_get_reg_index(ref) << 2, 0x4100, 0x0154, 0x0038);
+   if (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED &&
+       enc_shared_move(e, reg_word(e, scratch), pco_ref_get_reg_index(ref)))
       return scratch;
-   }
    return ~0U;
 }
 
@@ -310,10 +321,8 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
       EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | pco_ref_get_reg_index(src) << 2), 0x0154, 0x0038);
       return true;
    }
-   if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_SHARED && pco_ref_get_reg_index(src) < 32) {
-      EMIT(e, 0x0198, dst, 0x0181 | pco_ref_get_reg_index(src) << 2, 0x4100, 0x0154, 0x0038);
-      return true;
-   }
+   if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_SHARED)
+      return enc_shared_move(e, dst, pco_ref_get_reg_index(src));
    return false;
 }
 
@@ -707,6 +716,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           pco_instr_get_mod(instr, PCO_OP_MOD_INTEGER) || pco_instr_get_mod(instr, PCO_OP_MOD_F16))
          return false;
       e->max_temp = MAX2(e->max_temp, MAX2(r + 4, coords + 2));
+      /* the sampler field is absolute: shared offset / 4, 0..12 (g4pvk TRI=4, 9.60); pipeline puts them there */
       EMIT(e, (uint16_t)(0x391a | (smp / 4) << 14), (uint16_t)(0x4100 | 2 * r), (uint16_t)(0x0100 | 2 * tex), 0x0188,
            (uint16_t)(0x0100 | 2 * coords), 0x8000, 0x004d);
       return true;

@@ -5883,6 +5883,16 @@ static VkResult pvr_setup_descriptor_mappings(
             break;
          }
 
+         case PVR_BUFFER_TYPE_APPLE_SMP: {
+            /* apple-g4p (9.60): sampler words in the bound descriptor set */
+            const unsigned ds = special_buff_entry->data & 0xff, dw = special_buff_entry->data >> 8;
+            const struct pvr_descriptor_set *set = desc_state->sets[ds];
+            const uint64_t addr = set ? set->dev_addr.addr + 4ull * dw
+                                      : cmd_buffer->device->heaps.general_heap->base_addr.addr;
+            PVR_WRITE(qword_buffer, addr, special_buff_entry->const_offset, pds_info->data_size_in_dwords);
+            break;
+         }
+
          case PVR_BUFFER_TYPE_APPLE_UBO: {
             /* apple-g4p (9.60): the bound uniform buffer's address (+ its dynamic offset); its contents are DMA'd */
             const unsigned ds = special_buff_entry->data & 0xffff, bn = special_buff_entry->data >> 16;

@@ -1619,7 +1619,8 @@ void pvr_pds_generate_descriptor_upload_program(
       case PVR_BUFFER_TYPE_SCRATCH_INFO:
       case PVR_BUFFER_TYPE_SAMPLE_LOCATIONS:
       case PVR_BUFFER_TYPE_GLOBAL_SHMEM:
-      case PVR_BUFFER_TYPE_APPLE_UBO: {
+      case PVR_BUFFER_TYPE_APPLE_UBO:
+      case PVR_BUFFER_TYPE_APPLE_SMP: {
          struct pvr_const_map_entry_special_buffer *special_buffer_entry;
 
          special_buffer_entry =
@@ -1637,6 +1638,10 @@ void pvr_pds_generate_descriptor_upload_program(
 
          case PVR_BUFFER_TYPE_APPLE_UBO:
             special_buffer_entry->data = buffer->desc_set | (uint32_t)buffer->binding << 16;
+            break;
+
+         case PVR_BUFFER_TYPE_APPLE_SMP:
+            special_buffer_entry->data = buffer->desc_set | buffer->source_offset << 8;
             break;
 
          default:

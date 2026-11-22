@@ -2027,6 +2027,16 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
    }
 
    const pco_common_data *common = &tctx->shader->data.common;
+   if (smp && !meta && !is_dynidx && !nir_intrinsic_flags(intr)) {
+      /* apple-g4p: a sampler state copied to the low shareds (9.60) */
+      for (unsigned u = 0; u < common->apple_smp_count; u++) {
+         if (common->apple_smp[u].set == desc_set && common->apple_smp[u].binding == binding &&
+             common->apple_smp[u].elem == elem) {
+            assert(start_comp + chans <= ROGUE_NUM_TEXSTATE_DWORDS);
+            return pco_ref_hwreg_vec(common->apple_smp[u].start + start_comp, PCO_REG_CLASS_SHARED, chans);
+         }
+      }
+   }
    unsigned stride;
    bool is_img_smp;
    unsigned sh_index = fetch_resource_base_reg(common,
