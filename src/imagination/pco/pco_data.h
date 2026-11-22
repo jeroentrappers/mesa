@@ -172,6 +172,14 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
+
+   /**
+    * apple-g4p (9.60): a fragment uniform buffer read at constant offsets only, its first apple_ubo_dw dwords DMA'd
+    * into the shareds at apple_ubo by the PDS (the A8's fragment loads return nothing; iOS does the same);
+    * apple_ubo_dw ~0: not promotable.
+    */
+   unsigned apple_ubo_dw;
+   pco_range apple_ubo;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -194,6 +202,9 @@ typedef struct _pco_push_const_data {
 
 /** PCO common data. */
 typedef struct _pco_common_data {
+   /** apple-g4p: an A8 fragment shader, its constant-offset uniform buffer loads read from shareds (9.60). */
+   bool apple_fs_ubo;
+
    /** System value mappings. */
    pco_range sys_vals[SYSTEM_VALUE_MAX];
 

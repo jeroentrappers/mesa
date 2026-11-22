@@ -10,6 +10,8 @@
  * \brief PCO NIR I/O lowering pass.
  */
 
+#include <stdio.h>
+#include <stdlib.h>
 #include "nir.h"
 #include "nir_builder.h"
 #include "pco.h"
@@ -40,6 +42,29 @@ static inline bool is_inline_ubo(unsigned desc_set,
  * \param[in] cb_data User callback data.
  * \return True if progress was made.
  */
+/* a constant, through movs / vecs and iadds of constants (the lowered descriptor's offset is an immediate 0) */
+static bool apple_const_scalar(nir_scalar sc, unsigned *v, unsigned depth)
+{
+   sc = nir_scalar_chase_movs(sc);
+   if (nir_scalar_is_const(sc)) {
+      *v = nir_scalar_as_uint(sc);
+      return true;
+   }
+   if (depth > 4 || !nir_scalar_is_alu(sc) || nir_scalar_alu_op(sc) != nir_op_iadd)
+      return false;
+   unsigned a, b;
+   if (!apple_const_scalar(nir_scalar_chase_alu_src(sc, 0), &a, depth + 1) ||
+       !apple_const_scalar(nir_scalar_chase_alu_src(sc, 1), &b, depth + 1))
+      return false;
+   *v = a + b;
+   return true;
+}
+
+static bool apple_const_offset(nir_src *src, unsigned *v)
+{
+   return apple_const_scalar(nir_get_scalar(src->ssa, 0), v, 0);
+}
+
 static bool
 lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -77,6 +102,7 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    assert(!nir_intrinsic_has_base(intr) || !nir_intrinsic_base(intr));
 
+
    /* Byte offset to DWORD offset. */
    nir_src_rewrite(offset_src, nir_ushr_imm(b, offset_src->ssa, 2));
 
@@ -89,10 +115,51 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  * \param[in,out] shader NIR shader.
  * \return True if the pass made progress.
  */
+/*
+ * apple-g4p (9.60): the uniform buffers of an A8 fragment shader that are read at constant offsets of element 0 only
+ * (and fit), their size in dwords recorded for a PDS DMA into the shareds
+ */
+#define APPLE_FS_UBO_MAX_DW 128
+static bool apple_ubo_scan(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   pco_common_data *common = cb_data;
+   if (intr->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+   nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
+   if (!nir_scalar_is_const(scalar))
+      return false;
+   unsigned desc_set, binding;
+   pco_unpack_desc(nir_scalar_as_uint(scalar), &desc_set, &binding);
+   if (desc_set >= PVR_MAX_DESCRIPTOR_SETS || binding >= common->desc_sets[desc_set].binding_count ||
+       is_inline_ubo(desc_set, binding, common))
+      return false;
+   pco_binding_data *bd = &common->desc_sets[desc_set].bindings[binding];
+   nir_scalar elem = nir_scalar_resolved(intr->src[0].ssa, 1);
+   const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
+   if (bd->apple_ubo_dw == ~0u)
+      return false;
+   unsigned off = 0;
+   if (!nir_scalar_is_const(elem) || nir_scalar_as_uint(elem) || !apple_const_offset(&intr->src[1], &off) ||
+       intr->def.bit_size != 32 || (off & 3) || off + bytes > 4 * APPLE_FS_UBO_MAX_DW) {
+      bd->apple_ubo_dw = ~0u;
+      return false;
+   }
+   bd->apple_ubo_dw = MAX2(bd->apple_ubo_dw, (off + bytes) / 4);
+   return false;
+}
+
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data)
 {
    pco_common_data *common = &data->common;
    bool progress = false;
+
+   if (common->apple_fs_ubo) {
+      nir_shader_intrinsics_pass(shader, apple_ubo_scan, nir_metadata_all, common);
+      for (unsigned s = 0; s < PVR_MAX_DESCRIPTOR_SETS; s++)
+         for (unsigned k = 0; k < common->desc_sets[s].binding_count; k++)
+            if (common->desc_sets[s].bindings[k].apple_ubo_dw == ~0u)
+               common->desc_sets[s].bindings[k].apple_ubo_dw = 0;
+   }
 
    progress |= nir_shader_intrinsics_pass(shader,
                                           lower_io,

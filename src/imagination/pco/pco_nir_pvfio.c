@@ -1523,8 +1523,13 @@ static nir_def *fs_is_single_sampled_covmsk(nir_builder *b)
    return nir_ieq_imm(b, msaa_samples, 1);
 }
 
+static bool pco_nir_apple; /* set while lowering an A8 fragment shader */
+
 static nir_def *fs_is_single_sampled_meta(nir_builder *b)
 {
+   /* apple-g4p: single-sampled (no MSAA on the A8 path yet, 9.60) */
+   if (pco_nir_apple)
+      return nir_imm_true(b);
    return nir_ieq_imm(
       b,
       nir_ubitfield_extract_imm(b,
@@ -1544,6 +1549,7 @@ static nir_def *fs_is_single_sampled(nir_builder *b)
 static bool
 lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, pco_fs_data *fs)
 {
+   pco_nir_apple = fs->apple;
    b->cursor = nir_before_instr(&intr->instr);
 
    nir_def *msaa_samples = nir_bit_count(

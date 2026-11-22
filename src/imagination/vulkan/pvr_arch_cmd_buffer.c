@@ -5883,6 +5883,29 @@ static VkResult pvr_setup_descriptor_mappings(
             break;
          }
 
+         case PVR_BUFFER_TYPE_APPLE_UBO: {
+            /* apple-g4p (9.60): the bound uniform buffer's address (+ its dynamic offset); its contents are DMA'd */
+            const unsigned ds = special_buff_entry->data & 0xffff, bn = special_buff_entry->data >> 16;
+            const struct pvr_descriptor_set *set = desc_state->sets[ds];
+            uint64_t addr = 0;
+            if (set && bn < set->layout->binding_count) {
+               const struct pvr_descriptor_set_layout_binding *lb = &set->layout->bindings[bn];
+               if (lb->dynamic_buffer_idx != ~0) {
+                  const struct pvr_buffer_descriptor *bd = &set->dynamic_buffers[lb->dynamic_buffer_idx];
+                  addr = bd->addr ? bd->addr + bd->offset : 0;
+               } else if (lb->offset != ~0 && set->mapping) {
+                  struct pvr_buffer_descriptor bd;
+                  memcpy(&bd, (const uint8_t *)set->mapping + lb->offset, sizeof(bd));
+                  addr = bd.addr;
+               }
+            }
+            /* a null buffer: read zeros-or-whatever from the set itself, never address 0 */
+            if (!addr)
+               addr = set ? set->dev_addr.addr : cmd_buffer->device->heaps.general_heap->base_addr.addr;
+            PVR_WRITE(qword_buffer, addr, special_buff_entry->const_offset, pds_info->data_size_in_dwords);
+            break;
+         }
+
          case PVR_BUFFER_TYPE_PUSH_CONSTS: {
             struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
 

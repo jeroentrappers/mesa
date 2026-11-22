@@ -43,7 +43,8 @@ struct apple_enc {
    unsigned fs_depth;   /* fragment: mask pushes open (0: the next push takes an immediate source) */
    unsigned grp_scratch; /* vertex / fragment: the first per-group scratch register (after the ring) */
    unsigned disc_src;
-   bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
+   bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */
+   unsigned pos_reg;    /* fragment: the pixel position x (y in the next), loaded in the prologue; 0 = unused */   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -288,6 +289,12 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
    }
    if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_CONST && pco_const_reg_value(pco_ref_get_reg_index(src), &val)) {
       enc_mov_imm(e, dst, val);
+      return true;
+   }
+   if (e->fs && e->pos_reg && pco_ref_get_reg_class(src) == PCO_REG_CLASS_SPEC &&
+       (pco_ref_get_reg_index(src) == PCO_SR_X_P || pco_ref_get_reg_index(src) == PCO_SR_Y_P)) {
+      const unsigned r = e->pos_reg + (pco_ref_get_reg_index(src) == PCO_SR_Y_P);
+      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), 0x0154, 0x0038);
       return true;
    }
    if (e->fs && pco_ref_get_reg_class(src) == PCO_REG_CLASS_PIXOUT && pco_ref_get_reg_index(src) < 8) {
@@ -1126,6 +1133,20 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_MBYP: {
          /* the group's single main-phase move: s0 -> w0 */
          const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+         if (igrp->hdr.rpt > 1 && p == PCO_OP_PHASE_0 && !igrp->hdr.end) {
+            /* a repeated move (shared uniform-buffer words, 9.60): one move per word */
+            const pco_ref s0 = group_src(igrp, instr->src[0]), d0 = igrp->dests.w[0];
+            bool ok = pco_ref_is_reg(s0) && pco_ref_is_reg(d0) && !ref_has_mods(s0);
+            for (unsigned r = 0; ok && r < igrp->hdr.rpt; r++) {
+               const uint16_t dw = dst_word(e, pco_ref_offset(pco_ref_chans(d0, 1), r));
+               ok = dw && enc_move(e, dw, pco_ref_offset(pco_ref_chans(s0, 1), r));
+            }
+            if (!ok) {
+               unsupported(e, "mbyp repeat", instr->op);
+               return;
+            }
+            break;
+         }
          if (p != PCO_OP_PHASE_0 || !dst || !enc_move(e, dst, group_src(igrp, instr->src[0]))) {
             const pco_ref sr = group_src(igrp, instr->src[0]), dr = igrp->dests.w[0];
             mesa_loge("pco/apple: mbyp in phase %u: dest class %d index %u, source class %d index %u", p,
@@ -1280,6 +1301,15 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          if (e->failed)
             return;
          break;
+      case PCO_OP_MOVWM: {
+         /* a move of a special register (the pixel position: pco_trans_nir's apple path) */
+         const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+         if (!dst || igrp->hdr.end || !enc_move(e, dst, igrp->srcs.s[1])) {
+            unsupported(e, "movwm form", instr->op);
+            return;
+         }
+         break;
+      }
       case PCO_OP_WDF:
       case PCO_OP_NOP:
          /* a fragment program without colour writes (depth-only passes): emit, end (9.60) */
@@ -1757,6 +1787,20 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          e.fs_mask = e.nscratch++;
          e.max_temp = MAX2(e.max_temp, e.nscratch);
       }
+      /* the pixel position, when read: two registers, filled by the prologue */
+      bool pos = false;
+      pco_foreach_func_in_shader (f, shader)
+         pco_foreach_block_in_func (blk, f)
+            pco_foreach_igrp_in_block (g, blk)
+               for (unsigned k = 0; k < ARRAY_SIZE(g->srcs.s); k++)
+                  pos |= pco_ref_is_reg(g->srcs.s[k]) && pco_ref_get_reg_class(g->srcs.s[k]) == PCO_REG_CLASS_SPEC &&
+                         (pco_ref_get_reg_index(g->srcs.s[k]) == PCO_SR_X_P ||
+                          pco_ref_get_reg_index(g->srcs.s[k]) == PCO_SR_Y_P);
+      if (pos) {
+         e.pos_reg = e.nscratch;
+         e.nscratch += 2;
+         e.max_temp = MAX2(e.max_temp, e.nscratch);
+      }
    }
    if (shader->stage == MESA_SHADER_VERTEX) {
       /* the mask's register (its high half), as in fragment programs (iOS vs-if, 9.50): ifs, loops and selects */
@@ -1776,7 +1820,21 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    e.grp_scratch = e.nscratch;
 
    util_dynarray_init(&shader->binary, shader);
-   if (shader->stage == MESA_SHADER_FRAGMENT && enc_varying_passthrough(&e, shader)) {
+   if (e.pos_reg) {
+      /*
+       * the pixel position (iOS fs_uint4: `211c 6800`, wait: x / y in r0 / r1; u2f with the 0x80 source flag)
+       */
+      const unsigned t = e.nscratch;
+      e.max_temp = MAX2(e.max_temp, t + 1);
+      EMIT(&e, 0x211c, 0x6800, 0x004d);
+      EMIT(&e, 0x0199, reg_word(&e, e.pos_reg), 0x8115, 0x0120, 0x0468);
+      EMIT(&e, 0x0199, reg_word(&e, e.pos_reg + 1), 0x8515, 0x0120, 0x0468);
+      /* the raw value is the sample position in 1/16 pixels (pixel centre: 16 x + 8, g4pgl G4PGL_FC, 9.60) */
+      enc_mov_imm(&e, reg_word(&e, t), 0x3d800000);
+      enc_alu2(&e, reg_word(&e, e.pos_reg), e.pos_reg, t, ALU_FMUL);
+      enc_alu2(&e, reg_word(&e, e.pos_reg + 1), e.pos_reg + 1, t, ALU_FMUL);
+   }
+   if (shader->stage == MESA_SHADER_FRAGMENT && !e.pos_reg && enc_varying_passthrough(&e, shader)) {
       /* done */
    } else if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT && !e.cs) {
       e.failed = true; /* other stages: not yet (quietly) */

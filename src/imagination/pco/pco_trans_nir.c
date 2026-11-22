@@ -451,6 +451,13 @@ static pco_ref fs_is_single_sampled(trans_ctx *tctx)
 {
    assert(tctx->stage == MESA_SHADER_FRAGMENT);
 
+   /* apple-g4p: single-sampled (no MSAA on the A8 path yet, 9.60): no metadata bit field */
+   if (tctx->shader->data.fs.apple) {
+      pco_ref t = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, t, pco_ref_imm32(~0u));
+      return t;
+   }
+
    return tctx->shader->is_internal ? fs_is_single_sampled_covmsk(tctx)
                                     : fs_is_single_sampled_meta(tctx);
 }
@@ -537,6 +544,10 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
                             pco_ref_hwreg(PCO_SR_Y_S, PCO_REG_CLASS_SPEC) };
          pco_ref xy_p[] = { pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC),
                             pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC) };
+
+         /* apple-g4p: the pixel position (the encoder loads it with 211c 6800, 9.60) */
+         if (fs_data->apple)
+            return pco_mov(&tctx->b, dest, xy_p[component]);
 
          return pco_csel(&tctx->b,
                          dest,
@@ -1267,6 +1278,11 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
 
    unsigned chans = pco_ref_get_chans(dest);
    ASSERTED unsigned bits = pco_ref_get_bits(dest);
+   if (bits != 32) {
+      fprintf(stderr, "pco: trans_load_buffer %u-bit x %u: ", bits, chans);
+      nir_print_instr(&intr->instr, stderr);
+      fprintf(stderr, "\n");
+   }
    assert(bits == 32);
 
    bool is_dynidx = !nir_src_is_const(intr->src[0]);
@@ -1288,6 +1304,20 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    } else {
       packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
       elem = nir_src_comp_as_uint(intr->src[0], 1);
+   }
+
+   if (intr->intrinsic == nir_intrinsic_load_ubo && common->apple_fs_ubo && !is_dynidx && !elem) {
+      /* apple-g4p: the buffer's contents are in the shareds (9.60) */
+      unsigned ds, bn;
+      pco_unpack_desc(packed_desc, &ds, &bn);
+      const pco_binding_data *bd = &common->desc_sets[ds].bindings[bn];
+      if (bd->apple_ubo.count && nir_src_is_const(intr->src[1])) {
+         /* byte offsets (the vectoriser runs after pco_nir_lower_io) */
+         const unsigned dw = nir_src_as_uint(intr->src[1]) / 4;
+         assert(dw + chans <= bd->apple_ubo.count);
+         return pco_mbyp(&tctx->b, dest, pco_ref_hwreg_vec(bd->apple_ubo.start + dw, PCO_REG_CLASS_SHARED, chans),
+                         .rpt = chans);
+      }
    }
 
    unsigned stride;

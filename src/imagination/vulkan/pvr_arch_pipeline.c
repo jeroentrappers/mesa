@@ -537,6 +537,21 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       goto err_free_static_consts;
    }
 
+   for (unsigned desc_set = 0; data->common.apple_fs_ubo && desc_set < PVR_MAX_DESCRIPTOR_SETS; ++desc_set) {
+      const pco_descriptor_set_data *dsd = &data->common.desc_sets[desc_set];
+      for (unsigned binding = 0; binding < dsd->binding_count; ++binding) {
+         if (!dsd->bindings[binding].apple_ubo.count)
+            continue;
+         program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+            .type = PVR_BUFFER_TYPE_APPLE_UBO,
+            .size_in_dwords = dsd->bindings[binding].apple_ubo.count,
+            .destination = dsd->bindings[binding].apple_ubo.start,
+            .desc_set = desc_set,
+            .binding = binding,
+         };
+      }
+   }
+
    if (data->common.push_consts.range.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_PUSH_CONSTS,
@@ -2385,6 +2400,21 @@ static void pvr_setup_descriptors(pco_data *data,
                sizeof(uint32_t),
             .stride = layout_binding->stride / sizeof(uint32_t),
          };
+      }
+   }
+
+   /* apple-g4p (9.60): uniform buffer contents for the fragment shader's constant-offset loads */
+   for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
+      pco_descriptor_set_data *desc_set_data = &data->common.desc_sets[desc_set];
+      for (unsigned binding = 0; binding < desc_set_data->binding_count; ++binding) {
+         pco_binding_data *binding_data = &desc_set_data->bindings[binding];
+         if (!data->common.apple_fs_ubo || !binding_data->apple_ubo_dw)
+            continue;
+         binding_data->apple_ubo = (pco_range){
+            .start = data->common.shareds,
+            .count = binding_data->apple_ubo_dw,
+         };
+         data->common.shareds += binding_data->apple_ubo_dw;
       }
    }
 

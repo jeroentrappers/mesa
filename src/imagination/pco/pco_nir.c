@@ -865,6 +865,28 @@ void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer)
    }
 }
 
+/* the descriptor's third component (pco_nir_lower_vk: always 0) */
+static bool apple_is_desc_z(nir_scalar sc)
+{
+   sc = nir_scalar_chase_movs(sc);
+   if (sc.comp != 2 || !nir_scalar_is_intrinsic(sc))
+      return false;
+   return nir_scalar_intrinsic_op(sc) == nir_intrinsic_load_vulkan_descriptor;
+}
+
+/* apple-g4p: a UBO offset that becomes a constant once the descriptor is lowered: c, desc.z or c + desc.z */
+static bool apple_ubo_offset_const(nir_def *off)
+{
+   nir_scalar sc = nir_scalar_chase_movs(nir_get_scalar(off, 0));
+   if (nir_scalar_is_const(sc) || apple_is_desc_z(sc))
+      return true;
+   if (!nir_scalar_is_alu(sc) || nir_scalar_alu_op(sc) != nir_op_iadd)
+      return false;
+   const nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sc, 0));
+   const nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sc, 1));
+   return (nir_scalar_is_const(a) && apple_is_desc_z(b)) || (nir_scalar_is_const(b) && apple_is_desc_z(a));
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    const pco_common_data *common = data;
@@ -877,6 +899,10 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
       return true;
 
    case nir_intrinsic_load_ubo: {
+      /* apple-g4p: constant offsets read from shareds (pco_nir_lower_io), nothing to fault */
+      if (common->apple_fs_ubo && apple_ubo_offset_const(intr->src[1].ssa))
+         return false;
+
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
       nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
       assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
@@ -1035,6 +1061,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
+   data->common.apple_fs_ubo = nir->info.stage == MESA_SHADER_FRAGMENT && ctx->apple_usc && !nir->info.internal &&
+                               !getenv("G4P_NOFSUBO");
+   if (data->common.apple_fs_ubo) { /* constant UBO offsets visible to the robustness filter and the scan */
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+   }
    if (data->common.robust_buffer_access) {
       NIR_PASS(_,
                nir,
