@@ -42,7 +42,8 @@ struct apple_enc {
    unsigned fs_mask;    /* fragment: the register whose high half holds the mask (9.47), 0 = none */
    unsigned fs_depth;   /* fragment: mask pushes open (0: the next push takes an immediate source) */
    unsigned grp_scratch; /* vertex / fragment: the first per-group scratch register (after the ring) */
-   unsigned disc_src;   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
+   unsigned disc_src;
+   bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -279,6 +280,19 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
    }
    if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_CONST && pco_const_reg_value(pco_ref_get_reg_index(src), &val)) {
       enc_mov_imm(e, dst, val);
+      return true;
+   }
+   if (e->fs && pco_ref_get_reg_class(src) == PCO_REG_CLASS_PIXOUT && pco_ref_get_reg_index(src) < 8) {
+      /*
+       * a read of the pixel output (pco's blending / colour masks): iOS blend-alpha first loads the tile's colour
+       * into the output registers (`211c 2900 0200`, then a wait; the emit is `211c 0900 8200`), which are bank-1
+       * registers 0.. (9.60)
+       */
+      if (!e->tile_loaded) {
+         EMIT(e, 0x211c, 0x2900, 0x0200, 0x004d);
+         e->tile_loaded = true;
+      }
+      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | pco_ref_get_reg_index(src) << 2), 0x0154, 0x0038);
       return true;
    }
    if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_SHARED && pco_ref_get_reg_index(src) < 32) {
@@ -687,6 +701,20 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const uint16_t dst = dst_word(e, igrp->dests.w[0]);
       const unsigned rs = int_src(e, group_src(igrp, instr->src[0]));
       const unsigned fmt = pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT);
+      if (fmt == PCO_PCK_FMT_F16F16 && dst && rs <= APPLE_MAX_REG && igrp->hdr.rpt <= 2 &&
+          !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
+         /*
+          * f16 pair -> f32 (iOS conv.h2f / blend-alpha, g4pvar 9.60): the f32 move with word 4 0d44; the source byte
+          * 0x01 | s << 2 reads the low half, | 2 the high half
+          */
+         const unsigned d = hw_reg(e, group_src(igrp, igrp->dests.w[0]));
+         for (unsigned h = 0; h < igrp->hdr.rpt && d != ~0U; h++) {
+            e->max_temp = MAX2(e->max_temp, d + h + 1);
+            EMIT(e, e->fs ? 0x0199 : 0x1199, reg_word(e, d + h), (uint16_t)(0x01 | (0x01 | rs << 2 | h << 1) << 8),
+                 0x01a0, 0x0d44, 0x0070);
+         }
+         return d != ~0U;
+      }
       if (!dst || rs > APPLE_MAX_REG || (fmt != PCO_PCK_FMT_U32 && fmt != PCO_PCK_FMT_S32) || igrp->hdr.rpt > 1)
          return false;
       EMIT(e, e->fs ? 0x0199 : 0x1199, dst, (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x15 : 0x17) | (0x01 | rs << 2) << 8),
@@ -1209,8 +1237,8 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_SHIFT:
       case PCO_OP_ADD64_32:
       case PCO_OP_ST:
-         /* compute; vertex programs: loads and their 64-bit address adds (bank 3 as compute, 9.53), not shifts / stores */
-         if (e->fs || (!e->cs && instr->op != PCO_OP_LD && instr->op != PCO_OP_ADD64_32) || igrp->hdr.end ||
+         /* compute; vertex and fragment programs: loads and their 64-bit address adds (9.53, 9.60), not shifts / stores */
+         if ((!e->cs && instr->op != PCO_OP_LD && instr->op != PCO_OP_ADD64_32) || igrp->hdr.end ||
              !enc_int(e, igrp, instr))
             unsupported(e, pco_op_info[instr->op].str, instr->op);
          if (e->failed)

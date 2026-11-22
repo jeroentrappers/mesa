@@ -447,11 +447,26 @@ static bool lower_pfo_load(nir_builder *b,
       }
 
       nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
-      repl = unpack_from_format(b,
-                                packed_comps,
-                                dest_type,
-                                format,
-                                intr->def.num_components);
+      if (state->fs->apple && !util_format_is_pure_integer(format) &&
+          util_format_get_max_channel_size(format) <= 16) {
+         /* Apple A8: the f16 pairs the stores write (lower_pfo_store), the channel order undone (9.60) */
+         const struct util_format_description *desc = util_format_description(format);
+         nir_def *c = unpack_from_format(b, packed_comps, dest_type, PIPE_FORMAT_R16G16B16A16_FLOAT, 4);
+         nir_def *l[4] = { nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
+                           nir_imm_float(b, 1.0f) };
+         for (unsigned u = 0; u < 4; ++u) {
+            const enum pipe_swizzle sw = desc->swizzle[u];
+            if (sw <= PIPE_SWIZZLE_W)
+               l[sw] = nir_channel(b, c, u);
+         }
+         repl = nir_vec(b, l, intr->def.num_components);
+      } else {
+         repl = unpack_from_format(b,
+                                   packed_comps,
+                                   dest_type,
+                                   format,
+                                   intr->def.num_components);
+      }
    }
 
    nir_def_rewrite_uses(&intr->def, repl);
