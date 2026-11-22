@@ -935,9 +935,40 @@ nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+/*
+ * apple-g4p (re/GPU-BRINGUP.md 9.53): no transcendental encodings yet: sin / cos as NIR's polynomial
+ * (nir_opt_algebraic lowered_sincos); floor stays pco's source modifier.
+ */
+static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->def.bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0), *r;
+
+   switch (alu->op) {
+   case nir_op_fsin:
+   case nir_op_fcos: {
+      const float c = alu->op == nir_op_fsin ? 0.5f : 0.75f;
+      nir_def *y = nir_fadd_imm(b, nir_fmul_imm(b, a, 0.5 / M_PI), c);
+      nir_def *x = nir_fadd_imm(b, nir_fmul_imm(b, nir_ffract(b, y), 2.0), -1.0);
+      x = nir_fmul_imm(b, nir_fsub(b, x, nir_fmul(b, x, nir_fabs(b, x))), 4.0);
+      r = nir_ffma(b, nir_ffma(b, x, nir_fabs(b, x), nir_fneg(b, x)), nir_imm_float(b, 0.225f), x);
+      break;
+   }
+   default:
+      return false;
+   }
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
+
+   if (ctx->apple_usc && !internal)
+      NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);
 
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
       pco_nir_link_clip_cull_vars(nir, NULL);

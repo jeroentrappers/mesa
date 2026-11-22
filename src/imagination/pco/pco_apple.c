@@ -41,6 +41,7 @@ struct apple_enc {
    bool in_loop;        /* encoding a loop body (ifs that only break are breaks) */
    unsigned fs_mask;    /* fragment: the register whose high half holds the mask (9.47), 0 = none */
    unsigned fs_depth;   /* fragment: mask pushes open (0: the next push takes an immediate source) */
+   unsigned grp_scratch; /* vertex / fragment: the first per-group scratch register (after the ring) */
    unsigned disc_src;   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
@@ -175,10 +176,40 @@ static pco_ref group_src(pco_igrp *igrp, pco_ref ref)
  * A source as an A8 register: vertex inputs / temporaries directly, constants and shared registers moved into
  * scratch register @scratch first. ~0 when not encodable.
  */
+static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch);
+
+/*
+ * Float source modifiers (iOS corpus float.neg / abs, bank 3: compute and vertex programs, 9.53): into a scratch
+ * register with the f32 move `1199 t (0x01 | (0x01 | s << 2) << 8) 01a0 0944 0070` (word 4 bit 15 negate, word 5
+ * bit 15 abs).
+ */
+static unsigned src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
+{
+   pco_ref base = ref;
+
+   /* floor: the corpus form (2198 … 0040) measured as a plain move here (9.53): not encoded until decoded */
+   if (e->fs || ref.flr || ref.oneminus || ref.clamp || (ref.elem && ref.elem != 0xf) || scratch > 31)
+      return ~0U;
+   base.flr = base.abs = base.neg = false;
+   unsigned r = src_to_reg(e, base, scratch);
+   if (r == ~0U)
+      return ~0U;
+   e->max_temp = MAX2(e->max_temp, scratch + 1);
+   if (ref.abs || ref.neg) {
+      EMIT(e, 0x1199, reg_word(e, scratch), (uint16_t)(0x01 | (0x01 | r << 2) << 8), 0x01a0,
+           (uint16_t)(0x0944 | (ref.neg ? 0x8000 : 0)), (uint16_t)(0x0070 | (ref.abs ? 0x8000 : 0)));
+      r = scratch;
+   }
+   return r;
+}
+
 static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
 {
    uint32_t val;
    const unsigned r = hw_reg(e, ref);
+
+   if (pco_ref_is_reg(ref) && (ref.flr || ref.abs || ref.neg))
+      return src_mods_to_reg(e, ref, scratch);
 
    if (r != ~0U && !ref_has_mods(ref)) {
       e->max_temp = MAX2(e->max_temp, r + 1);
@@ -949,8 +980,8 @@ static bool enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
 
 static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
-   if (e->cs)
-      e->nscratch = e->cs_scratch;
+   /* scratch registers live within a group: every group starts from the first one (compute: 9.31; others: 9.53) */
+   e->nscratch = e->cs ? e->cs_scratch : e->grp_scratch;
    if (enc_discard_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp))
       return;
    for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT && !e->failed; p++) {
@@ -1070,7 +1101,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          break;
       case PCO_OP_BBYP0S1:
          /* the logical group's bypass of its first operand (s2): part of PCO_OP_LOGICAL */
-         if (!e->cs || p != PCO_OP_PHASE_0 || !igrp->instrs[PCO_OP_PHASE_1] ||
+         if (p != PCO_OP_PHASE_0 || !igrp->instrs[PCO_OP_PHASE_1] ||
              igrp->instrs[PCO_OP_PHASE_1]->op != PCO_OP_LOGICAL) {
             unsupported(e, "bbyp0s1 form", instr->op);
             return;
@@ -1092,10 +1123,17 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             return;
          break;
       case PCO_OP_LOGICAL:
+         /* bit logic (ALU forms in the program's bank): every stage */
+         if (igrp->hdr.end || !enc_int(e, igrp, instr))
+            unsupported(e, pco_op_info[instr->op].str, instr->op);
+         if (e->failed)
+            return;
+         break;
       case PCO_OP_LD:
       case PCO_OP_SHIFT:
       case PCO_OP_ADD64_32:
       case PCO_OP_ST:
+         /* compute only: vertex-program uniform loads with these forms read nothing useful yet (9.53) */
          if (!e->cs || igrp->hdr.end || !enc_int(e, igrp, instr))
             unsupported(e, pco_op_info[instr->op].str, instr->op);
          if (e->failed)
@@ -1563,6 +1601,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
    /* scratch registers for constants: the first ones the shader does not use */
    const unsigned scratch = e.nscratch;
+   e.grp_scratch = e.nscratch;
 
    util_dynarray_init(&shader->binary, shader);
    if (shader->stage == MESA_SHADER_FRAGMENT && enc_varying_passthrough(&e, shader)) {

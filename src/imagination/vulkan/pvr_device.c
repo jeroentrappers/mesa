@@ -227,8 +227,16 @@ VkResult pvr_AllocateMemory(VkDevice _device,
       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
          fd_info = ext;
          break;
-      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
+      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: {
+         /*
+          * apple-g4p: only display-driver buffers (imported) can be exported; the display driver cannot import
+          * dma-bufs either, so exportable memory (Zink's GBM buffers) is display memory (re/GPU-BRINGUP.md 9.53)
+          */
+         const VkExportMemoryAllocateInfo *ex = (const void *)ext;
+         if (device->ws->features.apple_usc && device->ws->display_fd >= 0 && ex->handleTypes)
+            type = PVR_WINSYS_BO_TYPE_DISPLAY;
          break;
+      }
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
          /* We don't have particular optimizations associated with memory
           * allocations that won't be suballocated to multiple resources.
