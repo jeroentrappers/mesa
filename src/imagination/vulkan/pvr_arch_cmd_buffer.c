@@ -6530,6 +6530,67 @@ void pvr_arch_compute_update_kernel_private(
    pvr_compute_generate_control_stream(csb, sub_cmd, &info);
 }
 
+/*
+ * apple-g4p: the dispatch kernel of iOS (linux-on-iphone6 re/GPU-BRINGUP.md 8.53, 8.74): its kick program (the
+ * coefficient task DOUTWs the workgroup ID into the coefficients, the instance task gets its local index in r0, the
+ * USC program loads the ID itself), uploaded with its data per dispatch: code at +0, data {DOUTU src0, the two
+ * DOUTW control words} at +32. The workgroup size is not padded (KERNEL8 max_instances = size mod 32), so the
+ * shader needs no instance check (pco_preprocess_nir).
+ */
+static void pvr_compute_update_kernel_apple(
+   struct pvr_cmd_buffer *cmd_buffer,
+   struct pvr_sub_cmd_compute *const sub_cmd,
+   const uint32_t global_workgroup_size[static const PVR_WORKGROUP_DIMENSIONS])
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_compute_pipeline *pipeline = state->compute_pipeline;
+   const pco_data *const cs_data = &pipeline->cs_data;
+   struct pvr_suballoc_bo *shader_bo = pipeline->shader_state.shader_bo;
+   const pvr_dev_addr_t shader_addr =
+      PVR_DEV_ADDR_OFFSET(shader_bo->dev_addr, cs_data->common.entry_offset);
+   const unsigned temps = MAX2(cs_data->common.temps, 8);
+   struct pvr_pds_usc_task_control doutu;
+   struct pvr_pds_upload upload;
+   uint32_t prog[12] = { 0xc2c00003, 0xf0024001, 0xd3000000, 0xf0034001, 0xfc000002, 0xd3000000, 0, 0 };
+
+   pvr_pds_setup_doutu(&doutu, shader_addr.addr, temps, 0, false);
+   prog[8] = (uint32_t)doutu.src0;
+   prog[9] = (uint32_t)(doutu.src0 >> 32);
+   prog[10] = 0x90000000;
+   prog[11] = 0x80000000;
+
+   VkResult result =
+      pvr_cmd_buffer_upload_pds_data(cmd_buffer, prog, ARRAY_SIZE(prog), 16, &upload);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+      return;
+   }
+
+   const uint32_t work_size = cs_data->cs.workgroup_size[0] *
+                              cs_data->cs.workgroup_size[1] *
+                              cs_data->cs.workgroup_size[2];
+   const uint32_t coeff_regs = cs_data->common.coeffs + cs_data->common.shareds;
+   struct pvr_compute_kernel_info info = {
+      .indirect_buffer_addr = PVR_DEV_ADDR_INVALID,
+      .usc_target = ROGUE_CDMCTRL_USC_TARGET_ANY,
+      .pds_temp_size = 1,
+      .pds_data_size = 1,
+      .pds_code_offset = upload.data_offset,
+      .pds_data_offset = upload.data_offset + 32,
+      .sd_type = cs_data->common.shareds ? ROGUE_CDMCTRL_SD_TYPE_USC
+                                          : ROGUE_CDMCTRL_SD_TYPE_NONE,
+      .usc_unified_size = DIV_ROUND_UP(temps << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
+      .usc_common_size =
+         MAX2(1, DIV_ROUND_UP(PVR_DW_TO_BYTES(coeff_regs), ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_UNIT_SIZE)),
+      .global_size = { global_workgroup_size[0], global_workgroup_size[1], global_workgroup_size[2] },
+      .local_size = { work_size, 1, 1 },
+      .max_instances = work_size % ROGUE_MAX_INSTANCES_PER_TASK ? work_size % ROGUE_MAX_INSTANCES_PER_TASK
+                                                                : ROGUE_MAX_INSTANCES_PER_TASK,
+   };
+
+   pvr_compute_generate_control_stream(&sub_cmd->control_stream, sub_cmd, &info);
+}
+
 static void pvr_compute_update_kernel(
    struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_sub_cmd_compute *const sub_cmd,
@@ -6550,6 +6611,11 @@ static void pvr_compute_update_kernel(
    pdsc_program *compute_shader = device->pdsc_precomp_programs.compute_shader;
    const struct pvr_pds_upload *compute_shader_code =
       &device->pdsc_precomp_programs.compute_shader_code;
+
+   if (device->ws->features.apple_usc) {
+      pvr_compute_update_kernel_apple(cmd_buffer, sub_cmd, global_workgroup_size);
+      return;
+   }
 
    /* Upload and patch PDS data segment. */
    struct pvr_pds_upload pds_data_upload;

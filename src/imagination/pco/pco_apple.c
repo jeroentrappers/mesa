@@ -11,6 +11,7 @@
  */
 
 #include "pco.h"
+#include "pco_builder.h"
 #include "pco_internal.h"
 #include "util/log.h"
 #include "util/u_dynarray.h"
@@ -30,6 +31,7 @@ struct apple_enc {
    unsigned max_temp; /* highest temporary register used + 1 */
    unsigned nvtx;     /* vertex input registers: they come first in the A8's register window, pco's temps after */
    unsigned nscratch; /* first scratch register (above everything the shader uses) */
+   bool cs;           /* compute: fixed register layout (CS_*) */
    bool failed;
 };
 
@@ -37,6 +39,16 @@ struct apple_enc {
 #define ALU_FADD 0x0044
 #define ALU_FMUL 0x0048
 #define ALU_OR 0x00ce
+#define ALU_IADD 0x00a1
+
+/*
+ * Compute register layout. At entry r0 = the instance's index in its workgroup (8.74); the prologue copies it to
+ * CS_LID and loads the workgroup ID (`1516 0004` + wait: r2..r4) into CS_WGID..+2. The store (8.52) takes its
+ * address from r0:r1 and its data from r2, so r0..r4 stay free for that; pco's temporaries start at CS_TEMPS.
+ */
+#define CS_LID 5
+#define CS_WGID 6
+#define CS_TEMPS 9
 
 static unsigned enc_halfwords(struct apple_enc *e)
 {
@@ -97,9 +109,15 @@ static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
       return ~0U;
    switch (pco_ref_get_reg_class(ref)) {
    case PCO_REG_CLASS_VTXIN:
+      if (e->cs) /* vi0: the local invocation index */
+         return pco_ref_get_reg_index(ref) == 0 ? CS_LID : ~0U;
       return pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_TEMP:
       return e->nvtx + pco_ref_get_reg_index(ref);
+   case PCO_REG_CLASS_COEFF:
+      if (e->cs && pco_ref_get_reg_index(ref) < 3) /* cf0..2: the workgroup ID */
+         return CS_WGID + pco_ref_get_reg_index(ref);
+      return ~0U;
    default:
       return ~0U;
    }
@@ -226,6 +244,156 @@ static void enc_jump_to_block_end(struct apple_enc *e)
       EMIT(e, 0xc000);
 }
 
+/* the value of a constant source (immediate or constant register) */
+static bool ref_const(pco_ref ref, uint32_t *val)
+{
+   if (ref_has_mods(ref))
+      return false;
+   if (pco_ref_is_imm(ref)) {
+      *val = pco_ref_get_imm(ref);
+      return true;
+   }
+   return pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_CONST &&
+          pco_const_reg_value(pco_ref_get_reg_index(ref), val);
+}
+
+static unsigned new_scratch(struct apple_enc *e)
+{
+   const unsigned r = e->nscratch++;
+
+   if (r > APPLE_MAX_REG)
+      e->failed = true;
+   e->max_temp = MAX2(e->max_temp, r + 1);
+   return r;
+}
+
+/* a source in a register (a fresh scratch one for constants / shared registers), ~0 when not encodable */
+static unsigned int_src(struct apple_enc *e, pco_ref ref)
+{
+   const unsigned sc = e->nscratch;
+   const unsigned r = src_to_reg(e, ref, sc);
+
+   if (r == sc)
+      e->nscratch++;
+   return r;
+}
+
+#define REG(r) (uint16_t)(0x0300 | 2 * (r))
+
+/* d = s << k, as k doublings (no shift encoding known yet) */
+static void enc_shl(struct apple_enc *e, unsigned d, unsigned s, unsigned k)
+{
+   if (!k) {
+      enc_alu2(e, REG(d), s, s, ALU_OR);
+      return;
+   }
+   enc_alu2(e, REG(d), s, s, ALU_IADD);
+   for (unsigned i = 1; i < k; i++)
+      enc_alu2(e, REG(d), d, d, ALU_IADD);
+}
+
+/*
+ * Integer operations of compute shaders from the ALU forms known on the hardware (8.55: integer add; 8.52: the
+ * store): shifts by a constant and multiplies by a constant as add chains, 64-bit address + 32-bit offset without a
+ * carry into the high word (the user GPU range 0x3_2000_0000..0x3_3c00_0000 never carries for buffer-sized offsets).
+ */
+static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
+{
+   uint32_t k;
+
+   switch (instr->op) {
+   case PCO_OP_SHIFT: {
+      /* shift group (pco_map.py): value in s1 through bbyp0bm, amount = SRC(1) in s4, result w0 */
+      const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+      if (pco_instr_get_mod(instr, PCO_OP_MOD_SHIFTOP) != PCO_SHIFTOP_LSL || !dst ||
+          !ref_const(group_src(igrp, instr->src[1]), &k) || k > 31)
+         return false;
+      const unsigned s = int_src(e, igrp->srcs.s[1]);
+      if (s == ~0U)
+         return false;
+      enc_shl(e, (dst & 0xff) / 2, s, k);
+      return true;
+   }
+   case PCO_OP_IADD32: {
+      const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+      const unsigned a = int_src(e, group_src(igrp, instr->src[0]));
+      const unsigned b = int_src(e, group_src(igrp, instr->src[1]));
+      if (!dst || a == ~0U || b == ~0U)
+         return false;
+      enc_alu2(e, dst, a, b, ALU_IADD);
+      return true;
+   }
+   case PCO_OP_IMADD32: {
+      /* d = a * b + c, one of a / b constant */
+      const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+      pco_ref a = group_src(igrp, instr->src[0]), b = group_src(igrp, instr->src[1]);
+      uint32_t m;
+      if (!dst)
+         return false;
+      if (!ref_const(b, &m)) {
+         if (!ref_const(a, &m))
+            return false;
+         a = b;
+      }
+      const unsigned c = int_src(e, group_src(igrp, instr->src[2]));
+      if (c == ~0U)
+         return false;
+      if (!m) {
+         enc_alu2(e, dst, c, c, ALU_OR);
+         return true;
+      }
+      const unsigned ra = int_src(e, a);
+      if (ra == ~0U)
+         return false;
+      const unsigned pw = new_scratch(e), acc = new_scratch(e);
+      bool have = false;
+      enc_alu2(e, REG(pw), ra, ra, ALU_OR);
+      for (unsigned bit = 0; bit < 32 && (m >> bit); bit++) {
+         if ((m >> bit) & 1) {
+            enc_alu2(e, REG(acc), have ? acc : pw, pw, have ? ALU_IADD : ALU_OR);
+            have = true;
+         }
+         if (m >> (bit + 1))
+            enc_alu2(e, REG(pw), pw, pw, ALU_IADD);
+      }
+      enc_alu2(e, dst, acc, c, ALU_IADD);
+      return !e->failed;
+   }
+   case PCO_OP_ADD64_32: {
+      /* (w0, w1) = (s0, s1) + s2 (srcs lo, hi, offset, carry-in) */
+      const uint16_t d0 = dst_word(e, igrp->dests.w[0]), d1 = dst_word(e, igrp->dests.w[1]);
+      const unsigned lo = int_src(e, group_src(igrp, instr->src[0]));
+      const unsigned hi = int_src(e, group_src(igrp, instr->src[1]));
+      const unsigned x = int_src(e, group_src(igrp, instr->src[2]));
+      if (!d0 || !d1 || lo == ~0U || hi == ~0U || x == ~0U || !pco_ref_is_null(instr->src[3]))
+         return false;
+      const unsigned t = new_scratch(e);
+      enc_alu2(e, REG(t), lo, x, ALU_IADD);
+      enc_alu2(e, d1, hi, hi, ALU_OR);
+      enc_alu2(e, d0, t, t, ALU_OR);
+      return !e->failed;
+   }
+   case PCO_OP_ST: {
+      /* st data (s0), size, drc, count 1, address vector (lo, hi, ...): r2 -> [r0:r1] (8.52) */
+      const pco_ref addr = group_src(igrp, instr->src[4]);
+      if (!ref_const(instr->src[3], &k) || k != 1 || !ref_const(instr->src[1], &k) || k != 2)
+         return false;
+      const unsigned lo = hw_reg(e, addr);
+      const unsigned data = int_src(e, group_src(igrp, instr->src[0]));
+      if (lo == ~0U || lo + 1 > APPLE_MAX_REG || data == ~0U || ref_has_mods(addr))
+         return false;
+      e->max_temp = MAX2(e->max_temp, lo + 2);
+      enc_alu2(e, REG(0), lo, lo, ALU_OR);
+      enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
+      enc_alu2(e, REG(2), data, data, ALU_OR);
+      EMIT(e, 0x2510, 0x0504, 0x8100, 0x4020);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
 static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT && !e->failed; p++) {
@@ -306,6 +474,29 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          e->nscratch = sc;
          break;
       }
+      case PCO_OP_BBYP0BM:
+         /* the shift group's bypass of its value (s1) into the bitwise pipeline: part of PCO_OP_SHIFT */
+         if (!e->cs || p != PCO_OP_PHASE_0 || !igrp->instrs[PCO_OP_PHASE_2] ||
+             igrp->instrs[PCO_OP_PHASE_2]->op != PCO_OP_SHIFT) {
+            unsupported(e, "bbyp0bm form", instr->op);
+            return;
+         }
+         break;
+      case PCO_OP_SHIFT:
+      case PCO_OP_IADD32:
+      case PCO_OP_IMADD32:
+      case PCO_OP_ADD64_32:
+      case PCO_OP_ST:
+         if (!e->cs || igrp->hdr.end || !enc_int(e, igrp, instr))
+            unsupported(e, pco_op_info[instr->op].str, instr->op);
+         if (e->failed)
+            return;
+         break;
+      case PCO_OP_WDF:
+      case PCO_OP_NOP:
+         if (igrp->hdr.end && !e->cs)
+            unsupported(e, "end on a nop", instr->op);
+         break;
       default:
          unsupported(e, pco_op_info[instr->op].str, instr->op);
          return;
@@ -405,17 +596,28 @@ static bool enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
 
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
-   struct apple_enc e = { .buf = &shader->binary, .shader = shader };
+   struct apple_enc e = { .buf = &shader->binary, .shader = shader, .cs = shader->stage == MESA_SHADER_COMPUTE };
    regs_count(shader, &e.nvtx, &e.nscratch);
+   if (e.cs) {
+      e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
+      e.nvtx = CS_TEMPS;
+      e.max_temp = CS_TEMPS;
+   }
    /* scratch registers for constants: the first ones the shader does not use */
    const unsigned scratch = e.nscratch;
 
    util_dynarray_init(&shader->binary, shader);
    if (shader->stage == MESA_SHADER_FRAGMENT && enc_varying_passthrough(&e, shader)) {
       /* done */
-   } else if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT) {
+   } else if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT && !e.cs) {
       e.failed = true; /* other stages: not yet (quietly) */
    } else {
+      if (e.cs) {
+         EMIT(&e, 0x3199, REG(CS_LID), 0x0100, ALU_OR); /* r5 = r0 | r0: the local index */
+         EMIT(&e, 0x1516, 0x0004, 0x004d);               /* r2..r4 = workgroup ID (8.74), wait */
+         for (unsigned i = 0; i < 3; i++)
+            enc_alu2(&e, REG(CS_WGID + i), 2 + i, 2 + i, ALU_OR);
+      }
       pco_foreach_func_in_shader (func, shader) {
          if (func->type != PCO_FUNC_TYPE_ENTRYPOINT) {
             unsupported(&e, "function type", func->type);
@@ -431,6 +633,10 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
             }
          }
       }
+   }
+   if (e.cs && !e.failed) {
+      enc_jump_to_block_end(&e); /* the end word at a 64-byte boundary (8.62; no frame needed: g4pframe) */
+      EMIT(&e, 0x8000);
    }
    if (e.failed) {
       util_dynarray_fini(&shader->binary);

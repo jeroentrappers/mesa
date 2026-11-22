@@ -605,7 +605,11 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       nir_shader_intrinsics_pass(nir, check_mem_writes, nir_metadata_all, NULL);
 
-   if (nir->info.stage == MESA_SHADER_COMPUTE && !internal)
+   /*
+    * apple-g4p: the dispatch uses the workgroup size as is (KERNEL8, no padding to 32 instances), so there are no
+    * extra instances to mask off (and no compare / branch encodings yet)
+    */
+   if (nir->info.stage == MESA_SHADER_COMPUTE && !internal && !ctx->apple_usc)
       NIR_PASS(_, nir, pco_nir_compute_instance_check);
 
    if (internal)

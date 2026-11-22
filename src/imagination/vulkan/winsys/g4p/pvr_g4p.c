@@ -734,6 +734,7 @@ static inline void w64(uint32_t *b, unsigned off, uint64_t v)
  * (this file is not built per architecture, so the csbgen length macros are not used)
  */
 #define KMD_STREAM_HDR_DWORDS 2
+#define G4P_CDM_STREAM_MAX 0x700 /* g4p_boot.c G4P_JOB_STREAM_MAX */
 #define USC_CLEAR_REGISTER_DWORDS 8
 struct stream_cursor {
    const uint32_t *p;
@@ -1428,8 +1429,93 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
                                    const struct pvr_winsys_compute_submit_info *info,
                                    const struct pvr_device_info *dev_info, struct vk_sync *signal_sync)
 {
-   mesa_loge("apple-g4p: compute submission not implemented yet");
-   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+   struct pvr_winsys *ws = ctx->ws;
+   struct g4p_winsys *g = to_g4p_ws(ws);
+   const char *dbg = getenv("G4P_DEBUG");
+   const bool dump = dbg && strstr(dbg, "cdm");
+   /* job image (g4p_boot.c C8): header {magic, version 1, flags, timeout_ms}, one STREAM record {2, 0, len} */
+   uint32_t img[4 + 3 + G4P_CDM_STREAM_MAX / 4] = { 0x4a503447, 1, 0, 1000, 2, 0, 0 };
+   uint32_t *out = img + 7;
+   unsigned n = 0, nk = 0, drop = dbg && strstr(dbg, "cdmdrop=") ? strtoul(strstr(dbg, "cdmdrop=") + 8, NULL, 0) : 0;
+   struct stream_cursor c;
+   VkResult result;
+
+   /* fw stream (pvr_compute_job_ws_submit_info_init): header, TPU_BORDER_COLOUR_TABLE_CDM, CDM_CTRL_STREAM_BASE */
+   c.p = (const uint32_t *)info->fw_stream + KMD_STREAM_HDR_DWORDS;
+   rd64(&c);
+   uint64_t va = rd64(&c);
+
+   /* the CDM control stream (csbgen rogue/cdm.xml), copied record by record, links followed */
+   for (unsigned guard = 0;; guard++) {
+      const uint32_t *w = g4p_cpu_ptr(g, va);
+      if (!w || guard > 4096)
+         return vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: CDM stream at %#" PRIx64 " not readable", va);
+      const unsigned type = w[0] >> 30;
+      if (type == 1) { /* STREAM_LINK0 (addr msb 7:0), STREAM_LINK1 (addr lsb 31:2) */
+         va = (uint64_t)(w[0] & 0xff) << 32 | (w[1] & ~3U);
+         continue;
+      }
+      unsigned len = 1;
+      if (type == 0) {
+         if (w[0] & (3U << 27)) /* global offsets, event object: not generated for the A8 */
+            return vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "apple-g4p: CDM kernel %08x", w[0]);
+         len = (w[0] & (1U << 29)) ? 6 : 7;
+      }
+      if (4 * (n + len) > G4P_CDM_STREAM_MAX)
+         return vk_errorf(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY, "apple-g4p: CDM stream too long");
+      if (type == 0 && (drop >> nk++) & 1) { /* G4P_DEBUG cdmdrop=<mask>: leave kernels out */
+         va += 4 * len;
+         continue;
+      }
+      memcpy(out + n, w, 4 * len);
+      n += len;
+      va += 4 * len;
+      if (type == 2)
+         break;
+      if (type != 0)
+         return vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: CDM record %08x", w[0]);
+   }
+   img[6] = 4 * n;
+
+   if (dump) {
+      for (unsigned i = 0; i < n;) {
+         const unsigned len = out[i] >> 30 ? 1 : (out[i] & (1U << 29)) ? 6 : 7;
+         char line[1600];
+         unsigned l = 0;
+         for (unsigned k = 0; k < len; k++)
+            l += snprintf(line + l, sizeof(line) - l, " %08x", out[i + k]);
+         mesa_loge("g4p: cdm record:%s", line);
+         if (!(out[i] >> 30)) {
+            const unsigned dsize = 4 * ((out[i] >> 2) & 0x3f);
+            const uint32_t *code = g4p_cpu_ptr(g, G4P_CODE_BASE + (out[i + 2] & ~0xfU));
+            const uint32_t *data = g4p_cpu_ptr(g, G4P_CODE_BASE + (out[i + 1] & ~0xfU));
+            l = 0;
+            for (unsigned k = 0; code && k < 24; k++)
+               l += snprintf(line + l, sizeof(line) - l, " %08x", code[k]);
+            mesa_loge("g4p:   pds code %#x:%s", out[i + 2] & ~0xfU, line);
+            l = 0;
+            for (unsigned k = 0; data && k < dsize && k < 32; k++)
+               l += snprintf(line + l, sizeof(line) - l, " %08x", data[k]);
+            mesa_loge("g4p:   pds data %#x (%u dw):%s", out[i + 1] & ~0xfU, dsize, line);
+         }
+         i += len;
+      }
+   }
+
+   result = g4p_wait_syncs(ws, &info->wait, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   struct drm_apple_g4p_submit s = { .job = (uintptr_t)img, .job_size = 4 * 7 + img[6] };
+   result = g4p_ioctl(ws->render_fd, DRM_IOCTL_APPLE_G4P_SUBMIT, &s, VK_ERROR_DEVICE_LOST);
+   if (result != VK_SUCCESS)
+      return result;
+   if (dump)
+      mesa_loge("g4p: compute status %u stamp %#x %u us fault %#" PRIx64 " %#" PRIx64, s.status, s.stamp,
+                s.elapsed_us, (uint64_t)s.fault[0], (uint64_t)s.fault[1]);
+   if (s.status)
+      return vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: compute job did not finish (%u)", s.status);
+   g4p_signal_syncs(ws, &signal_sync, 1);
+   return VK_SUCCESS;
 }
 
 static VkResult g4p_transfer_submit(const struct pvr_winsys_transfer_ctx *ctx,
