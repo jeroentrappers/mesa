@@ -94,12 +94,20 @@ static void emit(struct apple_enc *e, const uint16_t *w, unsigned n)
       emit(e, _w, sizeof(_w) / sizeof(_w[0]));               \
    } while (0)
 
+static pco_igrp *cur_igrp; /* the group being encoded, for unsupported() */
+
 static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
 {
    /* Mesa's internal shaders (clears, copies, ...) are not all encodable yet: only the application's are errors */
-   if (!e->failed && !e->shader->is_internal)
+   if (!e->failed && !e->shader->is_internal) {
       mesa_loge("pco/apple: %s (%u) not encodable yet: shader left in Rogue encoding (does not run on the A8)", what,
                 arg);
+      if (cur_igrp && getenv("G4P_WSIDBG")) {
+         fflush(stdout);
+         pco_print_igrp(e->shader, cur_igrp);
+         fflush(stdout);
+      }
+   }
    else if (!e->failed)
       mesa_logd("pco/apple: internal shader: %s (%u) not encodable yet", what, arg);
    e->failed = true;
@@ -755,6 +763,7 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    uint32_t k;
 
+   cur_igrp = igrp;
    enc_igrp_ops(e, igrp, scratch);
    for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
       const unsigned r = hw_reg(e, igrp->dests.w[i]);
@@ -1255,7 +1264,10 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          break;
       case PCO_OP_WDF:
       case PCO_OP_NOP:
-         if (igrp->hdr.end && !e->cs)
+         /* a fragment program without colour writes (depth-only passes): emit, end (9.60) */
+         if (igrp->hdr.end && e->fs)
+            EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000);
+         else if (igrp->hdr.end && !e->cs)
             unsupported(e, "end on a nop", instr->op);
          break;
       default:
