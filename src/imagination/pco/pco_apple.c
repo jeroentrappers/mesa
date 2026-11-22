@@ -966,31 +966,49 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    const uint16_t dst = dst_word(e, igrp->dests.w[0]);
    if (!dst)
       return false;
-   /* scratch: t, a, b, x, y */
-   unsigned sc;
-   if (e->ring_blocks) {
-      sc = e->ring_base + 3 * (e->ring_pos % e->ring_blocks);
-      e->ring_pos += 2;
-      if (e->ring_blocks < 2 || sc + 5 > e->ring_base + 3 * e->ring_blocks)
-         sc = e->ring_base, e->ring_pos = 2;
-   } else {
-      sc = e->nscratch;
-      e->nscratch += 5;
-   }
-   if (sc + 5 > APPLE_MAX_REG + 1)
-      return false;
-   const unsigned regx = movc_reg(e, rx, zx, sc + 3), regy = movc_reg(e, ry, zy, sc + 4);
-   unsigned rega = movc_reg(e, ra, za, sc + 1), regb = movc_reg(e, rb, zb, sc + 2);
+   /*
+    * scratch (9.60: registers are scarce): t always, then x / y / a / b only when they have to be materialised
+    * (constants, modifiers), the compare's destination reusing a materialised operand when there is one
+    */
+   const unsigned sc = e->nscratch;
+   unsigned nxt = sc;
+   const unsigned tt = nxt++;
+#define MOVC_TAKE(var, ref, zero)                                    \
+   do {                                                              \
+      if (nxt > APPLE_MAX_REG)                                       \
+         return false;                                               \
+      var = movc_reg(e, ref, zero, nxt);                             \
+      if (var == nxt)                                                \
+         nxt++;                                                      \
+   } while (0)
+   unsigned regx, regy, rega, regb;
+   MOVC_TAKE(regx, rx, zx);
+   MOVC_TAKE(regy, ry, zy);
+   MOVC_TAKE(rega, ra, za);
+   MOVC_TAKE(regb, rb, zb);
+#undef MOVC_TAKE
    if (regx > APPLE_MAX_REG || regy > APPLE_MAX_REG || rega > APPLE_MAX_REG || regb > APPLE_MAX_REG)
       return false;
    if (xr) { /* a == b <=> (a ^ b) == 0 */
-      enc_alu2(e, reg_word(e, sc + 1), rega, regb, ALU_XOR);
-      enc_mov_imm(e, reg_word(e, sc + 2), 0);
-      rega = sc + 1;
-      regb = sc + 2;
+      if (nxt + 1 > APPLE_MAX_REG)
+         return false;
+      enc_alu2(e, reg_word(e, nxt), rega, regb, ALU_XOR);
+      enc_mov_imm(e, reg_word(e, nxt + 1), 0);
+      rega = nxt;
+      regb = nxt + 1;
+      nxt += 2;
    }
-   const unsigned tt = sc, cmpd = sc + 1 == rega ? sc + 1 : sc + 2 == regb ? sc + 2 : sc + 1;
-   e->max_temp = MAX2(e->max_temp, sc + 5);
+   unsigned cmpd;
+   if (rega >= sc + 1 && rega < nxt)
+      cmpd = rega;
+   else if (regb >= sc + 1 && regb < nxt)
+      cmpd = regb;
+   else if (nxt <= APPLE_MAX_REG)
+      cmpd = nxt++;
+   else
+      return false;
+   e->nscratch = nxt;
+   e->max_temp = MAX2(e->max_temp, nxt);
    const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
    const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
    if (e->fs || (!e->cs && getenv("G4P_VSMASK"))) {
@@ -1715,9 +1733,22 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
    e.fs = shader->stage == MESA_SHADER_FRAGMENT;
    if (e.fs) {
-      e.nscratch = FS_TEMPS + (e.nscratch - e.nvtx);
-      e.nvtx = FS_TEMPS;
-      e.max_temp = FS_TEMPS;
+      /*
+       * temporaries after the pixel output registers actually used (bank 1 r0..: two per 8 / 16-bit target) instead
+       * of a fixed 8: registers are scarce (9.60)
+       */
+      unsigned fs_base = 2;
+      for (unsigned l = FRAG_RESULT_DATA0; l < FRAG_RESULT_DATA0 + 8; l++) {
+         const pco_range *o = &shader->data.fs.outputs[l];
+         if (o->count && !(shader->data.fs.output_tile_buffers & BITFIELD_BIT(l - FRAG_RESULT_DATA0)))
+            fs_base = MAX2(fs_base, o->start + o->count);
+      }
+      fs_base = MIN2(fs_base, FS_TEMPS);
+      if (getenv("G4P_FSBASE8"))
+         fs_base = FS_TEMPS;
+      e.nscratch = fs_base + (e.nscratch - e.nvtx);
+      e.nvtx = fs_base;
+      e.max_temp = fs_base;
       bool cf = false;
       pco_foreach_func_in_shader (f, shader)
          cf |= cf_list_has_if(&f->body);
