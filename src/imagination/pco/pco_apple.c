@@ -167,8 +167,16 @@ static bool ref_has_mods(pco_ref ref)
 /* a group source s0..s5 named by an instruction source */
 static pco_ref group_src(pco_igrp *igrp, pco_ref ref)
 {
-   if (pco_ref_is_io(ref) && pco_ref_get_io(ref) >= PCO_IO_S0 && pco_ref_get_io(ref) < PCO_IO_S0 + 6)
-      return igrp->srcs.s[pco_ref_get_io(ref) - PCO_IO_S0];
+   if (pco_ref_is_io(ref) && pco_ref_get_io(ref) >= PCO_IO_S0 && pco_ref_get_io(ref) < PCO_IO_S0 + 6) {
+      /* the source modifiers sit on the instruction's operand (s0.flr), not on the group's register (9.55) */
+      pco_ref r = igrp->srcs.s[pco_ref_get_io(ref) - PCO_IO_S0];
+      r.flr |= ref.flr;
+      r.abs |= ref.abs;
+      r.neg ^= ref.neg;
+      r.oneminus |= ref.oneminus;
+      r.clamp |= ref.clamp;
+      return r;
+   }
    return ref;
 }
 
@@ -187,14 +195,17 @@ static unsigned src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scrat
 {
    pco_ref base = ref;
 
-   /* floor: the corpus form (2198 … 0040) measured as a plain move here (9.53): not encoded until decoded */
-   if (e->fs || ref.flr || ref.oneminus || ref.clamp || (ref.elem && ref.elem != 0xf) || scratch > 31)
+   if (e->fs || ref.oneminus || ref.clamp || (ref.elem && ref.elem != 0xf) || scratch > 31)
       return ~0U;
    base.flr = base.abs = base.neg = false;
    unsigned r = src_to_reg(e, base, scratch);
    if (r == ~0U)
       return ~0U;
    e->max_temp = MAX2(e->max_temp, scratch + 1);
+   if (ref.flr) { /* floor (iOS float.floor; g4psel FLOATIN: exact on -1.48 .. 1.11, 9.55) */
+      EMIT(e, 0x219c, reg_word(e, scratch), (uint16_t)(0x0100 | r << 2), 0x0040);
+      r = scratch;
+   }
    if (ref.abs || ref.neg) {
       EMIT(e, 0x1199, reg_word(e, scratch), (uint16_t)(0x01 | (0x01 | r << 2) << 8), 0x01a0,
            (uint16_t)(0x0944 | (ref.neg ? 0x8000 : 0)), (uint16_t)(0x0070 | (ref.abs ? 0x8000 : 0)));
