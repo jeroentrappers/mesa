@@ -62,8 +62,14 @@
 #define ST_TA_TASK 0x0500
 #define ST_TA_USC 0x0580
 
+#define G4P_MAX_MAPS 4096
+
 struct g4p_winsys {
    struct pvr_winsys base;
+   /* 9.23: GPU VA -> buffer, to read Mesa's PDS data (the pixel-event emit words) on the CPU */
+   pthread_mutex_t maps_lock;
+   struct pvr_winsys_vma *maps[G4P_MAX_MAPS];
+   unsigned nmaps;
    struct pvr_device_info dev_info;
    struct pvr_winsys_heap general_heap, pds_heap, usc_heap, transfer_frag_heap, vis_test_heap;
    uint32_t static_handle;
@@ -319,6 +325,13 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
    vma->bo = pbo;
    vma->bo_offset = offset;
    vma->mapped_size = aligned_size;
+   {
+      struct g4p_winsys *g = to_g4p_ws(pbo->ws);
+      pthread_mutex_lock(&g->maps_lock);
+      if (g->nmaps < G4P_MAX_MAPS)
+         g->maps[g->nmaps++] = vma;
+      pthread_mutex_unlock(&g->maps_lock);
+   }
    if (dev_addr_out)
       *dev_addr_out = PVR_DEV_ADDR_OFFSET(vma->dev_addr, virt_offset);
    return VK_SUCCESS;
@@ -331,6 +344,16 @@ static void g4p_vma_unmap(struct pvr_winsys_vma *vma)
                                       .gpu_va = vma->dev_addr.addr };
 
    g4p_ioctl(vma->bo->ws->render_fd, DRM_IOCTL_APPLE_G4P_VM_BIND, &b, VK_ERROR_UNKNOWN);
+   {
+      struct g4p_winsys *g = to_g4p_ws(vma->bo->ws);
+      pthread_mutex_lock(&g->maps_lock);
+      for (unsigned i = 0; i < g->nmaps; i++)
+         if (g->maps[i] == vma) {
+            g->maps[i] = g->maps[--g->nmaps];
+            break;
+         }
+      pthread_mutex_unlock(&g->maps_lock);
+   }
    vma->bo = NULL;
    vma->mapped_size = 0;
 }
@@ -541,6 +564,24 @@ static void g4p_signal_syncs(struct pvr_winsys *ws, struct vk_sync *const *syncs
 
 /* ---------------------------------------------------------------- render submission */
 
+/* CPU address of GPU VA @va in a mapped (CPU) buffer of ours, NULL if none */
+static void *g4p_cpu_ptr(struct g4p_winsys *g, uint64_t va)
+{
+   void *p = NULL;
+
+   pthread_mutex_lock(&g->maps_lock);
+   for (unsigned i = 0; i < g->nmaps && !p; i++) {
+      struct pvr_winsys_vma *v = g->maps[i];
+      const uint64_t virt = v->bo_offset & (v->heap->page_size - 1);
+      const uint64_t start = v->dev_addr.addr + virt;
+
+      if (va >= start && va < start + v->mapped_size - virt && v->bo && v->bo->map)
+         p = (uint8_t *)v->bo->map + v->bo_offset + (va - start);
+   }
+   pthread_mutex_unlock(&g->maps_lock);
+   return p;
+}
+
 static inline void w32(uint32_t *b, unsigned off, uint32_t v)
 {
    b[off / 4] = v;
@@ -616,6 +657,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       pds_bgnd[i] = rd64(&c);
    for (unsigned i = 0; i < 3; i++)
       pr_bgnd[i] = rd64(&c);
+   const uint32_t *clear_regs = c.p;
    c.p += USC_CLEAR_REGISTER_DWORDS;
    pixel_output_ctrl = rd32(&c);
    bgobjdepth = rd32(&c);
@@ -706,6 +748,19 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    if (dbg && strstr(dbg, "dump")) {
       mesa_loge("g4p: zls %#" PRIx64 " zload %#" PRIx64 " sload %#" PRIx64 " oclqry %#" PRIx64, zlsctl, zload, sload, oclqry);
       mesa_loge("g4p: bgnd %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " pr %#" PRIx64, pds_bgnd[0], pds_bgnd[1], pds_bgnd[2], pr_bgnd[0]);
+      mesa_loge("g4p: clear regs %08x %08x %08x %08x %08x %08x %08x %08x", clear_regs[0], clear_regs[1],
+                clear_regs[2], clear_regs[3], clear_regs[4], clear_regs[5], clear_regs[6], clear_regs[7]);
+      const uint32_t *eotd = g4p_cpu_ptr(to_g4p_ws(ws), G4P_CODE_BASE + eot_data);
+      const uint32_t *bgd = g4p_cpu_ptr(to_g4p_ws(ws), G4P_CODE_BASE + (pds_bgnd[1] >> 32));
+      for (unsigned k = 0; k < 2; k++) {
+         const uint32_t *d = k ? bgd : eotd;
+         if (d)
+            mesa_loge("g4p: %s data %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                      k ? "bg" : "eot", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
+                      d[12], d[13], d[14], d[15]);
+         else
+            mesa_loge("g4p: %s data not CPU-mapped", k ? "bg" : "eot");
+      }
       mesa_loge("g4p: pbe0 %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " poc %#x bgdepth %#x bgvals %#x eot %#x/%#x stream %#" PRIx64,
                 pbe[0][0], pbe[0][1], pbe[0][2], pixel_output_ctrl, bgobjdepth, bgobjvals, eot_info, eot_data, vdm_stream);
    }
@@ -898,6 +953,7 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    if (!g)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
    g->base.ops = &g4p_winsys_ops;
+   pthread_mutex_init(&g->maps_lock, NULL);
    g->base.render_fd = render_fd;
    g->base.display_fd = display_fd;
    g->base.alloc = alloc;
