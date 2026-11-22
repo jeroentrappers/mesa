@@ -36,6 +36,7 @@ struct apple_enc {
     * ring of blocks of 3 above the shader's registers, reused every ring_blocks ops
     */
    unsigned ring_base, ring_blocks, ring_pos;
+   unsigned cs_scratch; /* compute: scratch registers are live within one group only; reset to this per group */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -311,7 +312,7 @@ static unsigned new_scratch(struct apple_enc *e)
    const unsigned r = e->nscratch++;
 
    if (r > APPLE_MAX_REG)
-      e->failed = true;
+      unsupported(e, "scratch registers", r);
    e->max_temp = MAX2(e->max_temp, r + 1);
    return r;
 }
@@ -572,9 +573,28 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
            (uint16_t)(0x0100 | 2 * coords), 0x8000, 0x004d);
       return true;
    }
+   case PCO_OP_UNPCK: {
+      /* u32 / s32 -> f32 (iOS conv.u2f / i2f): `1199 d (0x15 / 0x17 | (0x01 | s << 2) << 8) 0120 0468` */
+      const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+      const unsigned rs = int_src(e, group_src(igrp, instr->src[0]));
+      const unsigned fmt = pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT);
+      if (!dst || rs > 31 || (fmt != PCO_PCK_FMT_U32 && fmt != PCO_PCK_FMT_S32) || igrp->hdr.rpt > 1)
+         return false;
+      EMIT(e, e->fs ? 0x0199 : 0x1199, dst, (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x15 : 0x17) | (0x01 | rs << 2) << 8),
+           0x0120, 0x0468);
+      return true;
+   }
    case PCO_OP_PCK: {
       const uint16_t dst = dst_word(e, igrp->dests.w[0]);
       const unsigned rs = hw_reg(e, igrp->srcs.s[2]);
+      const unsigned fmt = pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT);
+      if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
+          igrp->hdr.rpt <= 1 && dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
+         /* f32 -> u32 / s32, truncating (conv.f2u / f2i): `1199 d (0x11 / 0x13 | (0x01 | s << 2) << 8) 0120 0460` */
+         EMIT(e, e->fs ? 0x0199 : 0x1199, dst,
+              (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | rs << 2) << 8), 0x0120, 0x0460);
+         return true;
+      }
       if (pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT) != PCO_PCK_FMT_F16F16 ||
           igrp->hdr.rpt != 2 || pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) ||
           pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) || !dst || rs > APPLE_MAX_REG - 1 ||
@@ -613,8 +633,72 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
    }
 }
 
+static bool is_io(pco_ref ref, enum pco_io io)
+{
+   return pco_ref_is_io(ref) && pco_ref_get_io(ref) == io;
+}
+
+/*
+ * pco's min / max after legalisation: { p0 mbyp ft0 = s0; p1 mbyp ft1 = s3; tst.<type>.<cond> ftt = ft0 <cond> ft1;
+ * movc w0 = ftt ? ft0 : ft1 } = s0 <cond> s3 ? s0 : s3: less (or equal) = min, greater (or equal) = max, encoded with
+ * the iOS 5-word forms (uint/int/float.min/max of the corpus). True when the group was this and was encoded.
+ */
+static bool enc_minmax_group(struct apple_enc *e, pco_igrp *igrp)
+{
+   const pco_instr *a = igrp->instrs[PCO_OP_PHASE_0], *b = igrp->instrs[PCO_OP_PHASE_1];
+   const pco_instr *t = igrp->instrs[PCO_OP_PHASE_2_TST], *m = igrp->instrs[PCO_OP_PHASE_2_MOV];
+   bool mx;
+   uint16_t opw;
+
+   if (!a || !b || !t || !m || a->op != PCO_OP_MBYP || b->op != PCO_OP_MBYP || t->op != PCO_OP_TST ||
+       m->op != PCO_OP_MOVC || igrp->instrs[PCO_OP_PHASE_2_PCK] || igrp->instrs[PCO_OP_PHASE_BACKEND])
+      return false;
+   if (!is_io(igrp->iss.is[1], PCO_IO_FT0) || !is_io(igrp->iss.is[2], PCO_IO_FT1) ||
+       !is_io(igrp->iss.is[4], PCO_IO_FT1) || !is_io(m->src[1], PCO_IO_FT0) || !is_io(m->src[2], PCO_IO_IS4))
+      return false;
+   switch (pco_instr_get_mod(t, PCO_OP_MOD_TST_OP_MAIN)) {
+   case PCO_TST_OP_MAIN_LESS:
+   case PCO_TST_OP_MAIN_LEQUAL:
+      mx = false;
+      break;
+   case PCO_TST_OP_MAIN_GREATER:
+   case PCO_TST_OP_MAIN_GEQUAL:
+      mx = true;
+      break;
+   default:
+      return false;
+   }
+   switch (pco_instr_get_mod(t, PCO_OP_MOD_TST_TYPE_MAIN)) {
+   case PCO_TST_TYPE_MAIN_F32:
+      opw = mx ? 0x415c : 0x4158;
+      break;
+   case PCO_TST_TYPE_MAIN_U32:
+      opw = mx ? 0x21b3 : 0x21b2;
+      break;
+   case PCO_TST_TYPE_MAIN_S32:
+      opw = mx ? 0x21bb : 0x21ba;
+      break;
+   default:
+      return false;
+   }
+   const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+   const unsigned sc = e->ring_blocks ? e->ring_base + 3 * (e->ring_pos++ % e->ring_blocks) : e->nscratch;
+   const unsigned ra = src_to_reg(e, group_src(igrp, a->src[0]), sc);
+   const unsigned rb = src_to_reg(e, group_src(igrp, b->src[0]), sc + 1);
+   if (!dst || ra == ~0U || rb == ~0U || ra > 31 || rb > 31 || igrp->hdr.end)
+      return false;
+   if (!e->ring_blocks)
+      e->nscratch = MAX2(e->nscratch, sc + 2);
+   EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), opw, 0x0008);
+   return true;
+}
+
 static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
+   if (e->cs)
+      e->nscratch = e->cs_scratch;
+   if (enc_minmax_group(e, igrp))
+      return;
    for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT && !e->failed; p++) {
       pco_instr *instr = igrp->instrs[p];
       if (!instr)
@@ -656,6 +740,8 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             unsupported(e, "end on a move", instr->op);
          break;
       }
+      case PCO_OP_MIN:
+      case PCO_OP_MAX:
       case PCO_OP_FADD:
       case PCO_OP_FMUL:
       case PCO_OP_FMAD: {
@@ -688,6 +774,25 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             enc_alu2(e, reg_word(e, sc), r[0], r[1], ALU_FMUL);
             enc_alu2(e, dst, sc, r[2], ALU_FADD);
             sc++;
+         } else if (instr->op == PCO_OP_MIN || instr->op == PCO_OP_MAX) {
+            /* 5-word compare forms (iOS corpus uint/int/float.min/max): op word, then 0x0008 */
+            const bool mx = instr->op == PCO_OP_MAX;
+            uint16_t opw;
+            switch (pco_instr_get_mod(instr, PCO_OP_MOD_TST_TYPE_MAIN)) {
+            case PCO_TST_TYPE_MAIN_F32:
+               opw = mx ? 0x415c : 0x4158;
+               break;
+            case PCO_TST_TYPE_MAIN_U32:
+               opw = mx ? 0x21b3 : 0x21b2;
+               break;
+            case PCO_TST_TYPE_MAIN_S32:
+               opw = mx ? 0x21bb : 0x21ba;
+               break;
+            default:
+               unsupported(e, "min/max type", pco_instr_get_mod(instr, PCO_OP_MOD_TST_TYPE_MAIN));
+               return;
+            }
+            EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(r[0] << 2 | (0x01 | r[1] << 2) << 8), opw, 0x0008);
          } else {
             enc_alu2(e, dst, r[0], r[1], instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL);
          }
@@ -727,6 +832,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_FITRP:
       case PCO_OP_SMP:
       case PCO_OP_PCK:
+      case PCO_OP_UNPCK:
          if (!enc_tex(e, igrp, instr))
             unsupported(e, pco_op_info[instr->op].str, instr->op);
          if (e->failed)
@@ -858,6 +964,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
       e.nvtx = CS_TEMPS;
       e.max_temp = CS_TEMPS;
+      if (apple_cs_padded(shader)) /* the frame's mask register */
+         e.max_temp = MAX2(e.max_temp, ++e.nscratch);
+      e.cs_scratch = e.nscratch;
    }
    e.fs = shader->stage == MESA_SHADER_FRAGMENT;
    if (e.fs) {
@@ -916,7 +1025,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       }
    }
    if (e.cs && !e.failed && mask_at) {
-      const unsigned m = new_scratch(&e);
+      const unsigned m = e.cs_scratch - 1; /* reserved before the groups' scratch registers */
       ((uint16_t *)shader->binary.data)[mask_at] = REG(m);
       EMIT(&e, 0x21c8, REG(m), 0x0180 | 4 * m, 0x46d2); /* pop the mask */
    }
