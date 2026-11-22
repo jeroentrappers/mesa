@@ -37,6 +37,7 @@ struct apple_enc {
     */
    unsigned ring_base, ring_blocks, ring_pos;
    unsigned cs_scratch; /* compute: scratch registers are live within one group only; reset to this per group */
+   bool cs_frame;       /* compute: the program starts with iOS's frame (mask register cs_scratch - 1) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -1109,6 +1110,87 @@ static bool apple_cs_padded(pco_shader *shader)
    return n > 32 && n % 32;
 }
 
+/* whether a CF list holds an if (compute shaders with ifs get the frame: its mask register carries the if stack) */
+static bool cf_list_has_if(struct list_head *list)
+{
+   list_for_each_entry (pco_cf_node, node, list, link) {
+      if (node->type == PCO_CF_NODE_TYPE_IF)
+         return true;
+   }
+   return false;
+}
+
+static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned scratch, unsigned depth);
+
+/*
+ * An if (9.42): p = 0 < cond (u32 compare 61b6 into a scratch register: p is the compare's truth); `21c8 m m 46d1`
+ * leaves the p lanes active, then-body, `46d4` the other lanes, else-body, `46d2` restores. The prologue,
+ * interlogue and epilogue hold Rogue's predicated-execution bookkeeping (cndst / cndef / cndend / br): not encoded.
+ * One level deep (the frame's mask register m).
+ */
+static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
+{
+   const unsigned m = e->cs_scratch - 1;
+   unsigned c = ~0U;
+
+   /* the condition register: the prologue's `tst.u32.z p0 = (cond == 0)` (then: the !p0 lanes = cond != 0) */
+   list_for_each_entry (pco_cf_node, node, &pif->prologue, link) {
+      if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+         continue;
+      pco_foreach_igrp_in_block (igrp, pco_cf_node_as_block(node)) {
+         const pco_instr *t = igrp->instrs[PCO_OP_PHASE_2_TST];
+         pco_ref cr;
+         bool z;
+         if (t && t->op == PCO_OP_TST && pco_instr_get_mod(t, PCO_OP_MOD_TST_OP_MAIN) == PCO_TST_OP_MAIN_ZERO &&
+             movc_operand(igrp, t->src[0], &cr, &z, 0) && !z && !ref_has_mods(cr))
+            c = hw_reg(e, cr);
+      }
+   }
+   if (!e->cs || !e->cs_frame || depth > 0 || c > 31) {
+      unsupported(e, "if", depth);
+      return;
+   }
+   e->nscratch = e->cs_scratch;
+   const unsigned z = new_scratch(e), t = new_scratch(e);
+   if (e->failed)
+      return;
+   enc_mov_imm(e, REG(z), 0);
+   EMIT(e, 0x3199, REG(t), (uint16_t)(z << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008);
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x46d1);
+   enc_cf_list(e, &pif->then_body, scratch, depth + 1);
+   if (!list_is_empty(&pif->else_body)) {
+      EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x46d4);
+      enc_cf_list(e, &pif->else_body, scratch, depth + 1);
+   }
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x46d2);
+}
+
+static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned scratch, unsigned depth)
+{
+   list_for_each_entry (pco_cf_node, node, list, link) {
+      if (e->failed)
+         return;
+      switch (node->type) {
+      case PCO_CF_NODE_TYPE_BLOCK: {
+         pco_block *block = pco_cf_node_as_block(node);
+         e->kmask = 0; /* known constants hold within a block only */
+         pco_foreach_igrp_in_block (igrp, block) {
+            enc_igrp(e, igrp, scratch);
+            if (e->failed)
+               return;
+         }
+         break;
+      }
+      case PCO_CF_NODE_TYPE_IF:
+         enc_if(e, pco_cf_node_as_if(node), scratch, depth);
+         break;
+      default:
+         unsupported(e, "cf node", node->type);
+         return;
+      }
+   }
+}
+
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
    struct apple_enc e = { .buf = &shader->binary, .shader = shader, .cs = shader->stage == MESA_SHADER_COMPUTE };
@@ -1118,7 +1200,10 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
       e.nvtx = CS_TEMPS;
       e.max_temp = CS_TEMPS;
-      if (apple_cs_padded(shader)) /* the frame's mask register */
+      pco_foreach_func_in_shader (f, shader)
+         e.cs_frame |= cf_list_has_if(&f->body);
+      e.cs_frame |= apple_cs_padded(shader);
+      if (e.cs_frame) /* the frame's mask register */
          e.max_temp = MAX2(e.max_temp, ++e.nscratch);
       e.cs_scratch = e.nscratch;
    }
@@ -1142,7 +1227,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    } else if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT && !e.cs) {
       e.failed = true; /* other stages: not yet (quietly) */
    } else {
-      if (e.cs && apple_cs_padded(shader)) {
+      if (e.cs && e.cs_frame) {
          /*
           * The dispatch pads this workgroup to whole 32-instance tasks (pvr_compute_update_kernel_apple): iOS's
           * frame masks the instances from the count on (r0 >= count), tested with g4pframe (9.30): prologue with
@@ -1168,12 +1253,16 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          }
          shader->data.common.entry_offset = 0;
          func->enc_offset = 0;
-         pco_foreach_block_in_func (block, func) {
-            e.kmask = 0; /* known constants hold within a block only */
-            pco_foreach_igrp_in_block (igrp, block) {
-               enc_igrp(&e, igrp, scratch);
-               if (e.failed)
-                  break;
+         if (e.cs) {
+            enc_cf_list(&e, &func->body, scratch, 0);
+         } else {
+            pco_foreach_block_in_func (block, func) {
+               e.kmask = 0; /* known constants hold within a block only */
+               pco_foreach_igrp_in_block (igrp, block) {
+                  enc_igrp(&e, igrp, scratch);
+                  if (e.failed)
+                     break;
+               }
             }
          }
       }
