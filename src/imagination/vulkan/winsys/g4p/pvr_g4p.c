@@ -289,6 +289,27 @@ static VkResult g4p_buffer_create_from_fd(struct pvr_winsys *ws, int fd, struct 
 static void g4p_buffer_destroy(struct pvr_winsys_bo *pbo)
 {
    struct g4p_bo *bo = to_g4p_bo(pbo);
+   struct g4p_winsys *g = to_g4p_ws(pbo->ws);
+
+   /*
+    * Vulkan allows freeing memory before destroying what is bound to it (the WSI does: FreeMemory, then
+    * DestroyImage): unmap what is still mapped while the handle exists, the later vma_unmap is then a no-op
+    */
+   pthread_mutex_lock(&g->maps_lock);
+   for (unsigned i = 0; i < g->nmaps;) {
+      struct pvr_winsys_vma *vma = g->maps[i];
+      if (vma->bo != pbo) {
+         i++;
+         continue;
+      }
+      struct drm_apple_g4p_vm_bind b = { .handle = bo->handle, .op = APPLE_G4P_VM_BIND_UNMAP,
+                                         .gpu_va = vma->dev_addr.addr };
+      g4p_ioctl(pbo->ws->render_fd, DRM_IOCTL_APPLE_G4P_VM_BIND, &b, VK_ERROR_UNKNOWN);
+      vma->bo = NULL;
+      vma->mapped_size = 0;
+      g->maps[i] = g->maps[--g->nmaps];
+   }
+   pthread_mutex_unlock(&g->maps_lock);
 
    g4p_gem_close(to_g4p_ws(pbo->ws), bo->handle);
    if (bo->dmabuf_fd >= 0)
@@ -311,7 +332,7 @@ static VkResult g4p_buffer_get_fd(struct pvr_winsys_bo *pbo, int *const fd_out)
          return vk_error(NULL, VK_ERROR_TOO_MANY_OBJECTS);
       return VK_SUCCESS;
    }
-   mesa_loge("apple-g4p: export of a non-imported buffer (handle %u, size %#" PRIx64 ") not supported", bo->handle,
+   mesa_logd("apple-g4p: export of a non-imported buffer (handle %u, size %#" PRIx64 ") not supported", bo->handle,
              pbo->size);
    return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }
@@ -412,6 +433,9 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
 
 static void g4p_vma_unmap(struct pvr_winsys_vma *vma)
 {
+   if (!vma->bo)
+      return; /* its buffer was destroyed first and took the mapping down (g4p_buffer_destroy) */
+
    struct g4p_bo *bo = to_g4p_bo(vma->bo);
    struct drm_apple_g4p_vm_bind b = { .handle = bo->handle, .op = APPLE_G4P_VM_BIND_UNMAP,
                                       .gpu_va = vma->dev_addr.addr };
