@@ -14,6 +14,7 @@
 #include "pvr_sampler.h"
 
 #include "vk_log.h"
+#include "util/log.h"
 
 #include "pvr_border.h"
 #include "pvr_csb.h"
@@ -233,16 +234,33 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
    if (device->ws->features.apple_usc) {
       /*
-       * Apple A8 sampler state (9.14, iOS captures): {0xfff, mode, 0, 0}; mode 0x02000000 | clamp to edge u 0x400 /
-       * v 0x2000 (repeat: 0) | linear filtering 0x50
+       * Apple A8 sampler state (9.14, 9.46: iOS captures): {0xfff, mode, 0, 0}; mode 0x02000000 | v wrap << 12 |
+       * u wrap << 9 | min linear 0x40 | mag linear 0x10; wrap codes repeat 0, mirrored repeat 1, clamp to edge 2,
+       * clamp to zero 4 (mirror clamp to edge: not on the A8)
        */
+      const VkSamplerAddressMode am[2] = { pCreateInfo->addressModeU, pCreateInfo->addressModeV };
       uint32_t mode = 0x02000000;
-      if (pCreateInfo->addressModeU != VK_SAMPLER_ADDRESS_MODE_REPEAT)
-         mode |= 0x400;
-      if (pCreateInfo->addressModeV != VK_SAMPLER_ADDRESS_MODE_REPEAT)
-         mode |= 0x2000;
-      if (pCreateInfo->magFilter == VK_FILTER_LINEAR || pCreateInfo->minFilter == VK_FILTER_LINEAR)
-         mode |= 0x50;
+      for (unsigned i = 0; i < 2; i++) {
+         uint32_t wrap;
+         switch (am[i]) {
+         case VK_SAMPLER_ADDRESS_MODE_REPEAT: wrap = 0; break;
+         case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT: wrap = 1; break;
+         case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
+            /*
+             * clamp to zero (4) reads a border-colour table whose address is not set up yet: the job takes an MMU
+             * fault and the GPU is reset (9.51). Clamp to edge until that state is known.
+             */
+            mesa_logw_once("apple-g4p: clamp to border sampled as clamp to edge");
+            wrap = 2;
+            break;
+         default: wrap = 2; break;
+         }
+         mode |= wrap << (i ? 12 : 9);
+      }
+      if (pCreateInfo->minFilter == VK_FILTER_LINEAR)
+         mode |= 0x40;
+      if (pCreateInfo->magFilter == VK_FILTER_LINEAR)
+         mode |= 0x10;
       sampler->descriptor.words[0] = (uint64_t)mode << 32 | 0xfff;
       sampler->descriptor.words[1] = 0;
       memcpy(sampler->descriptor.gather_words, sampler->descriptor.words, sizeof(sampler->descriptor.words));

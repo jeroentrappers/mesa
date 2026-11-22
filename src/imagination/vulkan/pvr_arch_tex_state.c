@@ -121,17 +121,57 @@ static VkResult pvr_pack_tex_state_apple(struct pvr_device *device,
                                          const struct pvr_texture_state_info *info,
                                          struct pvr_image_descriptor *state)
 {
-   uint32_t fmt;
+   uint32_t fmt, w1 = 0;
+   uint64_t srgb = 0;
 
+   /*
+    * Format words of the A8's image state = its PBE page words (re/GPU-BRINGUP.md 9.10, 9.51: every format of the
+    * iOS clearfmt captures); low nibble 4 = linear (1 = twiddled), bit 3 = sRGB. Integer views share the unorm
+    * word (the shader reads the bits).
+    */
    switch (info->format) {
    case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_UINT:
       fmt = 0x60000a64;
+      break;
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      fmt = 0x60000a6c;
+      srgb = 1ULL << 59; /* iOS: PBE page word 3 bit 27 with the sRGB formats */
+      break;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      fmt = 0x60008864;
+      break;
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      fmt = 0x6000886c;
+      srgb = 1ULL << 59;
+      break;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      fmt = 0x70000a64;
+      break;
+   case VK_FORMAT_R8G8_UNORM:
+      fmt = 0x38000d84;
+      break;
+   case VK_FORMAT_R8_UNORM:
+      fmt = 0x00002d84;
+      break;
+   case VK_FORMAT_R5G6B5_UNORM_PACK16:
+      fmt = 0x28008884;
+      break;
+   case VK_FORMAT_R16_SFLOAT:
+      fmt = 0x58002d84;
+      break;
+   case VK_FORMAT_R32_SFLOAT:
+      fmt = 0x90002d84;
+      break;
+   case VK_FORMAT_R32_UINT:
+      fmt = 0xc0002d84;
       break;
    case VK_FORMAT_R16G16B16A16_SFLOAT:
       fmt = 0xe0000a64;
       break;
-   case VK_FORMAT_R8_UNORM:
-      fmt = 0x00002d84;
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      fmt = 0xe8000a64;
+      w1 = 1; /* the 128-bit class: word 1 bit 0 (iOS clearfmt-rgba32f) */
       break;
    default:
       mesa_logw_once("apple-g4p: texture format %u sampled as RGBA8", info->format);
@@ -142,10 +182,10 @@ static VkResult pvr_pack_tex_state_apple(struct pvr_device *device,
       mesa_logw_once("apple-g4p: non-linear texture layout %u sampled as linear", info->mem_layout);
    const uint32_t w = MAX2(info->extent.width, 1), h = MAX2(info->extent.height, 1);
    const uint32_t pitch = info->stride ? info->stride : w;
-   const uint64_t a = (info->addr.addr >> 2) << 16 | (pitch - 1) | 1ULL << 60;
+   const uint64_t a = (info->addr.addr >> 2) << 16 | (pitch - 1) | 1ULL << 60 | srgb;
 
    memset(state, 0, sizeof(*state));
-   state->words[0] = (uint64_t)((h - 1) << 16 | (w - 1) << 2) << 32 | fmt;
+   state->words[0] = (uint64_t)((h - 1) << 16 | (w - 1) << 2 | w1) << 32 | fmt;
    state->words[1] = a;
    return VK_SUCCESS;
 }
