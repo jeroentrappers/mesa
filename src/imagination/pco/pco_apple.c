@@ -131,6 +131,10 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          /* data: the group's source s0 (the instruction reads it through the internal source path) */
          const bool last = instr->op == PCO_OP_UVSW_WRITE_EMIT_ENDTASK;
          const unsigned out = pco_ref_get_imm(instr->src[1]);
+         /*
+          * not r0 for a constant at the final write: the output writes read their register late, overwriting
+          * an already written one changes that output (9.27)
+          */
          const unsigned r = vertex_src_reg(e, igrp->srcs.s[0], scratch);
          if (r == ~0U)
             return;
@@ -193,6 +197,65 @@ static unsigned regs_used(pco_shader *shader)
    return n;
 }
 
+/*
+ * A fragment shader that writes one perspective-interpolated vec4 varying to an f16-pair colour output: pco's
+ * fitrp (4 components from coefficients cf4.., W from cf0..3) into temporaries, f16 packs, moves to po0 / po1.
+ * Apple's iterate writes the output registers directly (iOS B-varying, 9.13): `0118 a100 0104 0004`, wait,
+ * emit. Only this exact shape is accepted until the iterate's fields are decoded.
+ */
+static bool enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
+{
+   unsigned n_itr = 0, n_pck = 0, n_po = 0, n_other = 0, po_mask = 0;
+   bool end_on_po = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT)
+         return false;
+      pco_foreach_block_in_func (block, func) {
+         pco_foreach_igrp_in_block (igrp, block) {
+            for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT; p++) {
+               pco_instr *instr = igrp->instrs[p];
+               if (!instr)
+                  continue;
+               switch (instr->op) {
+               case PCO_OP_FITRP:
+                  if (pco_ref_get_imm(instr->src[3]) != 4 ||
+                      pco_ref_get_reg_class(igrp->srcs.s[0]) != PCO_REG_CLASS_COEFF ||
+                      pco_ref_get_reg_index(igrp->srcs.s[0]) != 4)
+                     return false;
+                  n_itr++;
+                  break;
+               case PCO_OP_WDF:
+                  break;
+               case PCO_OP_PCK:
+                  n_pck++;
+                  break;
+               case PCO_OP_MBYP: {
+                  const pco_ref d = igrp->dests.w[0];
+                  if (pco_ref_is_reg(d) && pco_ref_get_reg_class(d) == PCO_REG_CLASS_PIXOUT) {
+                     po_mask |= 1u << pco_ref_get_reg_index(d);
+                     n_po++;
+                     end_on_po = igrp->hdr.end;
+                  }
+                  break;
+               }
+               default:
+                  n_other++;
+                  break;
+               }
+            }
+         }
+      }
+   }
+   if (n_itr != 1 || n_pck != 2 || n_po != 2 || po_mask != 3 || !end_on_po || n_other)
+      return false;
+
+   EMIT(e, 0x0118, 0xa100, 0x0104, 0x0004); /* iterate the vec4 varying into the output registers (f16) */
+   EMIT(e, 0x004d);                         /* wait for the iteration */
+   EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000); /* emit, end */
+   return true;
+}
+
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
    struct apple_enc e = { .buf = &shader->binary, .shader = shader };
@@ -200,7 +263,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    const unsigned scratch = regs_used(shader);
 
    util_dynarray_init(&shader->binary, shader);
-   if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT) {
+   if (shader->stage == MESA_SHADER_FRAGMENT && enc_varying_passthrough(&e, shader)) {
+      /* done */
+   } else if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT) {
       e.failed = true; /* other stages: not yet (quietly) */
    } else {
       pco_foreach_func_in_shader (func, shader) {

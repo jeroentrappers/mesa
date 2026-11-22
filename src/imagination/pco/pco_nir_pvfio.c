@@ -356,8 +356,16 @@ static bool lower_pfo_store(nir_builder *b,
          c[u] = sw <= PIPE_SWIZZLE_W ? nir_channel(b, input, sw)
                                      : nir_imm_float(b, sw == PIPE_SWIZZLE_1 ? 1.0f : 0.0f);
       }
-      nir_def *pairs[2] = { nir_pack_half_2x16_split(b, c[0], c[1]), nir_pack_half_2x16_split(b, c[2], c[3]) };
-      output = nir_vec(b, pairs, 2);
+      nir_def *v = nir_vec(b, c, 4);
+      bool is_const = true;
+      for (unsigned u = 0; u < 4; ++u)
+         is_const &= nir_scalar_is_const(nir_scalar_chase_movs(nir_get_scalar(c[u], 0)));
+      if (is_const) {
+         nir_def *pairs[2] = { nir_pack_half_2x16_split(b, c[0], c[1]), nir_pack_half_2x16_split(b, c[2], c[3]) };
+         output = nir_vec(b, pairs, 2); /* folds to two 32-bit immediates */
+      } else {
+         output = pack_to_format(b, v, src_type, PIPE_FORMAT_R16G16B16A16_FLOAT);
+      }
    } else {
       output = pack_to_format(b, input, src_type, format);
    }
