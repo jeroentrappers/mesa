@@ -6669,7 +6669,8 @@ static VkResult apple_buffer_dispatch(struct pvr_cmd_buffer *cmd_buffer,
                                       uint32_t first,
                                       uint32_t fill,
                                       uint32_t groups,
-                                      uint32_t size)
+                                      uint32_t size,
+                                      unsigned temps)
 {
    struct pvr_pds_usc_task_control doutu;
    struct pvr_pds_upload ld, kick;
@@ -6705,7 +6706,7 @@ static VkResult apple_buffer_dispatch(struct pvr_cmd_buffer *cmd_buffer,
 
    /* kick (as pvr_compute_update_kernel_apple) */
    uint32_t k[12] = { 0xc2c00003, 0xf0024001, 0xd3000000, 0xf0034001, 0xfc000002, 0xd3000000, 0, 0 };
-   pvr_pds_setup_doutu(&doutu, usc.addr, 8, 0, false);
+   pvr_pds_setup_doutu(&doutu, usc.addr, temps, 0, false);
    k[8] = (uint32_t)doutu.src0;
    k[9] = (uint32_t)(doutu.src0 >> 32);
    k[10] = 0x90000000;
@@ -6721,11 +6722,11 @@ static VkResult apple_buffer_dispatch(struct pvr_cmd_buffer *cmd_buffer,
       .pds_code_offset = kick.data_offset,
       .pds_data_offset = kick.data_offset + 32,
       .sd_type = ROGUE_CDMCTRL_SD_TYPE_NONE,
-      .usc_unified_size = 2,
+      .usc_unified_size = DIV_ROUND_UP(temps << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
       .usc_common_size = 1,
       .global_size = { groups, 1, 1 },
       .local_size = { size, 1, 1 },
-      .max_instances = size,
+      .max_instances = MIN2(size, ROGUE_MAX_INSTANCES_PER_TASK),
    };
    pvr_compute_generate_control_stream(&sub_cmd->control_stream, sub_cmd, &info);
    return VK_SUCCESS;
@@ -6761,13 +6762,137 @@ VkResult pvr_arch_apple_buffer_op(struct pvr_cmd_buffer *cmd_buffer,
 
    const uint32_t full = words / 32, rest = words % 32;
    if (full)
-      result = apple_buffer_dispatch(cmd_buffer, sub_cmd, usc->dev_addr, src_addr, dst_addr, 0, fill_data, full, 32);
+      result = apple_buffer_dispatch(cmd_buffer, sub_cmd, usc->dev_addr, src_addr, dst_addr, 0, fill_data, full, 32, 8);
    if (result == VK_SUCCESS && rest)
       result = apple_buffer_dispatch(cmd_buffer, sub_cmd, usc->dev_addr, src_addr, dst_addr, full * 32, fill_data, 1,
-                                     rest);
+                                     rest, 8);
    if (result != VK_SUCCESS)
       return vk_command_buffer_set_error(&cmd_buffer->vk, result);
 
+   return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+}
+
+static void apple_alu(struct apple_prog *p, uint16_t op, unsigned rd, unsigned ra, unsigned rb)
+{
+   APPLE_EMIT(p, 0x3199, 0x0300 | 2 * rd, ra << 2 | (0x01 | rb << 2) << 8, op);
+}
+
+static void apple_mov_imm(struct apple_prog *p, unsigned rd, uint32_t imm)
+{
+   const uint16_t w0 = 0x0198 | ((imm >> 9) & 1) << 13, w2 = 0x0101 | (imm & 0x3f) << 1;
+   uint16_t w3 = 0x0120 | ((imm >> 6) & 7) << 1 | ((imm >> 10) & 1) << 4 | ((imm >> 14) & 3) << 6 |
+                 ((imm >> 11) & 7) << 12;
+   if (imm >= 0x10000) {
+      w3 |= 1 | ((imm >> 24) & 1) << 15;
+      APPLE_EMIT(p, w0, 0x0300 | 2 * rd, w2, w3, 0x0100 | ((imm >> 16) & 0xff) | ((imm >> 25) & 0x7f) << 9, 0x0154,
+                 0x0038);
+   } else {
+      APPLE_EMIT(p, w0, 0x0300 | 2 * rd, w2, w3, 0x0154, 0x0038);
+   }
+}
+
+/* rd = rs * m (an add chain; @tmp is clobbered) */
+static void apple_mul_const(struct apple_prog *p, unsigned rd, unsigned rs, uint32_t m, unsigned tmp)
+{
+   bool have = false;
+
+   if (!m) {
+      apple_mov_imm(p, rd, 0);
+      return;
+   }
+   apple_alu(p, 0x00ce, tmp, rs, rs);
+   for (unsigned bit = 0; bit < 32 && (m >> bit); bit++) {
+      if ((m >> bit) & 1) {
+         apple_alu(p, have ? 0x00a1 : 0x00ce, rd, have ? rd : tmp, tmp);
+         have = true;
+      }
+      if (m >> (bit + 1))
+         apple_alu(p, 0x00a1, tmp, tmp, tmp);
+   }
+}
+
+/*
+ * A rectangle of @rows rows x @cols words, starting @c0 words into each row: workgroup = row (r2 = workgroup ID),
+ * instance = column; a workgroup of more than 32 instances that is not whole tasks is padded and masked by iOS's
+ * frame (9.30). Source / destination bases in shared 0/1, 2/3; the pitches are baked in.
+ */
+static unsigned apple_rect_prog(uint32_t src_pitch, uint32_t dst_pitch, uint32_t cols, uint32_t c0, uint16_t *out)
+{
+   struct apple_prog p = { .n = 0 };
+   const bool padded = cols > 32 && cols % 32;
+
+   if (padded)
+      APPLE_EMIT(&p, 0x1181, 0x0101 | (cols & 0x3f) << 1, 0x0120 | ((cols >> 6) & 7) << 1 | ((cols >> 10) & 1) << 4,
+                 0xacb7, 0x01c8, 0x0300 | 2 * 15, 0x0101, 0x0120, 0x46d1);
+   apple_alu(&p, 0x00ce, 6, 0, 0);                  /* r6 = local index (column) */
+   APPLE_EMIT(&p, 0x1516, 0x0004, 0x004d);           /* r2 = workgroup ID (row) */
+   apple_alu(&p, 0x00ce, 7, 2, 2);
+   apple_alu(&p, 0x00a1, 8, 6, 6);
+   apple_alu(&p, 0x00a1, 8, 8, 8);                   /* r8 = 4 * column */
+   if (c0) {
+      apple_mov_imm(&p, 9, 4 * c0);
+      apple_alu(&p, 0x00a1, 8, 8, 9);
+   }
+   apple_mul_const(&p, 10, 7, src_pitch, 11);        /* r10 = row * source pitch */
+   apple_mul_const(&p, 12, 7, dst_pitch, 11);        /* r12 = row * destination pitch */
+   apple_mov_shared(&p, 0, 0);
+   apple_alu(&p, 0x00a1, 0, 0, 10);
+   apple_alu(&p, 0x00a1, 0, 0, 8);
+   apple_mov_shared(&p, 1, 1);
+   APPLE_EMIT(&p, 0x2510, 0x0504, 0x0100, 0x0020, 0x004d); /* r2 = [r0:r1], wait */
+   apple_mov_shared(&p, 0, 2);
+   apple_alu(&p, 0x00a1, 0, 0, 12);
+   apple_alu(&p, 0x00a1, 0, 0, 8);
+   apple_mov_shared(&p, 1, 3);
+   APPLE_EMIT(&p, 0x2510, 0x0504, 0x8100, 0x4020);   /* [r0:r1] = r2 */
+   if (padded)
+      APPLE_EMIT(&p, 0x21c8, 0x0300 | 2 * 15, 0x0180 | 4 * 15, 0x46d2);
+   const unsigned at = 2 * p.n, end = (at + 6 + 63) & ~63U;
+   APPLE_EMIT(&p, 0x0100, 0x0100 | (end - at), 0x0000);
+   while (2 * p.n < end)
+      APPLE_EMIT(&p, 0xc000);
+   APPLE_EMIT(&p, 0x8000);
+   while ((2 * p.n) % 64)
+      APPLE_EMIT(&p, 0x0000);
+   memcpy(out, p.w, 2 * p.n);
+   return 2 * p.n;
+}
+
+VkResult pvr_arch_apple_rect_op(struct pvr_cmd_buffer *cmd_buffer,
+                                pvr_dev_addr_t src_addr,
+                                uint32_t src_pitch,
+                                pvr_dev_addr_t dst_addr,
+                                uint32_t dst_pitch,
+                                uint32_t row_bytes,
+                                uint32_t rows)
+{
+   VkResult result = VK_SUCCESS;
+
+   if (!rows || !row_bytes)
+      return VK_SUCCESS;
+   if ((src_pitch == row_bytes && dst_pitch == row_bytes) || rows == 1)
+      return pvr_arch_apple_buffer_op(cmd_buffer, src_addr, dst_addr, (uint64_t)row_bytes * rows, 0);
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_QUERY);
+   if (result != VK_SUCCESS)
+      return result;
+   struct pvr_sub_cmd_compute *sub_cmd = &cmd_buffer->state.current_sub_cmd->compute;
+   cmd_buffer->state.max_shared_regs = MAX2(cmd_buffer->state.max_shared_regs, 6);
+
+   /* bands of up to 512 words (the workgroup limit) */
+   const uint32_t words = row_bytes / 4;
+   for (uint32_t c0 = 0; c0 < words && result == VK_SUCCESS; c0 += 512) {
+      const uint32_t cols = MIN2(512, words - c0);
+      uint16_t code[256];
+      struct pvr_suballoc_bo *usc;
+      const unsigned len = apple_rect_prog(src_pitch, dst_pitch, cols, c0, code);
+      result = pvr_cmd_buffer_upload_usc(cmd_buffer, code, len, 64, &usc);
+      if (result == VK_SUCCESS)
+         result = apple_buffer_dispatch(cmd_buffer, sub_cmd, usc->dev_addr, src_addr, dst_addr, 0, 0, rows,
+                                        cols > 32 ? ALIGN_POT(cols, 32) : cols, 16);
+   }
+   if (result != VK_SUCCESS)
+      return vk_command_buffer_set_error(&cmd_buffer->vk, result);
    return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
 }
 

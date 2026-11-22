@@ -827,6 +827,92 @@ static bool pvr_can_merge_ds_regions(const struct pvr_image *src_image,
    return true;
 }
 
+/*
+ * apple-g4p: A8 images are linear (pvr_image_init), so copies between buffers and images and between images of the
+ * same texel size are strided rectangle copies, run as compute jobs (pvr_arch_apple_rect_op). Single-plane colour
+ * images, depth 1, rows and addresses in 4-byte multiples; false when that does not hold (the transfer path then).
+ */
+struct apple_img_span {
+   pvr_dev_addr_t addr; /* first texel of the first layer */
+   uint32_t pitch;      /* bytes per row */
+   uint64_t layer;      /* bytes per layer */
+};
+
+static bool apple_img_span(const struct pvr_image *img,
+                           const VkImageSubresourceLayers *sub,
+                           VkOffset3D off,
+                           struct apple_img_span *out)
+{
+   const struct pvr_image_plane *plane = &img->planes[0];
+   const struct pvr_mip_level *mip = &plane->mip_levels[sub->mipLevel];
+   const uint32_t bpp = vk_format_get_blocksize(img->vk.format);
+
+   if (img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 ||
+       vk_format_is_compressed(img->vk.format) || vk_format_is_depth_or_stencil(img->vk.format) || off.z ||
+       img->vk.image_type == VK_IMAGE_TYPE_3D)
+      return false;
+   out->addr = PVR_DEV_ADDR_OFFSET(img->dev_addr,
+                                   plane->offset + (uint64_t)sub->baseArrayLayer * plane->layer_size + mip->offset +
+                                      (uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp);
+   out->pitch = mip->pitch;
+   out->layer = plane->layer_size;
+   return true;
+}
+
+static bool apple_copy_layers(struct pvr_cmd_buffer *cmd_buffer,
+                              pvr_dev_addr_t src,
+                              uint32_t src_pitch,
+                              uint64_t src_layer,
+                              pvr_dev_addr_t dst,
+                              uint32_t dst_pitch,
+                              uint64_t dst_layer,
+                              uint32_t row_bytes,
+                              uint32_t rows,
+                              uint32_t layers,
+                              VkResult *result)
+{
+   if ((src.addr | dst.addr | src_pitch | dst_pitch | row_bytes) & 3)
+      return false;
+   *result = VK_SUCCESS;
+   for (uint32_t l = 0; l < layers && *result == VK_SUCCESS; l++)
+      *result = pvr_arch_apple_rect_op(cmd_buffer,
+                                       PVR_DEV_ADDR_OFFSET(src, l * src_layer),
+                                       src_pitch,
+                                       PVR_DEV_ADDR_OFFSET(dst, l * dst_layer),
+                                       dst_pitch,
+                                       row_bytes,
+                                       rows);
+   return true;
+}
+
+/* buffer <-> image region; true when done here (result in *result) */
+static bool apple_buffer_image_region(struct pvr_cmd_buffer *cmd_buffer,
+                                      pvr_dev_addr_t buffer_addr,
+                                      const struct pvr_image *img,
+                                      const VkBufferImageCopy2 *region,
+                                      bool to_image,
+                                      VkResult *result)
+{
+   struct apple_img_span sp;
+
+   if (!cmd_buffer->device->ws->features.apple_usc || region->imageExtent.depth != 1 ||
+       !apple_img_span(img, &region->imageSubresource, region->imageOffset, &sp))
+      return false;
+   const uint32_t bpp = vk_format_get_blocksize(img->vk.format);
+   const uint32_t row_len = region->bufferRowLength ? region->bufferRowLength : region->imageExtent.width;
+   const uint32_t img_h = region->bufferImageHeight ? region->bufferImageHeight : region->imageExtent.height;
+   const pvr_dev_addr_t buf = PVR_DEV_ADDR_OFFSET(buffer_addr, region->bufferOffset);
+   const uint64_t buf_layer = (uint64_t)row_len * img_h * bpp;
+   const uint32_t layers = vk_image_subresource_layer_count(&img->vk, &region->imageSubresource);
+
+   if (to_image)
+      return apple_copy_layers(cmd_buffer, buf, row_len * bpp, buf_layer, sp.addr, sp.pitch, sp.layer,
+                               region->imageExtent.width * bpp, region->imageExtent.height, layers, result);
+   return apple_copy_layers(cmd_buffer, sp.addr, sp.pitch, sp.layer, buf, row_len * bpp, buf_layer,
+                            region->imageExtent.width * bpp, region->imageExtent.height, layers, result);
+}
+
+
 void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
                              const VkCopyImageInfo2 *pCopyImageInfo)
 {
@@ -843,6 +929,21 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
       VkResult result;
+      const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
+      struct apple_img_span ss, ds;
+
+      /* apple-g4p: linear images of the same texel size: rectangle copies (apple_copy_layers) */
+      if (cmd_buffer->device->ws->features.apple_usc && r->extent.depth == 1 &&
+          vk_format_get_blocksize(src->vk.format) == vk_format_get_blocksize(dst->vk.format) &&
+          apple_img_span(src, &r->srcSubresource, r->srcOffset, &ss) &&
+          apple_img_span(dst, &r->dstSubresource, r->dstOffset, &ds) &&
+          apple_copy_layers(cmd_buffer, ss.addr, ss.pitch, ss.layer, ds.addr, ds.pitch, ds.layer,
+                            r->extent.width * vk_format_get_blocksize(src->vk.format), r->extent.height,
+                            vk_image_subresource_layer_count(&src->vk, &r->srcSubresource), &result)) {
+         if (result != VK_SUCCESS)
+            break;
+         continue;
+      }
 
       /* If an application has split a copy between D24S8 images into two
        * separate copy regions (one for the depth aspect and one for the
@@ -1005,6 +1106,7 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
    return VK_SUCCESS;
 }
 
+
 static VkResult
 pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
                                 const pvr_dev_addr_t buffer_dev_addr,
@@ -1016,6 +1118,10 @@ pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
    VkFormat src_format;
    VkFormat dst_format;
    uint32_t flags = 0;
+   VkResult apple_result;
+
+   if (apple_buffer_image_region(cmd_buffer, buffer_dev_addr, image, region, true, &apple_result))
+      return apple_result;
 
    /* From the Vulkan spec:
     *
@@ -1225,6 +1331,10 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
    VkFormat src_format = pvr_get_copy_format(image->vk.format, aspect_mask);
    const uint32_t buffer_alignment = 1;
    VkFormat dst_format;
+   VkResult apple_result;
+
+   if (apple_buffer_image_region(cmd_buffer, buffer_dev_addr, image, region, false, &apple_result))
+      return apple_result;
 
 
    /* From the Vulkan spec:
