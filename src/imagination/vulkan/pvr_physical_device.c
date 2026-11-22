@@ -1205,7 +1205,16 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       goto err_out;
    }
 
-   if (instance->vk.enabled_extensions.KHR_display && drm_display_device) {
+   /*
+    * apple-g4p: the display device also backs exportable memory (only its buffers can be exported, re/GPU-BRINGUP.md
+    * 9.56), so it is opened without VK_KHR_display too (Zink's GBM buffers)
+    */
+   const bool apple_gpu = drm_render_device->bustype == DRM_BUS_PLATFORM &&
+                          drm_render_device->deviceinfo.platform &&
+                          drm_render_device->deviceinfo.platform->compatible &&
+                          drm_render_device->deviceinfo.platform->compatible[0] &&
+                          strstr(drm_render_device->deviceinfo.platform->compatible[0], "apple");
+   if ((instance->vk.enabled_extensions.KHR_display || apple_gpu) && drm_display_device) {
       display_path = vk_strdup(&instance->vk.alloc,
                                drm_display_device->nodes[DRM_NODE_PRIMARY],
                                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);

@@ -332,7 +332,7 @@ static VkResult g4p_buffer_get_fd(struct pvr_winsys_bo *pbo, int *const fd_out)
          return vk_error(NULL, VK_ERROR_TOO_MANY_OBJECTS);
       return VK_SUCCESS;
    }
-   mesa_logd("apple-g4p: export of a non-imported buffer (handle %u, size %#" PRIx64 ") not supported", bo->handle,
+   mesa_loge("apple-g4p: export of a non-imported buffer (handle %u, size %#" PRIx64 ") not supported", bo->handle,
              pbo->size);
    return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }

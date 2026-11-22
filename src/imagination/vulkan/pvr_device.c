@@ -235,6 +235,9 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          const VkExportMemoryAllocateInfo *ex = (const void *)ext;
          if (device->ws->features.apple_usc && device->ws->display_fd >= 0 && ex->handleTypes)
             type = PVR_WINSYS_BO_TYPE_DISPLAY;
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("g4p: exportable allocation of %" PRIu64 " bytes, handle types %#x, display fd %d",
+                      pAllocateInfo->allocationSize, ex->handleTypes, device->ws->display_fd);
          break;
       }
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
