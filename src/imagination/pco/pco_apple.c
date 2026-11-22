@@ -1214,7 +1214,7 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
 
    const unsigned c2 = if_cond_reg(e, pif);
    c = c2;
-   if (!e->cs || !e->cs_frame || depth > 0 || c > 31) {
+   if (!e->cs || !e->cs_frame || depth > 7 || c > 31) {
       unsupported(e, "if", depth);
       return;
    }
@@ -1262,15 +1262,16 @@ static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsign
 {
    const unsigned m = e->cs_scratch - 1;
 
-   if (!e->cs || !e->cs_frame || depth > 0 || e->in_loop) {
+   if (!e->cs || !e->cs_frame || depth > 7) {
       unsupported(e, "loop", depth);
       return;
    }
+   const bool outer_loop = e->in_loop;
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d0);
    const unsigned start = enc_halfwords(e);
    e->in_loop = true;
-   enc_cf_list(e, &lp->body, scratch, depth);
-   e->in_loop = false;
+   enc_cf_list(e, &lp->body, scratch, depth + 1);
+   e->in_loop = outer_loop;
    if (e->failed)
       return;
    const int32_t off = 2 * ((int32_t)start - (int32_t)enc_halfwords(e));
