@@ -8722,8 +8722,15 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
    }
 
    if (header.vs_other_present) {
-      const uint32_t usc_unified_store_size_in_bytes = vs_data->common.vtxins
-                                                       << 2;
+      /*
+       * Apple A8: vertex inputs and temporaries share one register window, sized by this field; registers past it
+       * read and write nothing (r8 with a 2-unit window, 9.28)
+       */
+      const uint32_t usc_unified_store_size_in_bytes =
+         (cmd_buffer->device->ws->features.apple_usc
+             ? MAX2(vs_data->common.vtxins, vs_data->common.temps)
+             : vs_data->common.vtxins)
+         << 2;
 
       pvr_csb_emit (csb, VDMCTRL_VDM_STATE3, state3) {
          state3.vs_pds_code_base_addr =

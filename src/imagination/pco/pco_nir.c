@@ -1098,11 +1098,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                PVR_POINT_SIZE_RANGE_MIN,
                PVR_POINT_SIZE_RANGE_MAX);
 
-      /*
-       * Apple A8: no implicit point size output yet; it is one more output register (a ninth one is out of reach
-       * of the encoder's r0..r7, 9.27) and only point lists need it
-       */
-      if (!internal && !ctx->apple_usc)
+      if (!internal)
          NIR_PASS(_, nir, pco_nir_point_size);
 
       NIR_PASS(_, nir, pco_nir_pvi, &data->vs);

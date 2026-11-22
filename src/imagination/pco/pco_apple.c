@@ -19,17 +19,24 @@
 #include <stdint.h>
 
 /*
- * Highest register number of the vertex-output-write operand forms known to work: r8 as the source of the final
- * write hangs the TA while r4 runs (9.27), so the register field is taken as r0..r7 until more is known.
+ * Highest register for the operand forms used here. (The r8 hang of 9.27 was the vertex register window, sized by
+ * VDM_STATE5 vs_usc_unified_size, not the operand field: 9.28.)
  */
-#define APPLE_MAX_REG 7
+#define APPLE_MAX_REG 31
 
 struct apple_enc {
    struct util_dynarray *buf;
    pco_shader *shader;
    unsigned max_temp; /* highest temporary register used + 1 */
+   unsigned nvtx;     /* vertex input registers: they come first in the A8's register window, pco's temps after */
+   unsigned nscratch; /* first scratch register (above everything the shader uses) */
    bool failed;
 };
+
+/* ALU forms (8.55): rd = a op b, 32-bit; sources r << 2 (bit 7 = last use: left clear, 8.74) */
+#define ALU_FADD 0x0044
+#define ALU_FMUL 0x0048
+#define ALU_OR 0x00ce
 
 static unsigned enc_halfwords(struct apple_enc *e)
 {
@@ -78,6 +85,107 @@ static void enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    emit(e, w, n);
 }
 
+static void enc_alu2(struct apple_enc *e, uint16_t dst, unsigned ra, unsigned rb, uint16_t op)
+{
+   EMIT(e, 0x3199, dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), op);
+}
+
+/* the A8 register of a pco vertex input / temporary, ~0 for anything else */
+static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref))
+      return ~0U;
+   switch (pco_ref_get_reg_class(ref)) {
+   case PCO_REG_CLASS_VTXIN:
+      return pco_ref_get_reg_index(ref);
+   case PCO_REG_CLASS_TEMP:
+      return e->nvtx + pco_ref_get_reg_index(ref);
+   default:
+      return ~0U;
+   }
+}
+
+static bool ref_has_mods(pco_ref ref)
+{
+   return ref.oneminus || ref.clamp || ref.flr || ref.abs || ref.neg || (ref.elem && ref.elem != 0xf);
+}
+
+/* a group source s0..s5 named by an instruction source */
+static pco_ref group_src(pco_igrp *igrp, pco_ref ref)
+{
+   if (pco_ref_is_io(ref) && pco_ref_get_io(ref) >= PCO_IO_S0 && pco_ref_get_io(ref) < PCO_IO_S0 + 6)
+      return igrp->srcs.s[pco_ref_get_io(ref) - PCO_IO_S0];
+   return ref;
+}
+
+/*
+ * A source as an A8 register: vertex inputs / temporaries directly, constants and shared registers moved into
+ * scratch register @scratch first. ~0 when not encodable.
+ */
+static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
+{
+   uint32_t val;
+   const unsigned r = hw_reg(e, ref);
+
+   if (r != ~0U && !ref_has_mods(ref)) {
+      e->max_temp = MAX2(e->max_temp, r + 1);
+      return r;
+   }
+   if (!pco_ref_is_reg(ref) || ref_has_mods(ref) || scratch > 31)
+      return ~0U;
+   e->max_temp = MAX2(e->max_temp, scratch + 1);
+   if (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_CONST &&
+       pco_const_reg_value(pco_ref_get_reg_index(ref), &val)) {
+      enc_mov_imm(e, 0x0300 | 2 * scratch, val);
+      return scratch;
+   }
+   if (pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED && pco_ref_get_reg_index(ref) < 32) {
+      EMIT(e, 0x0198, 0x0300 | 2 * scratch, 0x0181 | pco_ref_get_reg_index(ref) << 2, 0x4100, 0x0154, 0x0038);
+      return scratch;
+   }
+   return ~0U;
+}
+
+/* destination operand word: temporaries 0x0300 | 2r, pixel outputs 0x0100 | 2i (9.08); 0 when not encodable */
+static uint16_t dst_word(struct apple_enc *e, pco_ref ref)
+{
+   const unsigned r = hw_reg(e, ref);
+
+   if (ref_has_mods(ref))
+      return 0;
+   if (r != ~0U && r < 64) {
+      e->max_temp = MAX2(e->max_temp, r + 1);
+      return 0x0300 | 2 * r;
+   }
+   if (pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_PIXOUT && pco_ref_get_reg_index(ref) < 64)
+      return 0x0100 | 2 * pco_ref_get_reg_index(ref);
+   return 0;
+}
+
+/* d = s: immediate, shared register or register move */
+static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
+{
+   uint32_t val;
+   const unsigned r = hw_reg(e, src);
+
+   if (ref_has_mods(src) || !pco_ref_is_reg(src))
+      return false;
+   if (r != ~0U) {
+      e->max_temp = MAX2(e->max_temp, r + 1);
+      enc_alu2(e, dst, r, r, ALU_OR);
+      return true;
+   }
+   if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_CONST && pco_const_reg_value(pco_ref_get_reg_index(src), &val)) {
+      enc_mov_imm(e, dst, val);
+      return true;
+   }
+   if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_SHARED && pco_ref_get_reg_index(src) < 32) {
+      EMIT(e, 0x0198, dst, 0x0181 | pco_ref_get_reg_index(src) << 2, 0x4100, 0x0154, 0x0038);
+      return true;
+   }
+   return false;
+}
+
 /*
  * A source of a vertex output write as a register number of the vertex shader's register file (vertex inputs and
  * temporaries are the same registers on the A8, 8.99). Constants are loaded into a temporary above the inputs
@@ -90,10 +198,10 @@ static unsigned vertex_src_reg(struct apple_enc *e, pco_ref ref, unsigned scratc
    switch (pco_ref_get_reg_class(ref)) {
    case PCO_REG_CLASS_VTXIN:
    case PCO_REG_CLASS_TEMP:
-      if (pco_ref_get_reg_index(ref) > APPLE_MAX_REG)
+      if (hw_reg(e, ref) > APPLE_MAX_REG)
          break;
-      e->max_temp = MAX2(e->max_temp, pco_ref_get_reg_index(ref) + 1);
-      return pco_ref_get_reg_index(ref);
+      e->max_temp = MAX2(e->max_temp, hw_reg(e, ref) + 1);
+      return hw_reg(e, ref);
    case PCO_REG_CLASS_CONST:
       if (scratch > APPLE_MAX_REG || !pco_const_reg_value(pco_ref_get_reg_index(ref), &val))
          break;
@@ -149,19 +257,53 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          break;
       }
       case PCO_OP_MBYP: {
-         /* constant -> pixel output (fragment shaders, 9.08: 16-bit indexed output registers) */
-         const pco_ref src = igrp->srcs.s[0], dst = igrp->dests.w[0];
-         uint32_t val;
-         if (e->shader->stage != MESA_SHADER_FRAGMENT || !pco_ref_is_reg(dst) ||
-             pco_ref_get_reg_class(dst) != PCO_REG_CLASS_PIXOUT || !pco_ref_is_reg(src) ||
-             pco_ref_get_reg_class(src) != PCO_REG_CLASS_CONST ||
-             !pco_const_reg_value(pco_ref_get_reg_index(src), &val)) {
+         /* the group's single main-phase move: s0 -> w0 */
+         const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+         if (p != PCO_OP_PHASE_0 || !dst || !enc_move(e, dst, group_src(igrp, instr->src[0]))) {
             unsupported(e, "mbyp form", instr->op);
             return;
          }
-         enc_mov_imm(e, 0x0100 | 2 * pco_ref_get_reg_index(dst), val);
-         if (igrp->hdr.end)
+         if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT)
             EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000); /* emit the pixel, end of program (9.08) */
+         else if (igrp->hdr.end)
+            unsupported(e, "end on a move", instr->op);
+         break;
+      }
+      case PCO_OP_FADD:
+      case PCO_OP_FMUL:
+      case PCO_OP_FMAD: {
+         const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+         /* fresh scratch registers per instruction (simple; the window is sized to cover them) */
+         unsigned sc = e->nscratch;
+         unsigned r[3] = { ~0U, ~0U, ~0U };
+         const unsigned n = instr->op == PCO_OP_FMAD ? 3 : 2;
+         if (p != PCO_OP_PHASE_0 || !dst || igrp->hdr.end) {
+            unsupported(e, "alu form", instr->op);
+            return;
+         }
+         for (unsigned i = 0; i < n; i++) {
+            r[i] = src_to_reg(e, group_src(igrp, instr->src[i]), sc);
+            if (r[i] == sc)
+               sc++;
+            if (r[i] == ~0U) {
+               unsupported(e, "alu source", instr->op);
+               return;
+            }
+         }
+         if (instr->op == PCO_OP_FMAD) {
+            /* no fused form known yet: d = a * b + c as a multiply into a scratch register and an add */
+            if (sc > 31) {
+               unsupported(e, "fmad scratch", instr->op);
+               return;
+            }
+            e->max_temp = MAX2(e->max_temp, sc + 1);
+            enc_alu2(e, 0x0300 | 2 * sc, r[0], r[1], ALU_FMUL);
+            enc_alu2(e, dst, sc, r[2], ALU_FADD);
+            sc++;
+         } else {
+            enc_alu2(e, dst, r[0], r[1], instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL);
+         }
+         e->nscratch = sc;
          break;
       }
       default:
@@ -171,30 +313,35 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
    }
 }
 
-/* one past the highest vertex input / temporary register the shader names */
-static unsigned regs_used(pco_shader *shader)
+/* vertex input registers (one past the highest named) and one past every register (vertex inputs + temps) */
+static void regs_count(pco_shader *shader, unsigned *nvtx, unsigned *nall)
 {
-   unsigned n = 0;
+   unsigned v = 0, t = 0;
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_block_in_func (block, func) {
          pco_foreach_igrp_in_block (igrp, block) {
-            for (unsigned i = 0; i < ARRAY_SIZE(igrp->srcs.s); i++) {
-               const pco_ref r = igrp->srcs.s[i];
-               if (pco_ref_is_reg(r) && (pco_ref_get_reg_class(r) == PCO_REG_CLASS_VTXIN ||
-                                         pco_ref_get_reg_class(r) == PCO_REG_CLASS_TEMP))
-                  n = MAX2(n, pco_ref_get_reg_index(r) + pco_ref_get_chans(r));
-            }
-            for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
-               const pco_ref r = igrp->dests.w[i];
-               if (pco_ref_is_reg(r) && (pco_ref_get_reg_class(r) == PCO_REG_CLASS_VTXIN ||
-                                         pco_ref_get_reg_class(r) == PCO_REG_CLASS_TEMP))
-                  n = MAX2(n, pco_ref_get_reg_index(r) + pco_ref_get_chans(r));
+            pco_ref refs[ARRAY_SIZE(igrp->srcs.s) + ARRAY_SIZE(igrp->dests.w)];
+            unsigned n = 0;
+            for (unsigned i = 0; i < ARRAY_SIZE(igrp->srcs.s); i++)
+               refs[n++] = igrp->srcs.s[i];
+            for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++)
+               refs[n++] = igrp->dests.w[i];
+            for (unsigned i = 0; i < n; i++) {
+               if (!pco_ref_is_reg(refs[i]))
+                  continue;
+               const unsigned end = pco_ref_get_reg_index(refs[i]) + pco_ref_get_chans(refs[i]);
+               if (pco_ref_get_reg_class(refs[i]) == PCO_REG_CLASS_VTXIN)
+                  v = MAX2(v, end);
+               else if (pco_ref_get_reg_class(refs[i]) == PCO_REG_CLASS_TEMP)
+                  t = MAX2(t, end);
             }
          }
       }
    }
-   return n;
+   t = MAX2(t, shader->data.common.temps);
+   *nvtx = v;
+   *nall = v + t;
 }
 
 /*
@@ -259,8 +406,9 @@ static bool enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
    struct apple_enc e = { .buf = &shader->binary, .shader = shader };
-   /* a scratch register for constants: the first one the shader does not use */
-   const unsigned scratch = regs_used(shader);
+   regs_count(shader, &e.nvtx, &e.nscratch);
+   /* scratch registers for constants: the first ones the shader does not use */
+   const unsigned scratch = e.nscratch;
 
    util_dynarray_init(&shader->binary, shader);
    if (shader->stage == MESA_SHADER_FRAGMENT && enc_varying_passthrough(&e, shader)) {
