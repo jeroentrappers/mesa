@@ -660,11 +660,17 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    uint32_t k;
 
    switch (instr->op) {
+   case PCO_OP_FITR:
    case PCO_OP_FITRP: {
+      /*
+       * fitr (no perspective: Zink's blit / clear shaders) iterated as fitrp: the same for w = 1 (the blitter's
+       * quads) [M: noperspective varyings of 3D geometry]
+       */
+      const bool persp = instr->op == PCO_OP_FITRP;
       const pco_ref d = group_src(igrp, instr->dest[0]), cf = group_src(igrp, instr->src[1]);
-      const pco_ref w = group_src(igrp, instr->src[2]);
+      const pco_ref w = persp ? group_src(igrp, instr->src[2]) : pco_ref_hwreg(0, PCO_REG_CLASS_COEFF);
       const unsigned r = hw_reg(e, d);
-      if (e->shader->stage != MESA_SHADER_FRAGMENT || !ref_const(instr->src[3], &k) || !k || k > 4 ||
+      if (e->shader->stage != MESA_SHADER_FRAGMENT || !ref_const(instr->src[persp ? 3 : 2], &k) || !k || k > 4 ||
           r + k > APPLE_MAX_REG + 1 ||
           pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE) != PCO_ITR_MODE_PIXEL ||
           pco_instr_get_mod(instr, PCO_OP_MOD_SAT) || !pco_ref_is_reg(cf) ||
@@ -1305,6 +1311,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          if (e->failed)
             return;
          break;
+      case PCO_OP_FITR:
       case PCO_OP_FITRP:
       case PCO_OP_SMP:
       case PCO_OP_PCK:

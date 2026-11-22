@@ -355,6 +355,13 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    }
 
+   /*
+    * apple-g4p: blits are rect ops on 32-bit words (no transfer jobs yet, 9.59): other texel sizes not offered, so
+    * Zink draws them (glGenerateMipmap of RGB565 crashed in the transfer path, 9.60)
+    */
+   if (pdevice->ws->features.apple_usc && vk_format_get_blocksize(vk_format) != 4)
+      flags &= ~(VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
+
    return flags;
 }
 
