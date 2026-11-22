@@ -48,7 +48,13 @@ typedef struct _pco_ctx {
 
    /** USC library. */
    const nir_shader *usclib;
+
+   /** Apple A8 (G4P): encode for Apple's USC (pco_apple.c) instead of Rogue's. */
+   bool apple_usc;
 } pco_ctx;
+
+void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader);
+bool pco_const_reg_value(unsigned idx, uint32_t *val);
 
 void pco_setup_spirv_options(
    const struct pvr_device_info *dev_info,

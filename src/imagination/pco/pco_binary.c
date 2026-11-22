@@ -113,6 +113,13 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
 {
    assert(shader->is_grouped);
 
+   if (ctx->apple_usc) {
+      pco_encode_ir_apple(ctx, shader);
+      if (shader->binary.size)
+         return;
+      /* not encodable for Apple yet: fall through to the Rogue encoding (it will not run on the A8) */
+   }
+
    util_dynarray_init(&shader->binary, shader);
 
    unsigned bytes_encoded = 0;

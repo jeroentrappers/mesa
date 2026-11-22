@@ -42,6 +42,12 @@ static void pco_ctx_destructor(UNUSED void *ptr)
  * \param[in] mem_ctx Ralloc memory allocation context.
  * \return The PCO compiler context, or NULL on failure.
  */
+/** Encode for Apple's USC (the A8, apple-g4p) instead of Rogue's. */
+void pco_ctx_set_apple_usc(pco_ctx *ctx, bool apple_usc)
+{
+   ctx->apple_usc = apple_usc;
+}
+
 pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info,
                         const struct pvr_device_runtime_info *dev_runtime_info,
                         void *mem_ctx)

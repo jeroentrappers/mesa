@@ -1013,8 +1013,114 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          PPPW(i);
 #undef PPPW
       st[n++] = 0x6e000600; st[n++] = 3; st[n++] = 0; st[n++] = 0; /* TRI_LIST 3 */
-      st[n++] = 4U << 29 | (uint32_t)(vdm_stream >> 32);           /* STREAM_LINK to Mesa's stream */
-      st[n++] = (uint32_t)vdm_stream & ~3U;
+      const uint32_t *ms = g4p_cpu_ptr(g, vdm_stream);
+      if (dbg && strstr(dbg, "ourppp") && ms) {
+         /*
+          * bisect (9.27): Mesa's blocks except its PPP state, which is replaced by our proven chunks (output
+          * selects for Mesa's vertex output size), then our PPP terminate
+          */
+         unsigned i = 0, vs_outputs = 4;
+         for (unsigned guard = 0; guard < 256; guard++) {
+            const uint32_t b = ms[i], t = b >> 29;
+            if (t == 6)
+               break;
+            if (t == 0) { /* PPP_STATE: skip Mesa's */
+               i += 2;
+               continue;
+            }
+            if (t == 1) { /* PDS_STATE: 3 words */
+               if (!strstr(dbg, "nopds")) {
+                  st[n++] = ms[i]; st[n++] = ms[i + 1]; st[n++] = ms[i + 2];
+               }
+               i += 3;
+               continue;
+            }
+            if (t == 2) { /* VDM_STATE (6XT sizes, 8.96): vs_data 1 word, vs_other 3 */
+               unsigned k = 1 + ((b >> 28) & 1) + ((b >> 27) & 1) + 3 * ((b >> 26) & 1);
+               if ((b >> 26) & 1)
+                  vs_outputs = ms[i + k - 2] & 0xff;
+               /* our chunks go in before the draw's vertex state */
+               const uint32_t c_out2[] = { 0x00020000, vs_outputs << 24 | 0x00010000 };
+               memcpy(m + ST_CV_PPP + 0x40 * 7, c_out2, sizeof(c_out2));
+               for (unsigned u = 0; u < ARRAY_SIZE(ch); u++) {
+                  uint64_t va = u == 2 ? G4P_STATIC_VA + ST_CV_PPP + 0x40 * 7 : cva[u];
+                  if (u == 3) { /* ISP: always pass, no depth (9.10) */
+                     const uint32_t isp[] = { 0x0000001f, 0x03c40000, 0x003e0f00, 0x0e000000, 0x00100f00, 0 };
+                     memcpy(m + ST_CV_PPP + 0x40 * 8, isp, sizeof(isp));
+                     va = G4P_STATIC_VA + ST_CV_PPP + 0x40 * 8;
+                  }
+                  st[n++] = ch[u].n << 8 | (uint32_t)(va >> 32);
+                  st[n++] = (uint32_t)va;
+               }
+               for (unsigned u = 0; u < k; u++)
+                  st[n++] = ms[i + u];
+               if (strstr(dbg, "lowvs") && k == 5) {
+                  /* Mesa's vertex shader and PDS data, copied low in the code window (bit-28 offset test, 9.27) */
+                  const uint32_t *dw = g4p_cpu_ptr(g, 0x300000000ULL | st[n - 4]);
+                  const uint32_t *uw = dw ? g4p_cpu_ptr(g, 0x300000000ULL + (dw[0] & ~3U)) : NULL;
+                  if (uw) {
+                     memcpy(m + 0x3000, uw, 0x100);
+                     memcpy(m + 0x3100, dw, 0x60);
+                     ((uint32_t *)(m + 0x3100))[0] = sbase + 0x3000;
+                     if (strstr(dbg, "vcode"))
+                        memcpy(m + 0x3000, m + ST_CV_VS, 0x80);
+                     if (strstr(dbg, "vend3")) { /* Mesa's code, last write r3 -> output 3 */
+                        ((uint16_t *)(m + 0x3000))[33] = 0xc106;
+                        ((uint16_t *)(m + 0x3000))[34] = 0x0003;
+                     }
+                     if (strstr(dbg, "vout4")) /* our code, last write r3 -> output 4 */
+                        ((uint16_t *)(m + 0x3000))[34] = 0x0004;
+                     if (strstr(dbg, "vr4")) { /* Mesa's code, constant in r4 instead of r8 */
+                        ((uint16_t *)(m + 0x3000))[11] = 0x0308;
+                        ((uint16_t *)(m + 0x3000))[33] = 0xc108;
+                     }
+                     if (strstr(dbg, "vbig"))
+                        ((uint32_t *)(m + 0x3100))[1] = 0x30;
+                     if (strstr(dbg, "vtemps"))
+                        ((uint32_t *)(m + 0x3100))[1] = 0x10;
+                     if (strstr(dbg, "vbuf")) {
+                        ((uint32_t *)(m + 0x3100))[4] = (uint32_t)(G4P_STATIC_VA + ST_CV_VB);
+                        ((uint32_t *)(m + 0x3100))[5] = (uint32_t)((G4P_STATIC_VA + ST_CV_VB) >> 32);
+                     }
+                     st[n - 4] = sbase + 0x3100;
+                  }
+               }
+               if (strstr(dbg, "ourvs") && k == 5) { /* our vertex PDS program + vertex shader (cover draw) */
+                  st[n - 4] = sbase + ST_CV_VSD;
+                  st[n - 3] = sbase + ST_CV_VSC;
+               }
+               if (strstr(dbg, "oursz") && ((b >> 26) & 1)) {
+                  st[n - 2] = 4; /* our VDM_STATE size words (cover draw) */
+                  st[n - 1] = 0x842;
+               }
+               i += k;
+               continue;
+            }
+            if (t == 3 && strstr(dbg, "ouridx")) { /* our TRI_LIST form */
+               st[n++] = 0x6e000600; st[n++] = ms[i + 1]; st[n++] = 0; st[n++] = 0;
+               i += 2;
+               continue;
+            }
+            if (t == 3) { /* INDEX_LIST */
+               unsigned k = 1 + ((b >> 28) & 1) + ((b >> 27) & 1) + ((b >> 26) & 1) + ((b >> 25) & 1) + ((b >> 24) & 1);
+               for (unsigned u = 0; u < k; u++)
+                  st[n++] = ms[i + u];
+               i += k;
+               continue;
+            }
+            mesa_loge("g4p: ourppp: block type %u in Mesa's stream", t);
+            break;
+         }
+         const uint32_t term[] = { 0x02000000, (tx - 1) << 18 | (ty - 1), 0 };
+         memcpy(m + ST_CV_PPP + 0x40 * 9, term, sizeof(term));
+         const uint64_t tva = G4P_STATIC_VA + ST_CV_PPP + 0x40 * 9;
+         st[n++] = 3 << 8 | (uint32_t)(tva >> 32);
+         st[n++] = (uint32_t)tva;
+         st[n++] = 0xc0000000;
+      } else {
+         st[n++] = 4U << 29 | (uint32_t)(vdm_stream >> 32);        /* STREAM_LINK to Mesa's stream */
+         st[n++] = (uint32_t)vdm_stream & ~3U;
+      }
       __sync_synchronize();
       w64(ta, 0x0a0, G4P_STATIC_VA + ST_CV_STREAM);
    }
@@ -1033,6 +1139,35 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x8a0, 0x22b);
 
    if (dbg && strstr(dbg, "dumpcmd")) {
+      {
+         const uint32_t *vs = g4p_cpu_ptr(to_g4p_ws(ws), vdm_stream);
+         if (vs) {
+            char line[1024];
+            unsigned len = 0;
+            for (unsigned i = 0; i < 64; i++)
+               len += snprintf(line + len, sizeof(line) - len, " %08x", vs[i]);
+            mesa_loge("g4p: mesa vdm stream %#" PRIx64 ":%s", vdm_stream, line);
+            for (unsigned k = 0; k < 2; k++) {
+               const uint64_t va = 0x300000000ULL | vs[k ? 7 : 6];
+               const uint32_t *pw = g4p_cpu_ptr(to_g4p_ws(ws), va);
+               len = 0;
+               for (unsigned i = 0; pw && i < 24; i++)
+                  len += snprintf(line + len, sizeof(line) - len, " %08x", pw[i]);
+               mesa_loge("g4p: mesa vs pds %s %#" PRIx64 ":%s", k ? "code" : "data", va, line);
+            }
+            {
+               const uint32_t *dw = g4p_cpu_ptr(to_g4p_ws(ws), 0x300000000ULL | vs[6]);
+               if (dw) {
+                  const uint64_t uva = 0x300000000ULL + (dw[0] & ~3U);
+                  const uint32_t *uw = g4p_cpu_ptr(to_g4p_ws(ws), uva);
+                  len = 0;
+                  for (unsigned i = 0; uw && i < 24; i++)
+                     len += snprintf(line + len, sizeof(line) - len, " %08x", uw[i]);
+                  mesa_loge("g4p: mesa vs usc %#" PRIx64 " temps %u:%s", uva, (dw[1] >> 3) & 0x3f, line);
+               }
+            }
+         }
+      }
       mesa_loge("g4p: state words %s %08x %08x (fragment stream %u bytes, cursor at %u, last %08x %08x %08x)",
                 have_state ? "yes" : "no", pbe_state[0], pbe_state[1], info->fragment.fw_stream_len,
                 (unsigned)((const uint8_t *)c.p - info->fragment.fw_stream),
@@ -1256,6 +1391,7 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    g->base.sync_types[0] = &g->base.syncobj_type;
    g->base.sync_types[1] = NULL;
    g->base.features.frag_stream_pbe_state_tail = true;
+   g->base.features.apple_usc = true;
 
    /*
     * No BVNC entry for the A8's GX6450-class core yet: the 6XT GX6250 (4.40.2.51) is the closest Mesa knows.

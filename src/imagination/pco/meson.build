@@ -5,6 +5,7 @@ inc_powervr_compiler = include_directories(['.'])
 
 libpowervr_compiler_files = files(
   'pco.c',
+  'pco_apple.c',
   'pco_binary.c',
   'pco_bool.c',
   'pco_cf.c',

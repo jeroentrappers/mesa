@@ -1330,6 +1330,8 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
                          "Failed to initialize PCO compiler context");
       goto err_free_pipeline_cache;
    }
+   if (ws->features.apple_usc)
+      pco_ctx_set_apple_usc(pdevice->pco_ctx, true);
    pco_ctx_setup_usclib(pdevice->pco_ctx,
                         pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));

@@ -134,6 +134,18 @@ static const struct const_reg_def const_reg_defs[] = {
  * \param[in] rhs The right hand side of the comparison.
  * \return 0 if (lhs == rhs), -1 if (lhs < rhs), 1 if (lhs > rhs).
  */
+/** Value of constant register @idx (plain entries only). */
+bool pco_const_reg_value(unsigned idx, uint32_t *val)
+{
+   for (unsigned u = 0; u < ARRAY_SIZE(const_reg_defs); ++u) {
+      if (const_reg_defs[u].idx == idx && !const_reg_defs[u].flr && !const_reg_defs[u].neg) {
+         *val = const_reg_defs[u].val;
+         return true;
+      }
+   }
+   return false;
+}
+
 static int constreg_cmp(const void *lhs, const void *rhs)
 {
    const struct const_reg_def *l = lhs;
