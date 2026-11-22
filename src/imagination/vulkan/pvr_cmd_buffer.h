@@ -761,6 +761,15 @@ VkResult
 
 #   define pvr_arch_add_query_program PVR_PER_ARCH(add_query_program)
 
+/* apple-g4p: buffer copy (src_addr valid) or fill of @size bytes (4-byte multiple) as a compute job */
+VkResult PVR_PER_ARCH(apple_buffer_op)(struct pvr_cmd_buffer *cmd_buffer,
+                                       pvr_dev_addr_t src_addr,
+                                       pvr_dev_addr_t dst_addr,
+                                       uint64_t size,
+                                       uint32_t fill_data);
+
+#   define pvr_arch_apple_buffer_op PVR_PER_ARCH(apple_buffer_op)
+
 void PVR_PER_ARCH(reset_graphics_dirty_state)(
    struct pvr_cmd_buffer *const cmd_buffer,
    bool start_geom);

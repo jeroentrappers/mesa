@@ -1449,6 +1449,20 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
 {
    VkDeviceSize offset = 0;
 
+   /*
+    * apple-g4p: the transfer queue's fragment programs are not encodable for the A8 yet; word-aligned buffer copies
+    * and fills run as compute jobs instead
+    */
+   if (cmd_buffer->device->ws->features.apple_usc &&
+       !((src_addr.addr + src_offset) & 3) && !((dst_addr.addr + dst_offset) & 3) && !(size & 3)) {
+      return pvr_arch_apple_buffer_op(cmd_buffer,
+                                      is_fill ? PVR_DEV_ADDR_INVALID
+                                              : PVR_DEV_ADDR_OFFSET(src_addr, src_offset),
+                                      PVR_DEV_ADDR_OFFSET(dst_addr, dst_offset),
+                                      size,
+                                      fill_data);
+   }
+
    while (offset < size) {
       const VkDeviceSize remaining_size = size - offset;
       struct pvr_transfer_cmd *transfer_cmd;

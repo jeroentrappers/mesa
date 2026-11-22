@@ -6596,6 +6596,181 @@ static void pvr_compute_update_kernel_apple(
    pvr_compute_generate_control_stream(&sub_cmd->control_stream, sub_cmd, &info);
 }
 
+/*
+ * apple-g4p buffer copies and fills (pvr_cmd_copy_buffer_region): hand-encoded Apple USC programs from the encodings
+ * of linux-on-iphone6 tools/libg4p/g4pasm.c (8.52 moves / store, 8.55 add, 8.74 workgroup ID, 8.75 load), run as
+ * compute jobs with iOS's loader (8.51) and kick (8.53). Shared registers: 0/1 source, 2/3 destination, 4 the first
+ * word of the dispatch, 5 the fill value. One word per instance, workgroups of 32 (and one exact remainder group).
+ */
+struct apple_prog {
+   uint16_t w[256];
+   unsigned n;
+};
+
+#define APPLE_EMIT(p, ...)                                              \
+   do {                                                                 \
+      const uint16_t _w[] = { __VA_ARGS__ };                            \
+      for (unsigned _i = 0; _i < ARRAY_SIZE(_w) && (p)->n < 256; _i++)  \
+         (p)->w[(p)->n++] = _w[_i];                                     \
+   } while (0)
+
+static void apple_alu_add(struct apple_prog *p, unsigned rd, unsigned ra, unsigned rb, bool last_a, bool last_b)
+{
+   const uint16_t a = (last_a ? 0x80 : 0) | ra << 2, b = (last_b ? 0x81 : 0x01) | rb << 2;
+   APPLE_EMIT(p, 0x3199, 0x0300 | 2 * rd, a | b << 8, 0x00a1);
+}
+
+static void apple_mov_shared(struct apple_prog *p, unsigned rd, unsigned dw)
+{
+   APPLE_EMIT(p, 0x0198, 0x0300 | 2 * rd, 0x0181 | dw << 2, 0x4100, 0x0154, 0x0038);
+}
+
+static unsigned apple_buffer_prog(bool fill, uint16_t *out)
+{
+   struct apple_prog p = { .n = 0 };
+
+   APPLE_EMIT(&p, 0x1199, 0x0300 | 12, 0x01 | 0x81 << 8, 0x0120, 0x01a1, 0x0070); /* r6 = r0 + 0: local index */
+   APPLE_EMIT(&p, 0x1516, 0x0004, 0x004d);                                       /* r2 = workgroup ID */
+   for (unsigned i = 0; i < 5; i++)
+      apple_alu_add(&p, 2, 2, 2, true, true);                                    /* r2 *= 32 */
+   apple_alu_add(&p, 2, 2, 6, true, true);                                       /* + local index */
+   apple_mov_shared(&p, 7, 4);
+   apple_alu_add(&p, 2, 2, 7, true, true);                                       /* + the first word */
+   apple_alu_add(&p, 5, 2, 2, !fill, !fill);
+   apple_alu_add(&p, 5, 5, 5, true, true);                                       /* r5 = 4 * word */
+   if (!fill) {
+      apple_mov_shared(&p, 0, 0);
+      apple_alu_add(&p, 0, 0, 5, true, false);
+      apple_mov_shared(&p, 1, 1);
+      APPLE_EMIT(&p, 0x2510, 0x0504, 0x0100, 0x0020, 0x004d);                   /* r2 = [r0:r1], wait */
+   } else {
+      apple_mov_shared(&p, 2, 5);
+   }
+   apple_mov_shared(&p, 0, 2);
+   apple_alu_add(&p, 0, 0, 5, true, true);
+   apple_mov_shared(&p, 1, 3);
+   APPLE_EMIT(&p, 0x2510, 0x0504, 0x8100, 0x4020);                              /* [r0:r1] = r2 */
+   const unsigned at = 2 * p.n, end = (at + 6 + 63) & ~63U;
+   APPLE_EMIT(&p, 0x0100, 0x0100 | (end - at), 0x0000);
+   while (2 * p.n < end)
+      APPLE_EMIT(&p, 0xc000);
+   APPLE_EMIT(&p, 0x8000);
+   while ((2 * p.n) % 64)
+      APPLE_EMIT(&p, 0x0000);
+   memcpy(out, p.w, 2 * p.n);
+   return 2 * p.n;
+}
+
+static VkResult apple_buffer_dispatch(struct pvr_cmd_buffer *cmd_buffer,
+                                      struct pvr_sub_cmd_compute *sub_cmd,
+                                      pvr_dev_addr_t usc,
+                                      pvr_dev_addr_t src,
+                                      pvr_dev_addr_t dst,
+                                      uint32_t first,
+                                      uint32_t fill,
+                                      uint32_t groups,
+                                      uint32_t size)
+{
+   struct pvr_pds_usc_task_control doutu;
+   struct pvr_pds_upload ld, kick;
+   VkResult result;
+
+   /* loader: code +0, data +0x20, entry +0x40 (2 x DOUTD: 2 words -> shared 0, 4 words -> shared 2) */
+   uint32_t l[22] = { 0xf0040000, 0xf4060100, 0xd3000000 };
+   result = pvr_cmd_buffer_upload_pds_data(cmd_buffer, l, ARRAY_SIZE(l), 16, &ld);
+   if (result != VK_SUCCESS)
+      return result;
+   const uint64_t e = ld.pvr_bo->dev_addr.addr;
+   uint32_t *m = pvr_bo_suballoc_get_map_addr(ld.pvr_bo);
+   const uint32_t ent[6] = { src.addr, src.addr >> 32, dst.addr, dst.addr >> 32, first, fill };
+   memcpy(&m[16], ent, sizeof(ent));
+   const uint32_t data[7] = { e + 0x40, (e + 0x40) >> 32, e + 0x48, (e + 0x48) >> 32,
+                              0x10000002, 0x90004004, 0x90004004 };
+   memcpy(&m[8], data, sizeof(data));
+
+   struct pvr_compute_kernel_info info = {
+      .indirect_buffer_addr = PVR_DEV_ADDR_INVALID,
+      .usc_target = ROGUE_CDMCTRL_USC_TARGET_ANY,
+      .usc_common_shared = true,
+      .usc_common_size = 1,
+      .pds_data_size = 2,
+      .pds_code_offset = ld.data_offset,
+      .pds_data_offset = ld.data_offset + 0x20,
+      .sd_type = ROGUE_CDMCTRL_SD_TYPE_NONE,
+      .global_size = { 1, 1, 1 },
+      .local_size = { 1, 1, 1 },
+      .max_instances = 8,
+   };
+   pvr_compute_generate_control_stream(&sub_cmd->control_stream, sub_cmd, &info);
+
+   /* kick (as pvr_compute_update_kernel_apple) */
+   uint32_t k[12] = { 0xc2c00003, 0xf0024001, 0xd3000000, 0xf0034001, 0xfc000002, 0xd3000000, 0, 0 };
+   pvr_pds_setup_doutu(&doutu, usc.addr, 8, 0, false);
+   k[8] = (uint32_t)doutu.src0;
+   k[9] = (uint32_t)(doutu.src0 >> 32);
+   k[10] = 0x90000000;
+   k[11] = 0x80000000;
+   result = pvr_cmd_buffer_upload_pds_data(cmd_buffer, k, ARRAY_SIZE(k), 16, &kick);
+   if (result != VK_SUCCESS)
+      return result;
+   info = (struct pvr_compute_kernel_info){
+      .indirect_buffer_addr = PVR_DEV_ADDR_INVALID,
+      .usc_target = ROGUE_CDMCTRL_USC_TARGET_ANY,
+      .pds_temp_size = 1,
+      .pds_data_size = 1,
+      .pds_code_offset = kick.data_offset,
+      .pds_data_offset = kick.data_offset + 32,
+      .sd_type = ROGUE_CDMCTRL_SD_TYPE_NONE,
+      .usc_unified_size = 2,
+      .usc_common_size = 1,
+      .global_size = { groups, 1, 1 },
+      .local_size = { size, 1, 1 },
+      .max_instances = size,
+   };
+   pvr_compute_generate_control_stream(&sub_cmd->control_stream, sub_cmd, &info);
+   return VK_SUCCESS;
+}
+
+VkResult pvr_arch_apple_buffer_op(struct pvr_cmd_buffer *cmd_buffer,
+                                  pvr_dev_addr_t src_addr,
+                                  pvr_dev_addr_t dst_addr,
+                                  uint64_t size,
+                                  uint32_t fill_data)
+{
+   const bool fill = src_addr.addr == PVR_DEV_ADDR_INVALID.addr;
+   const uint64_t words = size / 4;
+   uint16_t code[128];
+   struct pvr_suballoc_bo *usc;
+   VkResult result;
+
+   if (!words)
+      return VK_SUCCESS;
+   if (words > UINT32_MAX)
+      return vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   const unsigned len = apple_buffer_prog(fill, code);
+   result = pvr_cmd_buffer_upload_usc(cmd_buffer, code, len, 64, &usc);
+   if (result != VK_SUCCESS)
+      return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_QUERY);
+   if (result != VK_SUCCESS)
+      return result;
+   struct pvr_sub_cmd_compute *sub_cmd = &cmd_buffer->state.current_sub_cmd->compute;
+   cmd_buffer->state.max_shared_regs = MAX2(cmd_buffer->state.max_shared_regs, 6);
+
+   const uint32_t full = words / 32, rest = words % 32;
+   if (full)
+      result = apple_buffer_dispatch(cmd_buffer, sub_cmd, usc->dev_addr, src_addr, dst_addr, 0, fill_data, full, 32);
+   if (result == VK_SUCCESS && rest)
+      result = apple_buffer_dispatch(cmd_buffer, sub_cmd, usc->dev_addr, src_addr, dst_addr, full * 32, fill_data, 1,
+                                     rest);
+   if (result != VK_SUCCESS)
+      return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+
+   return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+}
+
 static void pvr_compute_update_kernel(
    struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_sub_cmd_compute *const sub_cmd,
