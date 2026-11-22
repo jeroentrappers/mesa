@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -689,6 +690,25 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w64(td, 0x648, sload);
    w64(td, 0x650, sload);
    w32(td, 0x0a8, 5 * mx * my / 64);
+   /* bring-up switches (9.23): G4P_DEBUG=nobg drops the background object, noeot the end-of-tile program */
+   const char *dbg = getenv("G4P_DEBUG");
+   if (dbg && strstr(dbg, "nobg"))
+      memset(pds_bgnd, 0, sizeof(pds_bgnd)), memset(pr_bgnd, 0, sizeof(pr_bgnd));
+   if (dbg && strstr(dbg, "noeot"))
+      eot_data = 0;
+   /* the C9-proven values instead of Mesa's (9.03): no ZLS, background depth 1.0 / values 0x300, output width 2 */
+   if (dbg && strstr(dbg, "defzls"))
+      zlsctl = zload = sload = oclqry = 0;
+   if (dbg && strstr(dbg, "defbgobj"))
+      bgobjdepth = 0x3f800000, bgobjvals = 0x300;
+   if (dbg && strstr(dbg, "defpoc"))
+      pixel_output_ctrl = 2;
+   if (dbg && strstr(dbg, "dump")) {
+      mesa_loge("g4p: zls %#" PRIx64 " zload %#" PRIx64 " sload %#" PRIx64 " oclqry %#" PRIx64, zlsctl, zload, sload, oclqry);
+      mesa_loge("g4p: bgnd %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " pr %#" PRIx64, pds_bgnd[0], pds_bgnd[1], pds_bgnd[2], pr_bgnd[0]);
+      mesa_loge("g4p: pbe0 %#" PRIx64 " %#" PRIx64 " %#" PRIx64 " poc %#x bgdepth %#x bgvals %#x eot %#x/%#x stream %#" PRIx64,
+                pbe[0][0], pbe[0][1], pbe[0][2], pixel_output_ctrl, bgobjdepth, bgobjvals, eot_info, eot_data, vdm_stream);
+   }
    /* PDS_BGRND0 / 1 / 3 [M: BGRND1's texture data address goes to +0x0c0, as iOS's uniform table] */
    w64(td, 0x0b0, pds_bgnd[0]);
    w32(td, 0x0b8, (uint32_t)pds_bgnd[1]);
@@ -725,7 +745,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w64(td, 0x498, scr + SCR_70);
    w64(td, 0x4a8, scr + SCR_68);
    /* end of tile: Mesa's pixel event program (code from the static buffer, Mesa's data segment) [M] */
-   w32(td, 0x5f4, sbase + ST_EOT_CODE);
+   w32(td, 0x5f4, eot_data ? sbase + ST_EOT_CODE : 0);
    w32(td, 0x600, eot_data);
    w32(td, 0x608, 0x1800000);
    w32(td, 0x60c, 0x800000);
