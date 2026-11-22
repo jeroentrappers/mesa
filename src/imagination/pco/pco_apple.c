@@ -985,6 +985,12 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          /* the group's single main-phase move: s0 -> w0 */
          const uint16_t dst = dst_word(e, igrp->dests.w[0]);
          if (p != PCO_OP_PHASE_0 || !dst || !enc_move(e, dst, group_src(igrp, instr->src[0]))) {
+            const pco_ref sr = group_src(igrp, instr->src[0]), dr = igrp->dests.w[0];
+            mesa_loge("pco/apple: mbyp in phase %u: dest class %d index %u, source class %d index %u", p,
+                      pco_ref_is_reg(dr) ? (int)pco_ref_get_reg_class(dr) : -1,
+                      pco_ref_is_reg(dr) ? pco_ref_get_reg_index(dr) : 0,
+                      pco_ref_is_reg(sr) ? (int)pco_ref_get_reg_class(sr) : -1,
+                      pco_ref_is_reg(sr) ? pco_ref_get_reg_index(sr) : 0);
             unsupported(e, "mbyp form", instr->op);
             return;
          }

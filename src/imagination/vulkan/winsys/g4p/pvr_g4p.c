@@ -1702,6 +1702,12 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    g->base.syncobj_type = vk_drm_syncobj_get_type(render_fd);
    g->base.sync_types[0] = &g->base.syncobj_type;
    g->base.sync_types[1] = NULL;
+   if (!(g->base.syncobj_type.features & VK_SYNC_FEATURE_TIMELINE)) {
+      /* timeline semaphores (Zink creates them) emulated on the binary syncobjs, as pvrsrvkm does */
+      g->base.timeline_syncobj_type = vk_sync_timeline_get_type(&g->base.syncobj_type);
+      g->base.sync_types[1] = &g->base.timeline_syncobj_type.sync;
+      g->base.sync_types[2] = NULL;
+   }
    g->base.features.frag_stream_pbe_state_tail = true;
    g->base.features.apple_usc = true;
 

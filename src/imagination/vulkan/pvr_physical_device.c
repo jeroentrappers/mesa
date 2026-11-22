@@ -1281,6 +1281,14 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    pvr_physical_device_get_supported_extensions(&supported_extensions, instance);
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
+   if (ws->features.apple_usc) {
+      /*
+       * apple-g4p: dynamic colour write enables are emulated with a framebuffer read (the pixel output registers),
+       * not known on the A8 yet (re/GPU-BRINGUP.md 9.52)
+       */
+      supported_extensions.EXT_color_write_enable = false;
+      supported_features.colorWriteEnable = false;
+   }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,
                          VK_ERROR_INITIALIZATION_FAILED,
