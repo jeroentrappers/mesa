@@ -256,6 +256,15 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    if (!pvr_format)
       return 0;
 
+   /*
+    * apple-g4p: the depth buffer path is D32F (9.17: the background depth value and the ZLS words are float; Metal
+    * on the A8 has only Depth32Float and Depth32Float_Stencil8): D16 / D24 would be cleared with their unorm
+    * encodings (0xffffff = ~0.0f), not offered (9.58)
+    */
+   if (pdevice->ws->features.apple_usc && vk_format_has_depth(vk_format) && vk_format != VK_FORMAT_D32_SFLOAT &&
+       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
+      return 0;
+
    assert(pvr_format->bind != 0);
 
    const struct vk_format_ycbcr_info *ycbcr_info =
@@ -386,6 +395,15 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
 
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
    if (!pvr_format)
+      return 0;
+
+   /*
+    * apple-g4p: the depth buffer path is D32F (9.17: the background depth value and the ZLS words are float; Metal
+    * on the A8 has only Depth32Float and Depth32Float_Stencil8): D16 / D24 would be cleared with their unorm
+    * encodings (0xffffff = ~0.0f), not offered (9.58)
+    */
+   if (pdevice->ws->features.apple_usc && vk_format_has_depth(vk_format) && vk_format != VK_FORMAT_D32_SFLOAT &&
+       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
       return 0;
 
    assert(pvr_format->bind != 0);

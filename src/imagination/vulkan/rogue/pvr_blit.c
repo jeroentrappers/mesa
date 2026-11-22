@@ -1532,6 +1532,8 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_image, image, _image);
 
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: ClearColorImage: format %u, %u ranges", image->vk.format, rangeCount);
    for (uint32_t i = 0; i < rangeCount; i++) {
       VkResult apple_result;
       if (apple_clear_color_range(cmd_buffer, image, pColor, &pRanges[i], &apple_result)) {
@@ -2693,6 +2695,75 @@ void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
    pvr_clear_attachments(cmd_buffer, 1, attachment, 1, rect, true);
 }
 
+/*
+ * apple-g4p (re/GPU-BRINGUP.md 9.58): the attachment-clear draw uses Mesa's Rogue-encoded static clear programs,
+ * which hang the A8. A full-screen colour clear before anything is drawn in this render (Zink's glClear at the
+ * start of a frame) becomes the render's clear load op instead: the clear colour is stored and the attachment
+ * switched from load to clear; the background constants are built when the job is set up, from these.
+ */
+static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer, uint32_t attachmentCount,
+                                               const VkClearAttachment *pAttachments, uint32_t rectCount,
+                                               const VkClearRect *pRects)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_render_pass_info *pass_info = &state->render_pass_info;
+   struct pvr_sub_cmd_gfx *sub_cmd = &state->current_sub_cmd->gfx;
+
+   if (getenv("G4P_WSIDBG") && cmd_buffer->device->ws->features.apple_usc)
+      mesa_loge("g4p: clear as load op? empty %d, full screen %u; area %d,%d %ux%u, rect %d,%d %ux%u layers %u+%u",
+                sub_cmd->empty_cmd, pvr_get_max_layers_covering_target(pass_info->render_area, 0, rectCount, pRects),
+                pass_info->render_area.offset.x, pass_info->render_area.offset.y, pass_info->render_area.extent.width,
+                pass_info->render_area.extent.height, pRects[0].rect.offset.x, pRects[0].rect.offset.y,
+                pRects[0].rect.extent.width, pRects[0].rect.extent.height, pRects[0].baseArrayLayer,
+                pRects[0].layerCount);
+   bool full = false;
+   for (uint32_t i = 0; i < rectCount; i++) {
+      const VkRect2D *r = &pRects[i].rect, *a = &pass_info->render_area;
+      full |= pRects[i].baseArrayLayer == 0 && pRects[i].layerCount >= 1 && r->offset.x <= a->offset.x &&
+              r->offset.y <= a->offset.y &&
+              r->offset.x + (int32_t)r->extent.width >= a->offset.x + (int32_t)a->extent.width &&
+              r->offset.y + (int32_t)r->extent.height >= a->offset.y + (int32_t)a->extent.height;
+   }
+   if (!cmd_buffer->device->ws->features.apple_usc || !sub_cmd->empty_cmd || !full)
+      return false;
+   struct pvr_renderpass_hwsetup_render *hw_render =
+      pvr_arch_pass_info_get_hw_render(pass_info, sub_cmd->hw_render_idx);
+   struct pvr_load_op_state *ls = hw_render ? hw_render->load_op_state : NULL;
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: clear as load op: hw_render %p, load op state %p (%u), dynamic %d", (void *)hw_render,
+                (void *)ls, ls ? ls->load_op_count : 0, state->current_sub_cmd->is_dynamic_render);
+   if (!ls || !ls->load_op_count)
+      return false;
+   for (uint32_t k = 0; k < attachmentCount; k++) {
+      if (pAttachments[k].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
+         return false;
+   }
+   for (uint32_t k = 0; k < attachmentCount; k++) {
+      const uint32_t local = pAttachments[k].colorAttachment;
+      uint32_t global;
+      if (state->current_sub_cmd->is_dynamic_render)
+         global = pass_info->dr_info->color_attachments[local].index_color;
+      else if (local < hw_render->color_init_count)
+         global = hw_render->color_init[local].index;
+      else
+         return false;
+      for (uint32_t v = 0; v < ls->load_op_count; v++) {
+         struct pvr_load_op *lo = &ls->load_ops[v];
+         const uint32_t n = lo->is_hw_object ? lo->hw_render->color_init_count : lo->subpass->color_count;
+         for (uint32_t i = 0; i < n; i++) {
+            const uint32_t idx = lo->is_hw_object ? lo->hw_render->color_init[i].index
+                                                  : lo->subpass->color_attachments[i];
+            if (idx != global)
+               continue;
+            lo->clears_loads_state.rt_load_mask &= ~BITFIELD_BIT(i);
+            lo->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
+         }
+      }
+      pass_info->clear_values[global].color = pAttachments[k].clearValue.color;
+   }
+   return true;
+}
+
 void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                                    uint32_t attachmentCount,
                                    const VkClearAttachment *pAttachments,
@@ -2705,6 +2776,11 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: ClearAttachments: %u attachments, %u rects, first %ux%u", attachmentCount, rectCount,
+                rectCount ? pRects[0].rect.extent.width : 0, rectCount ? pRects[0].rect.extent.height : 0);
+   if (apple_clear_attachments_as_load_op(cmd_buffer, attachmentCount, pAttachments, rectCount, pRects))
+      return;
 
    /* TODO: There are some optimizations that can be made here:
     *  - For a full screen clear, update the clear values for the corresponding

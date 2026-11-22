@@ -23,7 +23,7 @@
  * Highest register for the operand forms used here. (The r8 hang of 9.27 was the vertex register window, sized by
  * VDM_STATE5 vs_usc_unified_size, not the operand field: 9.28.)
  */
-#define APPLE_MAX_REG 63 /* 6-bit operand fields (r << 2 in a byte); 9.57: glmark2 shaders need > 32 */
+#define APPLE_MAX_REG 31 /* 5-bit register fields: operand bit 7 is a flag (iOS 0x80 / 0x188 forms), r32+ read as r0 (9.58) */
 
 struct apple_enc {
    struct util_dynarray *buf;
@@ -946,19 +946,29 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    e->max_temp = MAX2(e->max_temp, sc + 5);
    const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
    const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
-   if (e->fs) {
+   if (!e->cs) {
       /*
-       * fragment: the predicated move does not take there (9.47); the mask does: t = second; compare; push (the
+       * fragment / vertex: the predicated move does not take in fragment programs (9.47) and is unproven in vertex
+       * ones (Zink's bounds-checked UBO offsets came out stale, 9.58); the mask does: t = second; compare; push (the
        * predicate lanes); t = first; pop
        */
       if (!e->fs_mask)
          return false;
-      EMIT(e, 0x0198, reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
-      EMIT(e, 0x0199, reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
+      if (e->fs)
+         EMIT(e, 0x0198, reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
+      else
+         enc_alu2(e, reg_word(e, tt), second, second, ALU_OR);
+      EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
       fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
-      EMIT(e, 0x0198, reg_word(e, tt), (uint16_t)(0x0100 | first << 2), 0x0154, 0x0038);
+      if (e->fs)
+         EMIT(e, 0x0198, reg_word(e, tt), (uint16_t)(0x0100 | first << 2), 0x0154, 0x0038);
+      else
+         enc_alu2(e, reg_word(e, tt), first, first, ALU_OR);
       fs_mask_op(e, 0x46d2, false, e->fs_depth == 0);
-      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
+      if (e->fs)
+         EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
+      else
+         enc_alu2(e, dst, tt, tt, ALU_OR);
       return true;
    }
    /* t = first; compare (into a scratch register); t = second if the compare was false; d = t */
@@ -1670,17 +1680,16 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       }
    }
    if (shader->stage == MESA_SHADER_VERTEX) {
-      bool cf = false;
-      pco_foreach_func_in_shader (f, shader)
-         cf |= cf_list_has_if(&f->body);
-      if (cf) { /* the mask's register (its high half), as in fragment programs (iOS vs-if, 9.50) */
+      /* the mask's register (its high half), as in fragment programs (iOS vs-if, 9.50): ifs, loops and selects */
+      {
          e.fs_mask = e.nscratch++;
          e.max_temp = MAX2(e.max_temp, e.nscratch);
       }
    }
-   if (!e.cs && e.nscratch + 6 <= APPLE_MAX_REG + 1) {
+   /* the ALU ring (blocks of 3), leaving 6 registers for per-group scratch (selects / loads need 5, 9.58) */
+   if (!e.cs && e.nscratch + 3 + 6 <= APPLE_MAX_REG + 1) {
       e.ring_base = e.nscratch;
-      e.ring_blocks = MIN2(4, (APPLE_MAX_REG + 1 - e.nscratch) / 3);
+      e.ring_blocks = MIN2(4, (APPLE_MAX_REG + 1 - 6 - e.nscratch) / 3);
       e.nscratch += 3 * e.ring_blocks;
    }
    /* scratch registers for constants: the first ones the shader does not use */
@@ -1719,7 +1728,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          }
          shader->data.common.entry_offset = 0;
          func->enc_offset = 0;
-         if (e.cs || e.fs || e.fs_mask) {
+         if (e.cs || e.fs || shader->stage == MESA_SHADER_VERTEX) {
             enc_cf_list(&e, &func->body, scratch, 0);
          } else {
             pco_foreach_block_in_func (block, func) {
