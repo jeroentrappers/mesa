@@ -31,6 +31,11 @@ struct apple_enc {
    unsigned max_temp; /* highest temporary register used + 1 */
    unsigned nvtx;     /* vertex input registers: they come first in the A8's register window, pco's temps after */
    unsigned nscratch; /* first scratch register (above everything the shader uses) */
+   /*
+    * vertex / fragment ALU ops take their scratch registers (constants, shared registers, the fmad product) from a
+    * ring of blocks of 3 above the shader's registers, reused every ring_blocks ops
+    */
+   unsigned ring_base, ring_blocks, ring_pos;
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -656,7 +661,8 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_FMAD: {
          const uint16_t dst = dst_word(e, igrp->dests.w[0]);
          /* fresh scratch registers per instruction (simple; the window is sized to cover them) */
-         unsigned sc = e->nscratch;
+         unsigned sc = e->ring_blocks ? e->ring_base + 3 * (e->ring_pos++ % e->ring_blocks) : e->nscratch;
+         const bool ring = e->ring_blocks != 0;
          unsigned r[3] = { ~0U, ~0U, ~0U };
          const unsigned n = instr->op == PCO_OP_FMAD ? 3 : 2;
          if (p != PCO_OP_PHASE_0 || !dst || igrp->hdr.end) {
@@ -685,7 +691,8 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          } else {
             enc_alu2(e, dst, r[0], r[1], instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL);
          }
-         e->nscratch = sc;
+         if (!ring)
+            e->nscratch = sc;
          break;
       }
       case PCO_OP_BBYP0BM:
@@ -857,6 +864,11 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.nscratch = FS_TEMPS + (e.nscratch - e.nvtx);
       e.nvtx = FS_TEMPS;
       e.max_temp = FS_TEMPS;
+   }
+   if (!e.cs && e.nscratch + 6 <= APPLE_MAX_REG + 1) {
+      e.ring_base = e.nscratch;
+      e.ring_blocks = MIN2(4, (APPLE_MAX_REG + 1 - e.nscratch) / 3);
+      e.nscratch += 3 * e.ring_blocks;
    }
    /* scratch registers for constants: the first ones the shader does not use */
    const unsigned scratch = e.nscratch;
