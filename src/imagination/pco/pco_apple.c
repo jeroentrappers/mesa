@@ -693,11 +693,165 @@ static bool enc_minmax_group(struct apple_enc *e, pco_igrp *igrp)
    return true;
 }
 
+/* an operand of a group's tst / movc as a register-file reference (S, IS, FT0/1 via the main moves); zero for pck.zero */
+static bool movc_operand(pco_igrp *igrp, pco_ref ref, pco_ref *out, bool *zero, unsigned depth)
+{
+   *zero = false;
+   if (depth > 4)
+      return false;
+   if (!pco_ref_is_io(ref)) {
+      *out = ref;
+      return true;
+   }
+   const enum pco_io io = pco_ref_get_io(ref);
+   if (io >= PCO_IO_S0 && io < PCO_IO_S0 + 6) {
+      *out = igrp->srcs.s[io - PCO_IO_S0];
+      return true;
+   }
+   if (io >= PCO_IO_IS0 && io < PCO_IO_IS0 + 6)
+      return movc_operand(igrp, igrp->iss.is[io - PCO_IO_IS0], out, zero, depth + 1);
+   if (io == PCO_IO_FTE)
+      return movc_operand(igrp, igrp->iss.is[0], out, zero, depth + 1);
+   if (io == PCO_IO_FT0 || io == PCO_IO_FT1) {
+      const pco_instr *mv = igrp->instrs[io == PCO_IO_FT0 ? PCO_OP_PHASE_0 : PCO_OP_PHASE_1];
+      if (!mv || mv->op != PCO_OP_MBYP)
+         return false;
+      return movc_operand(igrp, mv->src[0], out, zero, depth + 1);
+   }
+   if (io == PCO_IO_FT2) {
+      const pco_instr *pk = igrp->instrs[PCO_OP_PHASE_2_PCK];
+      if (pk && pk->op == PCO_OP_PCK && pco_instr_get_mod(pk, PCO_OP_MOD_PCK_FMT) == PCO_PCK_FMT_ZERO) {
+         *zero = true;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* an operand in a register: zero / constants / shared registers through a scratch register */
+static unsigned movc_reg(struct apple_enc *e, pco_ref ref, bool zero, unsigned sc)
+{
+   if (zero) {
+      if (sc > APPLE_MAX_REG)
+         return ~0U;
+      e->max_temp = MAX2(e->max_temp, sc + 1);
+      enc_mov_imm(e, reg_word(e, sc), 0);
+      return sc;
+   }
+   return src_to_reg(e, ref, sc);
+}
+
+/*
+ * pco's compare / select groups { mbyp ft0 = s0; mbyp ft1 = s3; [pck.zero ft2]; tst.<type>.<cond> ftt = ..;
+ * movc w0 = ftt ? X : Y } (booleans: X = ~0, Y = 0; selects: tst.z / gez on a value): d = cond ? X : Y as
+ * t = X; compare (sets the predicate: 9.41, the compare writes a or 0); `21f8 t = Y` (moves when the compare was
+ * false); d = t. Compares known: f32 lt 6159 / le 615d / eq 6155, u32 lt 61b6, s32 lt 61be (others: swaps and
+ * inversions).
+ */
+static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
+{
+   const pco_instr *t = igrp->instrs[PCO_OP_PHASE_2_TST], *m = igrp->instrs[PCO_OP_PHASE_2_MOV];
+   pco_ref ra, rb, rx, ry;
+   bool za = false, zb = false, zx, zy, swap = false, inv = false;
+   uint16_t op;
+
+   if (!t || !m || t->op != PCO_OP_TST || m->op != PCO_OP_MOVC || igrp->instrs[PCO_OP_PHASE_BACKEND] || igrp->hdr.end)
+      return false;
+   if (!movc_operand(igrp, m->src[1], &rx, &zx, 0) || !movc_operand(igrp, m->src[2], &ry, &zy, 0) ||
+       !movc_operand(igrp, t->src[0], &ra, &za, 0))
+      return false;
+   const bool unary = pco_ref_is_null(t->src[1]);
+   if (unary) {
+      zb = true;
+      rb = pco_ref_null();
+   } else if (!movc_operand(igrp, t->src[1], &rb, &zb, 0)) {
+      return false;
+   }
+   const unsigned type = pco_instr_get_mod(t, PCO_OP_MOD_TST_TYPE_MAIN);
+   const unsigned cond = pco_instr_get_mod(t, PCO_OP_MOD_TST_OP_MAIN);
+   /* unary conditions against zero as binary ones */
+   unsigned c = cond;
+   switch (cond) {
+   case PCO_TST_OP_MAIN_ZERO: c = PCO_TST_OP_MAIN_EQUAL; break;
+   case PCO_TST_OP_MAIN_GZERO: c = PCO_TST_OP_MAIN_GREATER; break;
+   case PCO_TST_OP_MAIN_GEZERO: c = PCO_TST_OP_MAIN_GEQUAL; break;
+   default: break;
+   }
+   if (unary && c == cond)
+      return false;
+   if (type == PCO_TST_TYPE_MAIN_F32) {
+      switch (c) {
+      case PCO_TST_OP_MAIN_LESS: op = 0x6159; break;
+      case PCO_TST_OP_MAIN_LEQUAL: op = 0x615d; break;
+      case PCO_TST_OP_MAIN_GREATER: op = 0x6159; swap = true; break;
+      case PCO_TST_OP_MAIN_GEQUAL: op = 0x615d; swap = true; break;
+      case PCO_TST_OP_MAIN_EQUAL: op = 0x6155; break;
+      case PCO_TST_OP_MAIN_NOTEQUAL: op = 0x6155; inv = true; break;
+      default: return false;
+      }
+   } else if (type == PCO_TST_TYPE_MAIN_U32 || type == PCO_TST_TYPE_MAIN_S32) {
+      op = type == PCO_TST_TYPE_MAIN_U32 ? 0x61b6 : 0x61be;
+      switch (c) {
+      case PCO_TST_OP_MAIN_LESS: break;
+      case PCO_TST_OP_MAIN_GREATER: swap = true; break;
+      case PCO_TST_OP_MAIN_GEQUAL: inv = true; break;
+      case PCO_TST_OP_MAIN_LEQUAL: swap = true; inv = true; break;
+      case PCO_TST_OP_MAIN_EQUAL:
+      case PCO_TST_OP_MAIN_NOTEQUAL:
+         /* only against zero, unsigned: a == 0 <=> !(0 < a) */
+         if (type != PCO_TST_TYPE_MAIN_U32 || !zb)
+            return false;
+         swap = true;
+         inv = c == PCO_TST_OP_MAIN_EQUAL;
+         break;
+      default: return false;
+      }
+   } else {
+      return false;
+   }
+   const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+   if (!dst)
+      return false;
+   /* scratch: t, a, b, x, y */
+   unsigned sc;
+   if (e->ring_blocks) {
+      sc = e->ring_base + 3 * (e->ring_pos % e->ring_blocks);
+      e->ring_pos += 2;
+      if (e->ring_blocks < 2 || sc + 5 > e->ring_base + 3 * e->ring_blocks)
+         sc = e->ring_base, e->ring_pos = 2;
+   } else {
+      sc = e->nscratch;
+      e->nscratch += 5;
+   }
+   if (sc + 5 > APPLE_MAX_REG + 1)
+      return false;
+   const unsigned regx = movc_reg(e, rx, zx, sc + 3), regy = movc_reg(e, ry, zy, sc + 4);
+   const unsigned rega = movc_reg(e, ra, za, sc + 1), regb = movc_reg(e, rb, zb, sc + 2);
+   if (regx > 31 || regy > 31 || rega > 31 || regb > 31)
+      return false;
+   const unsigned tt = sc, cmpd = sc + 1 == rega ? sc + 1 : sc + 2 == regb ? sc + 2 : sc + 1;
+   e->max_temp = MAX2(e->max_temp, sc + 5);
+   const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
+   const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
+   /* t = first; compare (into a scratch register); t = second if the compare was false; d = t */
+   if (e->fs)
+      EMIT(e, 0x0198, reg_word(e, tt), (uint16_t)(0x0100 | first << 2), 0x0154, 0x0038);
+   else
+      enc_alu2(e, reg_word(e, tt), first, first, ALU_OR);
+   EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
+   EMIT(e, 0x21f8, reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
+   if (e->fs)
+      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
+   else
+      enc_alu2(e, dst, tt, tt, ALU_OR);
+   return true;
+}
+
 static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    if (e->cs)
       e->nscratch = e->cs_scratch;
-   if (enc_minmax_group(e, igrp))
+   if (enc_minmax_group(e, igrp) || enc_movc_group(e, igrp))
       return;
    for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT && !e->failed; p++) {
       pco_instr *instr = igrp->instrs[p];
