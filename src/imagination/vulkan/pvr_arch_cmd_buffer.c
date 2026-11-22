@@ -7641,6 +7641,29 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
       &pds_fragment_program_buffer[program->doutu_offset],
       &doutu_src);
 
+   if (cmd_buffer->device->ws->features.apple_usc) {
+      /*
+       * Apple A8 (apple-g4p): the fragment kick of iOS carries 0xc0 in the word 0x40 bytes after the start of the
+       * data segment, and without it the fragment shader never runs (re/GPU-BRINGUP.md 9.27). The code segment is
+       * padded to put it there.
+       */
+      uint32_t code[16] = { 0 };
+      const uint32_t code_off = ALIGN_POT(ALIGN_POT(PVR_DW_TO_BYTES(program->data_size), 16), 16);
+      const uint32_t idx = (0x40 - code_off) / 4;
+      assert(code_off < 0x40 && idx >= program->code_size && idx < ARRAY_SIZE(code));
+      memcpy(code, &pds_fragment_program_buffer[program->data_size], PVR_DW_TO_BYTES(program->code_size));
+      code[idx] = 0xc0;
+      return pvr_arch_cmd_buffer_upload_pds(cmd_buffer,
+                                            &pds_fragment_program_buffer[0],
+                                            program->data_size,
+                                            16,
+                                            code,
+                                            idx + 1,
+                                            16,
+                                            16,
+                                            pds_fragment_program);
+   }
+
    /* FIXME: Figure out the define for alignment of 16. */
    return pvr_arch_cmd_buffer_upload_pds(
       cmd_buffer,

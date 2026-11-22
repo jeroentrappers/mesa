@@ -71,6 +71,9 @@ enum pco_front_face_op {
 
 /** PCO fragment shader-specific data. */
 typedef struct _pco_fs_data {
+   /** Apple A8 (apple-g4p): f16-pair outputs, no ISP feedback / coverage emulation (pco_apple.c). */
+   bool apple;
+
    /** Varyings/input mappings. */
    pco_range varyings[VARYING_SLOT_MAX];
 

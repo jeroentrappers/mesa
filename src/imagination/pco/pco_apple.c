@@ -51,7 +51,7 @@ static void emit(struct apple_enc *e, const uint16_t *w, unsigned n)
 static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
 {
    if (!e->failed)
-      mesa_loge("pco/apple: %s (%u) not encodable yet: shader left in Rogue encoding", what, arg);
+      mesa_logd("pco/apple: %s (%u) not encodable yet: shader left in Rogue encoding", what, arg);
    e->failed = true;
 }
 
@@ -144,6 +144,22 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          }
          break;
       }
+      case PCO_OP_MBYP: {
+         /* constant -> pixel output (fragment shaders, 9.08: 16-bit indexed output registers) */
+         const pco_ref src = igrp->srcs.s[0], dst = igrp->dests.w[0];
+         uint32_t val;
+         if (e->shader->stage != MESA_SHADER_FRAGMENT || !pco_ref_is_reg(dst) ||
+             pco_ref_get_reg_class(dst) != PCO_REG_CLASS_PIXOUT || !pco_ref_is_reg(src) ||
+             pco_ref_get_reg_class(src) != PCO_REG_CLASS_CONST ||
+             !pco_const_reg_value(pco_ref_get_reg_index(src), &val)) {
+            unsupported(e, "mbyp form", instr->op);
+            return;
+         }
+         enc_mov_imm(e, 0x0100 | 2 * pco_ref_get_reg_index(dst), val);
+         if (igrp->hdr.end)
+            EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000); /* emit the pixel, end of program (9.08) */
+         break;
+      }
       default:
          unsupported(e, pco_op_info[instr->op].str, instr->op);
          return;
@@ -184,7 +200,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    const unsigned scratch = regs_used(shader);
 
    util_dynarray_init(&shader->binary, shader);
-   if (shader->stage != MESA_SHADER_VERTEX) {
+   if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT) {
       e.failed = true; /* other stages: not yet (quietly) */
    } else {
       pco_foreach_func_in_shader (func, shader) {
@@ -210,6 +226,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
    /* the registers the program uses, for the USC allocation */
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);
+   /* fragment shaders: with 0 temporaries the pixel task does not run; iOS's kicks allocate 8 (9.27) */
+   if (shader->stage == MESA_SHADER_FRAGMENT)
+      shader->data.common.temps = MAX2(shader->data.common.temps, 8);
    while (shader->binary.size % 64)
       util_dynarray_append_typed(&shader->binary, uint16_t, 0x0000);
 

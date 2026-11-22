@@ -342,7 +342,25 @@ static bool lower_pfo_store(nir_builder *b,
    format = to_pbe_format(b, format, &input);
 
    nir_alu_type src_type = nir_intrinsic_src_type(intr);
-   nir_def *output = pack_to_format(b, input, src_type, format);
+   nir_def *output;
+   if (state->fs->apple && !util_format_is_pure_integer(format) &&
+       util_format_get_max_channel_size(format) <= 16) {
+      /*
+       * Apple A8: 8/16-bit normalised and float targets take f16 pairs in two output registers (the PBE
+       * converts, re/GPU-BRINGUP.md 9.08); constants fold to 32-bit immediates.
+       */
+      const struct util_format_description *desc = util_format_description(format);
+      nir_def *c[4];
+      for (unsigned u = 0; u < 4; ++u) {
+         const enum pipe_swizzle sw = desc->swizzle[u];
+         c[u] = sw <= PIPE_SWIZZLE_W ? nir_channel(b, input, sw)
+                                     : nir_imm_float(b, sw == PIPE_SWIZZLE_1 ? 1.0f : 0.0f);
+      }
+      nir_def *pairs[2] = { nir_pack_half_2x16_split(b, c[0], c[1]), nir_pack_half_2x16_split(b, c[2], c[3]) };
+      output = nir_vec(b, pairs, 2);
+   } else {
+      output = pack_to_format(b, input, src_type, format);
+   }
 
    /* Emit and track the new store. */
    nir_intrinsic_instr *store =
@@ -815,7 +833,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /* TODO: instead of doing multiple passes, probably better to just cache all
     * the stores
     */
-   if (!shader->info.internal) {
+   if (!shader->info.internal && !fs->apple) {
       progress |= nir_shader_intrinsics_pass(shader,
                                              lower_alpha_to_one,
                                              nir_metadata_control_flow,
@@ -837,7 +855,8 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /* TODO: Move this check and others to outside the pass to align with
     * rest of the codebase.
     */
-   if (!shader->info.internal)
+   /* Apple A8: no ISP feedback yet (depth/discard feedback needs Apple's alphaf form) */
+   if (!shader->info.internal && !fs->apple)
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)

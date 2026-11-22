@@ -676,6 +676,104 @@ static uint64_t rd64(struct stream_cursor *c)
    return v;
 }
 
+/*
+ * Mesa's PPP state block next to the one iOS emits (9.27): rewritten in a copy in the static buffer, the stream's
+ * PPP_STATE words pointed at it. Rogue STATE_HEADER bits (csbgen/rogue/ppp.xml) apply to the A8.
+ */
+#define ST_PPPFIX 0x3200
+static void g4p_fix_ppp(struct g4p_winsys *g, uint32_t *ms, uint8_t *m, uint32_t sbase, const char *dbg)
+{
+   unsigned slot = 0;
+   const bool all = !dbg || !strstr(dbg, "ppp:");
+
+   for (unsigned i = 0; i < 256 && slot < 4; ) {
+      const uint32_t b = ms[i], t = b >> 29;
+      if (t == 6 || t == 7)
+         break;
+      if (t == 1) { i += 3; continue; }
+      if (t == 2) {
+         i += 1 + ((b >> 28) & 1) + ((b >> 27) & 1) + 3 * ((b >> 26) & 1);
+         continue;
+      }
+      if (t == 3) {
+         i += 1 + ((b >> 28) & 1) + ((b >> 27) & 1) + ((b >> 26) & 1) + ((b >> 25) & 1) + ((b >> 24) & 1);
+         continue;
+      }
+      if (t == 4) /* stream link: not followed */
+         break;
+      /* t == 0: PPP_STATE */
+      const uint64_t va = (uint64_t)(b & 0xff) << 32 | ms[i + 1];
+      const unsigned cnt = (b >> 8) & 0xfff;
+      const uint32_t *src = g4p_cpu_ptr(g, va);
+      if (!src || cnt < 2 || cnt > 60 || !(src[0] & (1 << 6))) {
+         i += 2;
+         continue;
+      }
+      uint32_t *dst = (uint32_t *)(m + ST_PPPFIX + 0x100 * slot);
+      const uint32_t h = src[0];
+      unsigned si = 1, di = 1;
+      dst[0] = h;
+      /* ISP words */
+      for (unsigned bit = 0; bit < 6; bit++) {
+         if (!(h & (1u << bit)))
+            continue;
+         uint32_t w = src[si++];
+         if (bit == 0 && (all || strstr(dbg, "ispctl")))
+            w = 0x03c40000;
+         if (bit == 0 && dbg && strstr(dbg, "noscen"))
+            w &= ~(1u << 16);
+         if (bit == 0 && dbg && strstr(dbg, "upass"))
+            w |= 0xfu << 22;
+         if (bit == 1 && (all || strstr(dbg, "fa")))
+            w |= 0x00100000;
+         dst[di++] = w;
+      }
+      /* PDS pointer 0: 4 words; pointer 1 (varying / coefficient program): iOS always has one (a halt) */
+      for (unsigned u = 0; u < 4; u++)
+         dst[di++] = src[si++];
+      {
+         /* the fragment kick (shader base: DOUTU data, code at +0x20) as a copy in iOS's form */
+         const uint32_t *tb = g4p_cpu_ptr(g, 0x300000000ULL | dst[di - 4]);
+         uint32_t *nt = (uint32_t *)(m + ST_PPPFIX + 0x100 * slot + 0x80);
+         if (tb && (all || strstr(dbg, "ftemps") || strstr(dbg, "f40"))) {
+            memcpy(nt, tb, 0x80);
+            if (all || strstr(dbg, "ftemps"))
+               nt[1] |= 0x10;
+            if (all || strstr(dbg, "f40"))
+               nt[16] = 0xc0;
+            dst[di - 4] = sbase + ST_PPPFIX + 0x100 * slot + 0x80;
+            mesa_loge("g4p: fs task %08x %08x .. +0x20 %08x +0x40 %08x (Mesa's +0x40 %08x)", nt[0], nt[1], nt[8],
+                      nt[16], tb[16]);
+         }
+      }
+      if (h & (1 << 7)) {
+         dst[di++] = src[si++];
+      } else if (all || strstr(dbg, "ptr1")) {
+         dst[0] |= 1 << 7;
+         dst[di++] = sbase + ST_HLT + 0x40;
+      }
+      while (si < cnt) {
+         dst[di++] = src[si++];
+      }
+      /* output selects: the word after region clip / viewport / wclamp */
+      if ((h & (1 << 17)) && (all || strstr(dbg, "outsel"))) {
+         unsigned k = 1;
+         for (unsigned bit = 0; bit < 6; bit++)
+            k += !!(h & (1u << bit));
+         k += 4 + !!(dst[0] & (1 << 7)) + !!(h & (1 << 8)) + !!(h & (1 << 9));
+         k += (h & (1 << 10)) ? 2 : 0;
+         k += (h & (1 << 11)) ? 6 * (((h >> 12) & 0xf) + 1) : 0;
+         k += !!(h & (1 << 16));
+         dst[k] = (dst[k] & ~0x00ff0000u) | 0x00010000;
+      }
+      const uint64_t nva = G4P_STATIC_VA + ST_PPPFIX + 0x100 * slot;
+      ms[i] = di << 8 | (uint32_t)(nva >> 32);
+      ms[i + 1] = (uint32_t)nva;
+      slot++;
+      i += 2;
+   }
+}
+
 static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                                   const struct pvr_winsys_render_submit_info *info,
                                   const struct pvr_device_info *dev_info, struct vk_sync *signal_sync_geom,
@@ -691,7 +789,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    struct stream_cursor c;
    struct vk_sync *waits[2] = { info->geometry.wait, info->fragment.wait };
    struct vk_sync *signals[2] = { signal_sync_geom, signal_sync_frag };
-   uint64_t vdm_stream, zlsctl, zload, sload, oclqry, pds_bgnd[3], pr_bgnd[3];
+   uint64_t vdm_stream, zlsctl, zload, sload, oclqry, scissor, dbias, pds_bgnd[3], pr_bgnd[3];
    uint64_t pbe[PVR_MAX_COLOR_ATTACHMENTS][ROGUE_NUM_PBESTATE_REG_WORDS];
    uint32_t pixel_output_ctrl, bgobjdepth, bgobjvals, eot_info, eot_data;
    VkResult result;
@@ -702,10 +800,16 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
 
    /* fragment stream (pvr_frag_state_stream_init) */
    c.p = (const uint32_t *)info->fragment.fw_stream + KMD_STREAM_HDR_DWORDS;
-   rd64(&c); /* ISP_SCISSOR_BASE */
-   rd64(&c); /* ISP_DBIAS_BASE */
+   scissor = rd64(&c); /* ISP_SCISSOR_BASE */
+   dbias = rd64(&c);   /* ISP_DBIAS_BASE */
    oclqry = rd64(&c);
    zlsctl = rd64(&c);
+   if (getenv("G4P_DEBUG") && strstr(getenv("G4P_DEBUG"), "noscbase"))
+      scissor = dbias = 0;
+   if (!scissor)
+      scissor = scr + SCR_68;
+   if (!dbias)
+      dbias = scr + SCR_70;
    zload = rd64(&c);
    sload = rd64(&c);
    if (PVR_HAS_FEATURE(dev_info, requires_fb_cdc_zls_setup))
@@ -791,8 +895,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x034, (mx / 4) << 16 | my / 4);
    w32(td, 0x038, 5 * mx * my / 16);
    w32(td, 0x060, 0x88);
-   w64(td, 0x068, scr + SCR_68);
-   w64(td, 0x070, scr + SCR_70);
+   w64(td, 0x068, scissor); /* ISP_SCISSOR_BASE (Rogue order before OCLQRY, 9.27) */
+   w64(td, 0x070, dbias);   /* ISP_DBIAS_BASE */
    w64(td, 0x078, oclqry); /* ISP_OCLQRY_BASE */
    w64(td, 0x080, zlsctl); /* ISP_ZLSCTL */
    w64(td, 0x620, zlsctl);
@@ -871,8 +975,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x3cc, 0x1fc);
    w32(td, 0x678, 0x202);
    w32(td, 0x68c, 0x202);
-   w64(td, 0x498, scr + SCR_70);
-   w64(td, 0x4a8, scr + SCR_68);
+   w64(td, 0x498, dbias);
+   w64(td, 0x4a8, scissor);
    /*
     * 9.24: the per-tile programs as Apple runs them (9.10), Apple-encoded and the winsys's own, fed with Mesa's
     * data: background = task block + one DOUTD of Mesa's clear-colour DMA; end of tile = PBE state block (built from
@@ -1014,6 +1118,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
 #undef PPPW
       st[n++] = 0x6e000600; st[n++] = 3; st[n++] = 0; st[n++] = 0; /* TRI_LIST 3 */
       const uint32_t *ms = g4p_cpu_ptr(g, vdm_stream);
+      if (ms && dbg && strstr(dbg, "ppp:"))
+         g4p_fix_ppp(g, (uint32_t *)ms, m, sbase, dbg);
       if (dbg && strstr(dbg, "ourppp") && ms) {
          /*
           * bisect (9.27): Mesa's blocks except its PPP state, which is replaced by our proven chunks (output
@@ -1147,6 +1253,33 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             for (unsigned i = 0; i < 64; i++)
                len += snprintf(line + len, sizeof(line) - len, " %08x", vs[i]);
             mesa_loge("g4p: mesa vdm stream %#" PRIx64 ":%s", vdm_stream, line);
+            for (unsigned i = 0; i < 64; i++) {
+               if (vs[i] >> 29 == 6)
+                  break;
+               if (vs[i] >> 29 == 0) { /* PPP_STATE: dump the state block */
+                  const uint64_t pva = (uint64_t)(vs[i] & 0xff) << 32 | vs[i + 1];
+                  const unsigned cnt = (vs[i] >> 8) & 0xfff;
+                  if (!cnt) {
+                     i++;
+                     continue;
+                  }
+                  const uint32_t *pw = g4p_cpu_ptr(to_g4p_ws(ws), pva);
+                  len = 0;
+                  for (unsigned u = 0; pw && u < cnt && u < 40; u++)
+                     len += snprintf(line + len, sizeof(line) - len, " %08x", pw[u]);
+                  mesa_loge("g4p: mesa ppp %#" PRIx64 " (%u):%s", pva, cnt, line);
+                  for (unsigned u = 5; pw && u < 10 && u < cnt; u++) {
+                     const uint32_t *q = g4p_cpu_ptr(to_g4p_ws(ws), 0x300000000ULL | pw[u]);
+                     char l2[400];
+                     unsigned n2 = 0;
+                     for (unsigned v = 0; q && v < 16; v++)
+                        n2 += snprintf(l2 + n2, sizeof(l2) - n2, " %08x", q[v]);
+                     if (q)
+                        mesa_loge("g4p:   ppp word %u -> %#x:%s", u, pw[u], l2);
+                  }
+                  i++;
+               }
+            }
             for (unsigned k = 0; k < 2; k++) {
                const uint64_t va = 0x300000000ULL | vs[k ? 7 : 6];
                const uint32_t *pw = g4p_cpu_ptr(to_g4p_ws(ws), va);
