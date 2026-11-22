@@ -7467,6 +7467,11 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
       if (skip_fs)
          ispa.passtype = ROGUE_TA_PASSTYPE_OPAQUE;
 
+      /* apple-g4p: iOS draws a discarding fragment shader as fast punch-through (re/GPU-BRINGUP.md 9.48) */
+      if (cmd_buffer->device->ws->features.apple_usc &&
+          ispa.passtype == ROGUE_TA_PASSTYPE_PUNCH_THROUGH)
+         ispa.passtype = ROGUE_TA_PASSTYPE_FAST_PUNCH_THROUGH;
+
       ispa.objtype = obj_type;
 
       /* Return unpacked ispa structure. dcmpmode, dwritedisable, passtype and
@@ -7905,6 +7910,7 @@ pvr_setup_triangle_merging_flag(struct pvr_cmd_buffer *const cmd_buffer,
        */
       if (ispa->objtype == ROGUE_TA_OBJTYPE_LINE ||
           ispa->passtype == ROGUE_TA_PASSTYPE_PUNCH_THROUGH ||
+          ispa->passtype == ROGUE_TA_PASSTYPE_FAST_PUNCH_THROUGH ||
           (ispa->dwritedisable && ispa->dcmpmode == ROGUE_TA_CMPMODE_ALWAYS)) {
          size_info.pds_tri_merge_disable = true;
       }

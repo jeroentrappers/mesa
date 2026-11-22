@@ -707,6 +707,29 @@ static bool z_replicate(nir_shader *shader, struct pfo_state *state)
    return true;
 }
 
+/* whether a fragment shader demotes (discards) anywhere: only those get the A8's discard feedback */
+static bool shader_demotes(nir_shader *shader)
+{
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static bool lower_demote_samples(nir_builder *b,
                                  nir_intrinsic_instr *intr,
                                  UNUSED void *cb_data)
@@ -864,8 +887,9 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /* TODO: Move this check and others to outside the pass to align with
     * rest of the codebase.
     */
-   /* Apple A8: no ISP feedback yet (depth/discard feedback needs Apple's alphaf form) */
-   if (!shader->info.internal && !fs->apple)
+   /* Apple A8: discard feedback (9.48); depth feedback is not done yet */
+   if (!shader->info.internal &&
+       (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader))))
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)
@@ -1177,9 +1201,17 @@ static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
 }
 
 static bool
-lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
+   const bool apple = cb_data != NULL;
    b->cursor = nir_before_instr(&intr->instr);
+
+   /* Apple A8 (9.48): single sample, no vertex-mask read yet: every invocation is covered */
+   if (apple && intr->intrinsic == nir_intrinsic_load_sample_mask_in) {
+      nir_def_rewrite_uses(&intr->def, nir_imm_int(b, 1));
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_front_face:
@@ -1201,14 +1233,14 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
    return false;
 }
 
-bool pco_nir_lower_fs_intrinsics(nir_shader *shader)
+bool pco_nir_lower_fs_intrinsics(nir_shader *shader, bool apple)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
    return nir_shader_intrinsics_pass(shader,
                                      lower_fs_intr,
                                      nir_metadata_control_flow,
-                                     NULL);
+                                     apple ? (void *)1 : NULL);
 }
 
 static bool

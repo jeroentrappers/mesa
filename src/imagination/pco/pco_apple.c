@@ -41,6 +41,7 @@ struct apple_enc {
    bool in_loop;        /* encoding a loop body (ifs that only break are breaks) */
    unsigned fs_mask;    /* fragment: the register whose high half holds the mask (9.47), 0 = none */
    unsigned fs_depth;   /* fragment: mask pushes open (0: the next push takes an immediate source) */
+   unsigned disc_src;   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -896,11 +897,54 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    return true;
 }
 
+/*
+ * Discard (9.48): pco's ISP feedback is { tst.u32.z p0 = (cond == 0) } then { if (p0) alphaf }. The A8's `6004`
+ * keeps the pixel when bit 0 of r0 is set and drops it otherwise (g4pvar; iOS fs-discard2, fast punch-through
+ * pass): r0 = cond ^ 1 (NIR booleans are 0 / ~0), 6004, r0 restored. True when the group was one of these.
+ */
+static bool enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
+{
+   const pco_instr *t = igrp->instrs[PCO_OP_PHASE_2_TST], *be = igrp->instrs[PCO_OP_PHASE_BACKEND];
+
+   if (!e->fs)
+      return false;
+   if (t && t->op == PCO_OP_TST && pco_ref_is_pred(t->dest[1]) && pco_ref_is_null(igrp->dests.w[0]) &&
+       pco_instr_get_mod(t, PCO_OP_MOD_TST_OP_MAIN) == PCO_TST_OP_MAIN_ZERO) {
+      pco_ref cr;
+      bool z;
+      if (!movc_operand(igrp, t->src[0], &cr, &z, 0) || z || ref_has_mods(cr)) {
+         unsupported(e, "discard condition", 0);
+         return true;
+      }
+      e->disc_src = hw_reg(e, cr);
+      return true;
+   }
+   if (!be || be->op != PCO_OP_ALPHAF)
+      return false;
+   const unsigned sc = e->ring_blocks ? e->ring_base : e->nscratch;
+   if (sc + 2 > APPLE_MAX_REG + 1) {
+      unsupported(e, "discard scratch", sc);
+      return true;
+   }
+   e->max_temp = MAX2(e->max_temp, sc + 2);
+   EMIT(e, 0x0198, reg_word(e, sc), 0x0100, 0x0154, 0x0038);	/* t = r0 */
+   if (e->disc_src != ~0U) { /* predicated on the preceding tst (the group's condition) */
+      enc_mov_imm(e, reg_word(e, sc + 1), 1);
+      enc_alu2(e, reg_word(e, 0), e->disc_src == 0 ? sc : e->disc_src, sc + 1, ALU_XOR);
+   } else {
+      enc_mov_imm(e, reg_word(e, 0), 1);
+   }
+   EMIT(e, 0x6004);
+   EMIT(e, 0x0198, reg_word(e, 0), (uint16_t)(0x0100 | sc << 2), 0x0154, 0x0038);	/* r0 = t */
+   e->disc_src = ~0U;
+   return true;
+}
+
 static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    if (e->cs)
       e->nscratch = e->cs_scratch;
-   if (enc_minmax_group(e, igrp) || enc_movc_group(e, igrp))
+   if (enc_discard_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp))
       return;
    for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT && !e->failed; p++) {
       pco_instr *instr = igrp->instrs[p];
@@ -1020,6 +1064,12 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          }
          break;
       case PCO_OP_BBYP0BM_IMM32:
+         /* a constant: every stage */
+         if (igrp->hdr.end || !enc_int(e, igrp, instr))
+            unsupported(e, pco_op_info[instr->op].str, instr->op);
+         if (e->failed)
+            return;
+         break;
       case PCO_OP_LOGICAL:
       case PCO_OP_LD:
       case PCO_OP_SHIFT:
@@ -1380,7 +1430,8 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
 
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
-   struct apple_enc e = { .buf = &shader->binary, .shader = shader, .cs = shader->stage == MESA_SHADER_COMPUTE };
+   struct apple_enc e = { .buf = &shader->binary, .shader = shader, .cs = shader->stage == MESA_SHADER_COMPUTE,
+                          .disc_src = ~0U };
    unsigned mask_at = 0;
    regs_count(shader, &e.nvtx, &e.nscratch);
    if (e.cs) {
