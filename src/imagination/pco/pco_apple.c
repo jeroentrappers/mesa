@@ -502,8 +502,8 @@ static unsigned shared_base(pco_ref ref)
 
 /*
  * Fragment varyings and textures (re/GPU-BRINGUP.md 9.13, 9.33):
- * - iterate N components into registers d..: `X118 (0x8100 | 2d) <coefficient start>` + wait (X = 1: 2 components,
- *   the only count checked as a register destination);
+ * - iterate components into registers d..: `1118 (0x8100 | 2d) <coefficient index>` per pair of components (each
+ *   component has 4 coefficients), then a wait;
  * - sample: `W0 W1 W2 W3 W4 W5` + wait. W0 = 0x191a | sampler shared offset / 4 << 14 | f32 result (4 registers)
  *   << 13; W1 = 0x4100 | 2 x destination; W2 = 0x0100 | 2 x image state shared offset; W3 = 0x0188 (2D, normalised);
  *   W4 = 0x0100 | 2 x coordinate register; W5 = 0x8000;
@@ -519,15 +519,33 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const pco_ref d = group_src(igrp, instr->dest[0]), cf = group_src(igrp, instr->src[1]);
       const pco_ref w = group_src(igrp, instr->src[2]);
       const unsigned r = hw_reg(e, d);
-      if (e->shader->stage != MESA_SHADER_FRAGMENT || !ref_const(instr->src[3], &k) || k != 2 || r > APPLE_MAX_REG ||
+      if (e->shader->stage != MESA_SHADER_FRAGMENT || !ref_const(instr->src[3], &k) || !k || k > 4 ||
+          r + k > APPLE_MAX_REG + 1 ||
           pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE) != PCO_ITR_MODE_PIXEL ||
           pco_instr_get_mod(instr, PCO_OP_MOD_SAT) || !pco_ref_is_reg(cf) ||
           pco_ref_get_reg_class(cf) != PCO_REG_CLASS_COEFF || !pco_ref_is_reg(w) ||
           pco_ref_get_reg_class(w) != PCO_REG_CLASS_COEFF || pco_ref_get_reg_index(w) != 0 ||
           pco_ref_get_reg_index(cf) > 0xff)
          return false;
-      e->max_temp = MAX2(e->max_temp, r + 2);
-      EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * r), (uint16_t)pco_ref_get_reg_index(cf), 0x004d);
+      /*
+       * pairs of components (9.35: coefficients 4 apart per component, 2-component f32 iterates): an odd last
+       * component goes through a scratch pair and a move
+       */
+      const unsigned c0 = pco_ref_get_reg_index(cf);
+      for (unsigned c = 0; c < k; c += 2) {
+         if (c + 1 < k) {
+            e->max_temp = MAX2(e->max_temp, r + c + 2);
+            EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
+         } else {
+            const unsigned t = new_scratch(e);
+            new_scratch(e);
+            if (e->failed || t > 30)
+               return false;
+            EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * t), (uint16_t)(c0 + 4 * c), 0x004d);
+            EMIT(e, 0x0198, (uint16_t)(0x0100 | 2 * (r + c)), (uint16_t)(0x0100 | t << 2), 0x0154, 0x0038);
+         }
+      }
+      EMIT(e, 0x004d);
       return true;
    }
    case PCO_OP_SMP: {
