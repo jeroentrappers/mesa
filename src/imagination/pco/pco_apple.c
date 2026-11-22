@@ -195,19 +195,20 @@ static unsigned src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scrat
 {
    pco_ref base = ref;
 
-   if (e->fs || ref.oneminus || ref.clamp || (ref.elem && ref.elem != 0xf) || scratch > APPLE_MAX_REG)
+   if (ref.oneminus || ref.clamp || (ref.elem && ref.elem != 0xf) || scratch > APPLE_MAX_REG)
       return ~0U;
    base.flr = base.abs = base.neg = false;
    unsigned r = src_to_reg(e, base, scratch);
    if (r == ~0U)
       return ~0U;
    e->max_temp = MAX2(e->max_temp, scratch + 1);
+   /* fragment programs: the same forms with the bank bits cleared (019c, 0199; g4pvar 9.59) */
    if (ref.flr) { /* floor (iOS float.floor; g4psel FLOATIN: exact on -1.48 .. 1.11, 9.55) */
-      EMIT(e, 0x219c, reg_word(e, scratch), (uint16_t)(0x0100 | r << 2), 0x0040);
+      EMIT(e, e->fs ? 0x019c : 0x219c, reg_word(e, scratch), (uint16_t)(0x0100 | r << 2), 0x0040);
       r = scratch;
    }
    if (ref.abs || ref.neg) {
-      EMIT(e, 0x1199, reg_word(e, scratch), (uint16_t)(0x01 | (0x01 | r << 2) << 8), 0x01a0,
+      EMIT(e, e->fs ? 0x0199 : 0x1199, reg_word(e, scratch), (uint16_t)(0x01 | (0x01 | r << 2) << 8), 0x01a0,
            (uint16_t)(0x0944 | (ref.neg ? 0x8000 : 0)), (uint16_t)(0x0070 | (ref.abs ? 0x8000 : 0)));
       r = scratch;
    }
@@ -1096,15 +1097,14 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
           */
          const uint16_t dst = dst_word(e, igrp->dests.w[0]);
          const unsigned sc = e->ring_blocks ? e->ring_base + 3 * (e->ring_pos++ % e->ring_blocks) : e->nscratch;
-         const unsigned r = dst && !e->fs && p == PCO_OP_PHASE_0 ? src_to_reg(e, group_src(igrp, instr->src[0]), sc)
-                                                                   : ~0U;
+         const unsigned r = dst && p == PCO_OP_PHASE_0 ? src_to_reg(e, group_src(igrp, instr->src[0]), sc) : ~0U;
          if (r > APPLE_MAX_REG || igrp->hdr.end) {
             unsupported(e, pco_op_info[instr->op].str, instr->op);
             return;
          }
          const uint16_t op = instr->op == PCO_OP_FRCP ? 0x0080 : instr->op == PCO_OP_FRSQ ? 0x0081 :
                              instr->op == PCO_OP_FLOG ? 0x0084 : 0x0085;
-         EMIT(e, 0x219c, dst, (uint16_t)(0x0100 | r << 2), op);
+         EMIT(e, e->fs ? 0x019c : 0x219c, dst, (uint16_t)(0x0100 | r << 2), op); /* fragment: 019c (g4pvar 9.59) */
          break;
       }
       case PCO_OP_MIN:
