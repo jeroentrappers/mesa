@@ -137,6 +137,31 @@ static void enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    emit(e, w, n);
 }
 
+/*
+ * a two-source ALU operation with a 32-bit literal as source A (Apple's form, as brkosebay's binary_literal writes
+ * it): the immediate move's split-immediate layout (enc_mov_imm) with B in the move's source byte, then
+ * (code | 01 << 8 | negate B 0x8000) 0070; header 01 fragment / 11 vertex (B in our bank; header bit 5 is
+ * immediate bit 9)
+ */
+static void enc_alu_lit(struct apple_enc *e, uint16_t dst, uint32_t imm, unsigned rb, uint16_t code, bool negb)
+{
+   uint16_t w[8];
+   unsigned n = 0;
+
+   w[n++] = (e->fs ? 0x0199 : 0x1199) | ((imm >> 9) & 1) << 13;
+   w[n++] = dst;
+   w[n++] = (uint16_t)(0x0001 | (imm & 0x3f) << 1 | (0x01 | rb << 2) << 8);
+   w[n++] = 0x0120 | ((imm >> 6) & 7) << 1 | ((imm >> 10) & 1) << 4 | ((imm >> 14) & 3) << 6 |
+            ((imm >> 11) & 7) << 12;
+   if (imm >= 0x10000) {
+      w[n - 1] |= 1 | ((imm >> 24) & 1) << 15;
+      w[n++] = 0x0100 | ((imm >> 16) & 0xff) | ((imm >> 25) & 0x7f) << 9;
+   }
+   w[n++] = (uint16_t)(code | 0x0100 | (negb ? 0x8000 : 0));
+   w[n++] = 0x0070;
+   emit(e, w, n);
+}
+
 static void enc_alu2(struct apple_enc *e, uint16_t dst, unsigned ra, unsigned rb, uint16_t op)
 {
    EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), op);
@@ -1322,6 +1347,28 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          if (p != PCO_OP_PHASE_0 || !dst || igrp->hdr.end) {
             unsupported(e, "alu form", instr->op);
             return;
+         }
+         if ((instr->op == PCO_OP_FADD || instr->op == PCO_OP_FMUL) && !getenv("G4P_NOLIT")) {
+            /* a constant source as the literal (no move into a scratch register) */
+            const pco_ref s0 = group_src(igrp, instr->src[0]), s1 = group_src(igrp, instr->src[1]);
+            uint32_t kv;
+            int li = ref_const(s0, &kv) ? 0 : ref_const(s1, &kv) ? 1 : -1;
+            if (li >= 0) {
+               pco_ref b = li ? s0 : s1;
+               const bool negb = b.neg;
+               b.neg = false;
+               uint32_t bk;
+               if (!ref_const(b, &bk) && !b.abs && !b.flr && !b.oneminus && !b.clamp && (!b.elem || b.elem == 0xf)) {
+                  const unsigned rb = src_to_reg(e, b, sc);
+                  if (rb <= APPLE_MAX_REG) {
+                     e->max_temp = MAX2(e->max_temp, rb == sc ? sc + 1 : sc);
+                     if (getenv("G4P_WSIDBG"))
+                        mesa_logi("pco/apple: literal %s %08x fs %d", instr->op == PCO_OP_FADD ? "fadd" : "fmul", kv, e->fs);
+                     enc_alu_lit(e, dst, kv, rb, instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL, negb);
+                     break;
+                  }
+               }
+            }
          }
          if (instr->op == PCO_OP_FMAD && !getenv("G4P_NOFMA")) {
             /*
