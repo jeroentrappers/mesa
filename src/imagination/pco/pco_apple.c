@@ -336,6 +336,19 @@ static unsigned reload_scratch(struct apple_enc *e)
          const pco_ref q = e->cur_igrp->iss.is[i];
          used = pco_ref_is_reg(q) && pco_ref_get_reg_class(q) == PCO_REG_CLASS_TEMP && hw_reg(e, q) == hk;
       }
+      /* nor the group's destinations: scratch written after a destination would overwrite it (9.65) */
+      for (unsigned i = 0; i < ARRAY_SIZE(e->cur_igrp->dests.w) && !used; i++) {
+         const pco_ref q = e->cur_igrp->dests.w[i];
+         used = pco_ref_is_reg(q) && pco_ref_get_reg_class(q) == PCO_REG_CLASS_TEMP && hw_reg(e, q) == hk;
+      }
+      for (unsigned p = 0; p < ARRAY_SIZE(e->cur_igrp->instrs) && !used; p++) {
+         if (!e->cur_igrp->instrs[p])
+            continue;
+         pco_foreach_instr_dest (pd, e->cur_igrp->instrs[p]) {
+            if (pco_ref_is_reg(*pd) && pco_ref_get_reg_class(*pd) == PCO_REG_CLASS_TEMP && hw_reg(e, *pd) == hk)
+               used = true;
+         }
+      }
       if (!used) {
          e->reload_taken |= 1u << k;
          return hk;
@@ -2468,7 +2481,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
    /* the registers the program uses, for the USC allocation */
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);
-   if (getenv("G4P_MINTEMPS") && shader->stage == MESA_SHADER_FRAGMENT) /* experiment: pad the allocation */
+   if (getenv("G4P_MINTEMPS") && shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal) /* experiment: pad the allocation */
       shader->data.common.temps = MAX2(shader->data.common.temps, (unsigned)atoi(getenv("G4P_MINTEMPS")));
    if (getenv("G4P_REGDBG"))
       mesa_loge("pco/apple: stage %d uses %u registers (highest home r%u)", shader->stage, shader->data.common.temps,

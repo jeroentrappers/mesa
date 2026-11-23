@@ -378,6 +378,23 @@ static void setup_spill_base(pco_shader *shader,
                pco_ref_null());
 }
 
+/* apple-g4p: the reload registers r0..r2 an instruction already uses as a source or a destination */
+static unsigned apple_reload_busy(pco_instr *instr)
+{
+   unsigned busy = 0;
+   pco_foreach_instr_src (pother, instr) {
+      if (pco_ref_is_reg(*pother) && pco_ref_get_reg_class(*pother) == PCO_REG_CLASS_TEMP &&
+          pco_ref_get_reg_index(*pother) < 3)
+         busy |= 1u << pco_ref_get_reg_index(*pother);
+   }
+   pco_foreach_instr_dest (pother, instr) {
+      if (pco_ref_is_reg(*pother) && pco_ref_get_reg_class(*pother) == PCO_REG_CLASS_TEMP &&
+          pco_ref_get_reg_index(*pother) < 3)
+         busy |= 1u << pco_ref_get_reg_index(*pother);
+   }
+   return busy;
+}
+
 /* apple-g4p: a spill into a home above r31 (pco_ra's spilling state with homes) */
 static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 {
@@ -390,6 +407,17 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
       pco_foreach_instr_dest_ssa (pdest, instr) {
          if (pdest->val != spill_index)
             continue;
+         /*
+          * 9.65: a reload register no source or other destination of this instruction holds: the encoder expands some
+          * ops into several A8 instructions that write the destination before reading every source
+          */
+         unsigned dbusy = apple_reload_busy(instr);
+         unsigned dk = n % 3;
+         for (unsigned t = 0; t < 3 && (dbusy & (1u << dk)); t++)
+            dk = (dk + 1) % 3;
+         if (dbusy & (1u << dk))
+            mesa_loge("pco/apple: no free reload register for a spilled definition");
+         r = pco_ref_hwreg(dk, PCO_REG_CLASS_TEMP);
          *pdest = r;
          pco_instr *next_instr = pco_next_instr(instr);
          if (next_instr && next_instr->op == PCO_OP_WDF)
@@ -407,12 +435,7 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
             continue;
          if (!load_done) {
             /* a reload register no other source of this instruction holds (earlier spills reloaded into r0..r2) */
-            unsigned busy = 0;
-            pco_foreach_instr_src (pother, instr) {
-               if (pco_ref_is_reg(*pother) && pco_ref_get_reg_class(*pother) == PCO_REG_CLASS_TEMP &&
-                   pco_ref_get_reg_index(*pother) < 3)
-                  busy |= 1u << pco_ref_get_reg_index(*pother);
-            }
+            unsigned busy = apple_reload_busy(instr);
             unsigned k = 0;
             while (k < 3 && (busy & (1u << k)))
                k++;
@@ -422,7 +445,10 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
             pco_mbyp(&b, r, home);
             load_done = true;
          }
-         *psrc = r;
+         /* 9.65: keep the use's source modifiers (flr / abs / neg: glmark2 terrain's noise lost a floor here) */
+         pco_ref nr = r;
+         pco_ref_xfer_mods(&nr, psrc, false);
+         *psrc = nr;
       }
    }
 
@@ -507,7 +533,9 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
             load_done = true;
          }
 
-         *pdest = ctx->spill_data;
+         pco_ref nr = ctx->spill_data;
+         pco_ref_xfer_mods(&nr, pdest, false);
+         *pdest = nr;
       }
    }
 
