@@ -1849,6 +1849,12 @@ bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);
 bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
+/*
+ * apple-g4p: register-allocator spills go to registers above r31 ("homes", re/COMPARE-BRKOSEBAY-A8.md): temp
+ * index PCO_APPLE_HOME_BASE + n is hardware register 32 + n, reached by the two-source form's extension word
+ */
+#define PCO_APPLE_HOME_BASE 128u /* + 96 homes stays under ROGUE_MAX_REG_OFFSET (255): no index-register legalisation */
+#define PCO_APPLE_MAX_HOMES 96u
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);

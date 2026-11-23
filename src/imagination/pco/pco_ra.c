@@ -378,8 +378,50 @@ static void setup_spill_base(pco_shader *shader,
                pco_ref_null());
 }
 
+/* apple-g4p: a spill into a home above r31 (pco_ra's spilling state with homes) */
+static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
+{
+   const unsigned n = ctx->spilled_temps++;
+   const pco_ref home = pco_ref_hwreg(PCO_APPLE_HOME_BASE + n, PCO_REG_CLASS_TEMP);
+   const pco_ref r = pco_ref_hwreg(n % 3, PCO_REG_CLASS_TEMP);
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         if (pdest->val != spill_index)
+            continue;
+         *pdest = r;
+         pco_instr *next_instr = pco_next_instr(instr);
+         if (next_instr && next_instr->op == PCO_OP_WDF)
+            b.cursor = pco_cursor_after_instr(next_instr);
+         else
+            b.cursor = pco_cursor_after_instr(instr);
+         pco_mbyp(&b, home, r);
+         break;
+      }
+
+      b.cursor = pco_cursor_before_instr(instr);
+      bool load_done = false;
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val != spill_index)
+            continue;
+         if (!load_done) {
+            pco_mbyp(&b, r, home);
+            load_done = true;
+         }
+         *psrc = r;
+      }
+   }
+
+   pco_index(func->parent_shader, false);
+}
+
 static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 {
+   if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3) {
+      spill_home(spill_index, func, ctx);
+      return;
+   }
    unsigned spill_offset = ctx->spilled_temps++;
 
    pco_foreach_instr_in_func (instr, func) {
@@ -835,6 +877,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       return false;
    }
    if (!allocated || force_spill) {
+      const bool homes = func->parent_shader->ctx->apple_usc &&
+                         (func->parent_shader->stage == MESA_SHADER_FRAGMENT ||
+                          (func->parent_shader->stage == MESA_SHADER_VERTEX && !getenv("G4P_NOVSHOMES")));
+      if (homes && ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
+         /* apple-g4p: spills into registers above r31; r0..r2 take the values moved back (rotating) */
+         ctx->spill_data = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+         ctx->allocable_temps -= 3;
+         ctx->temp_alloc_offset = 3;
+         ctx->state = PCO_RA_CTX_STATE_SPILLING;
+      }
       if (ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
          ctx->spill_inst_addr_comps[0] = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->spill_inst_addr_comps[1] = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
@@ -1276,8 +1328,10 @@ bool pco_ra(pco_shader *shader)
    }
 
    shader->data.common.spilled_temps = ctx.spilled_temps;
-   if (shader->ctx->apple_usc && ctx.spilled_temps)
-      mesa_loge("pco/apple: %u temps spilled (stage %d): memory spills do not work on the A8 yet",
-                ctx.spilled_temps, shader->stage);
+   if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES)
+      mesa_loge("pco/apple: %u temps spilled (stage %d): more than %u registers above r31", ctx.spilled_temps,
+                shader->stage, PCO_APPLE_MAX_HOMES);
+   else if (shader->ctx->apple_usc && ctx.spilled_temps && getenv("G4P_WSIDBG"))
+      mesa_loge("pco/apple: %u values in registers above r31 (stage %d)", ctx.spilled_temps, shader->stage);
    return progress;
 }

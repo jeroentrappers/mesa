@@ -159,6 +159,8 @@ static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
          return pco_ref_get_reg_index(ref) == 0 ? CS_LID : ~0U;
       return pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_TEMP:
+      if (!e->cs && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) /* a home above r31 (pco_ra's spills) */
+         return 32 + pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
       return e->nvtx + pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_COEFF:
       if (e->cs && pco_ref_get_reg_index(ref) < 3) /* cf0..2: the workgroup ID */
@@ -237,6 +239,16 @@ static bool enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
    return true;
 }
 
+/*
+ * a register above r31 into @dst: the two-source OR of it with itself, the sources' bit 0 set and r >> 5 in an
+ * extension word (A at bit 1, B at bit 9), as Apple's compiler and the A10 port write it (re/COMPARE-BRKOSEBAY-A8.md)
+ */
+static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
+{
+   EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(0x0101 | (r & 31) << 2 | (r & 31) << 10),
+        (uint16_t)(0x0100 | (r >> 5) << 1 | (r >> 5) << 9), ALU_OR);
+}
+
 static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
 {
    uint32_t val;
@@ -245,6 +257,12 @@ static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
    if (pco_ref_is_reg(ref) && (ref.flr || ref.abs || ref.neg))
       return src_mods_to_reg(e, ref, scratch);
 
+   if (r != ~0U && r > APPLE_MAX_REG && r < 128 && !ref_has_mods(ref) && scratch <= APPLE_MAX_REG) {
+      /* a home above r31: moved into the scratch register for this use */
+      e->max_temp = MAX2(e->max_temp, MAX2(r, scratch) + 1);
+      enc_home_read(e, reg_word(e, scratch), r);
+      return scratch;
+   }
    if (r != ~0U && !ref_has_mods(ref)) {
       e->max_temp = MAX2(e->max_temp, r + 1);
       return r;
@@ -270,7 +288,7 @@ static uint16_t dst_word(struct apple_enc *e, pco_ref ref)
 
    if (ref_has_mods(ref))
       return 0;
-   if (r != ~0U && r < 64) {
+   if (r != ~0U && r < 128) {
       e->max_temp = MAX2(e->max_temp, r + 1);
       return reg_word(e, r);
    }
@@ -289,12 +307,14 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
       return false;
    if (r != ~0U) {
       e->max_temp = MAX2(e->max_temp, r + 1);
-      if (e->fs) {
-         if (r > APPLE_MAX_REG)
+      if (r > APPLE_MAX_REG) {
+         if (r >= 128)
             return false;
+         enc_home_read(e, dst, r); /* from a home above r31 */
+      } else if (e->fs && (dst & 0xff) / 2 <= APPLE_MAX_REG) {
          EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), 0x0154, 0x0038); /* bank-1 move (9.33) */
       } else {
-         enc_alu2(e, dst, r, r, ALU_OR);
+         enc_alu2(e, dst, r, r, ALU_OR); /* also into a home above r31: the OR's destination reaches r127 */
       }
       return true;
    }
@@ -1391,7 +1411,8 @@ static void regs_count(pco_shader *shader, unsigned *nvtx, unsigned *nall)
                const unsigned end = pco_ref_get_reg_index(refs[i]) + pco_ref_get_chans(refs[i]);
                if (pco_ref_get_reg_class(refs[i]) == PCO_REG_CLASS_VTXIN)
                   v = MAX2(v, end);
-               else if (pco_ref_get_reg_class(refs[i]) == PCO_REG_CLASS_TEMP)
+               else if (pco_ref_get_reg_class(refs[i]) == PCO_REG_CLASS_TEMP &&
+                        pco_ref_get_reg_index(refs[i]) < PCO_APPLE_HOME_BASE)
                   t = MAX2(t, end);
             }
          }
