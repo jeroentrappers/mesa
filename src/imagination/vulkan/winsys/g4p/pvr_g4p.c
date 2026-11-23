@@ -124,12 +124,16 @@ struct g4p_free_list {
 };
 
 /* the TA / 3D scratch buffers (9.00): tile / region data, TA +0x038, +0x050.., 3D +0x068, +0x070 */
+/*
+ * 9.60: the +0x038 area held 0x8000 bytes, 8 per tile for 64 x 64 tiles (2048 x 2048, the captures' largest);
+ * sized for 4096 x 4096 (128 x 128) as headroom [M: its per-tile size is a guess; 1500 x 2668 rendered either way].
+ */
 #define SCR_TB 0x000000
 #define SCR_38 0x200000
-#define SCR_50 0x208000
-#define SCR_68 0x210000
-#define SCR_70 0x220000
-#define SCR_SIZE 0x230000
+#define SCR_50 0x220000
+#define SCR_68 0x230000
+#define SCR_70 0x240000
+#define SCR_SIZE 0x250000
 
 struct g4p_rt_dataset {
    struct pvr_winsys_rt_dataset base;
