@@ -1105,7 +1105,7 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    e->max_temp = MAX2(e->max_temp, nxt);
    const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
    const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
-   if (e->fs && getenv("G4P_FSSEL")) { /* untested on hardware yet: opt-in */
+   if (e->fs && !getenv("G4P_NOFSSEL")) {
       /*
        * fragment select as Apple's A8 compiler writes it (brkosebay's compare_write / predicated_move):
        * 9a 01 D 01 a b c 01 code 60 (D = c where a <rel> b, and the predicate), then
@@ -1113,6 +1113,8 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
        * the compare-write wrote D), then copied to the destination.
        */
       const unsigned code = op & 0xff;
+      if (getenv("G4P_WSIDBG"))
+         mesa_logi("pco/apple: fragment select pair code %02x", code);
       EMIT(e, 0x019a, reg_word(e, tt), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), (uint16_t)(0x0100 | first << 2),
            (uint16_t)(0x6000 | code));
       EMIT(e, 0x01f8, reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
