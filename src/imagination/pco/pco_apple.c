@@ -1229,13 +1229,20 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          if (instr->op == PCO_OP_FMAD) {
             /* no fused form known yet: d = a * b + c as a multiply into a scratch register and an add */
             if (sc > APPLE_MAX_REG) {
-               unsupported(e, "fmad scratch", instr->op);
-               return;
+               /* out of scratch: the product in the destination, unless the addend lives there */
+               const unsigned dr = hw_reg(e, igrp->dests.w[0]);
+               if (dr == ~0U || dr == r[2]) {
+                  unsupported(e, "fmad scratch", instr->op);
+                  return;
+               }
+               enc_alu2(e, dst, r[0], r[1], ALU_FMUL);
+               enc_alu2(e, dst, dr, r[2], ALU_FADD);
+            } else {
+               e->max_temp = MAX2(e->max_temp, sc + 1);
+               enc_alu2(e, reg_word(e, sc), r[0], r[1], ALU_FMUL);
+               enc_alu2(e, dst, sc, r[2], ALU_FADD);
+               sc++;
             }
-            e->max_temp = MAX2(e->max_temp, sc + 1);
-            enc_alu2(e, reg_word(e, sc), r[0], r[1], ALU_FMUL);
-            enc_alu2(e, dst, sc, r[2], ALU_FADD);
-            sc++;
          } else if (instr->op == PCO_OP_MIN || instr->op == PCO_OP_MAX) {
             /* 5-word compare forms (iOS corpus uint/int/float.min/max): op word, then 0x0008 */
             const bool mx = instr->op == PCO_OP_MAX;

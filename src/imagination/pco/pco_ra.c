@@ -1164,8 +1164,24 @@ bool pco_ra(pco_shader *shader)
        * apple-g4p: 5-bit register fields (32 registers); the encoder adds the pixel output base, the mask, the
        * position and per-group scratch in fragment programs, the ALU ring in vertex ones (9.60)
        */
+      /*
+       * vertex programs: the encoder puts the vertex inputs first, then the temps, the mask and per-group scratch
+       * (fmad needs one): temps <= 29 - inputs
+       */
+      unsigned nvi = 0;
+      if (shader->stage == MESA_SHADER_VERTEX) {
+         pco_foreach_func_in_shader (f, shader) {
+            pco_foreach_instr_in_func (in, f) {
+               pco_foreach_instr_src (psrc, in) {
+                  if (pco_ref_is_reg(*psrc) && pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_VTXIN)
+                     nvi = MAX2(nvi, pco_ref_get_reg_index(*psrc) + pco_ref_get_chans(*psrc));
+               }
+            }
+         }
+      }
       const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
-                           shader->stage == MESA_SHADER_FRAGMENT ? 22 : 24;
+                           shader->stage == MESA_SHADER_FRAGMENT ? 22 :
+                           shader->stage == MESA_SHADER_VERTEX ? MAX2(12, MIN2(24, 29 - MIN2(nvi, 17))) : 24;
       max_temps = MIN2(max_temps, lim);
       opt_temps = MIN2(opt_temps, lim);
    }
