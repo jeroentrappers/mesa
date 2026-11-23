@@ -6635,16 +6635,24 @@ static void pvr_compute_update_kernel_apple(
  * compute jobs with iOS's loader (8.51) and kick (8.53). Shared registers: 0/1 source, 2/3 destination, 4 the first
  * word of the dispatch, 5 the fill value. One word per instance, workgroups of 32 (and one exact remainder group).
  */
+/* program words: rect ops bake both pitches in as add chains (~20 instructions each), 9.62 */
+#define APPLE_PROG_WORDS 1024
+
 struct apple_prog {
-   uint16_t w[256];
+   uint16_t w[APPLE_PROG_WORDS];
    unsigned n;
+   bool overflow;
 };
 
 #define APPLE_EMIT(p, ...)                                              \
    do {                                                                 \
       const uint16_t _w[] = { __VA_ARGS__ };                            \
-      for (unsigned _i = 0; _i < ARRAY_SIZE(_w) && (p)->n < 256; _i++)  \
-         (p)->w[(p)->n++] = _w[_i];                                     \
+      for (unsigned _i = 0; _i < ARRAY_SIZE(_w); _i++) {                \
+         if ((p)->n < APPLE_PROG_WORDS)                                 \
+            (p)->w[(p)->n++] = _w[_i];                                  \
+         else                                                           \
+            (p)->overflow = true;                                       \
+      }                                                                 \
    } while (0)
 
 static void apple_alu_add(struct apple_prog *p, unsigned rd, unsigned ra, unsigned rb, bool last_a, bool last_b)
@@ -6894,6 +6902,10 @@ static unsigned apple_rect_prog(uint32_t src_pitch, uint32_t dst_pitch, uint32_t
    APPLE_EMIT(&p, 0x8000);
    while ((2 * p.n) % 64)
       APPLE_EMIT(&p, 0x0000);
+   if (p.overflow) {
+      mesa_loge("apple: rect op program longer than %u words", APPLE_PROG_WORDS);
+      return 0;
+   }
    memcpy(out, p.w, 2 * p.n);
    return 2 * p.n;
 }
@@ -6926,10 +6938,10 @@ VkResult pvr_arch_apple_rect_op(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t words = row_bytes / 4;
    for (uint32_t c0 = 0; c0 < words && result == VK_SUCCESS; c0 += 512) {
       const uint32_t cols = MIN2(512, words - c0);
-      uint16_t code[256];
+      uint16_t code[APPLE_PROG_WORDS];
       struct pvr_suballoc_bo *usc;
       const unsigned len = apple_rect_prog(src_pitch, dst_pitch, cols, c0, fill, src_xstep, code);
-      result = pvr_cmd_buffer_upload_usc(cmd_buffer, code, len, 64, &usc);
+      result = len ? pvr_cmd_buffer_upload_usc(cmd_buffer, code, len, 64, &usc) : VK_ERROR_UNKNOWN;
       if (result == VK_SUCCESS)
          result = apple_buffer_dispatch(cmd_buffer, sub_cmd, usc->dev_addr, src_addr, dst_addr, 0, fill_data, rows,
                                         cols > 32 ? ALIGN_POT(cols, 32) : cols, 16);

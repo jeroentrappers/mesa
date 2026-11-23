@@ -120,6 +120,12 @@ struct pvr_suballoc_bo {
  */
 #define PVR_BO_ALLOC_FLAG_PM_FW_PROTECT BITFIELD_BIT(3U)
 
+/**
+ * \brief apple-g4p: when freed, keep the (one-page) buffer for reuse by the next allocation with this flag
+ * (control stream pages: pvr_bo_alloc / pvr_bo_free). Only for buffers nothing reads or writes after they are freed.
+ */
+#define PVR_BO_ALLOC_FLAG_APPLE_PAGE_CACHE BITFIELD_BIT(4U)
+
 VkResult pvr_bo_alloc(struct pvr_device *device,
                       struct pvr_winsys_heap *heap,
                       uint64_t size,

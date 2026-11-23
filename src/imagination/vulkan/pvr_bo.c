@@ -368,7 +368,8 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    struct pvr_bo *pvr_bo;
    VkResult result;
 
-   if (device->ws->features.apple_usc && size == 4096 && alignment <= 4096) {
+   if ((flags & PVR_BO_ALLOC_FLAG_APPLE_PAGE_CACHE) && device->ws->features.apple_usc && size == 4096 &&
+       alignment <= 4096) {
       /* apple-g4p: a cached page (pvr_bo_free) */
       struct pvr_bo *hit = NULL;
       simple_mtx_lock(&device->page_cache_mutex);
@@ -525,7 +526,12 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
 
    pvr_bo_store_remove(device->bo_store, pvr_bo);
 
-   if (device->ws->features.apple_usc && pvr_bo->bo->size == 4096 && pvr_bo->cache_heap) {
+   /*
+    * only buffers allocated for it: with every one-page buffer cached, glmark2 refract's CDM streams were overwritten
+    * (a stale writer into some freed page, 9.62)
+    */
+   if ((pvr_bo->cache_flags & PVR_BO_ALLOC_FLAG_APPLE_PAGE_CACHE) && device->ws->features.apple_usc &&
+       pvr_bo->bo->size == 4096 && pvr_bo->cache_heap && !getenv("G4P_NOPAGECACHE")) {
       /* apple-g4p: keep the page, mapped, for the next one-page allocation (renders are synchronous: idle) */
       simple_mtx_lock(&device->page_cache_mutex);
       if (device->page_cache_n < ARRAY_SIZE(device->page_cache)) {

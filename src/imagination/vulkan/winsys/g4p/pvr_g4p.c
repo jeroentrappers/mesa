@@ -682,8 +682,10 @@ static VkResult g4p_wait_syncs(struct pvr_winsys *ws, struct vk_sync *const *syn
       if (!syncs[i])
          continue;
       uint32_t h = vk_sync_as_drm_syncobj(syncs[i])->syncobj;
-      if (drmSyncobjWait(ws->render_fd, &h, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL))
+      if (drmSyncobjWait(ws->render_fd, &h, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL)) {
+         mesa_loge("apple-g4p: sync wait failed: %s", strerror(errno));
          return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+      }
    }
    return VK_SUCCESS;
 }
@@ -903,6 +905,11 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    struct stream_cursor c;
    struct vk_sync *waits[2] = { info->geometry.wait, info->fragment.wait };
    struct vk_sync *signals[2] = { signal_sync_geom, signal_sync_frag };
+   if (getenv("G4P_RENDERLOG")) {
+      static unsigned nrender;
+      mesa_loge("g4p: render %u: %ux%u, geometry stream %u words, fragment stream %u words", nrender++, w, h,
+                info->geometry.fw_stream_len / 4, info->fragment.fw_stream_len / 4);
+   }
    uint64_t vdm_stream, zlsctl, zload, sload, oclqry, scissor, dbias, pds_bgnd[3], pr_bgnd[3];
    uint64_t pbe[PVR_MAX_COLOR_ATTACHMENTS][ROGUE_NUM_PBESTATE_REG_WORDS];
    uint32_t pixel_output_ctrl, bgobjdepth, bgobjvals, eot_info, eot_data;
@@ -1458,7 +1465,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    if (result != VK_SUCCESS)
       return result;
    if (s.status)
-      return vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: render did not finish (%u)", s.status);
+      return (mesa_loge("apple-g4p: render did not finish (%u)", s.status), vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: render did not finish (%u)", s.status));
    g4p_signal_syncs(ws, signals, 2);
    return VK_SUCCESS;
 }
@@ -1487,7 +1494,7 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
    for (unsigned guard = 0;; guard++) {
       const uint32_t *w = g4p_cpu_ptr(g, va);
       if (!w || guard > 4096)
-         return vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: CDM stream at %#" PRIx64 " not readable", va);
+         return (mesa_loge("apple-g4p: CDM stream at %#" PRIx64 " not readable", va), vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: CDM stream at %#" PRIx64 " not readable", va));
       const unsigned type = w[0] >> 30;
       if (type == 1) { /* STREAM_LINK0 (addr msb 7:0), STREAM_LINK1 (addr lsb 31:2) */
          va = (uint64_t)(w[0] & 0xff) << 32 | (w[1] & ~3U);
@@ -1496,11 +1503,11 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
       unsigned len = 1;
       if (type == 0) {
          if (w[0] & (3U << 27)) /* global offsets, event object: not generated for the A8 */
-            return vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "apple-g4p: CDM kernel %08x", w[0]);
+            return (mesa_loge("apple-g4p: CDM kernel %08x", w[0]), vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "apple-g4p: CDM kernel %08x", w[0]));
          len = (w[0] & (1U << 29)) ? 6 : 7;
       }
       if (4 * (n + len) > G4P_CDM_STREAM_MAX)
-         return vk_errorf(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY, "apple-g4p: CDM stream too long");
+         return (mesa_loge("apple-g4p: CDM stream too long"), vk_errorf(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY, "apple-g4p: CDM stream too long"));
       if (type == 0 && (drop >> nk++) & 1) { /* G4P_DEBUG cdmdrop=<mask>: leave kernels out */
          va += 4 * len;
          continue;
@@ -1511,7 +1518,7 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
       if (type == 2)
          break;
       if (type != 0)
-         return vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: CDM record %08x", w[0]);
+         return (mesa_loge("apple-g4p: CDM record %08x", w[0]), vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: CDM record %08x", w[0]));
    }
    img[6] = 4 * n;
 
@@ -1551,7 +1558,7 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
       mesa_loge("g4p: compute status %u stamp %#x %u us fault %#" PRIx64 " %#" PRIx64, s.status, s.stamp,
                 s.elapsed_us, (uint64_t)s.fault[0], (uint64_t)s.fault[1]);
    if (s.status)
-      return vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: compute job did not finish (%u)", s.status);
+      return (mesa_loge("apple-g4p: compute job did not finish (%u)", s.status), vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: compute job did not finish (%u)", s.status));
    g4p_signal_syncs(ws, &signal_sync, 1);
    return VK_SUCCESS;
 }
