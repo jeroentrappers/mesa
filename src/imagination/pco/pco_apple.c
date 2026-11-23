@@ -1307,6 +1307,42 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             unsupported(e, "alu form", instr->op);
             return;
          }
+         if (instr->op == PCO_OP_FMAD && !getenv("G4P_NOFMA")) {
+            /*
+             * the fused form (Apple's ffma as brkosebay's A8 / A9 encoder writes it, re/COMPARE-BRKOSEBAY-A8.md):
+             * (hdr << 8 | 9a) dst (a << 2 | (01 | b << 2) << 8) (c << 2 | 0100) (4c | neg << 8), header 01
+             * (fragment) / 39 (vertex: sources A, B, C in our bank), negate flags 80 / 40 / 20 for a / b / c.
+             * Source modifiers other than negate (and operands past r31) take the multiply + add path below.
+             */
+            const pco_ref fs0 = group_src(igrp, instr->src[0]), fs1 = group_src(igrp, instr->src[1]),
+                          fs2 = group_src(igrp, instr->src[2]);
+            unsigned q[3];
+            const pco_ref fsr[3] = { fs0, fs1, fs2 };
+            bool ok = true;
+            unsigned neg = 0;
+            unsigned fsc = sc;
+            for (unsigned i = 0; i < 3 && ok; i++) {
+               pco_ref base = fsr[i];
+               if (base.abs || base.flr || base.oneminus || base.clamp || (base.elem && base.elem != 0xf)) {
+                  ok = false;
+                  break;
+               }
+               if (base.neg)
+                  neg |= 0x80 >> i;
+               base.neg = false;
+               q[i] = src_to_reg(e, base, fsc);
+               if (q[i] == fsc)
+                  fsc++;
+               ok = q[i] <= APPLE_MAX_REG;
+            }
+            if (ok) {
+               e->max_temp = MAX2(e->max_temp, fsc);
+               EMIT(e, (uint16_t)((e->fs ? 0x01 : 0x39) << 8 | 0x9a), dst,
+                    (uint16_t)(q[0] << 2 | (0x01 | q[1] << 2) << 8), (uint16_t)(q[2] << 2 | 0x0100),
+                    (uint16_t)(0x4c | neg << 8));
+               break;
+            }
+         }
          for (unsigned i = 0; i < n; i++) {
             r[i] = src_to_reg(e, group_src(igrp, instr->src[i]), sc);
             if (r[i] == sc)
@@ -1317,7 +1353,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             }
          }
          if (instr->op == PCO_OP_FMAD) {
-            /* no fused form known yet: d = a * b + c as a multiply into a scratch register and an add */
+            /* d = a * b + c as a multiply into a scratch register and an add */
             if (sc > APPLE_MAX_REG) {
                /* out of scratch: the product in the destination, unless the addend lives there */
                const unsigned dr = hw_reg(e, igrp->dests.w[0]);
