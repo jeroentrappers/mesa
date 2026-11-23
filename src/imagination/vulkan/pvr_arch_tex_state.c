@@ -239,7 +239,11 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    enum pvr_memlayout mem_layout;
    VkImageViewType iview_type;
 
-   if (device->ws->features.apple_usc)
+   /*
+    * apple-g4p (9.64): the A8's TPU takes Rogue's texture state (brkosebay's AGXMetalA8 captures; our 9.33 words
+    * are its linear level-0 case): all formats, mip chains. G4P_A8TEX: the 9.33 words instead
+    */
+   if (device->ws->features.apple_usc && getenv("G4P_A8TEX"))
       return pvr_pack_tex_state_apple(device, info, state);
 
    if (info->type == VK_IMAGE_VIEW_TYPE_1D &&
@@ -367,11 +371,16 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          assert(info->stride > 0U);
          word1.stride = info->stride - 1U;
          word1.num_mip_levels = info->mip_levels;
-         word1.mipmaps_present = info->mipmaps_present;
+         /* the A8 sets mipmaps_present only for a state of several levels (brkosebay, AGXMetalA8 captures) */
+         word1.mipmaps_present = info->mipmaps_present && (!device->ws->features.apple_usc || info->mip_levels > 1);
 
          word1.texaddr = PVR_DEV_ADDR_OFFSET(info->addr, info->offset);
 
-         if (vk_format_is_alpha_on_msb(info->format))
+         /* the A8 leaves alpha_msb clear for 8-bit-per-channel RGBA formats (same captures) */
+         if (vk_format_is_alpha_on_msb(info->format) &&
+             !(device->ws->features.apple_usc && vk_format_get_blocksize(info->format) == 4 &&
+               vk_format_get_nr_components(info->format) == 4 &&
+               util_format_get_component_bits(vk_format_to_pipe_format(info->format), UTIL_FORMAT_COLORSPACE_RGB, 3) == 8))
             word1.alpha_msb = true;
 
          if (!PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup) &&

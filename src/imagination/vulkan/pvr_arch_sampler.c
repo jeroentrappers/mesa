@@ -12,6 +12,7 @@
  */
 
 #include "pvr_sampler.h"
+#include "pvr_formats.h"
 
 #include "vk_log.h"
 #include "util/log.h"
@@ -49,6 +50,14 @@ pvr_sampler_get_hw_addr_mode_from_vk(VkSamplerAddressMode addr_mode)
    case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE:
       return ROGUE_TEXSTATE_ADDRMODE_FLIP_ONCE_THEN_CLAMP;
    case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
+      /*
+       * apple-g4p: clamp to border reads a border-colour table not set up on the A8 (an MMU fault and a GPU reset,
+       * 9.51): clamp to edge until it is
+       */
+      if (pvr_apple_f16_outputs) {
+         mesa_logw_once("apple-g4p: clamp to border sampled as clamp to edge");
+         return ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+      }
       return ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
    default:
       UNREACHABLE("Invalid sampler address mode.");
@@ -232,7 +241,11 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
           &sampler->descriptor.words[1],
           sizeof(sampler->descriptor.words[1]));
 
-   if (device->ws->features.apple_usc) {
+   /*
+    * apple-g4p (9.64): the A8's TPU takes Rogue's sampler words, with the mip filter and LOD clamps (mipmapping);
+    * G4P_A8SMP: the minimal Apple words of the iOS captures instead (9.46: no mip filter)
+    */
+   if (device->ws->features.apple_usc && getenv("G4P_A8SMP")) {
       /*
        * Apple A8 sampler state (9.14, 9.46: iOS captures): {0xfff, mode, 0, 0}; mode 0x02000000 | v wrap << 12 |
        * u wrap << 9 | min linear 0x40 | mag linear 0x10; wrap codes repeat 0, mirrored repeat 1, clamp to edge 2,
