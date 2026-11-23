@@ -46,6 +46,7 @@ struct apple_enc {
    bool home_mapped;       /* home indices remapped by lifetime (apple_map_homes) */
    uint8_t home_map[128];  /* home index - PCO_APPLE_HOME_BASE -> register above r31 - 32 */
    unsigned nhomes;        /* registers above r31 the map uses */
+   unsigned home_skip;     /* experiment: homes start this far above r32 (G4P_HOMESKIP) */
    unsigned reload_taken;  /* reload registers r0..r2 taken as scratch in it (homes in use, 9.63) */
    unsigned disc_src;
    bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */
@@ -203,7 +204,7 @@ static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
    case PCO_REG_CLASS_TEMP:
       if (!e->cs && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) { /* a home above r31 (pco_ra's spills) */
          const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
-         return 32 + (e->home_mapped && h < ARRAY_SIZE(e->home_map) ? e->home_map[h] : h);
+         return 32 + e->home_skip + (e->home_mapped && h < ARRAY_SIZE(e->home_map) ? e->home_map[h] : h);
       }
       return e->nvtx + pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_COEFF:
@@ -301,7 +302,7 @@ static void enc_alu2_wide(struct apple_enc *e, uint16_t dst, unsigned ra, unsign
 /* the first register above the homes pco_ra made: scratch reachable only through the wide forms */
 static unsigned high_scratch(struct apple_enc *e)
 {
-   const unsigned h = 32 + (e->home_mapped ? e->nhomes : MIN2(e->shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES));
+   const unsigned h = 32 + e->home_skip + (e->home_mapped ? e->nhomes : MIN2(e->shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES));
    e->max_temp = MAX2(e->max_temp, h + 1);
    return h;
 }
@@ -2299,6 +2300,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
                           .disc_src = ~0U };
    unsigned mask_at = 0;
    regs_count(shader, &e.nvtx, &e.nscratch);
+   e.home_skip = getenv("G4P_HOMESKIP") ? atoi(getenv("G4P_HOMESKIP")) : 0;
    if (!e.cs && shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE") && !apple_map_homes(&e, shader))
       mesa_loge("pco/apple: home reuse failed: more than %u values live above r31 at once", PCO_APPLE_MAX_HOMES);
    if (e.cs) {
@@ -2449,6 +2451,11 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
    /* the registers the program uses, for the USC allocation */
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);
+   if (getenv("G4P_MINTEMPS") && shader->stage == MESA_SHADER_FRAGMENT) /* experiment: pad the allocation */
+      shader->data.common.temps = MAX2(shader->data.common.temps, (unsigned)atoi(getenv("G4P_MINTEMPS")));
+   if (getenv("G4P_REGDBG"))
+      mesa_loge("pco/apple: stage %d uses %u registers (highest home r%u)", shader->stage, shader->data.common.temps,
+                e.home_mapped ? 31 + e.nhomes : 0);
    /* fragment shaders: with 0 temporaries the pixel task does not run; iOS's kicks allocate 8 (9.27) */
    if (shader->stage == MESA_SHADER_FRAGMENT)
       shader->data.common.temps = MAX2(shader->data.common.temps, 8);

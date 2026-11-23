@@ -1041,7 +1041,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                   }
 
                   dest = pco_ref_offset(dest, u);
-                  dest = pco_ref_offset(dest, ctx->temp_alloc_offset);
+                  /* 9.64: as the generic rewrite below, vertex-input registers do not move with temp_alloc_offset */
+                  if (pco_ref_get_reg_class(dest) == PCO_REG_CLASS_TEMP)
+                     dest = pco_ref_offset(dest, ctx->temp_alloc_offset);
 
                   pco_ref src;
                   if (pco_ref_is_ssa(*psrc) || pco_ref_is_vreg(*psrc)) {
@@ -1062,7 +1064,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                    * temporaries): a constant register source moved too, sc75 (0.5) read as sc78 (0.0625) in a vec
                    * (glmark2 terrain's noise)
                    */
-                  if (pco_ref_is_ssa(*psrc) || pco_ref_is_vreg(*psrc))
+                  if ((pco_ref_is_ssa(*psrc) || pco_ref_is_vreg(*psrc)) &&
+                      pco_ref_get_reg_class(src) == PCO_REG_CLASS_TEMP)
                      src = pco_ref_offset(src, ctx->temp_alloc_offset);
 
                   pco_ref_xfer_mods(&src, psrc, false);
@@ -1263,7 +1266,7 @@ bool pco_ra(pco_shader *shader)
          }
       }
       const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
-                           shader->stage == MESA_SHADER_FRAGMENT ? 18 : /* output base (<= 4) + 18 + mask + position (2) + 6 scratch; homes for the rest */
+                           shader->stage == MESA_SHADER_FRAGMENT ? (getenv("G4P_FSTEMPS") ? atoi(getenv("G4P_FSTEMPS")) : 18) : /* output base (<= 4) + 18 + mask + position (2) + 6 scratch; homes for the rest */
                            shader->stage == MESA_SHADER_VERTEX ? MAX2(10, MIN2(24, 25 - MIN2(nvi, 15))) : 24; /* selects need 6 scratch; the rest goes to homes */
       max_temps = MIN2(max_temps, lim);
       opt_temps = MIN2(opt_temps, lim);
