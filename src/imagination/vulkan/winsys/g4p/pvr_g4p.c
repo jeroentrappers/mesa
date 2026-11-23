@@ -97,6 +97,13 @@ struct g4p_winsys {
    struct pvr_winsys_heap general_heap, pds_heap, usc_heap, transfer_frag_heap, vis_test_heap;
    uint32_t static_handle;
    void *static_map;
+   /* the TA / 3D scratch (9.00), one for every render target: renders are synchronous (9.60: one per framebuffer
+    * ran CMA out with Zink's framebuffer cache) */
+   pthread_mutex_t scr_lock;
+   unsigned scr_refs;
+   struct pvr_winsys_bo *scr_bo;
+   struct pvr_winsys_vma *scr_vma;
+   uint64_t scr_va;
 };
 
 struct g4p_bo {
@@ -172,8 +179,10 @@ static VkResult g4p_bo_new(struct g4p_winsys *ws, uint64_t size, uint32_t flags,
    VkResult result = g4p_ioctl(ws->base.render_fd, DRM_IOCTL_APPLE_G4P_BO_CREATE, &a,
                                VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      mesa_loge("apple-g4p: bo create of %#" PRIx64 " bytes (flags %#x) failed", size, flags);
       return result;
+   }
    *handle = a.handle;
    *mmap_offset = a.mmap_offset;
    if (gpu_va)
@@ -549,17 +558,24 @@ static VkResult g4p_rt_dataset_create(struct pvr_winsys *ws, const struct pvr_wi
 
    if (!rt)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-   /* the TA / 3D scratch buffers (9.00): a buffer of ours in the general heap, zero-filled by the kernel */
-   result = g4p_buffer_create(ws, SCR_SIZE, ws->page_size, PVR_WINSYS_BO_TYPE_GPU, 0, &rt->scratch);
-   if (result != VK_SUCCESS)
-      goto err_free;
-   result = g4p_heap_alloc(&to_g4p_ws(ws)->general_heap, SCR_SIZE, ws->page_size, &rt->scratch_vma);
-   if (result != VK_SUCCESS)
-      goto err_bo;
-   result = g4p_vma_map(rt->scratch_vma, rt->scratch, 0, SCR_SIZE, &addr);
-   if (result != VK_SUCCESS)
-      goto err_vma;
-   rt->scratch_va = addr.addr;
+   /* the TA / 3D scratch buffers (9.00): a buffer of ours in the general heap, zero-filled by the kernel; shared */
+   struct g4p_winsys *g = to_g4p_ws(ws);
+   pthread_mutex_lock(&g->scr_lock);
+   if (!g->scr_refs) {
+      result = g4p_buffer_create(ws, SCR_SIZE, ws->page_size, PVR_WINSYS_BO_TYPE_GPU, 0, &g->scr_bo);
+      if (result != VK_SUCCESS)
+         goto err_unlock;
+      result = g4p_heap_alloc(&g->general_heap, SCR_SIZE, ws->page_size, &g->scr_vma);
+      if (result != VK_SUCCESS)
+         goto err_bo;
+      result = g4p_vma_map(g->scr_vma, g->scr_bo, 0, SCR_SIZE, &addr);
+      if (result != VK_SUCCESS)
+         goto err_vma;
+      g->scr_va = addr.addr;
+   }
+   g->scr_refs++;
+   pthread_mutex_unlock(&g->scr_lock);
+   rt->scratch_va = g->scr_va;
    rt->base.ws = ws;
    rt->width = info->width;
    rt->height = info->height;
@@ -567,10 +583,11 @@ static VkResult g4p_rt_dataset_create(struct pvr_winsys *ws, const struct pvr_wi
    return VK_SUCCESS;
 
 err_vma:
-   g4p_heap_free(rt->scratch_vma);
+   g4p_heap_free(g->scr_vma);
 err_bo:
-   g4p_buffer_destroy(rt->scratch);
-err_free:
+   g4p_buffer_destroy(g->scr_bo);
+err_unlock:
+   pthread_mutex_unlock(&g->scr_lock);
    vk_free(ws->alloc, rt);
    return result;
 }
@@ -578,10 +595,15 @@ err_free:
 static void g4p_rt_dataset_destroy(struct pvr_winsys_rt_dataset *prt)
 {
    struct g4p_rt_dataset *rt = to_g4p_rt(prt);
+   struct g4p_winsys *g = to_g4p_ws(prt->ws);
 
-   g4p_vma_unmap(rt->scratch_vma);
-   g4p_heap_free(rt->scratch_vma);
-   g4p_buffer_destroy(rt->scratch);
+   pthread_mutex_lock(&g->scr_lock);
+   if (!--g->scr_refs) {
+      g4p_vma_unmap(g->scr_vma);
+      g4p_heap_free(g->scr_vma);
+      g4p_buffer_destroy(g->scr_bo);
+   }
+   pthread_mutex_unlock(&g->scr_lock);
    vk_free(prt->ws->alloc, rt);
 }
 
@@ -1692,6 +1714,7 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
    g->base.ops = &g4p_winsys_ops;
    pthread_mutex_init(&g->maps_lock, NULL);
+   pthread_mutex_init(&g->scr_lock, NULL);
    g->base.render_fd = render_fd;
    g->base.display_fd = display_fd;
    if (display_fd >= 0 && g4p_wsi_display_fd < 0)

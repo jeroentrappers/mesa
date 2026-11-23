@@ -314,6 +314,20 @@ VkResult pvr_AllocateMemory(VkDevice _device,
                                               type,
                                               PVR_WINSYS_BO_FLAG_CPU_ACCESS,
                                               &mem->bo);
+      /*
+       * apple-g4p: display memory is iBoot's 12 MB carve-out (three scanout buffers); exportable memory that does
+       * not fit (Zink's shareable render targets, glmark2 desktop) is GPU memory: usable, not scanout (9.60)
+       */
+      if (result != VK_SUCCESS && type == PVR_WINSYS_BO_TYPE_DISPLAY) {
+         mesa_logw("apple-g4p: display memory full: %" PRIu64 " exportable bytes as GPU memory",
+                   pAllocateInfo->allocationSize);
+         result = device->ws->ops->buffer_create(device->ws,
+                                                 pAllocateInfo->allocationSize,
+                                                 alignment,
+                                                 PVR_WINSYS_BO_TYPE_GPU,
+                                                 PVR_WINSYS_BO_FLAG_CPU_ACCESS,
+                                                 &mem->bo);
+      }
       if (result != VK_SUCCESS)
          goto err_vk_device_memory_destroy;
    }

@@ -139,6 +139,12 @@ pvr_arch_render_state_setup(struct pvr_device *device,
    }
 
    assert(rstate->scratch_buffer_size);
+   /*
+    * apple-g4p: no SPM (the kernel owns the parameter buffer, no partial renders): a page, its address only goes into
+    * the unused SPM programs (a framebuffer-sized 64-bit buffer per framebuffer ran CMA out, 9.60)
+    */
+   if (device->ws->features.apple_usc)
+      rstate->scratch_buffer_size = 4096;
    result = pvr_spm_scratch_buffer_get_buffer(device,
                                               rstate->scratch_buffer_size,
                                               &rstate->scratch_buffer);
