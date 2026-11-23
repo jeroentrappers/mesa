@@ -305,6 +305,13 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
    if (pBlitImageInfo->filter == VK_FILTER_LINEAR)
       filter = PVR_FILTER_LINEAR;
 
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: blit image %d -> %d, %u regions, src %dx%d dst %dx%d", src->vk.format, dst->vk.format,
+                pBlitImageInfo->regionCount,
+                pBlitImageInfo->pRegions[0].srcOffsets[1].x - pBlitImageInfo->pRegions[0].srcOffsets[0].x,
+                pBlitImageInfo->pRegions[0].srcOffsets[1].y - pBlitImageInfo->pRegions[0].srcOffsets[0].y,
+                pBlitImageInfo->pRegions[0].dstOffsets[1].x - pBlitImageInfo->pRegions[0].dstOffsets[0].x,
+                pBlitImageInfo->pRegions[0].dstOffsets[1].y - pBlitImageInfo->pRegions[0].dstOffsets[0].y);
    for (uint32_t i = 0U; i < pBlitImageInfo->regionCount; i++) {
       const VkImageBlit2 *region = &pBlitImageInfo->pRegions[i];
       VkResult apple_result;
@@ -967,6 +974,11 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
                              pvr_vk_format_is_combined_ds(dst->vk.format);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: copy image %d -> %d, %u regions, first %ux%u", src->vk.format, dst->vk.format,
+                pCopyImageInfo->regionCount, pCopyImageInfo->pRegions[0].extent.width,
+                pCopyImageInfo->pRegions[0].extent.height);
 
    PVR_TRACE_BEGIN_TRANSFER(cmd_buffer, PVR_TRANSFER_OP_COPY_IMAGE);
 
