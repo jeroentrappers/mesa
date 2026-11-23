@@ -1,3 +1,5 @@
+#define _GNU_SOURCE 1
+#include <dlfcn.h>
 /*
  * Copyright © 2026 Jeroen Trappers
  * SPDX-License-Identifier: MIT
@@ -210,6 +212,14 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
    VkResult result;
 
    size = ALIGN_POT(ALIGN_POT(size, alignment), ws->page_size);
+   if (getenv("G4P_BOTRACE") && size == 0x1000) {
+      Dl_info di;
+      void *a[3] = { __builtin_return_address(0), __builtin_extract_return_addr(__builtin_return_address(1)),
+                     __builtin_extract_return_addr(__builtin_return_address(2)) };
+      if (dladdr(a[0], &di))
+         mesa_loge("g4p: bo trace %#lx %#lx %#lx", (unsigned long)((char *)a[0] - (char *)di.dli_fbase),
+                   (unsigned long)((char *)a[1] - (char *)di.dli_fbase), (unsigned long)((char *)a[2] - (char *)di.dli_fbase));
+   }
    bo = vk_zalloc(ws->alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!bo)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);

@@ -137,6 +137,15 @@ struct pvr_device {
 
    struct pvr_bo_store *bo_store;
 
+   /* apple-g4p: freed one-page BOs kept for reuse (a BO create is a kernel allocation + VM bind, 9.61) */
+   simple_mtx_t page_cache_mutex;
+   unsigned page_cache_n;
+   struct {
+      struct pvr_bo *bo;
+      struct pvr_winsys_heap *heap;
+      uint64_t flags;
+   } page_cache[32];
+
    struct pvr_bo *robustness_buffer;
 
    struct vk_sync *presignaled_sync;

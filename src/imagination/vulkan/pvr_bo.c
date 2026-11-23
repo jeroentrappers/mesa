@@ -108,6 +108,8 @@ static inline int pvr_bo_store_entry_cmp(const struct rb_node *const a,
 
 VkResult pvr_bo_store_create(struct pvr_device *device)
 {
+   simple_mtx_init(&device->page_cache_mutex, mtx_plain);
+   device->page_cache_n = 0;
    struct pvr_bo_store *store;
 
    if (!PVR_IS_DEBUG_SET(TRACK_BOS)) {
@@ -131,9 +133,27 @@ VkResult pvr_bo_store_create(struct pvr_device *device)
    return VK_SUCCESS;
 }
 
+static inline void pvr_bo_free_bo(const struct pvr_device *const device, struct pvr_bo *const bo);
+
+/* apple-g4p: release the page cache (device teardown) */
+static void pvr_bo_page_cache_drain(struct pvr_device *device)
+{
+   while (device->page_cache_n) {
+      struct pvr_bo *bo = device->page_cache[--device->page_cache_n].bo;
+      device->ws->ops->vma_unmap(bo->vma);
+      device->ws->ops->heap_free(bo->vma);
+      if (bo->bo->map)
+         device->ws->ops->buffer_unmap(bo->bo, false);
+      device->ws->ops->buffer_destroy(bo->bo);
+      pvr_bo_free_bo(device, bo);
+   }
+}
+
 void pvr_bo_store_destroy(struct pvr_device *device)
 {
    struct pvr_bo_store *store = device->bo_store;
+
+   pvr_bo_page_cache_drain(device);
 
    if (likely(!store))
       return;
@@ -348,6 +368,28 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    struct pvr_bo *pvr_bo;
    VkResult result;
 
+   if (device->ws->features.apple_usc && size == 4096 && alignment <= 4096) {
+      /* apple-g4p: a cached page (pvr_bo_free) */
+      struct pvr_bo *hit = NULL;
+      simple_mtx_lock(&device->page_cache_mutex);
+      for (unsigned i = 0; i < device->page_cache_n; i++) {
+         if (device->page_cache[i].heap == heap && device->page_cache[i].flags == flags) {
+            hit = device->page_cache[i].bo;
+            device->page_cache[i] = device->page_cache[--device->page_cache_n];
+            break;
+         }
+      }
+      simple_mtx_unlock(&device->page_cache_mutex);
+      if (hit) {
+         hit->ref_count = 1;
+         if (hit->bo->map)
+            memset(hit->bo->map, 0, 4096); /* as a fresh BO */
+         pvr_bo_store_insert(device->bo_store, hit);
+         *pvr_bo_out = hit;
+         return VK_SUCCESS;
+      }
+   }
+
    pvr_bo = pvr_bo_alloc_bo(device);
    if (!pvr_bo) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -381,6 +423,8 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    if (result != VK_SUCCESS)
       goto err_heap_free;
 
+   pvr_bo->cache_heap = heap;
+   pvr_bo->cache_flags = flags;
    pvr_bo_store_insert(device->bo_store, pvr_bo);
    *pvr_bo_out = pvr_bo;
 
@@ -480,6 +524,20 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
 #endif /* defined(HAVE_VALGRIND) */
 
    pvr_bo_store_remove(device->bo_store, pvr_bo);
+
+   if (device->ws->features.apple_usc && pvr_bo->bo->size == 4096 && pvr_bo->cache_heap) {
+      /* apple-g4p: keep the page, mapped, for the next one-page allocation (renders are synchronous: idle) */
+      simple_mtx_lock(&device->page_cache_mutex);
+      if (device->page_cache_n < ARRAY_SIZE(device->page_cache)) {
+         device->page_cache[device->page_cache_n].bo = pvr_bo;
+         device->page_cache[device->page_cache_n].heap = pvr_bo->cache_heap;
+         device->page_cache[device->page_cache_n].flags = pvr_bo->cache_flags;
+         device->page_cache_n++;
+         simple_mtx_unlock(&device->page_cache_mutex);
+         return;
+      }
+      simple_mtx_unlock(&device->page_cache_mutex);
+   }
 
    device->ws->ops->vma_unmap(pvr_bo->vma);
    device->ws->ops->heap_free(pvr_bo->vma);

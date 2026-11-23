@@ -57,6 +57,9 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+   /* apple-g4p: the allocation's heap and flags, for the page cache (pvr_bo_alloc / pvr_bo_free) */
+   struct pvr_winsys_heap *cache_heap;
+   uint64_t cache_flags;
 };
 
 struct pvr_suballocator {
