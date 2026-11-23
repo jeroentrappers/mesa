@@ -1152,6 +1152,25 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_MBYP: {
          /* the group's single main-phase move: s0 -> w0 */
          const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+         {
+            /* a negated / absolute move: the f32 move with its modifier bits (9.53) straight into the destination */
+            const pco_ref ms = group_src(igrp, instr->src[0]);
+            if (p == PCO_OP_PHASE_0 && dst && igrp->hdr.rpt <= 1 && pco_ref_is_reg(ms) && (ms.neg || ms.abs) &&
+                !ms.flr && !ms.oneminus && !ms.clamp && (!ms.elem || ms.elem == 0xf)) {
+               pco_ref base = ms;
+               base.neg = base.abs = false;
+               const unsigned r = src_to_reg(e, base, e->nscratch);
+               if (r <= APPLE_MAX_REG) {
+                  EMIT(e, e->fs ? 0x0199 : 0x1199, dst, (uint16_t)(0x01 | (0x01 | r << 2) << 8), 0x01a0,
+                       (uint16_t)(0x0944 | (ms.neg ? 0x8000 : 0)), (uint16_t)(0x0070 | (ms.abs ? 0x8000 : 0)));
+                  if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT)
+                     EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000);
+                  else if (igrp->hdr.end)
+                     unsupported(e, "end on a move", instr->op);
+                  break;
+               }
+            }
+         }
          if (igrp->hdr.rpt > 1 && p == PCO_OP_PHASE_0 && !igrp->hdr.end) {
             /* a repeated move (shared uniform-buffer words, 9.60): one move per word */
             const pco_ref s0 = group_src(igrp, instr->src[0]), d0 = igrp->dests.w[0];
