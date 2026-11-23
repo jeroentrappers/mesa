@@ -1545,6 +1545,8 @@ struct pvr_emit_state {
 
    /* apple-g4p: the first emit's format has red and blue swapped (BGRA) */
    bool swap_rb0;
+   /* apple-g4p: the first emit's format (the winsys picks the A8 end-of-tile words from it, 9.67) */
+   VkFormat format0;
 
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
@@ -1630,8 +1632,10 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                ? mrt_resource->mem.tile_buffer
                : ~0;
 
-         if (emit_state->emit_count == 0)
+         if (emit_state->emit_count == 0) {
             emit_state->swap_rb0 = pvr_get_format_swizzle(iview->vk.format)[0] == PIPE_SWIZZLE_Z;
+            emit_state->format0 = iview->vk.format;
+         }
 
          pvr_setup_pbe_state(dev_info,
                              rstate,
@@ -1767,6 +1771,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
              sizeof(job->pbe_reg_words));
       job->has_pbe_cs_words0 = emit_state.emit_count > 0;
       job->pbe_swap_rb0 = emit_state.swap_rb0;
+      job->pbe_format0 = emit_state.format0;
       if (job->has_pbe_cs_words0)
          memcpy(job->pbe_cs_words0,
                 emit_state.pbe_cs_words[0],

@@ -377,8 +377,10 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          word1.texaddr = PVR_DEV_ADDR_OFFSET(info->addr, info->offset);
 
          /* the A8 leaves alpha_msb clear for 8-bit-per-channel RGBA formats (same captures) */
+         /* ... except sRGB: gamma skips the channel alpha_msb does not name as alpha, red with it clear (9.67) */
          if (vk_format_is_alpha_on_msb(info->format) &&
-             !(device->ws->features.apple_usc && vk_format_get_blocksize(info->format) == 4 &&
+             !(device->ws->features.apple_usc && !vk_format_is_srgb(info->format) &&
+               vk_format_get_blocksize(info->format) == 4 &&
                vk_format_get_nr_components(info->format) == 4 &&
                util_format_get_component_bits(vk_format_to_pipe_format(info->format), UTIL_FORMAT_COLORSPACE_RGB, 3) == 8))
             word1.alpha_msb = true;

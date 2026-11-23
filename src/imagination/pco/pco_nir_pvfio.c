@@ -339,6 +339,8 @@ static bool lower_pfo_store(nir_builder *b,
       return true;
    }
 
+   /* apple-g4p (9.67): the A8's PBE stores sRGB targets without encoding; the shader encodes */
+   const bool apple_srgb = state->fs->apple && util_format_is_srgb(format);
    format = to_pbe_format(b, format, &input);
 
    nir_alu_type src_type = nir_intrinsic_src_type(intr);
@@ -355,13 +357,18 @@ static bool lower_pfo_store(nir_builder *b,
          const enum pipe_swizzle sw = desc->swizzle[u];
          c[u] = sw <= PIPE_SWIZZLE_W ? nir_channel(b, input, sw)
                                      : nir_imm_float(b, sw == PIPE_SWIZZLE_1 ? 1.0f : 0.0f);
+         if (apple_srgb && sw <= PIPE_SWIZZLE_Z)
+            c[u] = nir_format_linear_to_srgb(b, c[u]);
       }
 
       nir_def *v = nir_vec(b, c, 4);
       bool is_const = true;
       for (unsigned u = 0; u < 4; ++u)
          is_const &= nir_scalar_is_const(nir_scalar_chase_movs(nir_get_scalar(c[u], 0)));
-      if (is_const) {
+      if (desc->nr_channels <= 2) {
+         /* one- and two-channel targets: one output register, R and G as an f16 pair (iOS clearfmt-r8 / rg8, 9.67) */
+         output = nir_pack_half_2x16_split(b, c[0], c[1]);
+      } else if (is_const) {
          nir_def *pairs[2] = { nir_pack_half_2x16_split(b, c[0], c[1]), nir_pack_half_2x16_split(b, c[2], c[3]) };
          output = nir_vec(b, pairs, 2); /* folds to two 32-bit immediates */
       } else {
@@ -451,14 +458,19 @@ static bool lower_pfo_load(nir_builder *b,
           util_format_get_max_channel_size(format) <= 16) {
          /* Apple A8: the f16 pairs the stores write (lower_pfo_store), the channel order undone (9.60) */
          const struct util_format_description *desc = util_format_description(format);
-         nir_def *c = unpack_from_format(b, packed_comps, dest_type, PIPE_FORMAT_R16G16B16A16_FLOAT, 4);
+         const unsigned nc = desc->nr_channels <= 2 ? 2 : 4; /* one register for one / two channels (9.67) */
+         nir_def *c = unpack_from_format(b, packed_comps, dest_type,
+                                         nc == 2 ? PIPE_FORMAT_R16G16_FLOAT : PIPE_FORMAT_R16G16B16A16_FLOAT, nc);
          nir_def *l[4] = { nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
                            nir_imm_float(b, 1.0f) };
-         for (unsigned u = 0; u < 4; ++u) {
+         for (unsigned u = 0; u < nc; ++u) {
             const enum pipe_swizzle sw = desc->swizzle[u];
             if (sw <= PIPE_SWIZZLE_W)
                l[sw] = nir_channel(b, c, u);
          }
+         if (util_format_is_srgb(state->fs->output_formats[location]) && location >= FRAG_RESULT_DATA0)
+            for (unsigned u = 0; u < 3; ++u) /* 9.67: stored sRGB-encoded by the shader */
+               l[u] = nir_format_srgb_to_linear(b, l[u]);
          repl = nir_vec(b, l, intr->def.num_components);
       } else {
          repl = unpack_from_format(b,

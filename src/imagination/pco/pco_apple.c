@@ -44,6 +44,7 @@ struct apple_enc {
    unsigned grp_scratch; /* vertex / fragment: the first per-group scratch register (after the ring) */
    pco_igrp *cur_igrp;     /* the group being encoded */
    bool home_mapped;       /* home indices remapped by lifetime (apple_map_homes) */
+   uint16_t emit_word;     /* fragment: the pixel emit's first word, N << 12 | 0x11c for N output registers (9.67) */
    uint8_t home_map[128];  /* home index - PCO_APPLE_HOME_BASE -> register above r31 - 32 */
    unsigned nhomes;        /* registers above r31 the map uses */
    unsigned home_skip;     /* experiment: homes start this far above r32 (G4P_HOMESKIP) */
@@ -1479,7 +1480,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   EMIT(e, e->fs ? 0x0199 : 0x1199, dst, (uint16_t)(0x01 | (0x01 | r << 2) << 8), 0x01a0,
                        (uint16_t)(0x0944 | (ms.neg ? 0x8000 : 0)), (uint16_t)(0x0070 | (ms.abs ? 0x8000 : 0)));
                   if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT)
-                     EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000);
+                     EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000);
                   else if (igrp->hdr.end)
                      unsupported(e, "end on a move", instr->op);
                   break;
@@ -1538,7 +1539,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   EMIT(e, 0x0189, (uint16_t)(0x0100 + h), (uint16_t)(0x01 | (0x01 | t << 2) << 8), 0x01a0, 0x0b44,
                        0x0070);
             }
-            EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000); /* emit the pixel, end of program (9.08) */
+            EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000); /* emit the pixel, end of program (9.08) */
          } else if (igrp->hdr.end)
             unsupported(e, "end on a move", instr->op);
          break;
@@ -1776,7 +1777,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_NOP:
          /* a fragment program without colour writes (depth-only passes): emit, end (9.60) */
          if (igrp->hdr.end && e->fs)
-            EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000);
+            EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000);
          else if (igrp->hdr.end && !e->cs)
             unsupported(e, "end on a nop", instr->op);
          break;
@@ -1874,7 +1875,7 @@ static bool enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
 
    EMIT(e, 0x0118, 0xa100, 0x0104, 0x0004); /* iterate the vec4 varying into the output registers (f16) */
    EMIT(e, 0x004d);                         /* wait for the iteration */
-   EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000); /* emit, end */
+   EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000); /* emit, end */
    return true;
 }
 
@@ -2330,6 +2331,31 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
                           .disc_src = ~0U };
    unsigned mask_at = 0;
    regs_count(shader, &e.nvtx, &e.nscratch);
+   {
+      /* 9.67: the emit covers the output registers written (iOS: 1 for R / RG targets, 2 for RGBA, 4 for RGBA32F) */
+      unsigned npo = 0;
+      pco_foreach_func_in_shader (f, shader) {
+         pco_foreach_block_in_func (blk, f) {
+            pco_foreach_igrp_in_block (g, blk) {
+               for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w); i++) {
+                  const pco_ref q = g->dests.w[i];
+                  if (pco_ref_is_reg(q) && pco_ref_get_reg_class(q) == PCO_REG_CLASS_PIXOUT)
+                     npo = MAX2(npo, pco_ref_get_reg_index(q) + pco_ref_get_chans(q));
+               }
+               pco_foreach_instr_in_igrp (in, g) {
+                  pco_foreach_instr_dest (pd, in) {
+                     if (pco_ref_is_reg(*pd) && pco_ref_get_reg_class(*pd) == PCO_REG_CLASS_PIXOUT)
+                        npo = MAX2(npo, pco_ref_get_reg_index(*pd) + pco_ref_get_chans(*pd));
+                  }
+               }
+            }
+         }
+      }
+      npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : 4;
+      if (getenv("G4P_EMIT2"))
+         npo = 2;
+      e.emit_word = (uint16_t)(npo << 12 | 0x11c);
+   }
    e.home_skip = getenv("G4P_HOMESKIP") ? atoi(getenv("G4P_HOMESKIP")) : 0;
    if (!e.cs && shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE") && !apple_map_homes(&e, shader))
       mesa_loge("pco/apple: home reuse failed: more than %u values live above r31 at once", PCO_APPLE_MAX_HOMES);

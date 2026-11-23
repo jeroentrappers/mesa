@@ -50,6 +50,9 @@
 #include "vk_sync.h"
 #include "util/log.h"
 #include "util/os_file.h"
+#include "util/format/u_format.h"
+#include "util/format_srgb.h"
+#include "vk_format.h"
 
 #define G4P_CODE_BASE 0x300000000ULL
 #define G4P_STATIC_VA APPLE_G4P_CODE_VA_START
@@ -1127,6 +1130,31 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       const uint64_t pbe_va = base + ST_PBE;
 
       bool rgba8 = false;
+      /* 9.67: the target's format (Mesa's stream tail flags bits 8..31) and its output registers */
+      const VkFormat fmt0 = (VkFormat)(pbe_flags >> 8);
+      /*
+       * 9.67: the end of tile's format word (PBE state +0x50, after the target address) is Rogue's PBE pack mode
+       * << 16 | the conversion (2 normalised, 0 float), as brkosebay's A8 path writes it from the iPod captures
+       * (OrchardLinux/mesa#18, pvr_arch_g5p.c, MIT; Apple: R8 0x002f0002, RG8 0x00230002, RGBA16F 0x000a0000,
+       * RGB10A2 0x000e0002, R32F 0x00360000). fmt_regs: the output registers the pixel emits (1 for R / RG f16
+       * pairs and R32F, 4 for RGBA32F); fmt_f32: the outputs are 32-bit floats.
+       */
+      uint32_t fmt_word = 2;
+      unsigned fmt_regs = 2;
+      bool fmt_f32 = false;
+      switch (fmt0) {
+      case VK_FORMAT_A2B10G10R10_UNORM_PACK32: fmt_word = 14 << 16 | 2; break;
+      case VK_FORMAT_R8_UNORM: fmt_word = 47 << 16 | 2, fmt_regs = 1; break;
+      case VK_FORMAT_R8G8_UNORM: fmt_word = 35 << 16 | 2, fmt_regs = 1; break;
+      case VK_FORMAT_R16_SFLOAT: fmt_word = 51 << 16, fmt_regs = 1; break;
+      case VK_FORMAT_R16G16_SFLOAT: fmt_word = 39 << 16, fmt_regs = 1; break;
+      case VK_FORMAT_R16G16B16A16_SFLOAT: fmt_word = 10 << 16; break;
+      case VK_FORMAT_B10G11R11_UFLOAT_PACK32: fmt_word = 28 << 16; break;
+      case VK_FORMAT_R32_SFLOAT: fmt_word = 54 << 16, fmt_regs = 1, fmt_f32 = true; break;
+      case VK_FORMAT_R32G32B32A32_SFLOAT: fmt_word = 13 << 16, fmt_regs = 4, fmt_f32 = true; break;
+      default: break;
+      }
+      const uint16_t emit0 = (uint16_t)(fmt_regs << 12 | 0x11c);
       memset(pb, 0, 0x60);
       pb[0] = linear ? 0xc0002d84 : 0xc0002d81; /* r32 (9.24) */
       pb[1] = (h - 1) << 16 | (w - 1) * 4;
@@ -1137,7 +1165,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       pb[8] = pb[11] = 0x3f800000;
       pb[18] = (uint32_t)addr;
       pb[19] = (uint32_t)(addr >> 32);
-      pb[20] = 2;
+      pb[20] = getenv("G4P_PB20") ? (uint32_t)strtoul(getenv("G4P_PB20"), NULL, 0) : fmt_word;
+      if (getenv("G4P_PB21"))
+         pb[21] = (uint32_t)strtoul(getenv("G4P_PB21"), NULL, 0);
       const uint32_t t0w[12] = { (uint32_t)pbe_va, (uint32_t)(pbe_va >> 32), (uint32_t)(pbe_va + 0x10),
                                  (uint32_t)((pbe_va + 0x10) >> 32), (uint32_t)(pbe_va + 0x20),
                                  (uint32_t)((pbe_va + 0x20) >> 32), 0x10000004, 0, 0x10008004, 0, 0x90010006, 0 };
@@ -1178,6 +1208,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                0x88, 0x01, 0x00, 0x01, 0x00, 0x80, 0x4d, 0x00, 0x1c, 0x21, 0x00, 0x09, 0x00, 0x82, 0x00, 0x80
             };
             memcpy(m + ST_LOAD_USC, apple_load, sizeof(apple_load));
+            if (fmt_regs == 1) /* its final emit (bytes 116..117, `1c21`): one register (R / RG in the first pair) */
+               m[ST_LOAD_USC + 117] = 0x11;
             memset(m + ST_LOAD_USC + sizeof(apple_load), 0, 0x80 - sizeof(apple_load));
             uint32_t *lc = (uint32_t *)(m + ST_LOADC);
             static const float ident[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
@@ -1193,7 +1225,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
             t[0] = sbase + ST_LOAD_USC;
             t[1] = 0x10;
-            static const uint16_t eot2[] = { 0x211c, 0x0900, 0x8200, 0x8000 };
+            const uint16_t eot2[] = { emit0, 0x0900, 0x8200, 0x8000 };
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
             load_shareds = 14;
@@ -1270,7 +1302,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                memcpy(m + ST_BG_USC2, prog, 2 * n);
                t[0] = sbase + ST_BG_USC2;
             }
-            static const uint16_t eot2[] = { 0x211c, 0x0900, 0x8200, 0x8000 };
+            const uint16_t eot2[] = { emit0, 0x0900, 0x8200, 0x8000 };
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
             if (getenv("G4P_WSIDBG"))
@@ -1281,12 +1313,41 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             float c4[4];
             uint16_t prog[32];
             unsigned n = 0;
-            for (unsigned k = 0; k < 4; k++)
-               c4[k] = ((*col >> (8 * k)) & 0xff) / 255.0f;
+            /* 9.67: Mesa packs the clear colour in the target's format */
+            enum pipe_format pf = fmt0 ? vk_format_to_pipe_format(fmt0) : PIPE_FORMAT_NONE;
+            /* Mesa packs these clears in their f16 accumulation format (Rogue's PBE accum for 10 / 11-bit channels) */
+            const bool clear_srgb = pf != PIPE_FORMAT_NONE && util_format_is_srgb(pf);
+            if (fmt0 == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt0 == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || clear_srgb)
+               pf = PIPE_FORMAT_R16G16B16A16_FLOAT; /* sRGB too: linear f16 */
+            if (pf != PIPE_FORMAT_NONE && util_format_is_float(pf) | util_format_is_unorm(pf) | util_format_is_snorm(pf)) {
+               util_format_unpack_rgba(pf, c4, col, 1);
+               const struct util_format_description *d = util_format_description(pf);
+               float v[4];
+               for (unsigned k = 0; k < 4; k++) /* the target's channel order back to RGBA */
+                  v[k] = d->swizzle[k] <= PIPE_SWIZZLE_W ? c4[k] : d->swizzle[k] == PIPE_SWIZZLE_1 ? 1.0f : 0.0f;
+               memcpy(c4, v, sizeof(v));
+               if (clear_srgb) /* stored encoded (the PBE does not encode, 9.67) */
+                  for (unsigned k = 0; k < 3; k++)
+                     c4[k] = util_format_linear_to_srgb_float(c4[k]);
+               if (pbe_flags & 1) { /* the slot word swaps red and blue back */
+                  const float t = c4[0];
+                  c4[0] = c4[2];
+                  c4[2] = t;
+               }
+            } else {
+               for (unsigned k = 0; k < 4; k++)
+                  c4[k] = ((*col >> (8 * k)) & 0xff) / 255.0f;
+            }
 
-            n += g4p_mov_imm(prog + n, 0x0100, g4p_f16(c4[0]) | (uint32_t)g4p_f16(c4[1]) << 16);
-            n += g4p_mov_imm(prog + n, 0x0102, g4p_f16(c4[2]) | (uint32_t)g4p_f16(c4[3]) << 16);
-            prog[n++] = 0x211c;
+            if (fmt_f32) { /* 32-bit outputs: one register per channel */
+               for (unsigned k = 0; k < fmt_regs; k++)
+                  n += g4p_mov_imm(prog + n, (uint16_t)(0x0100 | 2 * k), fui(c4[k]));
+            } else {
+               n += g4p_mov_imm(prog + n, 0x0100, g4p_f16(c4[0]) | (uint32_t)g4p_f16(c4[1]) << 16);
+               if (fmt_regs > 1)
+                  n += g4p_mov_imm(prog + n, 0x0102, g4p_f16(c4[2]) | (uint32_t)g4p_f16(c4[3]) << 16);
+            }
+            prog[n++] = emit0;
             prog[n++] = 0x0900;
             prog[n++] = 0x8200;
             prog[n++] = 0x8000;
@@ -1294,7 +1355,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
             t[0] = sbase + ST_BG_USC2;
             t[1] = 0x10;
-            static const uint16_t eot2[] = { 0x211c, 0x0900, 0x8200, 0x8000 };
+            const uint16_t eot2[] = { emit0, 0x0900, 0x8200, 0x8000 };
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
          }
@@ -1330,13 +1391,40 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * stored order.
        */
       const bool bgra = pbe_flags & 1;
+      /*
+       * 9.67: the 3D PBE slot word is the channel selectors (3 bits each from bit 20: R G B A, 4 = one, 5 = zero);
+       * the pack follows the number of output registers emitted (fmt_regs: 1 for R / RG targets, iOS clearfmt-r8 /
+       * rg8 / r16f). (The PBE page's format word 0 does not change the store.)
+       */
+      uint32_t slot = bgra ? 0x60a00000 : 0x68800000;
+      switch (fmt0) {
+      case VK_FORMAT_R8_UNORM:
+      case VK_FORMAT_R16_SFLOAT:
+      case VK_FORMAT_R32_SFLOAT:
+         slot = 0x96800000; /* R 0 0 1 */
+         break;
+      case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+         slot = 0x88800000; /* R G B 1 */
+         break;
+      case VK_FORMAT_R8G8_UNORM:
+      case VK_FORMAT_R16G16_SFLOAT:
+         slot = 0x94800000; /* R G 0 1 */
+         break;
+      default:
+         break;
+      }
+      if (getenv("G4P_SLOTWORD"))
+         slot = (uint32_t)strtoul(getenv("G4P_SLOTWORD"), NULL, 16);
+      if (getenv("G4P_WSIDBG"))
+         mesa_loge("g4p: target format %d: %u output registers, slot %08x, format word %08x", fmt0, fmt_regs, slot,
+                   fmt_word);
       if (rgba8)
          pb[0] = bgra ? (linear ? 0x60008864 : 0x60008861) : (linear ? 0x60000a64 : 0x60000a61);
       for (unsigned sl = 0; sl < 3; sl++) {
          static const unsigned slots[3] = { 0x118, 0x4c0, 0x540 };
-         w32(td, slots[sl], !rgba8 ? 0x96800000 : bgra ? 0x60a00000 : 0x68800000);
+         w32(td, slots[sl], !rgba8 ? 0x96800000 : slot);
       }
-      pixel_output_ctrl = 2;
+      pixel_output_ctrl = rgba8 ? fmt_regs : 2;
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
    } else {
       w32(td, 0x5f4, eot_data ? sbase + ST_EOT_CODE : 0);

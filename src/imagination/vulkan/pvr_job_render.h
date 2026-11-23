@@ -142,6 +142,7 @@ struct pvr_render_job {
    uint32_t pbe_cs_words0[ROGUE_NUM_PBESTATE_STATE_WORDS];
    bool has_pbe_cs_words0;
    bool pbe_swap_rb0; /* apple-g4p: first emit is a BGRA format */
+   VkFormat pbe_format0; /* apple-g4p: first emit's format (stream tail flags bits 8..31, 9.67) */
    /* apple-g4p: a render-pass load (the load op's USC program and shared count, for the winsys's background) */
    uint64_t apple_load_usc;
    uint32_t apple_load_shareds;
