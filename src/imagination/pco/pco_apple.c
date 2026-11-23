@@ -809,9 +809,10 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           pco_instr_get_mod(instr, PCO_OP_MOD_INTEGER) || pco_instr_get_mod(instr, PCO_OP_MOD_F16))
          return false;
       e->max_temp = MAX2(e->max_temp, MAX2(r + 4, coords + 2));
+      const unsigned cr = coords;
       /* the sampler field is absolute: shared offset / 4, 0..12 (g4pvk TRI=4, 9.60); pipeline puts them there */
       EMIT(e, (uint16_t)(0x391a | (smp / 4) << 14), (uint16_t)(0x4100 | 2 * r), (uint16_t)(0x0100 | 2 * tex), 0x0188,
-           (uint16_t)(0x0100 | 2 * coords), 0x8000, 0x004d);
+           (uint16_t)(0x0100 | 2 * cr), 0x8000, 0x004d);
       return true;
    }
    case PCO_OP_UNPCK: {

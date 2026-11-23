@@ -145,6 +145,7 @@ struct pvr_render_job {
    /* apple-g4p: a render-pass load (the load op's USC program and shared count, for the winsys's background) */
    uint64_t apple_load_usc;
    uint32_t apple_load_shareds;
+   uint32_t apple_load_temps;
 
    struct pvr_view_state {
       struct {

@@ -1815,6 +1815,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
           load_op_state->load_ops[0].usc_frag_prog_bo) {
          job->apple_load_usc = load_op_state->load_ops[0].usc_frag_prog_bo->dev_addr.addr;
          job->apple_load_shareds = load_op_state->load_ops[0].shareds_count;
+         job->apple_load_temps = load_op_state->load_ops[0].temps_count;
       }
 
       job->enable_bg_tag = render_pass_info->enable_bg_tag;

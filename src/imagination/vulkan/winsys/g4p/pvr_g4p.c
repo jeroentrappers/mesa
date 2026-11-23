@@ -77,6 +77,8 @@
 #define ST_PBE 0x1000      /* per submission: Apple PBE state block (9.09) */
 #define ST_BGD 0x1200      /*   background DMA table: Mesa's, address without flag bits */
 #define ST_BG_USC2 0x1300  /*   background program with the clear colour as immediates (f16 pairs, 9.08) */
+#define ST_LOAD_USC 0x1400 /*   Apple's A8 colour load program (render-pass loads, 9.62) */
+#define ST_LOADC 0x1480    /*   per submission: its 14 common dwords (texture state, sampler, position matrix) */
 /* 9.24: the cover draw (9.11: every tile gets geometry), then a link to Mesa's VDM stream */
 #define ST_CV_VS 0x2000   /* vertex program: r0..r3 -> outputs 0..3 */
 #define ST_CV_VSC 0x2080  /* vertex PDS code */
@@ -956,7 +958,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    eot_data = rd32(&c);
    (void)eot_info;
    /* the first emit's PBE state words, appended by Mesa (frag_stream_pbe_state_tail) */
-   uint32_t pbe_state[2] = { 0 }, pbe_flags = 0, load_shareds = 0;
+   uint32_t pbe_state[2] = { 0 }, pbe_flags = 0, load_shareds = 0, load_temps = 0;
    uint64_t load_usc = 0;
    bool have_state = false;
    {
@@ -969,9 +971,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             pbe_state[1] = f[i + 2];
             pbe_flags = f[i + 3];
             have_state = true;
-            if ((pbe_flags & 2) && i + 7 <= n) {
+            if ((pbe_flags & 2) && i + 8 <= n) {
                load_usc = (uint64_t)f[i + 5] << 32 | f[i + 4];
                load_shareds = f[i + 6];
+               load_temps = f[i + 7];
             }
          }
    }
@@ -1156,7 +1159,48 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          bgd[2] = (mbg[2] & ~0xfffu) | 4; /* iOS loads 4 dwords (T30: 0x90000004) */
          bgd[3] = 0;
          bg_data = sbase + ST_BGD;
-         if (load_usc && !(dbg && strstr(dbg, "noload"))) {
+         if (load_usc && col && !(dbg && strstr(dbg, "noload")) && !(dbg && strstr(dbg, "mesaload"))) {
+            /*
+             * a render-pass load (9.62) with Apple's A8 load program (AGXMetalA8's bytes, as brkosebay's A8 Mesa path
+             * carries them, g5p_mrt_load_usc_g4p(), MIT): the fragment position through the 2x3 matrix in common
+             * dwords 8..13 (identity: pixel coordinates), a 2D sample of the texture state in dwords 0..3 with the
+             * sampler in dwords 4..7 (00000fff 02022400: bit 17 of word 1 = unnormalised coordinates), emit of the f16
+             * pair. One DMA of the 14 dwords from the static buffer; the texture state is the load constants' first
+             * four dwords.
+             */
+            static const uint8_t apple_load[124] = {
+               0x1c, 0x21, 0x00, 0x68, 0x4d, 0x00, 0x99, 0x01, 0x00, 0x01, 0x15, 0x81, 0x20, 0x01, 0x68, 0x04, 0x99, 0x01,
+               0x04, 0x81, 0x01, 0x81, 0x30, 0x51, 0x48, 0x09, 0x70, 0x00, 0x99, 0x01, 0x00, 0x01, 0x15, 0x85, 0x20, 0x01,
+               0x68, 0x04, 0x99, 0x01, 0x00, 0x81, 0x01, 0x81, 0x30, 0x51, 0x48, 0x09, 0x70, 0x00, 0x9e, 0x41, 0x02, 0x01,
+               0xa5, 0x09, 0x00, 0x41, 0xb5, 0x01, 0x00, 0x41, 0x4c, 0x00, 0x9e, 0x41, 0x02, 0x01, 0xad, 0x01, 0x00, 0x41,
+               0x84, 0x01, 0x4c, 0x00, 0x9a, 0x01, 0x04, 0x01, 0xa1, 0x89, 0x00, 0x41, 0xb1, 0x01, 0x00, 0x41, 0x4c, 0x00,
+               0x9a, 0x01, 0x00, 0x01, 0xa9, 0x81, 0x00, 0x41, 0x88, 0x01, 0x4c, 0x00, 0x1a, 0x59, 0x00, 0x41, 0x00, 0x01,
+               0x88, 0x01, 0x00, 0x01, 0x00, 0x80, 0x4d, 0x00, 0x1c, 0x21, 0x00, 0x09, 0x00, 0x82, 0x00, 0x80
+            };
+            memcpy(m + ST_LOAD_USC, apple_load, sizeof(apple_load));
+            memset(m + ST_LOAD_USC + sizeof(apple_load), 0, 0x80 - sizeof(apple_load));
+            uint32_t *lc = (uint32_t *)(m + ST_LOADC);
+            static const float ident[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+            memcpy(lc, col, 16);
+            lc[4] = 0x00000fff;
+            lc[5] = 0x02022400;
+            lc[6] = lc[7] = 0;
+            memcpy(lc + 8, ident, sizeof(ident));
+            const uint64_t lva = G4P_STATIC_VA + ST_LOADC;
+            bgd[0] = (uint32_t)lva;
+            bgd[1] = (uint32_t)(lva >> 32);
+            bgd[2] = (mbg[2] & ~0xfffu) | 14;
+            uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
+            t[0] = sbase + ST_LOAD_USC;
+            t[1] = 0x10;
+            static const uint16_t eot2[] = { 0x211c, 0x0900, 0x8200, 0x8000 };
+            memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
+            rgba8 = true;
+            load_shareds = 14;
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("g4p: render-pass load (Apple's program): texture state %08x %08x %08x %08x", lc[0], lc[1],
+                         lc[2], lc[3]);
+         } else if (load_usc && !(dbg && strstr(dbg, "noload"))) {
             /*
              * a render-pass load (9.62): Mesa's load-op program (Apple-encoded by pco: samples the target as a texture
              * at the pixel position, f16 pairs, emit) behind the winsys's task block, its whole constant block DMA'd
@@ -1164,20 +1208,30 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             bgd[2] = mbg[2];
             uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
             t[0] = (uint32_t)(load_usc - G4P_CODE_BASE);
+            /*
+             * task word 1 (0x10 for the winsys's own programs): the load program (25 temporaries, reaching r24) came
+             * out right with 1..7 and 0x17 / 0x47, wrong with 0x08 / 0x10 / 0x1c / 0x20 / 0x30 (9.62); taken as
+             * temporaries / 4 in its low bits [M], at most 7 (28 temporaries) until the field is understood
+             */
+            if (load_temps > 28)
+               mesa_logw_once("apple-g4p: load program with %u temporaries (more than 28 not known to work)", load_temps);
+            t[1] = getenv("G4P_BGT1") ? strtoul(getenv("G4P_BGT1"), NULL, 0)
+                                      : MIN2(DIV_ROUND_UP(MAX2(load_temps, 16u), 4), 7u);
             if (dbg && strstr(dbg, "loadconst")) {
                /* the load program's sample + output tail (from its offset 0x4c) at a constant (0.5, 0.5) */
                uint16_t prog[128];
                unsigned n = 0;
                const unsigned smpsh = strstr(dbg, "smp0") ? 0 : 8;
-               n += g4p_mov_imm(prog + n, 0x0104, 0x3f000000);
-               n += g4p_mov_imm(prog + n, 0x0106, 0x3f000000);
-               /* sample r4..r7 = image (sh0) / sampler (sh8) at (r2, r3) */
-               const uint16_t smp[] = { (uint16_t)(0x391a | (smpsh / 4) << 14), 0x4108, 0x0100, 0x0188, 0x0104, 0x8000,
-                                        0x004d };
+               const unsigned sd = strstr(dbg, "dst2") ? 2 : 4, sc = sd == 2 ? 6 : 2; /* sample destination, coords */
+               n += g4p_mov_imm(prog + n, (uint16_t)(0x0100 | 2 * sc), 0x3f000000);
+               n += g4p_mov_imm(prog + n, (uint16_t)(0x0100 | 2 * (sc + 1)), 0x3f000000);
+               /* sample sd..sd+3 = image (sh0) / sampler (sh8) at (sc, sc + 1) */
+               const uint16_t smp[] = { (uint16_t)(0x391a | (smpsh / 4) << 14), (uint16_t)(0x4100 | 2 * sd), 0x0100,
+                                        0x0188, (uint16_t)(0x0100 | 2 * sc), 0x8000, 0x004d };
                memcpy(prog + n, smp, sizeof(smp));
                n += ARRAY_SIZE(smp);
-               for (unsigned h = 0; h < 4; h++) { /* r4 + h -> f16 half h of r8 / r9 */
-                  const uint16_t pk[] = { 0x0189, (uint16_t)(0x0110 + h), (uint16_t)(0x01 | (0x01 | (4 + h) << 2) << 8),
+               for (unsigned h = 0; h < 4; h++) { /* sd + h -> f16 half h of r8 / r9 */
+                  const uint16_t pk[] = { 0x0189, (uint16_t)(0x0110 + h), (uint16_t)(0x01 | (0x01 | (sd + h) << 2) << 8),
                                           0x01a0, 0x0b44, 0x0070 };
                   memcpy(prog + n, pk, sizeof(pk));
                   n += ARRAY_SIZE(pk);
@@ -1220,8 +1274,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
             if (getenv("G4P_WSIDBG"))
-               mesa_loge("g4p: render-pass load: program %#" PRIx64 ", %u shareds, DMA ctl %08x", load_usc, load_shareds,
-                         mbg[2]);
+               mesa_loge("g4p: render-pass load: program %#" PRIx64 ", %u shareds, %u temps, DMA ctl %08x", load_usc,
+                         load_shareds, load_temps, mbg[2]);
          } else if (col && !(dbg && strstr(dbg, "r32"))) {
             /* RGBA8 unorm packed (Mesa's clear colour) -> two moves of f16 pairs into the outputs, emit two */
             float c4[4];
@@ -1239,6 +1293,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             memcpy(m + ST_BG_USC2, prog, 2 * n);
             uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
             t[0] = sbase + ST_BG_USC2;
+            t[1] = 0x10;
             static const uint16_t eot2[] = { 0x211c, 0x0900, 0x8200, 0x8000 };
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
