@@ -1507,9 +1507,26 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             unsupported(e, "mbyp form", instr->op);
             return;
          }
-         if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT)
+         if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT) {
+            if (getenv("G4P_TAP") && !e->shader->is_internal) {
+               /* debug (9.64): the outputs replaced by hardware register G4P_TAP as f16 (all four channels) */
+               unsigned t = atoi(getenv("G4P_TAP"));
+               if (t > APPLE_MAX_REG && t < 128 && e->nscratch <= APPLE_MAX_REG) {
+                  enc_home_read(e, reg_word(e, e->nscratch), t);
+                  t = e->nscratch;
+               }
+               if (e->nscratch + 1 <= APPLE_MAX_REG) { /* t * 0.25 + 0.5: signs visible */
+                  const unsigned u = e->nscratch + 1;
+                  enc_alu_lit(e, reg_word(e, u), 0x3e800000, t, ALU_FMUL, false);
+                  enc_alu_lit(e, reg_word(e, u), 0x3f000000, u, ALU_FADD, false);
+                  t = u;
+               }
+               for (unsigned h = 0; h < 4; h++)
+                  EMIT(e, 0x0189, (uint16_t)(0x0100 + h), (uint16_t)(0x01 | (0x01 | t << 2) << 8), 0x01a0, 0x0b44,
+                       0x0070);
+            }
             EMIT(e, 0x211c, 0x0900, 0x8200, 0x8000); /* emit the pixel, end of program (9.08) */
-         else if (igrp->hdr.end)
+         } else if (igrp->hdr.end)
             unsupported(e, "end on a move", instr->op);
          break;
       }

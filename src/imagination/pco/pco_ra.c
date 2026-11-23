@@ -929,6 +929,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          }
       }
 
+      /*
+       * 9.64: a value coalesced into a vector (a vec's source sharing the vector's registers, overrides) must not be
+       * spilled: its definition would then go to a reload register and a home, and the vector's component register
+       * would keep a stale value (glmark2 terrain's noise at the 18-temp fragment cap: wrong at 19 homes, exact at 10)
+       */
+      if (!getenv("G4P_SPILLVECSRC")) {
+         hash_table_u64_foreach (overrides, entry) {
+            if (entry.key < num_ssas)
+               uses[entry.key] = 0;
+         }
+      }
+
       for (unsigned u = 0; u < num_ssas; ++u)
          ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
 
@@ -1266,7 +1278,7 @@ bool pco_ra(pco_shader *shader)
          }
       }
       const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
-                           shader->stage == MESA_SHADER_FRAGMENT ? (getenv("G4P_FSTEMPS") ? atoi(getenv("G4P_FSTEMPS")) : 18) : /* output base (<= 4) + 18 + mask + position (2) + 6 scratch; homes for the rest */
+                           shader->stage == MESA_SHADER_FRAGMENT ? (getenv("G4P_FSTEMPS") ? atoi(getenv("G4P_FSTEMPS")) : 22) : /* 22 (9.64): at 18 glmark2 terrain's noise came out wrong (19 homes; cause open), exact at 22 / 24; scratch below r32 then comes from the reload temporaries when short */
                            shader->stage == MESA_SHADER_VERTEX ? MAX2(10, MIN2(24, 25 - MIN2(nvi, 15))) : 24; /* selects need 6 scratch; the rest goes to homes */
       max_temps = MIN2(max_temps, lim);
       opt_temps = MIN2(opt_temps, lim);
