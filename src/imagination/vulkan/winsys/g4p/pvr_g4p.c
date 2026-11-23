@@ -956,18 +956,23 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    eot_data = rd32(&c);
    (void)eot_info;
    /* the first emit's PBE state words, appended by Mesa (frag_stream_pbe_state_tail) */
-   uint32_t pbe_state[2] = { 0 }, pbe_flags = 0;
+   uint32_t pbe_state[2] = { 0 }, pbe_flags = 0, load_shareds = 0;
+   uint64_t load_usc = 0;
    bool have_state = false;
    {
       const uint32_t *f = (const uint32_t *)info->fragment.fw_stream;
       const unsigned n = info->fragment.fw_stream_len / 4;
       /* Mesa may append quirk extension words after it: look in the last few words */
-      for (unsigned i = n >= 12 ? n - 12 : 0; i + 4 <= n && !have_state; i++)
+      for (unsigned i = n >= 16 ? n - 16 : 0; i + 4 <= n && !have_state; i++)
          if (f[i] == (0x47345000U | 3U)) {
             pbe_state[0] = f[i + 1];
             pbe_state[1] = f[i + 2];
             pbe_flags = f[i + 3];
             have_state = true;
+            if ((pbe_flags & 2) && i + 7 <= n) {
+               load_usc = (uint64_t)f[i + 5] << 32 | f[i + 4];
+               load_shareds = f[i + 6];
+            }
          }
    }
 
@@ -1151,7 +1156,73 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          bgd[2] = (mbg[2] & ~0xfffu) | 4; /* iOS loads 4 dwords (T30: 0x90000004) */
          bgd[3] = 0;
          bg_data = sbase + ST_BGD;
-         if (col && !(dbg && strstr(dbg, "r32"))) {
+         if (load_usc && !(dbg && strstr(dbg, "noload"))) {
+            /*
+             * a render-pass load (9.62): Mesa's load-op program (Apple-encoded by pco: samples the target as a texture
+             * at the pixel position, f16 pairs, emit) behind the winsys's task block, its whole constant block DMA'd
+             */
+            bgd[2] = mbg[2];
+            uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
+            t[0] = (uint32_t)(load_usc - G4P_CODE_BASE);
+            if (dbg && strstr(dbg, "loadconst")) {
+               /* the load program's sample + output tail (from its offset 0x4c) at a constant (0.5, 0.5) */
+               uint16_t prog[128];
+               unsigned n = 0;
+               const unsigned smpsh = strstr(dbg, "smp0") ? 0 : 8;
+               n += g4p_mov_imm(prog + n, 0x0104, 0x3f000000);
+               n += g4p_mov_imm(prog + n, 0x0106, 0x3f000000);
+               /* sample r4..r7 = image (sh0) / sampler (sh8) at (r2, r3) */
+               const uint16_t smp[] = { (uint16_t)(0x391a | (smpsh / 4) << 14), 0x4108, 0x0100, 0x0188, 0x0104, 0x8000,
+                                        0x004d };
+               memcpy(prog + n, smp, sizeof(smp));
+               n += ARRAY_SIZE(smp);
+               for (unsigned h = 0; h < 4; h++) { /* r4 + h -> f16 half h of r8 / r9 */
+                  const uint16_t pk[] = { 0x0189, (uint16_t)(0x0110 + h), (uint16_t)(0x01 | (0x01 | (4 + h) << 2) << 8),
+                                          0x01a0, 0x0b44, 0x0070 };
+                  memcpy(prog + n, pk, sizeof(pk));
+                  n += ARRAY_SIZE(pk);
+               }
+               const uint16_t out[] = { 0x0198, 0x0100, 0x0120, 0x0154, 0x0038, 0x0198, 0x0102, 0x0124, 0x0154, 0x0038,
+                                        0x211c, 0x0900, 0x8200, 0x8000 };
+               memcpy(prog + n, out, sizeof(out));
+               n += ARRAY_SIZE(out);
+               memcpy(m + ST_BG_USC2, prog, 2 * n);
+               t[0] = sbase + ST_BG_USC2;
+            }
+            if (dbg && strstr(dbg, "loadfc")) { /* the pixel position read, then red */
+               uint16_t prog[32];
+               unsigned n = 0;
+               prog[n++] = 0x211c;
+               prog[n++] = 0x6800;
+               prog[n++] = 0x004d;
+               n += g4p_mov_imm(prog + n, 0x0100, g4p_f16(1.0f));
+               n += g4p_mov_imm(prog + n, 0x0102, (uint32_t)g4p_f16(1.0f) << 16);
+               prog[n++] = 0x211c;
+               prog[n++] = 0x0900;
+               prog[n++] = 0x8200;
+               prog[n++] = 0x8000;
+               memcpy(m + ST_BG_USC2, prog, 2 * n);
+               t[0] = sbase + ST_BG_USC2;
+            }
+            if (dbg && strstr(dbg, "loadred")) { /* the launch alone: a constant red program */
+               uint16_t prog[32];
+               unsigned n = 0;
+               n += g4p_mov_imm(prog + n, 0x0100, g4p_f16(1.0f));
+               n += g4p_mov_imm(prog + n, 0x0102, (uint32_t)g4p_f16(1.0f) << 16);
+               prog[n++] = 0x211c;
+               prog[n++] = 0x0900;
+               prog[n++] = 0x8200;
+               prog[n++] = 0x8000;
+               memcpy(m + ST_BG_USC2, prog, 2 * n);
+               t[0] = sbase + ST_BG_USC2;
+            }
+            static const uint16_t eot2[] = { 0x211c, 0x0900, 0x8200, 0x8000 };
+            memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
+            rgba8 = true;
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("g4p: render-pass load: program %#" PRIx64 ", %u shareds, DMA ctl %08x", load_usc, load_shareds,
+                         mbg[2]);
+         } else if (col && !(dbg && strstr(dbg, "r32"))) {
             /* RGBA8 unorm packed (Mesa's clear colour) -> two moves of f16 pairs into the outputs, emit two */
             float c4[4];
             uint16_t prog[32];
@@ -1172,18 +1243,26 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
          }
-         if (dbg && strstr(dbg, "dumpcmd"))
+         if ((dbg && strstr(dbg, "dumpcmd")) || (!col && getenv("G4P_WSIDBG")))
             mesa_loge("g4p: clear colour DMA from %#" PRIx64 " ctl %08x: %08x", src, mbg[2], col ? *col : 0xdeadbeef);
+      } else if (getenv("G4P_WSIDBG")) {
+         mesa_loge("g4p: background data %#x not readable (pds_bgnd %016" PRIx64 " %016" PRIx64 ")", bg_data, pds_bgnd[0],
+                   pds_bgnd[1]);
       }
+      if (!(dbg && strstr(dbg, "mesabg"))) {
       const uint64_t bg0 = (uint64_t)(sbase + ST_BG_CODE) << 32 | (sbase + ST_BG_TASK);
       w64(td, 0x0b0, bg0);
       w32(td, 0x0b8, 0);
       w32(td, 0x0c0, bg_data); /* the clear-colour DMA */
-      w64(td, 0x0c8, 0x0080000000800000ULL);
+      /* shared size in units of 16 dwords at bit 55 (Mesa's BGRND3 high word: 0x0080 clears, 0x0100 a 20-dword load) */
+      const uint64_t bgsize = load_usc ? (uint64_t)MAX2(DIV_ROUND_UP(load_shareds, 16), 1) << 55 | 0x00800000
+                                       : 0x0080000000800000ULL;
+      w64(td, 0x0c8, bgsize);
       w64(td, 0x5c0, bg0);
       w32(td, 0x5c8, 0);
       w32(td, 0x5d0, bg_data);
-      w64(td, 0x5d8, 0x0080000000800000ULL);
+      w64(td, 0x5d8, bgsize);
+      }
       w32(td, 0x5f0, sbase + ST_EOT_TASK);
       w32(td, 0x5f4, sbase + ST_EOT_CODE);
       w32(td, 0x600, sbase + ST_T0);

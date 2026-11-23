@@ -1279,12 +1279,18 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
     * apple-g4p (frag_stream_pbe_state_tail): {"G4P" | 3, state word 0, state word 1, flags (bit 0: red / blue
     * swapped)} after the stream
     */
+   /* flags bit 1: a render-pass load follows: {USC address low, high, shared count} */
    if (device->ws->features.frag_stream_pbe_state_tail && job->has_pbe_cs_words0 &&
-       (uint8_t *)(stream_ptr + 4) <= state->fw_stream + ARRAY_SIZE(state->fw_stream)) {
+       (uint8_t *)(stream_ptr + 7) <= state->fw_stream + ARRAY_SIZE(state->fw_stream)) {
       *stream_ptr++ = 0x47345000U | 3U;
       *stream_ptr++ = job->pbe_cs_words0[0];
       *stream_ptr++ = job->pbe_cs_words0[1];
-      *stream_ptr++ = job->pbe_swap_rb0 ? 1U : 0U;
+      *stream_ptr++ = (job->pbe_swap_rb0 ? 1U : 0U) | (job->apple_load_usc ? 2U : 0U);
+      if (job->apple_load_usc) {
+         *stream_ptr++ = (uint32_t)job->apple_load_usc;
+         *stream_ptr++ = (uint32_t)(job->apple_load_usc >> 32);
+         *stream_ptr++ = job->apple_load_shareds;
+      }
    }
 
    state->fw_stream_len = (uint8_t *)stream_ptr - (uint8_t *)state->fw_stream;

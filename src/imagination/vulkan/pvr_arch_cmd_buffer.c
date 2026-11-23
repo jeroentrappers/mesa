@@ -769,6 +769,18 @@ static VkResult pvr_setup_texture_state_words(
                  TEXSTATE_SAMPLER_WORD1,
                  sampler) {}
 
+   if (device->ws->features.apple_usc) {
+      /*
+       * apple-g4p (9.62): the A8's sampler words (nearest, clamp to edge: pvr_arch_sampler.c) and, for the load
+       * program's normalised sample at the pixel position (iOS samples normalised), 1 / width and 1 / height in the
+       * meta words a 2D colour load does not use
+       */
+      descriptor->sampler.words[0] = (uint64_t)(0x02000000u | 2u << 12 | 2u << 9) << 32 | 0xfff;
+      descriptor->sampler.words[1] = 0;
+      descriptor->image.meta[PCO_IMAGE_META_BUFFER_ELEMS] = fui(1.0f / MAX2(image_view->vk.extent.width, 1));
+      descriptor->image.meta[PCO_IMAGE_META_PCK_INFO] = fui(1.0f / MAX2(image_view->vk.extent.height, 1));
+   }
+
    return VK_SUCCESS;
 }
 
@@ -1796,6 +1808,14 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                                         &job->view_state);
       if (result != VK_SUCCESS)
          return result;
+
+      job->apple_load_usc = 0;
+      if (cmd_buffer->device->ws->features.apple_usc &&
+          load_op_state->load_ops[0].clears_loads_state.rt_load_mask &&
+          load_op_state->load_ops[0].usc_frag_prog_bo) {
+         job->apple_load_usc = load_op_state->load_ops[0].usc_frag_prog_bo->dev_addr.addr;
+         job->apple_load_shareds = load_op_state->load_ops[0].shareds_count;
+      }
 
       job->enable_bg_tag = render_pass_info->enable_bg_tag;
       job->process_empty_tiles = render_pass_info->process_empty_tiles;

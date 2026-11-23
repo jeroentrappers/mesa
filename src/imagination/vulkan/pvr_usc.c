@@ -1255,14 +1255,26 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
                nir_uadd64_32(&b, base_addr_lo, base_addr_hi, array_offset);
          }
 
+         /*
+          * apple-g4p (9.62): no unnormalised sample known on the A8: the pixel position times (1 / width,
+          * 1 / height) from the image meta words (pvr_setup_texture_state_words), sampled normalised
+          */
+         const bool apple_norm = pvr_apple_f16_outputs && !msaa && !addr_override &&
+                                 !(load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(rt_idx));
+         nir_def *smp_coords = coords;
+         if (apple_norm)
+            smp_coords = nir_fmul(&b, coords,
+                                  nir_vec2(&b, nir_channel(&b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                                           nir_channel(&b, tex_meta, PCO_IMAGE_META_PCK_INFO)));
+
          pco_smp_params params = {
             .tex_state = tex_state,
             .smp_state = smp_state,
 
             .dest_type = nir_get_nir_type_for_glsl_type(var->type),
 
-            .nncoords = true,
-            .coords = coords,
+            .nncoords = !apple_norm,
+            .coords = smp_coords,
 
             .sampler_dim = msaa ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
 
