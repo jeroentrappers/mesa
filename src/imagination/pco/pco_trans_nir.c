@@ -2035,6 +2035,16 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
    }
 
    const pco_common_data *common = &tctx->shader->data.common;
+   if (!smp && !meta && !is_dynidx) {
+      /* apple-g4p: an image state copied after the sampler slots (9.63) */
+      for (unsigned u = 0; u < common->apple_img_count; u++) {
+         if (common->apple_img[u].set == desc_set && common->apple_img[u].binding == binding &&
+             common->apple_img[u].elem == elem) {
+            assert(start_comp + chans <= ROGUE_NUM_TEXSTATE_DWORDS);
+            return pco_ref_hwreg_vec(common->apple_img[u].start + start_comp, PCO_REG_CLASS_SHARED, chans);
+         }
+      }
+   }
    if (smp && !meta && !is_dynidx && !nir_intrinsic_flags(intr)) {
       /* apple-g4p: a sampler state copied to the low shareds (9.60) */
       for (unsigned u = 0; u < common->apple_smp_count; u++) {
@@ -2044,9 +2054,10 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
             return pco_ref_hwreg_vec(common->apple_smp[u].start + start_comp, PCO_REG_CLASS_SHARED, chans);
          }
       }
-      /* 9.63: a fifth or later sampler state shares the fourth slot (pvr_postprocess_shader_data) */
-      if (common->apple_smp_count == 4)
-         return pco_ref_hwreg_vec(common->apple_smp[3].start + start_comp, PCO_REG_CLASS_SHARED, chans);
+      /* 9.63: a thirteenth or later sampler state shares the last slot (pvr_postprocess_shader_data) */
+      if (common->apple_smp_count == ARRAY_SIZE(common->apple_smp))
+         return pco_ref_hwreg_vec(common->apple_smp[ARRAY_SIZE(common->apple_smp) - 1].start + start_comp,
+                                  PCO_REG_CLASS_SHARED, chans);
    }
    unsigned stride;
    bool is_img_smp;

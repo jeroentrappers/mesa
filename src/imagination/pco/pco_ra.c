@@ -933,7 +933,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
 
       unsigned spill_index = ra_get_best_spill_node(ra_graph);
-      if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->allocable_temps < 26) {
+      /* G4P_FSGROW24: fragment programs at most 24 (glmark2 terrain then fails to allocate, 9.63) */
+      const unsigned apple_grow_max =
+         func->parent_shader->stage == MESA_SHADER_FRAGMENT && getenv("G4P_FSGROW24") ? 24 : 26;
+      if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->allocable_temps < apple_grow_max) {
          /*
           * apple-g4p: nothing left to spill (vectors are not spilled) under the A8 cap: two more registers and
           * allocate again (the homes made so far stay; the encoder may then run short of select scratch)

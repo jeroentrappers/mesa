@@ -43,6 +43,9 @@ struct apple_enc {
    unsigned fs_depth;   /* fragment: mask pushes open (0: the next push takes an immediate source) */
    unsigned grp_scratch; /* vertex / fragment: the first per-group scratch register (after the ring) */
    pco_igrp *cur_igrp;     /* the group being encoded */
+   bool home_mapped;       /* home indices remapped by lifetime (apple_map_homes) */
+   uint8_t home_map[128];  /* home index - PCO_APPLE_HOME_BASE -> register above r31 - 32 */
+   unsigned nhomes;        /* registers above r31 the map uses */
    unsigned reload_taken;  /* reload registers r0..r2 taken as scratch in it (homes in use, 9.63) */
    unsigned disc_src;
    bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */
@@ -186,8 +189,10 @@ static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
          return pco_ref_get_reg_index(ref) == 0 ? CS_LID : ~0U;
       return pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_TEMP:
-      if (!e->cs && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) /* a home above r31 (pco_ra's spills) */
-         return 32 + pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
+      if (!e->cs && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) { /* a home above r31 (pco_ra's spills) */
+         const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
+         return 32 + (e->home_mapped && h < ARRAY_SIZE(e->home_map) ? e->home_map[h] : h);
+      }
       return e->nvtx + pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_COEFF:
       if (e->cs && pco_ref_get_reg_index(ref) < 3) /* cf0..2: the workgroup ID */
@@ -284,7 +289,7 @@ static void enc_alu2_wide(struct apple_enc *e, uint16_t dst, unsigned ra, unsign
 /* the first register above the homes pco_ra made: scratch reachable only through the wide forms */
 static unsigned high_scratch(struct apple_enc *e)
 {
-   const unsigned h = 32 + MIN2(e->shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES);
+   const unsigned h = 32 + (e->home_mapped ? e->nhomes : MIN2(e->shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES));
    e->max_temp = MAX2(e->max_temp, h + 1);
    return h;
 }
@@ -863,7 +868,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       const unsigned dim = pco_instr_get_mod(instr, PCO_OP_MOD_DIM), lod = pco_instr_get_mod(instr, PCO_OP_MOD_LOD_MODE);
       if (!ref_const(instr->src[5], &k) || !k || k > 4 || tex == ~0U || tex % 4 || tex > 0x7c || smp == ~0U ||
-          smp % 4 || smp > 12 || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
+          smp % 4 || smp > 44 || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
           (!pco_ref_is_null(group_src(igrp, instr->src[4])) && lod != PCO_LOD_MODE_BIAS) ||
           (dim != PCO_DIM_2D && dim != PCO_DIM_3D) ||
           (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE) ||
@@ -877,28 +882,42 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                       pco_instr_get_mod(instr, PCO_OP_MOD_F16));
          return false;
       }
-      if (lod == PCO_LOD_MODE_REPLACE)
-         /*
-          * explicit LOD (textureLod / texelFetch, vertex textures): no A8 form known (brkosebay's encoder has none
-          * either); the implicit-LOD sample, exact for level 0 (unmipmapped textures, vertex shaders) [M]
-          */
-         mesa_logw_once("apple-g4p: explicit-LOD samples taken as implicit-LOD samples");
-      e->max_temp = MAX2(e->max_temp, MAX2(r + 4, coords + 2));
-      const unsigned cr = coords;
+      e->max_temp = MAX2(e->max_temp, MAX2(r + 4, coords + 3));
+      unsigned cr = coords;
+      /*
+       * Apple's forms (brkosebay's sample_g4p(), from AGXMetalA8 captures): vertex samples `3d1a … 05a8 … 801c`
+       * (Apple's constant level); a fragment sample at an explicit level W3 `09a8` with the level in the register
+       * after the coordinate (2D: coordinate vector u, v, level; Zink's 3D-as-2D u, v, layer, level: the level
+       * copied next to u, v in scratch registers)
+       */
+      const bool vtx = e->shader->stage == MESA_SHADER_VERTEX, xlod = !vtx && lod == PCO_LOD_MODE_REPLACE;
+      if (xlod && dim == PCO_DIM_3D) {
+         const unsigned sc = e->nscratch;
+         if (sc + 3 > APPLE_MAX_REG + 1)
+            return false;
+         enc_alu2(e, reg_word(e, sc), coords, coords, ALU_OR);
+         enc_alu2(e, reg_word(e, sc + 1), coords + 1, coords + 1, ALU_OR);
+         enc_alu2(e, reg_word(e, sc + 2), coords + 3, coords + 3, ALU_OR);
+         e->max_temp = MAX2(e->max_temp, sc + 3);
+         cr = sc;
+      }
       /*
        * fewer than four channels (9.63): the sample writes four registers; into scratch registers, then the channels
        * wanted are moved (the registers after the destination may be live)
        */
       unsigned sd = r;
       if (k < 4) {
-         sd = e->nscratch;
+         sd = cr == e->nscratch ? e->nscratch + 3 : e->nscratch;
          if (sd + 4 > APPLE_MAX_REG + 1)
             return false;
          e->max_temp = MAX2(e->max_temp, sd + 4);
       }
       /* the sampler field is absolute: shared offset / 4, 0..12 (g4pvk TRI=4, 9.60); pipeline puts them there */
-      EMIT(e, (uint16_t)(0x391a | (smp / 4) << 14), (uint16_t)(0x4100 | 2 * sd), (uint16_t)(0x0100 | 2 * tex), 0x0188,
-           (uint16_t)(0x0100 | 2 * cr), 0x8000, 0x004d);
+      /* the sampler's four-dword slot 0..11: W0 bits 15:14 and W2 bits 10:9 (brkosebay's multi-image form) */
+      const unsigned slot = smp / 4;
+      EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)(0x4100 | 2 * sd),
+           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? 0x05a8 : xlod ? 0x09a8 : 0x0188,
+           (uint16_t)(0x0100 | 2 * cr), vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
       return true;
@@ -1195,14 +1214,24 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
     */
    const unsigned sc = e->nscratch;
    unsigned nxt = sc;
-   const unsigned tt = nxt++;
+   /* scratch below r32, else a free reload register (homes in use, 9.63: glmark2 terrain) */
+#define MOVC_SCRATCH() (nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e))
+   /* t: the select's scratch register; the fragment pair writes the destination directly when it can (below) */
+   const unsigned dhw = hw_reg(e, igrp->dests.w[0]);
+   const bool pair = e->fs && !getenv("G4P_NOFSSEL");
+   unsigned tt = pair ? ~0U : MOVC_SCRATCH();
+   if (!pair && tt > APPLE_MAX_REG)
+      return false;
 #define MOVC_TAKE(var, ref, zero)                                    \
    do {                                                              \
-      if (nxt > APPLE_MAX_REG)                                       \
+      unsigned _s = nxt <= APPLE_MAX_REG ? nxt : reload_scratch(e);  \
+      if (_s > APPLE_MAX_REG)                                        \
          return false;                                               \
-      var = movc_reg(e, ref, zero, nxt);                             \
-      if (var == nxt)                                                \
+      var = movc_reg(e, ref, zero, _s);                              \
+      if (var == _s && _s == nxt)                                    \
          nxt++;                                                      \
+      else if (var != _s && _s != nxt)                               \
+         e->reload_taken &= ~(1u << (_s - e->nvtx));                 \
    } while (0)
    unsigned regx, regy, rega, regb;
    MOVC_TAKE(regx, rx, zx);
@@ -1226,12 +1255,13 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
       cmpd = rega;
    else if (regb >= sc + 1 && regb < nxt)
       cmpd = regb;
-   else if (nxt <= APPLE_MAX_REG)
-      cmpd = nxt++;
-   else
+   else if (pair)
+      cmpd = 0; /* unused by the pair */
+   else if ((cmpd = MOVC_SCRATCH()) > APPLE_MAX_REG)
       return false;
-   e->nscratch = nxt;
-   e->max_temp = MAX2(e->max_temp, nxt);
+#undef MOVC_SCRATCH
+   e->nscratch = MAX2(e->nscratch, nxt);
+   e->max_temp = MAX2(e->max_temp, MAX2(nxt, MAX2(tt == ~0U ? 0 : tt, cmpd) + 1));
    const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
    const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
    if (e->fs && !getenv("G4P_NOFSSEL")) {
@@ -1244,6 +1274,16 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
       const unsigned code = op & 0xff;
       if (getenv("G4P_WSIDBG"))
          mesa_logi("pco/apple: fragment select pair code %02x", code);
+      /* straight into the destination when it is none of the operands (9.63), else through t */
+      if (dhw != ~0U && dhw < 128 && dhw != ca && dhw != cb && dhw != first && dhw != second) {
+         EMIT(e, 0x019a, dst, (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), (uint16_t)(0x0100 | first << 2),
+              (uint16_t)(0x6000 | code));
+         EMIT(e, 0x01f8, dst, (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
+         return true;
+      }
+      if (tt == ~0U && (tt = nxt <= APPLE_MAX_REG ? nxt : reload_scratch(e)) > APPLE_MAX_REG)
+         return false;
+      e->max_temp = MAX2(e->max_temp, tt + 1);
       EMIT(e, 0x019a, reg_word(e, tt), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), (uint16_t)(0x0100 | first << 2),
            (uint16_t)(0x6000 | code));
       EMIT(e, 0x01f8, reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
@@ -1403,7 +1443,17 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             }
             break;
          }
-         if (p != PCO_OP_PHASE_0 || !dst || !enc_move(e, dst, group_src(igrp, instr->src[0]))) {
+         {
+            /* a move onto itself (seen in phase 1, 9.63): nothing */
+            const pco_ref sr = group_src(igrp, instr->src[0]), dr = igrp->dests.w[0];
+            if (pco_ref_is_reg(sr) && pco_ref_is_reg(dr) && !ref_has_mods(sr) && hw_reg(e, sr) != ~0U &&
+                hw_reg(e, sr) == hw_reg(e, dr) && pco_ref_get_reg_class(sr) == pco_ref_get_reg_class(dr) &&
+                !igrp->hdr.end)
+               break;
+         }
+         /* phase 1 moves encode as phase 0 ones (the groups' phases do not change a lone move, 9.63) */
+         if ((p != PCO_OP_PHASE_0 && p != PCO_OP_PHASE_1) || !dst ||
+             !enc_move(e, dst, group_src(igrp, instr->src[0]))) {
             const pco_ref sr = group_src(igrp, instr->src[0]), dr = igrp->dests.w[0];
             mesa_loge("pco/apple: mbyp in phase %u: dest class %d index %u, source class %d index %u", p,
                       pco_ref_is_reg(dr) ? (int)pco_ref_get_reg_class(dr) : -1,
@@ -2077,12 +2127,131 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
    }
 }
 
+/* a home index referenced by @ref (pco_ra's spills: temporaries from PCO_APPLE_HOME_BASE), else ~0 */
+static unsigned ref_home(pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_reg_index(ref) < PCO_APPLE_HOME_BASE)
+      return ~0U;
+   const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
+   return h < 128 ? h : ~0U;
+}
+
+/*
+ * Home reuse (9.63, after brkosebay's home_reuse): pco_ra gives every spilled temporary its own home index, so a
+ * shader with more than 96 spills (glmark2 terrain: 113) ran out of registers above r31. Values whose lifetimes do
+ * not overlap share a register: per home index the first and last group that names it (program order; a home named
+ * inside a loop is live over the whole outermost loop), then a linear scan onto r32..r127.
+ */
+static bool apple_map_homes(struct apple_enc *e, pco_shader *shader)
+{
+   unsigned first[128], last[128], nidx = 0, n = 0;
+   for (unsigned h = 0; h < 128; h++)
+      first[h] = ~0U, last[h] = 0;
+   /* loops: the outermost loop of each group's block, and each loop's span */
+   struct { const pco_cf_node *loop; unsigned lo, hi; } loops[64];
+   unsigned nloops = 0;
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_block_in_func (blk, f) {
+         const pco_cf_node *outer = NULL;
+         for (const pco_cf_node *c = &blk->cf_node; c->parent; c = c->parent)
+            if (c->parent->type == PCO_CF_NODE_TYPE_LOOP)
+               outer = c->parent;
+         int li = -1;
+         for (unsigned l = 0; outer && l < nloops; l++)
+            if (loops[l].loop == outer)
+               li = l;
+         if (outer && li < 0) {
+            if (nloops == ARRAY_SIZE(loops))
+               return false;
+            li = nloops++;
+            loops[li].loop = outer;
+            loops[li].lo = ~0U;
+            loops[li].hi = 0;
+         }
+         pco_foreach_igrp_in_block (g, blk) {
+            if (li >= 0) {
+               loops[li].lo = MIN2(loops[li].lo, n);
+               loops[li].hi = MAX2(loops[li].hi, n);
+            }
+            n++;
+         }
+      }
+   }
+   n = 0;
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_block_in_func (blk, f) {
+         const pco_cf_node *outer = NULL;
+         for (const pco_cf_node *c = &blk->cf_node; c->parent; c = c->parent)
+            if (c->parent->type == PCO_CF_NODE_TYPE_LOOP)
+               outer = c->parent;
+         unsigned lo = ~0U, hi = 0;
+         for (unsigned l = 0; outer && l < nloops; l++)
+            if (loops[l].loop == outer)
+               lo = loops[l].lo, hi = loops[l].hi;
+         pco_foreach_igrp_in_block (g, blk) {
+            unsigned hs[64], nh = 0;
+            for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s) && nh < 64; i++)
+               hs[nh] = ref_home(g->srcs.s[i]), nh += hs[nh] != ~0U;
+            for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w) && nh < 64; i++)
+               hs[nh] = ref_home(g->dests.w[i]), nh += hs[nh] != ~0U;
+            for (unsigned i = 0; i < ARRAY_SIZE(g->iss.is) && nh < 64; i++)
+               hs[nh] = ref_home(g->iss.is[i]), nh += hs[nh] != ~0U;
+            pco_foreach_instr_in_igrp (in, g) {
+               pco_foreach_instr_dest (pd, in)
+                  if (nh < 64)
+                     hs[nh] = ref_home(*pd), nh += hs[nh] != ~0U;
+               pco_foreach_instr_src (ps, in)
+                  if (nh < 64)
+                     hs[nh] = ref_home(*ps), nh += hs[nh] != ~0U;
+            }
+            for (unsigned k = 0; k < nh; k++) {
+               const unsigned h = hs[k];
+               first[h] = MIN2(first[h], outer ? MIN2(lo, n) : n);
+               last[h] = MAX2(last[h], outer ? MAX2(hi, n) : n);
+               nidx = MAX2(nidx, h + 1);
+            }
+            n++;
+         }
+      }
+   }
+   /* linear scan in order of first use */
+   unsigned busy_until[PCO_APPLE_MAX_HOMES];
+   bool used[PCO_APPLE_MAX_HOMES] = { false };
+   e->nhomes = 0;
+   for (unsigned done = 0; done < nidx; done++) {
+      unsigned best = ~0U;
+      for (unsigned h = 0; h < nidx; h++)
+         if (first[h] != ~0U && (best == ~0U || first[h] < first[best]))
+            best = h;
+      if (best == ~0U)
+         break;
+      unsigned p = ~0U;
+      for (unsigned r = 0; r < PCO_APPLE_MAX_HOMES && p == ~0U; r++)
+         if (!used[r] || busy_until[r] < first[best])
+            p = r;
+      if (p == ~0U)
+         return false;
+      used[p] = true;
+      busy_until[p] = last[best];
+      e->home_map[best] = p;
+      e->nhomes = MAX2(e->nhomes, p + 1);
+      first[best] = ~0U;
+   }
+   e->home_mapped = true;
+   if (getenv("G4P_WSIDBG") && nidx > PCO_APPLE_MAX_HOMES)
+      mesa_loge("pco/apple: %u home indices share %u registers above r31", nidx, e->nhomes);
+   return true;
+}
+
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
    struct apple_enc e = { .buf = &shader->binary, .shader = shader, .cs = shader->stage == MESA_SHADER_COMPUTE,
                           .disc_src = ~0U };
    unsigned mask_at = 0;
    regs_count(shader, &e.nvtx, &e.nscratch);
+   if (!e.cs && shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE") && !apple_map_homes(&e, shader))
+      mesa_loge("pco/apple: home reuse failed: more than %u values live above r31 at once", PCO_APPLE_MAX_HOMES);
    if (e.cs) {
       e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
       e.nvtx = CS_TEMPS;

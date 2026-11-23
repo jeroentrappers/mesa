@@ -212,8 +212,18 @@ typedef struct _pco_common_data {
    struct {
       uint8_t set, binding;
       uint16_t elem, src_dw, start;
-   } apple_smp[4];
+   } apple_smp[12];
    unsigned apple_smp_count;
+
+   /**
+    * apple-g4p (9.63): image states (their four state dwords) copied to shareds after the sampler slots: the
+    * sample's image field reaches dword 124 (brkosebay's A8 layout puts the images low too).
+    */
+   struct {
+      uint8_t set, binding;
+      uint16_t elem, src_dw, start;
+   } apple_img[16];
+   unsigned apple_img_count;
 
    /** System value mappings. */
    pco_range sys_vals[SYSTEM_VALUE_MAX];

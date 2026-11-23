@@ -538,6 +538,10 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
    }
 
    for (unsigned u = 0; u < data->common.apple_smp_count; u++) {
+      if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
+         mesa_loge("apple-g4p: PDS buffer list full: sampler state %u not loaded", u);
+         break;
+      }
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_APPLE_SMP,
          .size_in_dwords = ROGUE_NUM_TEXSTATE_DWORDS,
@@ -547,11 +551,30 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       };
    }
 
+   for (unsigned u = 0; u < data->common.apple_img_count; u++) {
+      if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
+         mesa_loge("apple-g4p: PDS buffer list full: image state %u not loaded", u);
+         break;
+      }
+      /* the same DMA as a sampler state's: four dwords from the bound set */
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_APPLE_SMP,
+         .size_in_dwords = ROGUE_NUM_TEXSTATE_DWORDS,
+         .destination = data->common.apple_img[u].start,
+         .desc_set = data->common.apple_img[u].set,
+         .source_offset = data->common.apple_img[u].src_dw,
+      };
+   }
+
    for (unsigned desc_set = 0; data->common.apple_fs_ubo && desc_set < PVR_MAX_DESCRIPTOR_SETS; ++desc_set) {
       const pco_descriptor_set_data *dsd = &data->common.desc_sets[desc_set];
       for (unsigned binding = 0; binding < dsd->binding_count; ++binding) {
          if (!dsd->bindings[binding].apple_ubo.count)
             continue;
+         if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
+            mesa_loge("apple-g4p: PDS buffer list full: uniform buffer %u/%u not loaded", desc_set, binding);
+            break;
+         }
          program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
             .type = PVR_BUFFER_TYPE_APPLE_UBO,
             .size_in_dwords = dsd->bindings[binding].apple_ubo.count,
@@ -2622,10 +2645,11 @@ static void pvr_postprocess_shader_data(pco_data *data,
    const VkGraphicsPipelineCreateInfo *pGraphicsCreateInfo = pCreateInfo;
 
    /*
-    * apple-g4p (9.60): the fragment shader's sampler states first, at shareds 0 / 4 / 8 / 12 (the sample's sampler
-    * field is 2 bits of shared offset / 4); up to four distinct ones at constant indices, else none
+    * apple-g4p (9.60, 9.63): the shader's sampler states first, in four-dword slots from shared 0 (the sample's
+    * sampler field: slot 0..11); up to twelve distinct ones at constant indices, else none
     */
    data->common.apple_smp_count = 0;
+   data->common.apple_img_count = 0;
    /* 9.63: vertex shaders too (terrain's height map: a vertex texture) */
    if ((nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX) && data->common.apple_fs_ubo &&
        !getenv("G4P_NOSMPLOW")) {
@@ -2636,6 +2660,39 @@ static void pvr_postprocess_shader_data(pco_data *data,
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_tex_state_pco) {
+                  /* 9.63: an image state, copied after the sampler slots */
+                  if (!nir_src_is_const(intr->src[0])) {
+                     ok = false;
+                     continue;
+                  }
+                  const unsigned set = nir_intrinsic_desc_set(intr), binding = nir_intrinsic_binding(intr);
+                  const unsigned elem = nir_src_as_uint(intr->src[0]);
+                  bool seen = false;
+                  for (unsigned u = 0; u < data->common.apple_img_count; u++)
+                     seen |= data->common.apple_img[u].set == set && data->common.apple_img[u].binding == binding &&
+                             data->common.apple_img[u].elem == elem;
+                  if (seen)
+                     continue;
+                  if (data->common.apple_img_count == ARRAY_SIZE(data->common.apple_img) ||
+                      set >= layout->set_count) {
+                     ok = false;
+                     continue;
+                  }
+                  const struct pvr_descriptor_set_layout *sl =
+                     vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+                  if (binding >= sl->binding_count || sl->bindings[binding].offset == ~0u) {
+                     ok = false;
+                     continue;
+                  }
+                  const struct pvr_descriptor_set_layout_binding *lb = &sl->bindings[binding];
+                  const unsigned u = data->common.apple_img_count++;
+                  data->common.apple_img[u].set = set;
+                  data->common.apple_img[u].binding = binding;
+                  data->common.apple_img[u].elem = elem;
+                  data->common.apple_img[u].src_dw = (lb->offset + elem * lb->stride) / 4;
+                  continue;
+               }
                if (intr->intrinsic != nir_intrinsic_load_smp_state_pco)
                   continue;
                if (nir_intrinsic_flags(intr) || !nir_src_is_const(intr->src[0])) {
@@ -2654,13 +2711,13 @@ static void pvr_postprocess_shader_data(pco_data *data,
                   ok = false;
                   continue;
                }
-               if (data->common.apple_smp_count == 4) {
+               if (data->common.apple_smp_count == ARRAY_SIZE(data->common.apple_smp)) {
                   /*
-                   * 9.63: a fifth sampler state: only four slots are addressable (shared 0 / 4 / 8 / 12); it shares
-                   * the last one (exact when their filter / wrap words match, as glmark2 terrain's) [M]
+                   * 9.63: the sample addresses twelve four-dword sampler slots (brkosebay's multi-image form: W0
+                   * bits 15:14 and W2 bits 10:9); a thirteenth or later shares the last [M]
                    */
-                  mesa_logw_once("apple-g4p: more than four sampler states in a shader: the extra ones share the "
-                                 "fourth");
+                  mesa_logw_once("apple-g4p: more than twelve sampler states in a shader: the extra ones share the "
+                                 "last");
                   continue;
                }
                const struct pvr_descriptor_set_layout *sl =
@@ -2685,10 +2742,14 @@ static void pvr_postprocess_shader_data(pco_data *data,
          mesa_loge("apple-g4p: stage %d samplers not moved low (%s, %u shareds before)", nir->info.stage,
                    ok ? "ok" : "more than four or dynamic", data->common.shareds);
       if (!ok || data->common.shareds)
-         data->common.apple_smp_count = 0;
+         data->common.apple_smp_count = data->common.apple_img_count = 0;
+      if (getenv("G4P_NOIMGLOW"))
+         data->common.apple_img_count = 0;
       for (unsigned u = 0; u < data->common.apple_smp_count; u++)
          data->common.apple_smp[u].start = 4 * u;
-      data->common.shareds += 4 * data->common.apple_smp_count;
+      for (unsigned u = 0; u < data->common.apple_img_count; u++)
+         data->common.apple_img[u].start = 4 * (data->common.apple_smp_count + u);
+      data->common.shareds += 4 * (data->common.apple_smp_count + data->common.apple_img_count);
    }
 
    if (data->common.uses.preamble) {
