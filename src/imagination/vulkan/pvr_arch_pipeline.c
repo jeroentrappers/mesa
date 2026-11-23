@@ -2626,7 +2626,9 @@ static void pvr_postprocess_shader_data(pco_data *data,
     * field is 2 bits of shared offset / 4); up to four distinct ones at constant indices, else none
     */
    data->common.apple_smp_count = 0;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && data->common.apple_fs_ubo && !getenv("G4P_NOSMPLOW")) {
+   /* 9.63: vertex shaders too (terrain's height map: a vertex texture) */
+   if ((nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX) && data->common.apple_fs_ubo &&
+       !getenv("G4P_NOSMPLOW")) {
       bool ok = true;
       nir_foreach_function_impl (impl, nir) {
          nir_foreach_block (block, impl) {
@@ -2648,8 +2650,17 @@ static void pvr_postprocess_shader_data(pco_data *data,
                           data->common.apple_smp[u].elem == elem;
                if (seen)
                   continue;
-               if (data->common.apple_smp_count == 4 || set >= layout->set_count) {
+               if (set >= layout->set_count) {
                   ok = false;
+                  continue;
+               }
+               if (data->common.apple_smp_count == 4) {
+                  /*
+                   * 9.63: a fifth sampler state: only four slots are addressable (shared 0 / 4 / 8 / 12); it shares
+                   * the last one (exact when their filter / wrap words match, as glmark2 terrain's) [M]
+                   */
+                  mesa_logw_once("apple-g4p: more than four sampler states in a shader: the extra ones share the "
+                                 "fourth");
                   continue;
                }
                const struct pvr_descriptor_set_layout *sl =
@@ -2670,6 +2681,9 @@ static void pvr_postprocess_shader_data(pco_data *data,
             }
          }
       }
+      if ((!ok || data->common.shareds) && data->common.apple_smp_count && getenv("G4P_WSIDBG"))
+         mesa_loge("apple-g4p: stage %d samplers not moved low (%s, %u shareds before)", nir->info.stage,
+                   ok ? "ok" : "more than four or dynamic", data->common.shareds);
       if (!ok || data->common.shareds)
          data->common.apple_smp_count = 0;
       for (unsigned u = 0; u < data->common.apple_smp_count; u++)

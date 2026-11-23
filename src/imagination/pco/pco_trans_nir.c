@@ -2044,6 +2044,9 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
             return pco_ref_hwreg_vec(common->apple_smp[u].start + start_comp, PCO_REG_CLASS_SHARED, chans);
          }
       }
+      /* 9.63: a fifth or later sampler state shares the fourth slot (pvr_postprocess_shader_data) */
+      if (common->apple_smp_count == 4)
+         return pco_ref_hwreg_vec(common->apple_smp[3].start + start_comp, PCO_REG_CLASS_SHARED, chans);
    }
    unsigned stride;
    bool is_img_smp;
