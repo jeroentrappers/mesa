@@ -229,11 +229,11 @@ static unsigned src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scrat
 
 /*
  * a shared register move `0198 d ss (0x4100 | n >> 5 << 1) 0154 0038`, ss = 0x0181 | (n & 31) << 2 (iOS: sh0..11;
- * sh32..127: word 3 bits 2:1, g4pvk TRI=F with the UBO at sh36 / 64 / 100, 9.60)
+ * sh32..255: word 3 bits 3:1, g4pvk TRI=F with the UBO at sh36 / 64 / 100 / 128 / 164 / 204, 9.60)
  */
 static bool enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
 {
-   if (n >= 128)
+   if (n >= 256)
       return false;
    EMIT(e, 0x0198, dst, (uint16_t)(0x0181 | (n & 31) << 2), (uint16_t)(0x4100 | (n >> 5) << 1), 0x0154, 0x0038);
    return true;
@@ -243,6 +243,25 @@ static bool enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
  * a register above r31 into @dst: the two-source OR of it with itself, the sources' bit 0 set and r >> 5 in an
  * extension word (A at bit 1, B at bit 9), as Apple's compiler and the A10 port write it (re/COMPARE-BRKOSEBAY-A8.md)
  */
+/* d = a op b with either source above r31 (the extension word form); plain form otherwise */
+static void enc_alu2_wide(struct apple_enc *e, uint16_t dst, unsigned ra, unsigned rb, uint16_t op)
+{
+   if (ra < 32 && rb < 32) {
+      enc_alu2(e, dst, ra, rb, op);
+      return;
+   }
+   EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(0x0101 | (ra & 31) << 2 | (rb & 31) << 10),
+        (uint16_t)(0x0100 | (ra >> 5) << 1 | (rb >> 5) << 9), op);
+}
+
+/* the first register above the homes pco_ra made: scratch reachable only through the wide forms */
+static unsigned high_scratch(struct apple_enc *e)
+{
+   const unsigned h = 32 + MIN2(e->shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES);
+   e->max_temp = MAX2(e->max_temp, h + 1);
+   return h;
+}
+
 static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
 {
    EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(0x0101 | (r & 31) << 2 | (r & 31) << 10),
@@ -691,18 +710,41 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const pco_ref w = persp ? group_src(igrp, instr->src[2]) : pco_ref_hwreg(0, PCO_REG_CLASS_COEFF);
       const unsigned r = hw_reg(e, d);
       if (e->shader->stage != MESA_SHADER_FRAGMENT || !ref_const(instr->src[persp ? 3 : 2], &k) || !k || k > 4 ||
-          r + k > APPLE_MAX_REG + 1 ||
+          r + k > 128 ||
           pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE) != PCO_ITR_MODE_PIXEL ||
           pco_instr_get_mod(instr, PCO_OP_MOD_SAT) || !pco_ref_is_reg(cf) ||
           pco_ref_get_reg_class(cf) != PCO_REG_CLASS_COEFF || !pco_ref_is_reg(w) ||
           pco_ref_get_reg_class(w) != PCO_REG_CLASS_COEFF || pco_ref_get_reg_index(w) != 0 ||
-          pco_ref_get_reg_index(cf) > 0xff)
+          pco_ref_get_reg_index(cf) > 0xff) {
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("pco/apple: fitr refused: stage %d k %u r %u mode %u sat %u cf %u", e->shader->stage, k, r,
+                      pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE), pco_instr_get_mod(instr, PCO_OP_MOD_SAT),
+                      pco_ref_is_reg(cf) ? pco_ref_get_reg_index(cf) : ~0u);
          return false;
+      }
       /*
        * pairs of components (9.35: coefficients 4 apart per component, 2-component f32 iterates): an odd last
        * component goes through a scratch pair and a move
        */
       const unsigned c0 = pco_ref_get_reg_index(cf);
+      if (r + k > APPLE_MAX_REG + 1 && r < 128) {
+         /* a destination past r31: iterate into scratch pairs, then move each component into place */
+         const unsigned base = e->nscratch;
+         if (base + ((k + 1) & ~1u) > APPLE_MAX_REG + 1) {
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("pco/apple: fitr past r31: no scratch pair (r %u k %u scratch %u)", r, k, base);
+            return false;
+         }
+         e->max_temp = MAX2(e->max_temp, base + ((k + 1) & ~1u));
+         for (unsigned c = 0; c < k; c += 2)
+            EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (base + c)), (uint16_t)(c0 + 4 * c));
+         EMIT(e, 0x004d);
+         for (unsigned c = 0; c < k; c++) {
+            e->max_temp = MAX2(e->max_temp, r + c + 1);
+            enc_alu2(e, reg_word(e, r + c), base + c, base + c, ALU_OR);
+         }
+         return true;
+      }
       for (unsigned c = 0; c < k; c += 2) {
          if (c + 1 < k) {
             e->max_temp = MAX2(e->max_temp, r + c + 2);
@@ -913,6 +955,10 @@ static bool movc_operand(pco_igrp *igrp, pco_ref ref, pco_ref *out, bool *zero, 
          *zero = true;
          return true;
       }
+      if (pk && pk->op == PCO_OP_PCK && pco_instr_get_mod(pk, PCO_OP_MOD_PCK_FMT) == PCO_PCK_FMT_ONE) {
+         *out = pco_ref_imm32(0x3f800000); /* pck.one: 1.0f (materialised by movc_reg) */
+         return true;
+      }
    }
    return false;
 }
@@ -920,6 +966,11 @@ static bool movc_operand(pco_igrp *igrp, pco_ref ref, pco_ref *out, bool *zero, 
 /* an operand in a register: zero / constants / shared registers through a scratch register */
 static unsigned movc_reg(struct apple_enc *e, pco_ref ref, bool zero, unsigned sc)
 {
+   if (pco_ref_is_imm(ref) && sc <= APPLE_MAX_REG) {
+      e->max_temp = MAX2(e->max_temp, sc + 1);
+      enc_mov_imm(e, reg_word(e, sc), pco_ref_get_imm(ref));
+      return sc;
+   }
    if (zero) {
       if (sc > APPLE_MAX_REG)
          return ~0U;
@@ -1271,8 +1322,11 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                /* out of scratch: the product in the destination, unless the addend lives there */
                const unsigned dr = hw_reg(e, igrp->dests.w[0]);
                if (dr == ~0U || dr == r[2]) {
-                  unsupported(e, "fmad scratch", instr->op);
-                  return;
+                  /* then in the register above the homes, added back through the wide form */
+                  const unsigned h = high_scratch(e);
+                  enc_alu2(e, reg_word(e, h), r[0], r[1], ALU_FMUL);
+                  enc_alu2_wide(e, dst, h, r[2], ALU_FADD);
+                  break;
                }
                enc_alu2(e, dst, r[0], r[1], ALU_FMUL);
                enc_alu2(e, dst, dr, r[2], ALU_FADD);

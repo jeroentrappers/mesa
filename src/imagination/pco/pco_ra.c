@@ -1254,7 +1254,7 @@ bool pco_ra(pco_shader *shader)
          }
       }
       const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
-                           shader->stage == MESA_SHADER_FRAGMENT ? 22 :
+                           shader->stage == MESA_SHADER_FRAGMENT ? 18 : /* output base (<= 4) + 18 + mask + position (2) + 6 scratch; homes for the rest */
                            shader->stage == MESA_SHADER_VERTEX ? MAX2(10, MIN2(24, 25 - MIN2(nvi, 15))) : 24; /* selects need 6 scratch; the rest goes to homes */
       max_temps = MIN2(max_temps, lim);
       opt_temps = MIN2(opt_temps, lim);
