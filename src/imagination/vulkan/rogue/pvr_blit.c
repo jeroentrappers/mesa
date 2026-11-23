@@ -275,7 +275,10 @@ static bool apple_blit_region(struct pvr_cmd_buffer *cmd_buffer, const struct pv
 
    if (!cmd_buffer->device->ws->features.apple_usc || src->vk.format != dst->vk.format ||
        vk_format_get_blocksize(src->vk.format) != 4 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
-       !((sw == dw && sh == dh) || ((sw == 2 * dw || (sw == 1 && dw == 1)) && (sh == 2 * dh || (sh == 1 && dh == 1)))) ||
+       /* same size, or a 2:1 step per axis: 2n or 2n + 1 (odd mip sizes, the last row / column dropped) -> n */
+       !((sw == dw && sh == dh) ||
+         ((sw == 2 * dw || sw == 2 * dw + 1 || (sw == 1 && dw == 1)) &&
+          (sh == 2 * dh || sh == 2 * dh + 1 || (sh == 1 && dh == 1)))) ||
        r->srcOffsets[1].z - r->srcOffsets[0].z != 1 || r->dstOffsets[1].z - r->dstOffsets[0].z != 1 ||
        !apple_img_span(src, &r->srcSubresource, r->srcOffsets[0], &s) ||
        !apple_img_span(dst, &r->dstSubresource, r->dstOffsets[0], &d))
