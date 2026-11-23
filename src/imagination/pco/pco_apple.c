@@ -2401,9 +2401,18 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    /* scratch registers for constants: the first ones the shader does not use */
    const unsigned scratch = e.nscratch;
    e.grp_scratch = e.nscratch;
+   /*
+    * 9.65: per-group scratch past r31 (vertex inputs + RA temporaries + mask fill r0..r31: glmark2 terrain.vert, 11 + 20
+    * + 1) runs into the homes, which start at r32: they then start above the scratch (6 for a group, up to 4 more in the
+    * sample / unpck paths)
+    */
+   if (!e.cs && shader->data.common.spilled_temps && e.grp_scratch + 10 > 32)
+      e.home_skip = MAX2(e.home_skip, e.grp_scratch + 10 - 32);
    if (getenv("G4P_REGDBG"))
-      mesa_loge("pco/apple: stage %d: nvtx %u, ring %u x %u, group scratch from r%u, RA temps %u", shader->stage, e.nvtx,
-                e.ring_base, e.ring_blocks, e.nscratch, shader->data.common.temps);
+      mesa_loge("pco/apple: stage %d: nvtx %u, ring %u x %u, group scratch from r%u, RA temps %u, homes from r%u", shader->stage,
+                e.nvtx, e.ring_base, e.ring_blocks, e.nscratch, shader->data.common.temps, 32 + e.home_skip);
+   if (!e.cs && 32 + e.home_skip + (e.home_mapped ? e.nhomes : MIN2(shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES)) > 128)
+      mesa_loge("pco/apple: homes past r127 (from r%u)", 32 + e.home_skip);
 
    util_dynarray_init(&shader->binary, shader);
    if (e.pos_reg) {
