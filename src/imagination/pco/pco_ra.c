@@ -1057,7 +1057,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                   }
 
                   src = pco_ref_offset(src, u);
-                  src = pco_ref_offset(src, ctx->temp_alloc_offset);
+                  /*
+                   * apple-g4p (9.64): only allocated registers move with temp_alloc_offset (3 with the A8's reload
+                   * temporaries): a constant register source moved too, sc75 (0.5) read as sc78 (0.0625) in a vec
+                   * (glmark2 terrain's noise)
+                   */
+                  if (pco_ref_is_ssa(*psrc) || pco_ref_is_vreg(*psrc))
+                     src = pco_ref_offset(src, ctx->temp_alloc_offset);
 
                   pco_ref_xfer_mods(&src, psrc, false);
 

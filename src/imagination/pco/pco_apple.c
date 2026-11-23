@@ -123,10 +123,20 @@ static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
  * r = imm, 32-bit immediate form (8.52); @dst is the destination operand word (0x0300 | 2r: temporary,
  * 0x0100 | 2r: pixel output, 16-bit indexed).
  */
+static void enc_alu_lit(struct apple_enc *e, uint16_t dst, uint32_t imm, unsigned rb, uint16_t code, bool negb);
+
 static void enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
 {
-   uint16_t w[7];
+   uint16_t w[8];
    unsigned n = 0;
+
+   if (getenv("G4P_MOVALU") && (dst & 0xfe00) == 0 && (dst & 0xff) / 2 < 32) {
+      /* experiment (9.64): the immediate through ALU forms only: d = d ^ d; d = imm | d */
+      const unsigned r = (dst & 0xff) / 2;
+      EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(r << 2 | (0x01 | r << 2) << 8), 0x00c6);
+      enc_alu_lit(e, dst, imm, r, 0x00ce, false);
+      return;
+   }
 
    w[n++] = 0x0198 | ((imm >> 9) & 1) << 13;
    w[n++] = dst;
@@ -139,6 +149,8 @@ static void enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    }
    w[n++] = 0x0154;
    w[n++] = 0x0038;
+   if (getenv("G4P_MOVWAIT")) /* experiment (9.64): a wait after each immediate move */
+      w[n++] = 0x004d;
    emit(e, w, n);
 }
 
