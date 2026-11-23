@@ -306,8 +306,11 @@ static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
  */
 static unsigned reload_scratch(struct apple_enc *e)
 {
-   if (!e->shader->data.common.spilled_temps || !e->cur_igrp)
+   if (!e->shader->data.common.spilled_temps || !e->cur_igrp || getenv("G4P_NORELOADSC"))
       return ~0U;
+   if (getenv("G4P_RELOADDBG"))
+      mesa_loge("pco/apple: reload scratch in a group of op %u (taken %x)", e->cur_igrp->instrs[0] ?
+                e->cur_igrp->instrs[0]->op : 999, e->reload_taken);
    for (unsigned k = 0; k < 3; k++) {
       /* temporaries 0..2 are hardware registers nvtx + 0..2 (after the vertex inputs / pixel outputs) */
       const unsigned hk = e->nvtx + k;
@@ -979,6 +982,11 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           pco_ref_get_chans(igrp->srcs.s[2]) < 2)
          return false;
       /* halves: dest word 0x?3xx | 2d (+1 for the high half), the 16-bit index of the 32-bit register d */
+      if (getenv("G4P_PCKDELAY") && e->nscratch <= APPLE_MAX_REG) {
+         /* experiment (9.64): one unrelated instruction between the producer and the pack */
+         enc_mov_imm(e, reg_word(e, e->nscratch), 0);
+         e->max_temp = MAX2(e->max_temp, e->nscratch + 1);
+      }
       for (unsigned h = 0; h < 2; h++)
          EMIT(e, e->fs ? 0x0189 : 0x1189, (uint16_t)(dst + h), (uint16_t)(0x01 | (0x01 | (rs + h) << 2) << 8), 0x01a0,
               0x0b44, 0x0070);
@@ -1085,6 +1093,16 @@ static bool movc_operand(pco_igrp *igrp, pco_ref ref, pco_ref *out, bool *zero, 
    const enum pco_io io = pco_ref_get_io(ref);
    if (io >= PCO_IO_S0 && io < PCO_IO_S0 + 6) {
       *out = igrp->srcs.s[io - PCO_IO_S0];
+      /*
+       * modifiers on the io reference (a phase-0 `mbyp ft0, s0.abs`) carry over to the register (9.64: glmark2
+       * terrain's step(1 - |x| - |y|, 0), folded by pco into a compare of |x|, compared x)
+       */
+      if (ref.abs) {
+         out->abs = true;
+         out->neg = false;
+      }
+      out->neg ^= ref.neg;
+      out->flr |= ref.flr;
       return true;
    }
    if (io >= PCO_IO_IS0 && io < PCO_IO_IS0 + 6)
@@ -1517,6 +1535,12 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             unsupported(e, "alu form", instr->op);
             return;
          }
+         /*
+          * saturate (9.64): bit 1 of the operation (brkosebay's binop_code | 2: fadd 44 -> 46, fmul 48 -> 4a, fma
+          * 4c -> 4e); it was dropped, and pco folds max(x, 0) / clamp into fadd.sat x, 0 (glmark2 terrain's noise)
+          */
+         const uint16_t sat = instr->op != PCO_OP_MIN && instr->op != PCO_OP_MAX && pco_instr_has_mod(instr, PCO_OP_MOD_SAT) &&
+                              pco_instr_get_mod(instr, PCO_OP_MOD_SAT) ? 2 : 0;
          if ((instr->op == PCO_OP_FADD || instr->op == PCO_OP_FMUL) && !getenv("G4P_NOLIT")) {
             /* a constant source as the literal (no move into a scratch register) */
             const pco_ref s0 = group_src(igrp, instr->src[0]), s1 = group_src(igrp, instr->src[1]);
@@ -1533,7 +1557,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                      e->max_temp = MAX2(e->max_temp, rb == sc ? sc + 1 : sc);
                      if (getenv("G4P_WSIDBG"))
                         mesa_logi("pco/apple: literal %s %08x fs %d", instr->op == PCO_OP_FADD ? "fadd" : "fmul", kv, e->fs);
-                     enc_alu_lit(e, dst, kv, rb, instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL, negb);
+                     enc_alu_lit(e, dst, kv, rb, (instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat, negb);
                      break;
                   }
                }
@@ -1571,7 +1595,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                e->max_temp = MAX2(e->max_temp, fsc);
                EMIT(e, (uint16_t)((e->fs ? 0x01 : 0x39) << 8 | 0x9a), dst,
                     (uint16_t)(q[0] << 2 | (0x01 | q[1] << 2) << 8), (uint16_t)(q[2] << 2 | 0x0100),
-                    (uint16_t)(0x4c | neg << 8));
+                    (uint16_t)((0x4c | sat) | neg << 8));
                break;
             }
          }
@@ -1600,15 +1624,15 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   /* then in the register above the homes, added back through the wide form */
                   const unsigned h = high_scratch(e);
                   enc_alu2(e, reg_word(e, h), r[0], r[1], ALU_FMUL);
-                  enc_alu2_wide(e, dst, h, r[2], ALU_FADD);
+                  enc_alu2_wide(e, dst, h, r[2], ALU_FADD | sat);
                   break;
                }
                enc_alu2(e, dst, r[0], r[1], ALU_FMUL);
-               enc_alu2(e, dst, dr, r[2], ALU_FADD);
+               enc_alu2(e, dst, dr, r[2], ALU_FADD | sat);
             } else {
                e->max_temp = MAX2(e->max_temp, sc + 1);
                enc_alu2(e, reg_word(e, sc), r[0], r[1], ALU_FMUL);
-               enc_alu2(e, dst, sc, r[2], ALU_FADD);
+               enc_alu2(e, dst, sc, r[2], ALU_FADD | sat);
                sc++;
             }
          } else if (instr->op == PCO_OP_MIN || instr->op == PCO_OP_MAX) {
@@ -1631,7 +1655,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             }
             EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(r[0] << 2 | (0x01 | r[1] << 2) << 8), opw, 0x0008);
          } else {
-            enc_alu2(e, dst, r[0], r[1], instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL);
+            enc_alu2(e, dst, r[0], r[1], (instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat);
          }
          if (!ring)
             e->nscratch = sc;
@@ -2333,6 +2357,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    /* scratch registers for constants: the first ones the shader does not use */
    const unsigned scratch = e.nscratch;
    e.grp_scratch = e.nscratch;
+   if (getenv("G4P_REGDBG"))
+      mesa_loge("pco/apple: stage %d: nvtx %u, ring %u x %u, group scratch from r%u, RA temps %u", shader->stage, e.nvtx,
+                e.ring_base, e.ring_blocks, e.nscratch, shader->data.common.temps);
 
    util_dynarray_init(&shader->binary, shader);
    if (e.pos_reg) {
