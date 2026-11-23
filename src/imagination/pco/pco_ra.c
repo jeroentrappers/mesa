@@ -383,7 +383,7 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 {
    const unsigned n = ctx->spilled_temps++;
    const pco_ref home = pco_ref_hwreg(PCO_APPLE_HOME_BASE + n, PCO_REG_CLASS_TEMP);
-   const pco_ref r = pco_ref_hwreg(n % 3, PCO_REG_CLASS_TEMP);
+   pco_ref r = pco_ref_hwreg(n % 3, PCO_REG_CLASS_TEMP);
 
    pco_foreach_instr_in_func (instr, func) {
       pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
@@ -406,6 +406,19 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
          if (psrc->val != spill_index)
             continue;
          if (!load_done) {
+            /* a reload register no other source of this instruction holds (earlier spills reloaded into r0..r2) */
+            unsigned busy = 0;
+            pco_foreach_instr_src (pother, instr) {
+               if (pco_ref_is_reg(*pother) && pco_ref_get_reg_class(*pother) == PCO_REG_CLASS_TEMP &&
+                   pco_ref_get_reg_index(*pother) < 3)
+                  busy |= 1u << pco_ref_get_reg_index(*pother);
+            }
+            unsigned k = 0;
+            while (k < 3 && (busy & (1u << k)))
+               k++;
+            if (k == 3)
+               mesa_loge("pco/apple: more than three reloaded homes in one instruction");
+            r = pco_ref_hwreg(k % 3, PCO_REG_CLASS_TEMP);
             pco_mbyp(&b, r, home);
             load_done = true;
          }
@@ -1233,7 +1246,7 @@ bool pco_ra(pco_shader *shader)
       }
       const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
                            shader->stage == MESA_SHADER_FRAGMENT ? 22 :
-                           shader->stage == MESA_SHADER_VERTEX ? MAX2(12, MIN2(24, 29 - MIN2(nvi, 17))) : 24;
+                           shader->stage == MESA_SHADER_VERTEX ? MAX2(10, MIN2(24, 25 - MIN2(nvi, 15))) : 24; /* selects need 6 scratch; the rest goes to homes */
       max_temps = MIN2(max_temps, lim);
       opt_temps = MIN2(opt_temps, lim);
    }
