@@ -1264,6 +1264,9 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    e->max_temp = MAX2(e->max_temp, MAX2(nxt, MAX2(tt == ~0U ? 0 : tt, cmpd) + 1));
    const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
    const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
+   if (getenv("G4P_SELDBG"))
+      mesa_loge("pco/apple: select type %u cond %u (as %u) unary %d za %d zb %d op %04x swap %d inv %d a r%u b r%u x r%u "
+                "y r%u", type, cond, c, unary, za, zb, op, swap, inv, rega, regb, regx, regy);
    if (e->fs && !getenv("G4P_NOFSSEL")) {
       /*
        * fragment select as Apple's A8 compiler writes it (brkosebay's compare_write / predicated_move):
@@ -1274,19 +1277,29 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
       const unsigned code = op & 0xff;
       if (getenv("G4P_WSIDBG"))
          mesa_logi("pco/apple: fragment select pair code %02x", code);
+      /*
+       * in this form code 5d is a > b, strict (brkosebay's FGT): glmark2 terrain's step() was wrong where the operands
+       * were equal (9.63). a >= b as !(b > a): the operands and the two values exchanged (their relation-control
+       * form 61 59 00 10 came out wrong here)
+       */
+      unsigned pa = ca, pb = cb, pt = first, pf = second;
+      if (op == 0x615d) {
+         pa = cb, pb = ca;
+         pt = second, pf = first;
+      }
+      const uint16_t cw = (uint16_t)(0x6000 | code);
       /* straight into the destination when it is none of the operands (9.63), else through t */
       if (dhw != ~0U && dhw < 128 && dhw != ca && dhw != cb && dhw != first && dhw != second) {
-         EMIT(e, 0x019a, dst, (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), (uint16_t)(0x0100 | first << 2),
-              (uint16_t)(0x6000 | code));
-         EMIT(e, 0x01f8, dst, (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
+         EMIT(e, 0x019a, dst, (uint16_t)(pa << 2 | (0x01 | pb << 2) << 8), (uint16_t)(0x0100 | pt << 2), cw);
+         EMIT(e, 0x01f8, dst, (uint16_t)(0x0100 | pf << 2), 0x0154, 0x0038);
          return true;
       }
       if (tt == ~0U && (tt = nxt <= APPLE_MAX_REG ? nxt : reload_scratch(e)) > APPLE_MAX_REG)
          return false;
       e->max_temp = MAX2(e->max_temp, tt + 1);
-      EMIT(e, 0x019a, reg_word(e, tt), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), (uint16_t)(0x0100 | first << 2),
-           (uint16_t)(0x6000 | code));
-      EMIT(e, 0x01f8, reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
+      EMIT(e, 0x019a, reg_word(e, tt), (uint16_t)(pa << 2 | (0x01 | pb << 2) << 8), (uint16_t)(0x0100 | pt << 2),
+           cw);
+      EMIT(e, 0x01f8, reg_word(e, tt), (uint16_t)(0x0100 | pf << 2), 0x0154, 0x0038);
       EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
       return true;
    }
