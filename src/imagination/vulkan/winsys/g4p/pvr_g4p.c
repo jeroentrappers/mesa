@@ -1595,6 +1595,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    if (result != VK_SUCCESS)
       return result;
    struct drm_apple_g4p_submit_render s = { .ta_cmd = (uintptr_t)ta, .td_cmd = (uintptr_t)td };
+   if (getenv("G4P_TDDUMP")) { /* debug: the TA / 3D command words, for diffing two renders */
+      for (unsigned i = 0; i < ARRAY_SIZE(ta); i += 8)
+         mesa_loge("g4p: ta %03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, ta[i], ta[i + 1], ta[i + 2],
+                   ta[i + 3], ta[i + 4], ta[i + 5], ta[i + 6], ta[i + 7]);
+      for (unsigned i = 0; i < ARRAY_SIZE(td); i += 8)
+         mesa_loge("g4p: td %03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, td[i], td[i + 1], td[i + 2],
+                   td[i + 3], td[i + 4], td[i + 5], td[i + 6], td[i + 7]);
+   }
    result = g4p_ioctl(ws->render_fd, DRM_IOCTL_APPLE_G4P_SUBMIT_RENDER, &s, VK_ERROR_DEVICE_LOST);
    if (result != VK_SUCCESS)
       return result;

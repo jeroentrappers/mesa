@@ -332,6 +332,18 @@ void pvr_image_init(struct pvr_device *device,
    if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format))
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+   /*
+    * Apple A8 (9.66): the ISP's depth / stencil load and store cover whole 32x32 tiles (ZLSCTL's extent is in tiles),
+    * so a linear depth image needs rows and columns up to the tile boundary; otherwise the store runs past its
+    * allocation (glmark2 terrain's 750x1334 depth buffer wrote into the next image: coloured bands)
+    */
+   if (device->ws->features.apple_usc && vk_format_is_depth_or_stencil(image->vk.format) &&
+       image->memlayout == PVR_MEMLAYOUT_LINEAR) {
+      for (uint8_t i = 0; i < image->plane_count; i++) {
+         image->planes[i].physical_extent.width = align(image->planes[i].physical_extent.width, 32);
+         image->planes[i].physical_extent.height = align(image->planes[i].physical_extent.height, 32);
+      }
+   }
    pvr_image_setup_mip_levels(image);
 }
 
