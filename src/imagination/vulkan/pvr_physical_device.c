@@ -621,8 +621,12 @@ static bool pvr_physical_device_get_properties(
       &pdevice->dev_runtime_info;
 
    /* Default value based on the minimum value found in all existing cores. */
+   /*
+    * apple-g4p (9.69): no MSAA on the A8 path yet (multisampled renders hung the GPU under the Vulkan CTS): one
+    * sample only until it is (G4P_MSAA=1 offers Rogue's count again)
+    */
    const uint32_t max_multisample =
-      PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4);
+      pdevice->ws->features.apple_usc && !getenv("G4P_MSAA") ? 1 : PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4);
 
    UNUSED const uint32_t sub_pixel_precision =
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;

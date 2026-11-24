@@ -749,8 +749,10 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    } else {
       /* Default value is the minimum value found in all existing cores. */
+      /* apple-g4p: one sample only (see pvr_physical_device.c, 9.69) */
       const uint32_t max_multisample =
-         PVR_GET_FEATURE_VALUE(&pdevice->dev_info, max_multisample, 4);
+         pdevice->ws->features.apple_usc && !getenv("G4P_MSAA") ? 1
+                                                               : PVR_GET_FEATURE_VALUE(&pdevice->dev_info, max_multisample, 4);
 
       const uint32_t max_sample_bits = ((max_multisample << 1) - 1);
 
