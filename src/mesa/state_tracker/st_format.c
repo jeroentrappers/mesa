@@ -208,6 +208,10 @@ struct format_mapping
       PIPE_FORMAT_A8R8G8B8_UNORM, \
       0
 
+/*
+ * 8-bit formats with an unused / alpha channel before 565: a driver without RGBX or 3-byte formats (the Apple A8
+ * through Zink) otherwise gets RGB565 for GL_RGB / GL_RGB8 and loses precision in render-to-texture
+ */
 #define DEFAULT_RGB_FORMATS \
       PIPE_FORMAT_R8G8B8X8_UNORM, \
       PIPE_FORMAT_B8G8R8X8_UNORM, \
@@ -215,8 +219,12 @@ struct format_mapping
       PIPE_FORMAT_X8R8G8B8_UNORM, \
       PIPE_FORMAT_B8G8R8_UNORM, \
       PIPE_FORMAT_X8B8G8R8_UNORM, \
+      PIPE_FORMAT_B8G8R8A8_UNORM, \
+      PIPE_FORMAT_R8G8B8A8_UNORM, \
+      PIPE_FORMAT_A8B8G8R8_UNORM, \
+      PIPE_FORMAT_A8R8G8B8_UNORM, \
       PIPE_FORMAT_B5G6R5_UNORM, \
-      DEFAULT_RGBA_FORMATS
+      0
 
 #define DEFAULT_SRGBA_FORMATS \
       PIPE_FORMAT_R8G8B8A8_SRGB, \
