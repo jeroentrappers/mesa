@@ -607,7 +607,8 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          if (v > APPLE_MAX_REG || n > APPLE_MAX_REG)
             return false;
          if (sop == PCO_SHIFTOP_SHR)
-            EMIT(e, 0x199a, dst, (uint16_t)(0x01 | (0x01 | v << 2) << 8), 0x0120, (uint16_t)(0x0100 | n << 2), 0x04f4);
+            EMIT(e, e->cs ? 0x199a : e->fs ? 0x019a : 0x199a, dst, (uint16_t)(0x01 | (0x01 | v << 2) << 8), 0x0120,
+                 (uint16_t)(0x0100 | n << 2), 0x04f4); /* fragment: the bank bits cleared (9.59) [M: 9.67] */
          else
             enc_alu2(e, dst, v, n, 0x00fc);
          return true;
@@ -1707,7 +1708,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       }
       case PCO_OP_BBYP0BM:
          /* the shift group's bypass of its value (s1) into the bitwise pipeline: part of PCO_OP_SHIFT */
-         if (!e->cs || p != PCO_OP_PHASE_0 || !igrp->instrs[PCO_OP_PHASE_2] ||
+         if (p != PCO_OP_PHASE_0 || !igrp->instrs[PCO_OP_PHASE_2] ||
              igrp->instrs[PCO_OP_PHASE_2]->op != PCO_OP_SHIFT) {
             unsupported(e, "bbyp0bm form", instr->op);
             return;
@@ -1747,8 +1748,11 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_SHIFT:
       case PCO_OP_ADD64_32:
       case PCO_OP_ST:
-         /* compute; vertex and fragment programs: loads and their 64-bit address adds (9.53, 9.60), not shifts / stores */
-         if ((!e->cs && instr->op != PCO_OP_LD && instr->op != PCO_OP_ADD64_32) || igrp->hdr.end ||
+         /*
+          * compute; vertex and fragment programs: loads, their 64-bit address adds (9.53, 9.60) and shifts (9.67: the
+          * packing of 565 / 5551 targets), not stores
+          */
+         if ((!e->cs && instr->op == PCO_OP_ST) || igrp->hdr.end ||
              !enc_int(e, igrp, instr))
             unsupported(e, pco_op_info[instr->op].str, instr->op);
          if (e->failed)

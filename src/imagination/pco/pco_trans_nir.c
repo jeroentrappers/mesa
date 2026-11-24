@@ -4214,6 +4214,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
                         .pck_fmt = PCO_PCK_FMT_F16F16);
       break;
 
+
    case nir_op_pack_snorm_4x8:
       instr = pco_pck(&tctx->b,
                       dest,
@@ -4300,9 +4301,9 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    default:
-      printf("Unsupported alu instruction: \"");
-      nir_print_instr(&alu->instr, stdout);
-      printf("\"\n");
+      fprintf(stderr, "Unsupported alu instruction: \"");
+      nir_print_instr(&alu->instr, stderr);
+      fprintf(stderr, "\"\n");
       UNREACHABLE("");
    }
 

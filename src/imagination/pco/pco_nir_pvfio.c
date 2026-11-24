@@ -361,8 +361,19 @@ static bool lower_pfo_store(nir_builder *b,
          bits[i] = pdesc->channel[i].size;
          chans[i] = u < 4 ? nir_channel(b, input, u) : nir_imm_float(b, 1.0f);
       }
-      nir_def *v = nir_format_float_to_unorm(b, nir_vec(b, chans, pdesc->nr_channels), bits);
-      output = nir_format_pack_uint(b, v, bits, pdesc->nr_channels);
+      /*
+       * in float arithmetic (exact below 2^24) and one f2u: the A8 encoder has no masked shifts in fragment programs;
+       * channel i (from bit 0) = round(saturate(c) * (2^bits - 1)) * 2^shift
+       */
+      nir_def *acc = nir_imm_float(b, 0.0f);
+      unsigned shift = 0;
+      for (unsigned i = 0; i < pdesc->nr_channels; ++i) {
+         const float max = (float)((1u << bits[i]) - 1);
+         nir_def *q = nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, chans[i]), max), 0.5f));
+         acc = nir_fadd(b, acc, nir_fmul_imm(b, q, (float)(1u << shift)));
+         shift += bits[i];
+      }
+      output = nir_f2u32(b, acc);
    } else if (state->fs->apple && !util_format_is_pure_integer(format) &&
        util_format_get_max_channel_size(format) <= 16) {
       /*
@@ -385,7 +396,7 @@ static bool lower_pfo_store(nir_builder *b,
          is_const &= nir_scalar_is_const(nir_scalar_chase_movs(nir_get_scalar(c[u], 0)));
       if (desc->nr_channels <= 2) {
          /* one- and two-channel targets: one output register, R and G as an f16 pair (iOS clearfmt-r8 / rg8, 9.67) */
-         output = nir_pack_half_2x16_split(b, c[0], c[1]);
+         output = nir_pack_half_2x16(b, nir_vec2(b, c[0], c[1])); /* pco has pack_half_2x16, not the split form */
       } else if (is_const) {
          nir_def *pairs[2] = { nir_pack_half_2x16_split(b, c[0], c[1]), nir_pack_half_2x16_split(b, c[2], c[3]) };
          output = nir_vec(b, pairs, 2); /* folds to two 32-bit immediates */
@@ -477,16 +488,35 @@ static bool lower_pfo_load(nir_builder *b,
                                   odesc->nr_channels >= 3 &&
                                   !util_format_is_pure_integer(state->fs->output_formats[location]);
       if (apple_packed16) {
-         /* 9.67: stored raw by the shader's packing */
-         repl = unpack_from_format(b, packed_comps, dest_type, state->fs->output_formats[location],
-                                   intr->def.num_components);
+         /* 9.67: stored raw by the shader's packing: unorm fields of the first register (shifts / masks, no pck) */
+         unsigned bits[4];
+         for (unsigned i = 0; i < odesc->nr_channels; ++i)
+            bits[i] = odesc->channel[i].size;
+         /* the same in float: fields peeled from the top (floor(x / 2^shift)), exact for 16-bit values */
+         nir_def *x = nir_u2f32(b, packed_comps[0]); /* the stored 16-bit value: upper bits zero */
+         nir_def *fc[4];
+         unsigned shift = 16;
+         for (int i = odesc->nr_channels - 1; i >= 0; --i) {
+            shift -= bits[i];
+            nir_def *q = nir_ffloor(b, nir_fmul_imm(b, x, 1.0f / (float)(1u << shift)));
+            x = nir_fsub(b, x, nir_fmul_imm(b, q, (float)(1u << shift)));
+            fc[i] = nir_fmul_imm(b, q, 1.0f / (float)((1u << bits[i]) - 1));
+         }
+         nir_def *f = nir_vec(b, fc, odesc->nr_channels);
+         nir_def *l[4] = { nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
+                           nir_imm_float(b, 1.0f) };
+         for (unsigned u = 0; u < 4; ++u)
+            if (odesc->swizzle[u] < odesc->nr_channels)
+               l[u] = nir_channel(b, f, odesc->swizzle[u]);
+         repl = nir_vec(b, l, intr->def.num_components);
       } else if (state->fs->apple && !util_format_is_pure_integer(format) &&
           util_format_get_max_channel_size(format) <= 16) {
          /* Apple A8: the f16 pairs the stores write (lower_pfo_store), the channel order undone (9.60) */
          const struct util_format_description *desc = util_format_description(format);
          const unsigned nc = desc->nr_channels <= 2 ? 2 : 4; /* one register for one / two channels (9.67) */
-         nir_def *c = unpack_from_format(b, packed_comps, dest_type,
-                                         nc == 2 ? PIPE_FORMAT_R16G16_FLOAT : PIPE_FORMAT_R16G16B16A16_FLOAT, nc);
+         /* one register: unpack_half_2x16 directly (the R16G16 format path emits an op pco does not translate) */
+         nir_def *c = nc == 2 ? nir_unpack_half_2x16(b, packed_comps[0])
+                              : unpack_from_format(b, packed_comps, dest_type, PIPE_FORMAT_R16G16B16A16_FLOAT, nc);
          nir_def *l[4] = { nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
                            nir_imm_float(b, 1.0f) };
          for (unsigned u = 0; u < nc; ++u) {

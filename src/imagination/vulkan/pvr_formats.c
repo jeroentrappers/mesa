@@ -370,6 +370,14 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
        vk_format_get_nr_components(vk_format) >= 3 && getenv("G4P_NOPACKED16RT"))
       flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
 
+   /*
+    * apple-g4p (9.67): blending into 32-bit float targets is wrong (RGBA32F: about half the pixels); they stay render
+    * targets without COLOR_ATTACHMENT_BLEND (GLES needs EXT_float_blend for it anyway)
+    */
+   if (pdevice->ws->features.apple_usc && vk_format_is_color(vk_format) && vk_format_is_float(vk_format) &&
+       util_format_get_max_channel_size(vk_format_to_pipe_format(vk_format)) == 32)
+      flags &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
+
    return flags;
 }
 
