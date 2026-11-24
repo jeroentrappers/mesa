@@ -562,6 +562,25 @@ static unsigned new_scratch(struct apple_enc *e)
 /* a source in a register (a fresh scratch one for constants / shared registers), ~0 when not encodable */
 static unsigned int_src(struct apple_enc *e, pco_ref ref)
 {
+   /*
+    * 9.69: an integer source's negate is two's complement, (x ^ ~0) + 1 (src_to_reg's modifiers are the float ones:
+    * the f32 move flipped bit 31, so a - b gave a | 0x80000000); an integer abs is not supported
+    */
+   if (pco_ref_is_reg(ref) && (ref.neg || ref.abs)) {
+      if (ref.abs || ref.oneminus || ref.clamp || ref.flr)
+         return ~0U;
+      pco_ref base = ref;
+      base.neg = false;
+      const unsigned r = int_src(e, base);
+      if (r == ~0U)
+         return ~0U;
+      const unsigned t = new_scratch(e), one = new_scratch(e);
+      enc_mov_imm(e, reg_word(e, t), 0xffffffffu);
+      enc_alu2(e, reg_word(e, t), r, t, ALU_XOR);
+      enc_mov_imm(e, reg_word(e, one), 1);
+      enc_alu2(e, reg_word(e, t), t, one, ALU_IADD);
+      return e->failed ? ~0U : t;
+   }
    const unsigned sc = e->nscratch;
    const unsigned r = src_to_reg(e, ref, sc);
 

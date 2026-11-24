@@ -6641,7 +6641,11 @@ static void pvr_compute_update_kernel_apple(
       .usc_unified_size = DIV_ROUND_UP(temps << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
       .usc_common_size =
          MAX2(1, DIV_ROUND_UP(PVR_DW_TO_BYTES(coeff_regs), ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_UNIT_SIZE)),
-      .global_size = { global_workgroup_size[0], global_workgroup_size[1], global_workgroup_size[2] },
+      /*
+       * linear (9.69): the A8's group ID load gives x only; user shaders rebuild y / z from the group count
+       * (pco_nir.c apple_lower_num_wgs)
+       */
+      .global_size = { global_workgroup_size[0] * global_workgroup_size[1] * global_workgroup_size[2], 1, 1 },
       /*
        * up to one task: the exact size; more: whole tasks, padded (a partial last task hangs the CDM, 9.30), the
        * shader's frame masks the extra instances (pco_encode_ir_apple)

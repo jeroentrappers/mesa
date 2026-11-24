@@ -604,12 +604,25 @@ static bool check_mem_writes(nir_builder *b,
  */
 static bool apple_lower_num_wgs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_load_num_workgroups || intr->def.bit_size != 32)
+   if ((intr->intrinsic != nir_intrinsic_load_num_workgroups && intr->intrinsic != nir_intrinsic_load_workgroup_id) ||
+       intr->def.bit_size != 32)
       return false;
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *v = nir_load_push_constant(b, intr->def.num_components, 32, nir_imm_int(b, PVR_APPLE_NUM_WGS_OFFSET),
-                                       .base = 0, .range = PVR_APPLE_NUM_WGS_OFFSET + 12);
-   nir_def_replace(&intr->def, v);
+   nir_def *n = nir_load_push_constant(b, 3, 32, nir_imm_int(b, PVR_APPLE_NUM_WGS_OFFSET), .base = 0,
+                                       .range = PVR_APPLE_NUM_WGS_OFFSET + 12);
+   nir_def *v = n;
+   if (intr->intrinsic == nir_intrinsic_load_workgroup_id) {
+      /*
+       * the hardware's group ID load gives x only (r3 / r4 are not y / z, 9.69): the dispatch is linear (X * Y * Z
+       * groups in x, pvr_compute_update_kernel_apple) and y / z come from the count; the new load is inserted
+       * before this one, so the pass does not visit it again
+       */
+      nir_def *l = nir_channel(b, nir_load_workgroup_id(b), 0);
+      nir_def *nx = nir_channel(b, n, 0), *ny = nir_channel(b, n, 1);
+      nir_def *q = nir_udiv(b, l, nx);
+      v = nir_vec3(b, nir_isub(b, l, nir_imul(b, q, nx)), nir_umod(b, q, ny), nir_udiv(b, q, ny));
+   }
+   nir_def_replace(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
    ((pco_data *)data)->common.apple_num_wgs = true;
    return true;
 }
