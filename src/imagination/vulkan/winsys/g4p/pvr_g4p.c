@@ -1157,7 +1157,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        */
       uint32_t fmt_word = 2;
       unsigned fmt_regs = 2;
-      bool fmt_f32 = false;
+      bool fmt_f32 = false, fmt_raw16 = false;
       switch (fmt0) {
       case VK_FORMAT_A2B10G10R10_UNORM_PACK32: fmt_word = 14 << 16 | 2; break;
       case VK_FORMAT_R8_UNORM: fmt_word = 47 << 16 | 2, fmt_regs = 1; break;
@@ -1168,7 +1168,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       case VK_FORMAT_B10G11R11_UFLOAT_PACK32: fmt_word = 29 << 16; break; /* F10F11F11 (28 packs R / G as 10-bit) */
       case VK_FORMAT_R32_SFLOAT: fmt_word = 54 << 16, fmt_regs = 1, fmt_f32 = true; break;
       case VK_FORMAT_R32G32B32A32_SFLOAT: fmt_word = 13 << 16, fmt_regs = 4, fmt_f32 = true; break;
-      default: break;
+      default:
+         /* 565 / 5551 / 4444: packed by the shader, stored raw (U16, integer conversion; 9.67) */
+         if (fmt0 && vk_format_is_color(fmt0) && vk_format_get_blocksize(fmt0) == 2 &&
+             vk_format_get_nr_components(fmt0) >= 3 && !vk_format_is_int(fmt0)) {
+            fmt_word = 49 << 16 | 8, fmt_regs = 1;
+            fmt_raw16 = true;
+         }
+         break;
       }
       const uint16_t emit0 = (uint16_t)(fmt_regs << 12 | 0x11c);
       memset(pb, 0, 0x60);
@@ -1355,7 +1362,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                   c4[k] = ((*col >> (8 * k)) & 0xff) / 255.0f;
             }
 
-            if (fmt_f32) { /* 32-bit outputs: one register per channel */
+            if (fmt_raw16) { /* Mesa packs this clear as RGBA8: packed to the target's 16-bit layout for the raw store */
+               float rgba[4];
+               uint16_t packed = 0;
+               for (unsigned k = 0; k < 4; k++)
+                  rgba[k] = ((*col >> (8 * k)) & 0xff) / 255.0f;
+               util_format_pack_rgba(vk_format_to_pipe_format(fmt0), &packed, rgba, 1);
+               n += g4p_mov_imm(prog + n, 0x0100, packed);
+            } else if (fmt_f32) { /* 32-bit outputs: one register per channel */
                for (unsigned k = 0; k < fmt_regs; k++)
                   n += g4p_mov_imm(prog + n, (uint16_t)(0x0100 | 2 * k), fui(c4[k]));
             } else {
@@ -1429,6 +1443,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       default:
          break;
       }
+      if (fmt_raw16)
+         slot = 0x96800000; /* the packed value in the first channel */
       if (getenv("G4P_SLOTWORD"))
          slot = (uint32_t)strtoul(getenv("G4P_SLOTWORD"), NULL, 16);
       if (getenv("G4P_WSIDBG"))

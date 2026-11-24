@@ -362,11 +362,12 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    if (pdevice->ws->features.apple_usc && vk_format_get_blocksize(vk_format) != 4)
       flags &= ~(VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
    /*
-    * apple-g4p: the end of tile / PBE words are known for 8-bit RGBA / BGRA targets only; a 565 target stored black
-    * (g4pgl G4PGL_RTT=clear-rgb, 9.60): packed 16-bit formats are not render targets (GL RGB renders to RGBA8)
+    * apple-g4p: packed 16-bit targets (565 / 5551 / 4444) work (packed by the fragment program, stored raw, 9.67) but
+    * are offered only with G4P_PACKED16RT=1: with them, Mesa picks RGB565 for GL_RGB / UNSIGNED_BYTE render textures
+    * (no 3-byte formats on the A8), and glmark2 terrain's height / normal maps lose precision (teal patches)
     */
    if (pdevice->ws->features.apple_usc && vk_format_is_color(vk_format) && vk_format_get_blocksize(vk_format) == 2 &&
-       vk_format_get_nr_components(vk_format) >= 3)
+       vk_format_get_nr_components(vk_format) >= 3 && !getenv("G4P_PACKED16RT"))
       flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
 
    return flags;

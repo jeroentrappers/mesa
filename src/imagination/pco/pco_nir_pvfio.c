@@ -341,11 +341,29 @@ static bool lower_pfo_store(nir_builder *b,
 
    /* apple-g4p (9.67): the A8's PBE stores sRGB targets without encoding; the shader encodes */
    const bool apple_srgb = state->fs->apple && util_format_is_srgb(format);
+   const enum pipe_format apple_orig = format; /* before to_pbe_format (565 -> RGB8) */
    format = to_pbe_format(b, format, &input);
 
    nir_alu_type src_type = nir_intrinsic_src_type(intr);
    nir_def *output;
-   if (state->fs->apple && !util_format_is_pure_integer(format) &&
+   const struct util_format_description *pdesc = util_format_description(apple_orig);
+   if (state->fs->apple && pdesc->block.bits == 16 && pdesc->nr_channels >= 3 && !util_format_is_pure_integer(format)) {
+      /*
+       * Apple A8 (9.67): 565 / 5551 / 4444 targets are packed by the fragment program (iOS's 565 background program;
+       * the PBE does not convert to 5 / 6-bit fields) and stored raw (U16)
+       */
+      nir_def *chans[4];
+      unsigned bits[4];
+      for (unsigned i = 0; i < pdesc->nr_channels; ++i) {
+         unsigned u = 0;
+         while (u < 4 && pdesc->swizzle[u] != i)
+            u++;
+         bits[i] = pdesc->channel[i].size;
+         chans[i] = u < 4 ? nir_channel(b, input, u) : nir_imm_float(b, 1.0f);
+      }
+      nir_def *v = nir_format_float_to_unorm(b, nir_vec(b, chans, pdesc->nr_channels), bits);
+      output = nir_format_pack_uint(b, v, bits, pdesc->nr_channels);
+   } else if (state->fs->apple && !util_format_is_pure_integer(format) &&
        util_format_get_max_channel_size(format) <= 16) {
       /*
        * Apple A8: 8/16-bit normalised and float targets take f16 pairs in two output registers (the PBE
@@ -454,7 +472,15 @@ static bool lower_pfo_load(nir_builder *b,
       }
 
       nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
-      if (state->fs->apple && !util_format_is_pure_integer(format) &&
+      const struct util_format_description *odesc = util_format_description(state->fs->output_formats[location]);
+      const bool apple_packed16 = state->fs->apple && location >= FRAG_RESULT_DATA0 && odesc->block.bits == 16 &&
+                                  odesc->nr_channels >= 3 &&
+                                  !util_format_is_pure_integer(state->fs->output_formats[location]);
+      if (apple_packed16) {
+         /* 9.67: stored raw by the shader's packing */
+         repl = unpack_from_format(b, packed_comps, dest_type, state->fs->output_formats[location],
+                                   intr->def.num_components);
+      } else if (state->fs->apple && !util_format_is_pure_integer(format) &&
           util_format_get_max_channel_size(format) <= 16) {
          /* Apple A8: the f16 pairs the stores write (lower_pfo_store), the channel order undone (9.60) */
          const struct util_format_description *desc = util_format_description(format);
