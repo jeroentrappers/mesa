@@ -238,9 +238,18 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
 
       const int dfd = g4p_wsi_display_fd >= 0 ? g4p_wsi_display_fd : ws->display_fd;
       struct drm_mode_create_dumb cd = { .height = 1, .width = size, .bpp = 8 };
-      result = g4p_ioctl(dfd, DRM_IOCTL_MODE_CREATE_DUMB, &cd, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      if (result != VK_SUCCESS)
-         goto err_free;
+      if (ioctl(dfd, DRM_IOCTL_MODE_CREATE_DUMB, &cd)) {
+         /*
+          * 9.68: the display carve-out (12 MB) is full (vkmark's headless images at 750x1334): an own buffer, which
+          * the kernel can export but the display cannot scan out
+          */
+         mesa_logw_once("apple-g4p: display memory full, %#" PRIx64 "-byte image in GPU memory (not scanout)", size);
+         result = g4p_bo_new(g, size, APPLE_G4P_BO_SEPARATE | APPLE_G4P_BO_NOMAP, &bo->handle, &bo->mmap_offset,
+                             NULL);
+         if (result != VK_SUCCESS)
+            goto err_free;
+         goto created;
+      }
       dhandle = cd.handle;
       ex.handle = dhandle;
       result = g4p_ioctl(dfd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ex, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -275,6 +284,7 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
       if (result != VK_SUCCESS)
          goto err_free;
    }
+created:
    bo->base.ws = ws;
    bo->base.size = size;
    if (getenv("G4P_WSIDBG"))
@@ -360,9 +370,15 @@ static VkResult g4p_buffer_get_fd(struct pvr_winsys_bo *pbo, int *const fd_out)
          return vk_error(NULL, VK_ERROR_TOO_MANY_OBJECTS);
       return VK_SUCCESS;
    }
-   mesa_loge("apple-g4p: export of a non-imported buffer (handle %u, size %#" PRIx64 ") not supported", bo->handle,
-             pbo->size);
-   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+   /* 9.68: apple-g4p's own buffers through the kernel's PRIME export (coherent DMA memory) */
+   struct drm_prime_handle ex = { .handle = bo->handle, .flags = DRM_CLOEXEC | DRM_RDWR };
+   if (ioctl(pbo->ws->render_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ex)) {
+      mesa_loge("apple-g4p: export of buffer %u (size %#" PRIx64 ") failed: %s", bo->handle, pbo->size,
+                strerror(errno));
+      return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+   }
+   *fd_out = ex.fd;
+   return VK_SUCCESS;
 }
 
 static VkResult g4p_buffer_map(struct pvr_winsys_bo *pbo, void *addr)
