@@ -1441,6 +1441,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          w32(td, slots[sl], !rgba8 ? 0x96800000 : slot);
       }
       pixel_output_ctrl = rgba8 ? fmt_regs : 2;
+      if (rgba8 && fmt_regs == 4) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
+         w32(td, 0x3cc, getenv("G4P_3CC") ? (uint32_t)strtoul(getenv("G4P_3CC"), NULL, 16) : 0x1fd);
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
    } else {
       w32(td, 0x5f4, eot_data ? sbase + ST_EOT_CODE : 0);
