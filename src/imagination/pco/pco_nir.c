@@ -598,9 +598,26 @@ static bool check_mem_writes(nir_builder *b,
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+/*
+ * apple-g4p (9.69): the A8 dispatch writes no coefficient registers, so gl_NumWorkGroups comes from three dwords the
+ * driver keeps after the push constants (PVR_APPLE_NUM_WGS_OFFSET)
+ */
+static bool apple_lower_num_wgs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_num_workgroups || intr->def.bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = nir_load_push_constant(b, intr->def.num_components, 32, nir_imm_int(b, PVR_APPLE_NUM_WGS_OFFSET),
+                                       .base = 0, .range = PVR_APPLE_NUM_WGS_OFFSET + 12);
+   nir_def_replace(&intr->def, v);
+   ((pco_data *)data)->common.apple_num_wgs = true;
+   return true;
+}
+
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
+
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       nir_shader_intrinsics_pass(nir, check_mem_writes, nir_metadata_all, NULL);
@@ -637,6 +654,13 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                &(nir_lower_compute_system_values_options){
                   .lower_cs_local_id_to_index = true,
                });
+      /* after the lowering above: it makes gl_GlobalInvocationIndex etc. read the workgroup count */
+      if (ctx->apple_usc && !internal) {
+         bool progress = false;
+         NIR_PASS(progress, nir, nir_shader_intrinsics_pass, apple_lower_num_wgs, nir_metadata_control_flow, data);
+         if (progress)
+            nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      }
    }
 
    NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
@@ -980,6 +1004,68 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
       nir_def *x = nir_fadd_imm(b, nir_fmul_imm(b, nir_ffract(b, y), 2.0), -1.0);
       x = nir_fmul_imm(b, nir_fsub(b, x, nir_fmul(b, x, nir_fabs(b, x))), 4.0);
       r = nir_ffma(b, nir_ffma(b, x, nir_fabs(b, x), nir_fneg(b, x)), nir_imm_float(b, 0.225f), x);
+      break;
+   }
+   /*
+    * 9.69: bitfield extract / insert and copysign use pco's mask unit (msk_lsl / msk_bbyp0s1), which the A8 encoder
+    * has no form for: as shifts (logical right shifts by a register are encodable, left shifts only by a constant),
+    * logic ops and adds. Masks are ~0 >> (32 - bits) (ushr takes the amount mod 32: bits == 32 gives ~0, bits == 0
+    * is selected separately); -m is (m ^ ~0) + 1.
+    */
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract: {
+      nir_def *off = nir_ssa_for_alu_src(b, alu, 1), *bits = nir_ssa_for_alu_src(b, alu, 2);
+      nir_def *rem = nir_isub(b, nir_imm_int(b, 32), bits);
+      nir_def *u = nir_iand(b, nir_ushr(b, a, off), nir_ushr(b, nir_imm_int(b, ~0), rem));
+      if (alu->op == nir_op_ibitfield_extract) {
+         nir_def *m = nir_ushr(b, nir_imm_int(b, (int)0x80000000), rem);
+         nir_def *neg_m = nir_iadd_imm(b, nir_ixor(b, m, nir_imm_int(b, ~0)), 1);
+         u = nir_iadd(b, nir_ixor(b, u, m), neg_m);
+      }
+      r = nir_bcsel(b, nir_ieq_imm(b, bits, 0), nir_imm_int(b, 0), u);
+      break;
+   }
+   case nir_op_bitfield_insert: {
+      nir_def *ins = nir_ssa_for_alu_src(b, alu, 1), *off = nir_ssa_for_alu_src(b, alu, 2),
+              *bits = nir_ssa_for_alu_src(b, alu, 3);
+      if (!nir_src_is_const(alu->src[2].src))
+         return false; /* a variable offset needs a variable left shift */
+      const unsigned o = nir_src_comp_as_uint(alu->src[2].src, alu->src[2].swizzle[0]) & 31;
+      nir_def *mask = nir_ishl_imm(b, nir_ushr(b, nir_imm_int(b, ~0), nir_isub(b, nir_imm_int(b, 32), bits)), o);
+      nir_def *v = nir_ior(b, nir_iand(b, a, nir_ixor(b, mask, nir_imm_int(b, ~0))),
+                           nir_iand(b, nir_ishl_imm(b, ins, o), mask));
+      (void)off;
+      r = nir_bcsel(b, nir_ieq_imm(b, bits, 0), a, v);
+      break;
+   }
+   /*
+    * 9.69: the high word of a product (integer division by constants, nir_lower_idiv) has no A8 form: from four
+    * 16 x 16 products (nir_lower_alu's lower_mul_high, Hacker's Delight 8-2)
+    */
+   case nir_op_umul_high:
+   case nir_op_imul_high: {
+      const bool sgn = alu->op == nir_op_imul_high;
+      nir_def *c = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *al = nir_iand_imm(b, a, 0xffff), *cl = nir_iand_imm(b, c, 0xffff);
+      nir_def *ah = sgn ? nir_ishr_imm(b, a, 16) : nir_ushr_imm(b, a, 16);
+      nir_def *ch = sgn ? nir_ishr_imm(b, c, 16) : nir_ushr_imm(b, c, 16);
+      nir_def *lo = nir_imul(b, al, cl), *m1 = nir_imul(b, al, ch), *m2 = nir_imul(b, ah, cl);
+      nir_def *hi = nir_imul(b, ah, ch);
+      nir_def *t = nir_iadd(b, m2, nir_ushr_imm(b, lo, 16));
+      nir_def *w1 = nir_iadd(b, m1, nir_iand_imm(b, t, 0xffff));
+      nir_def *w2 = sgn ? nir_ishr_imm(b, t, 16) : nir_ushr_imm(b, t, 16);
+      r = nir_iadd(b, hi, nir_iadd(b, sgn ? nir_ishr_imm(b, w1, 16) : nir_ushr_imm(b, w1, 16), w2));
+      break;
+   }
+   case nir_op_uadd_sat: {
+      /* 9.69: pco's form needs the add's carry out (no A8 form): a wrapped sum is below either operand */
+      nir_def *sum = nir_iadd(b, a, nir_ssa_for_alu_src(b, alu, 1));
+      r = nir_bcsel(b, nir_ult(b, sum, a), nir_imm_int(b, ~0), sum);
+      break;
+   }
+   case nir_op_fcopysign_pco: {
+      nir_def *sgn = nir_ssa_for_alu_src(b, alu, 1);
+      r = nir_ior(b, nir_iand_imm(b, a, 0x7fffffff), nir_iand_imm(b, sgn, 0x80000000));
       break;
    }
    default:
@@ -1337,6 +1423,10 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    } while (progress);
 
    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
+
+   /* apple-g4p: again, for what the late passes made (umul_high from divisions by constants) */
+   if (ctx->apple_usc && !nir->info.internal)
+      NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);
 
    pco_nir_opt(ctx, nir, data, false);
 

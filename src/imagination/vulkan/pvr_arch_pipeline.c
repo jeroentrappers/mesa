@@ -2517,6 +2517,9 @@ static void pvr_setup_descriptors(pco_data *data,
 
          assert(!(count % 4));
          count = count / 4;
+         /* apple-g4p: the workgroup count after the API's push constants (9.69) */
+         if (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs)
+            count = PVR_APPLE_NUM_WGS_OFFSET / 4 + 3;
       }
 
       data->common.push_consts.range = (pco_range){

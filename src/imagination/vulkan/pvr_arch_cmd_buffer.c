@@ -7189,6 +7189,16 @@ static void pvr_cmd_dispatch(
    sub_cmd->uses_atomic_ops |= cs_data->common.uses.atomics;
    sub_cmd->uses_barrier |= cs_data->common.uses.barriers;
 
+   if (cmd_buffer->device->ws->features.apple_usc && !indirect_addr.addr) {
+      /* apple-g4p (9.69): gl_NumWorkGroups from the push constants (pco_nir.c apple_lower_num_wgs) */
+      struct pvr_push_constants *pc = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
+      if (memcmp(&pc->data[PVR_APPLE_NUM_WGS_OFFSET], workgroup_size, 12) ||
+          pc->bytes_updated < PVR_APPLE_NUM_WGS_OFFSET + 12) {
+         update_push_constants(pc, PVR_APPLE_NUM_WGS_OFFSET, 12, workgroup_size);
+         pc->bytes_updated = PVR_APPLE_NUM_WGS_OFFSET + 12;
+      }
+   }
+
    if (state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE].dirty) {
       result =
          pvr_cmd_upload_push_consts(cmd_buffer, PVR_STAGE_ALLOCATION_COMPUTE);

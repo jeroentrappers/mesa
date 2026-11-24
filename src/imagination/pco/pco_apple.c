@@ -65,6 +65,7 @@ struct apple_enc {
 #define ALU_FMUL 0x0048
 #define ALU_OR 0x00ce
 #define ALU_IADD 0x00a1
+#define ALU_IMUL 0x00a2 /* the low 32 bits (brkosebay g5p binop_code: iadd a1, imul a2), 9.69 */
 #define ALU_AND 0x00c8
 #define ALU_XOR 0x00c6
 
@@ -639,8 +640,19 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       if (!dst)
          return false;
       if (!ref_known(e, b, &m)) {
-         if (!ref_known(e, a, &m))
-            return false;
+         if (!ref_known(e, a, &m)) {
+            /* two variables: the integer multiply, then the add (9.69; G4P_NOIMUL=1: refuse as before) */
+            if (getenv("G4P_NOIMUL"))
+               return false;
+            const unsigned ra = int_src(e, a), rb = int_src(e, b);
+            const unsigned c = int_src(e, group_src(igrp, instr->src[2]));
+            if (ra == ~0U || rb == ~0U || c == ~0U)
+               return false;
+            const unsigned t = new_scratch(e);
+            enc_alu2(e, REG(t), ra, rb, ALU_IMUL);
+            enc_alu2(e, dst, t, c, ALU_IADD);
+            return !e->failed;
+         }
          a = b;
       }
       const unsigned c = int_src(e, group_src(igrp, instr->src[2]));
@@ -673,10 +685,48 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned lo = int_src(e, group_src(igrp, instr->src[0]));
       const unsigned hi = int_src(e, group_src(igrp, instr->src[1]));
       const unsigned x = int_src(e, group_src(igrp, instr->src[2]));
-      if (!d0 || !d1 || lo == ~0U || hi == ~0U || x == ~0U || !pco_ref_is_null(instr->src[3]))
+      if (!d0 || !d1 || lo == ~0U || hi == ~0U || x == ~0U || !pco_ref_is_null(instr->src[3])) {
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("pco/apple: add64_32 refused: d %x %x lo %x hi %x x %x carry %d (x class %d index %u)", d0, d1, lo, hi,
+                      x, !pco_ref_is_null(instr->src[3]),
+                      pco_ref_is_reg(group_src(igrp, instr->src[2])) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[2])) : -1,
+                      pco_ref_is_reg(group_src(igrp, instr->src[2])) ? pco_ref_get_reg_index(group_src(igrp, instr->src[2])) : 0);
          return false;
+      }
       const unsigned t = new_scratch(e);
       enc_alu2(e, REG(t), lo, x, ALU_IADD);
+      enc_alu2(e, d1, hi, hi, ALU_OR);
+      enc_alu2(e, d0, t, t, ALU_OR);
+      return !e->failed;
+   }
+   case PCO_OP_IMADD64: {
+      /*
+       * (w0, w1) = s0 * s1 + (s2, s3) (umad64_32: buffer addresses, 9.69): the low word as an integer multiply and an
+       * add, the high word copied (no carry, as add64_32: the user GPU range never carries for buffer offsets)
+       */
+      if (getenv("G4P_NOIMUL") || pco_instr_get_mod(instr, PCO_OP_MOD_S) || !pco_ref_is_null(instr->src[4]) ||
+          pco_ref_is_null(igrp->dests.w[0]) || pco_ref_is_null(igrp->dests.w[1])) {
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("pco/apple: imadd64 refused: s %u src4 %d d0 %d d1 %d", pco_instr_get_mod(instr, PCO_OP_MOD_S),
+                      !pco_ref_is_null(instr->src[4]), pco_ref_is_null(igrp->dests.w[0]),
+                      pco_ref_is_null(igrp->dests.w[1]));
+         return false;
+      }
+      const uint16_t d0 = dst_word(e, igrp->dests.w[0]), d1 = dst_word(e, igrp->dests.w[1]);
+      const unsigned ra = int_src(e, group_src(igrp, instr->src[0])), rb = int_src(e, group_src(igrp, instr->src[1]));
+      const unsigned lo = int_src(e, group_src(igrp, instr->src[2])), hi = int_src(e, group_src(igrp, instr->src[3]));
+      if (!d0 || !d1 || ra == ~0U || rb == ~0U || lo == ~0U || hi == ~0U) {
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("pco/apple: imadd64 refused: d %x %x a %x b %x c %x %x (classes %d %d %d %d)", d0, d1, ra, rb, lo, hi,
+                      pco_ref_is_reg(instr->src[0]) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[0])) : -1,
+                      pco_ref_is_reg(instr->src[1]) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[1])) : -1,
+                      pco_ref_is_reg(instr->src[2]) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[2])) : -1,
+                      pco_ref_is_reg(instr->src[3]) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[3])) : -1);
+         return false;
+      }
+      const unsigned t = new_scratch(e);
+      enc_alu2(e, REG(t), ra, rb, ALU_IMUL);
+      enc_alu2(e, REG(t), t, lo, ALU_IADD);
       enc_alu2(e, d1, hi, hi, ALU_OR);
       enc_alu2(e, d0, t, t, ALU_OR);
       return !e->failed;
@@ -1514,11 +1564,18 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          if ((p != PCO_OP_PHASE_0 && p != PCO_OP_PHASE_1) || !dst ||
              !enc_move(e, dst, group_src(igrp, instr->src[0]))) {
             const pco_ref sr = group_src(igrp, instr->src[0]), dr = igrp->dests.w[0];
-            mesa_loge("pco/apple: mbyp in phase %u: dest class %d index %u, source class %d index %u", p,
-                      pco_ref_is_reg(dr) ? (int)pco_ref_get_reg_class(dr) : -1,
+            mesa_loge("pco/apple: mbyp in phase %u (stage %d internal %d): dest class %d index %u, source class %d index %u", p,
+                      e->shader->stage, e->shader->is_internal, pco_ref_is_reg(dr) ? (int)pco_ref_get_reg_class(dr) : -1,
                       pco_ref_is_reg(dr) ? pco_ref_get_reg_index(dr) : 0,
                       pco_ref_is_reg(sr) ? (int)pco_ref_get_reg_class(sr) : -1,
                       pco_ref_is_reg(sr) ? pco_ref_get_reg_index(sr) : 0);
+            if (e->cs)
+               mesa_loge("pco/apple: cs layout: wgid %u+%u numwgs %u+%u shmem %u+%u coeffs %u",
+                         e->shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start,
+                         e->shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count,
+                         e->shader->data.common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].start,
+                         e->shader->data.common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].count,
+                         e->shader->data.cs.shmem.start, e->shader->data.cs.shmem.count, e->shader->data.common.coeffs);
             unsupported(e, "mbyp form", instr->op);
             return;
          }
@@ -1731,6 +1788,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          break;
       case PCO_OP_IADD32:
       case PCO_OP_IMADD32:
+      case PCO_OP_IMADD64:
          /* integer adds (ALU forms with the bank of the program): every stage */
          if (igrp->hdr.end || !enc_int(e, igrp, instr))
             unsupported(e, pco_op_info[instr->op].str, instr->op);
@@ -2528,6 +2586,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       } else if (shader->stage == MESA_SHADER_FRAGMENT) {
          EMIT(&e, 0x211c, 0x0900, 0x8200, 0x8000);
       } else {
+         enc_jump_to_block_end(&e); /* compute: the end word at a 64-byte boundary (8.62) */
          EMIT(&e, 0x8000);
       }
       shader->data.common.temps = MAX2(shader->data.common.temps, 8);

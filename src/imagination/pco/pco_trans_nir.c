@@ -610,6 +610,13 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    }
 
    case INTERP_MODE_FLAT: {
+      /*
+       * apple-g4p (9.69): no A8 form reads a coefficient register directly; the varying is iterated (no
+       * perspective), which gives C wherever the plane is constant (A = B = 0)
+       */
+      if (tctx->pco_ctx->apple_usc && !tctx->shader->is_internal)
+         return build_itr(&tctx->b, dest, PCO_DRC_0, coeffs, pco_ref_null(), chans, itr_mode, usc_itrsmp_enhanced);
+
       pco_ref coeff_c =
          pco_ref_hwreg(coeffs_index + ROGUE_USC_COEFFICIENT_SET_C,
                        PCO_REG_CLASS_COEFF);

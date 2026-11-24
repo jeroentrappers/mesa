@@ -430,7 +430,7 @@ struct pvr_cmd_buffer_draw_state {
 };
 
 struct pvr_push_constants {
-   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE];
+   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE + 16]; /* + apple-g4p: the workgroup count (PVR_APPLE_NUM_WGS_OFFSET) */
    unsigned bytes_updated;
    pvr_dev_addr_t dev_addr;
    bool dirty;

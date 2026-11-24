@@ -204,6 +204,7 @@ typedef struct _pco_push_const_data {
 typedef struct _pco_common_data {
    /** apple-g4p: an A8 fragment shader, its constant-offset uniform buffer loads read from shareds (9.60). */
    bool apple_fs_ubo;
+   bool apple_num_wgs; /* apple-g4p: gl_NumWorkGroups read from the push constants (9.69) */
 
    /**
     * apple-g4p: sampler states copied to shareds 0 / 4 / 8 / 12 (the sample's sampler field is 2 bits of shared
