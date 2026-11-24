@@ -2516,6 +2516,21 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    if (e.failed) {
       util_dynarray_fini(&shader->binary);
       util_dynarray_init(&shader->binary, shader);
+      if (getenv("G4P_ROGUEFALLBACK"))
+         return; /* the old way: pco then encodes for Rogue (it does not run on the A8 and hangs it) */
+      /*
+       * 9.69: a minimal valid A8 program instead (the draw / dispatch then gives wrong results, which the caller sees,
+       * but the GPU never runs non-A8 code: under the Vulkan CTS that hung the GPU and lost the device each time).
+       * Vertex: r0 to output 0 with end (8.99); fragment: emit the pixel, end (9.08); compute: end.
+       */
+      if (shader->stage == MESA_SHADER_VERTEX) {
+         EMIT(&e, 0x155e, 0xc100, 0x0000);
+      } else if (shader->stage == MESA_SHADER_FRAGMENT) {
+         EMIT(&e, 0x211c, 0x0900, 0x8200, 0x8000);
+      } else {
+         EMIT(&e, 0x8000);
+      }
+      shader->data.common.temps = MAX2(shader->data.common.temps, 8);
       return;
    }
    /* the registers the program uses, for the USC allocation */

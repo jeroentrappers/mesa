@@ -482,9 +482,22 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                                        region->dstSubresource.aspectMask),
                                     region->dstSubresource.aspectMask);
 
+         /*
+          * Linear sources: the slice address from a float z (the integer stride below truncated fractional strides
+          * to 0 when scaling in z, and a negative one when mirroring was undefined)
+          */
+         const uint64_t src_z_base = src_surface.dev_addr.addr -
+                                     src_info.depthPitch * (uint64_t)(uint32_t)initial_depth_offset;
+         float src_z = initial_depth_offset;
+
          for (uint32_t dst_z = min_dst_z; dst_z < max_dst_z; dst_z++) {
             struct pvr_transfer_cmd *transfer_cmd;
             VkResult result;
+
+            if (src_surface.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED) {
+               src_surface.dev_addr.addr =
+                  src_z_base + src_info.depthPitch * (uint64_t)(uint32_t)floorf(MAX2(src_z, 0.0f));
+            }
 
             /* TODO: See if we can allocate all the transfer cmds in one go. */
             transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
@@ -511,12 +524,9 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                goto end_cmd_blit_image2;
             }
 
-            if (src_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED) {
+            if (src_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
                src_surface.z_position += z_slice_stride;
-            } else {
-               src_surface.dev_addr.addr +=
-                  src_info.depthPitch * ((uint32_t)z_slice_stride);
-            }
+            src_z += z_slice_stride;
 
             if (dst_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
                dst_surface.z_position += 1.0f;
