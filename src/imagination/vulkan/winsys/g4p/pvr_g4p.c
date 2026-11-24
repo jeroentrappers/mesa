@@ -1165,7 +1165,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       case VK_FORMAT_R16_SFLOAT: fmt_word = 51 << 16, fmt_regs = 1; break;
       case VK_FORMAT_R16G16_SFLOAT: fmt_word = 39 << 16, fmt_regs = 1; break;
       case VK_FORMAT_R16G16B16A16_SFLOAT: fmt_word = 10 << 16; break;
-      case VK_FORMAT_B10G11R11_UFLOAT_PACK32: fmt_word = 28 << 16; break;
+      case VK_FORMAT_B10G11R11_UFLOAT_PACK32: fmt_word = 29 << 16; break; /* F10F11F11 (28 packs R / G as 10-bit) */
       case VK_FORMAT_R32_SFLOAT: fmt_word = 54 << 16, fmt_regs = 1, fmt_f32 = true; break;
       case VK_FORMAT_R32G32B32A32_SFLOAT: fmt_word = 13 << 16, fmt_regs = 4, fmt_f32 = true; break;
       default: break;
