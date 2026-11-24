@@ -49,6 +49,7 @@
 #include "util/u_math.h"
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
+#include "util/format/u_format.h"
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_sync.h"
@@ -6024,11 +6025,157 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
    return VK_SUCCESS;
 }
 
+/*
+ * apple-g4p (9.69): transfer commands run on the CPU (no transfer jobs on the A8; render / compute jobs there are
+ * synchronous, so doing them at submission keeps queue order). Linear single-sampled surfaces: fills, copies, format
+ * conversions, nearest / linear scaling and flips. False when a command is not handled here.
+ */
+static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf, uint32_t *bpp)
+{
+   if (surf->mem_layout != PVR_MEMLAYOUT_LINEAR || surf->sample_count > 1 ||
+       vk_format_is_compressed(surf->vk_format) || !surf->stride)
+      return NULL;
+   uint8_t *p = ws->ops->apple_cpu_ptr(ws, surf->dev_addr.addr);
+   if (!p)
+      return NULL;
+   *bpp = vk_format_get_blocksize(surf->vk_format);
+   if (surf->depth > 1) /* a slice of a 3D surface: linear slices one after another */
+      p += (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * *bpp;
+   return p;
+}
+
+static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
+{
+   struct pvr_winsys *ws = device->ws;
+   uint32_t dbpp = 0, sbpp = 0;
+   uint8_t *dst = apple_surface_ptr(ws, &cmd->dst, &dbpp);
+   const enum pipe_format dpf = vk_format_to_pipe_format(cmd->dst.vk_format);
+   const struct util_format_description *dd = util_format_description(dpf);
+
+   if (!dst || (cmd->flags & (PVR_TRANSFER_CMD_FLAGS_DSMERGE | PVR_TRANSFER_CMD_FLAGS_PICKD)) || dbpp > 16)
+      return false;
+   const int32_t x0 = MAX2(cmd->scissor.offset.x, 0), y0 = MAX2(cmd->scissor.offset.y, 0);
+   const int32_t x1 = MIN2(cmd->scissor.offset.x + (int32_t)cmd->scissor.extent.width, (int32_t)cmd->dst.width);
+   const int32_t y1 = MIN2(cmd->scissor.offset.y + (int32_t)cmd->scissor.extent.height, (int32_t)cmd->dst.height);
+
+   if (cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) {
+      uint8_t texel[16] = { 0 };
+      if (cmd->source_count)
+         return false;
+      if (util_format_is_depth_or_stencil(dpf)) {
+         const bool z = util_format_has_depth(dd), st = util_format_has_stencil(dd);
+         if (z && st)
+            return false;
+         if (z)
+            util_format_pack_z_float(dpf, texel, &cmd->clear_color[0].f, 1);
+         else {
+            const uint8_t s8 = cmd->clear_color[1].ui;
+            util_format_pack_s_8uint(dpf, texel, &s8, 1);
+         }
+      } else if (util_format_is_pure_integer(dpf)) {
+         uint32_t c[4];
+         for (unsigned i = 0; i < 4; i++)
+            c[i] = cmd->clear_color[i].ui;
+         util_format_pack_rgba(dpf, texel, c, 1);
+      } else {
+         float c[4];
+         for (unsigned i = 0; i < 4; i++)
+            c[i] = cmd->clear_color[i].f;
+         util_format_pack_rgba(dpf, texel, c, 1);
+      }
+      for (int32_t y = y0; y < y1; y++)
+         for (int32_t x = x0; x < x1; x++)
+            memcpy(dst + ((uint64_t)y * cmd->dst.stride + x) * dbpp, texel, dbpp);
+      return true;
+   }
+
+   if (cmd->source_count != 1)
+      return false;
+   const struct pvr_transfer_cmd_source *src = &cmd->sources[0];
+   const uint8_t *sp = apple_surface_ptr(ws, &src->surface, &sbpp);
+   const enum pipe_format spf = vk_format_to_pipe_format(src->surface.vk_format);
+   if (!sp || sbpp > 16)
+      return false;
+   const bool same = spf == dpf;
+   const bool depth = util_format_is_depth_or_stencil(spf) || util_format_is_depth_or_stencil(dpf);
+   const bool integer = util_format_is_pure_integer(spf) || util_format_is_pure_integer(dpf);
+   if (depth && !same)
+      return false;
+   const bool linear = src->filter == PVR_FILTER_LINEAR && !depth && !integer;
+   const int32_t sw = src->surface.width, sh = src->surface.height;
+
+   for (uint32_t m = 0; m < src->mapping_count; m++) {
+      const VkRect2D *sr = &src->mappings[m].src_rect, *dr = &src->mappings[m].dst_rect;
+      const int32_t dx0 = MAX2(dr->offset.x, x0), dy0 = MAX2(dr->offset.y, y0);
+      const int32_t dx1 = MIN2(dr->offset.x + (int32_t)dr->extent.width, x1);
+      const int32_t dy1 = MIN2(dr->offset.y + (int32_t)dr->extent.height, y1);
+      if (!dr->extent.width || !dr->extent.height)
+         continue;
+      for (int32_t dy = dy0; dy < dy1; dy++) {
+         float v = (dy - dr->offset.y + 0.5f) / dr->extent.height;
+         if (src->mappings[m].flip_y)
+            v = 1.0f - v;
+         const float fy = sr->offset.y + v * sr->extent.height;
+         for (int32_t dx = dx0; dx < dx1; dx++) {
+            float u = (dx - dr->offset.x + 0.5f) / dr->extent.width;
+            if (src->mappings[m].flip_x)
+               u = 1.0f - u;
+            const float fx = sr->offset.x + u * sr->extent.width;
+            uint8_t *dp = dst + ((uint64_t)dy * cmd->dst.stride + dx) * dbpp;
+            if (!linear) {
+               const int32_t sx = CLAMP((int32_t)floorf(fx), 0, sw - 1), sy = CLAMP((int32_t)floorf(fy), 0, sh - 1);
+               const uint8_t *t = sp + ((uint64_t)sy * src->surface.stride + sx) * sbpp;
+               if (same) {
+                  memcpy(dp, t, dbpp);
+               } else {
+                  uint32_t c[4];
+                  util_format_unpack_rgba(spf, c, t, 1);
+                  util_format_pack_rgba(dpf, dp, c, 1);
+               }
+               continue;
+            }
+            const float gx = fx - 0.5f, gy = fy - 0.5f;
+            const int32_t ix = (int32_t)floorf(gx), iy = (int32_t)floorf(gy);
+            const float wx = gx - ix, wy = gy - iy;
+            float acc[4] = { 0, 0, 0, 0 };
+            for (unsigned k = 0; k < 4; k++) {
+               const int32_t sx = CLAMP(ix + (int32_t)(k & 1), 0, sw - 1), sy = CLAMP(iy + (int32_t)(k >> 1), 0, sh - 1);
+               const float w = (k & 1 ? wx : 1.0f - wx) * (k >> 1 ? wy : 1.0f - wy);
+               float c[4];
+               util_format_unpack_rgba(spf, c, sp + ((uint64_t)sy * src->surface.stride + sx) * sbpp, 1);
+               for (unsigned i = 0; i < 4; i++)
+                  acc[i] += w * c[i];
+            }
+            util_format_pack_rgba(dpf, dp, acc, 1);
+         }
+      }
+   }
+   return true;
+}
+
 VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                                       struct pvr_sub_cmd_transfer *sub_cmd,
                                       struct vk_sync *wait_sync,
                                       struct vk_sync *signal_sync)
 {
+   if (ctx->device->ws->features.apple_usc && ctx->device->ws->ops->apple_cpu_ptr) {
+      struct pvr_winsys_transfer_submit_info info = { .wait = wait_sync };
+      VkResult result = ctx->device->ws->ops->transfer_submit(ctx->ws_ctx, &info, &ctx->device->pdevice->dev_info,
+                                                             NULL);
+      if (result != VK_SUCCESS)
+         return result;
+      list_for_each_entry (struct pvr_transfer_cmd, transfer_cmd, sub_cmd->transfer_cmds, link) {
+         if (!apple_cpu_transfer(ctx->device, transfer_cmd))
+            mesa_logw("apple-g4p: transfer not done on the CPU (flags %#x, %u sources, format %d -> %d, layout %d)",
+                      transfer_cmd->flags, transfer_cmd->source_count,
+                      transfer_cmd->source_count ? transfer_cmd->sources[0].surface.vk_format : 0,
+                      transfer_cmd->dst.vk_format, transfer_cmd->dst.mem_layout);
+      }
+      info.wait = NULL;
+      return ctx->device->ws->ops->transfer_submit(ctx->ws_ctx, &info, &ctx->device->pdevice->dev_info,
+                                                   signal_sync);
+   }
+
    list_for_each_entry_safe (struct pvr_transfer_cmd,
                              transfer_cmd,
                              sub_cmd->transfer_cmds,

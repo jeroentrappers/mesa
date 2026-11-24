@@ -1827,12 +1827,49 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
    return VK_SUCCESS;
 }
 
+/*
+ * 9.69: transfers run on the CPU in Mesa (pvr_arch_job_transfer.c, A8 path); the submissions that reach the winsys
+ * carry no commands and only wait / signal (jobs here are synchronous, so queue order is execution order)
+ */
 static VkResult g4p_transfer_submit(const struct pvr_winsys_transfer_ctx *ctx,
                                     const struct pvr_winsys_transfer_submit_info *info,
                                     const struct pvr_device_info *dev_info, struct vk_sync *signal_sync)
 {
-   mesa_loge("apple-g4p: transfer submission not implemented yet");
-   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+   if (info->cmd_count) {
+      mesa_loge("apple-g4p: GPU transfer jobs not implemented (%u commands)", info->cmd_count);
+      return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+   }
+   VkResult result = g4p_wait_syncs(ctx->ws, &info->wait, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   g4p_signal_syncs(ctx->ws, &signal_sync, 1);
+   return VK_SUCCESS;
+}
+
+/* 9.69: a CPU pointer for @va: the bound buffer holding it, mapped now if it is not yet */
+static void *g4p_apple_cpu_ptr(struct pvr_winsys *ws, uint64_t va)
+{
+   struct g4p_winsys *g = to_g4p_ws(ws);
+   struct pvr_winsys_bo *bo = NULL;
+   uint64_t off = 0;
+
+   pthread_mutex_lock(&g->maps_lock);
+   for (unsigned i = 0; i < g->nmaps && !bo; i++) {
+      struct pvr_winsys_vma *v = g->maps[i];
+      const uint64_t virt = v->bo_offset & (v->heap->page_size - 1);
+      const uint64_t start = v->dev_addr.addr + virt;
+
+      if (v->bo && va >= start && va < start + v->mapped_size - virt) {
+         bo = v->bo;
+         off = v->bo_offset + (va - start);
+      }
+   }
+   pthread_mutex_unlock(&g->maps_lock);
+   if (!bo)
+      return NULL;
+   if (!bo->map && ws->ops->buffer_map(bo, NULL) != VK_SUCCESS)
+      return NULL;
+   return (uint8_t *)bo->map + off;
 }
 
 static VkResult g4p_null_job_submit(struct pvr_winsys *ws, struct vk_sync_wait *waits, uint32_t wait_count,
@@ -1986,6 +2023,7 @@ static const struct pvr_winsys_ops g4p_winsys_ops = {
    .transfer_ctx_create = g4p_transfer_ctx_create,
    .transfer_ctx_destroy = g4p_transfer_ctx_destroy,
    .transfer_submit = g4p_transfer_submit,
+   .apple_cpu_ptr = g4p_apple_cpu_ptr,
    .null_job_submit = g4p_null_job_submit,
 };
 
