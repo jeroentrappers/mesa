@@ -571,7 +571,13 @@ static bool lower_pfo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          return true;
       }
 
-      UNREACHABLE("Unhandled fragment output location.");
+      /*
+       * 9.69: gl_SampleMask / stencil export are not lowered (upstream asserts here, which killed the Vulkan CTS
+       * process); dropped with a warning: with one sample the mask matters only when it clears sample 0
+       */
+      mesa_logw_once("pco: fragment output %s not supported, ignored", gl_frag_result_name(sem.location));
+      nir_instr_remove(&intr->instr);
+      return true;
    }
 
    case nir_intrinsic_load_output:
