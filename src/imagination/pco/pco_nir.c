@@ -604,27 +604,52 @@ static bool check_mem_writes(nir_builder *b,
  */
 static bool apple_lower_num_wgs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   nir_def **ids = (nir_def **)((pco_data *)data)->common.apple_wg_ids;
    if ((intr->intrinsic != nir_intrinsic_load_num_workgroups && intr->intrinsic != nir_intrinsic_load_workgroup_id) ||
-       intr->def.bit_size != 32)
+       intr->def.bit_size != 32 || (ids && &intr->def == ids[1]) ||
+       (intr->intrinsic == nir_intrinsic_load_workgroup_id && !ids))
       return false;
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *n = nir_load_push_constant(b, 3, 32, nir_imm_int(b, PVR_APPLE_NUM_WGS_OFFSET), .base = 0,
                                        .range = PVR_APPLE_NUM_WGS_OFFSET + 12);
    nir_def *v = n;
    if (intr->intrinsic == nir_intrinsic_load_workgroup_id) {
-      /*
-       * the hardware's group ID load gives x only (r3 / r4 are not y / z, 9.69): the dispatch is linear (X * Y * Z
-       * groups in x, pvr_compute_update_kernel_apple) and y / z come from the count; the new load is inserted
-       * before this one, so the pass does not visit it again
-       */
-      nir_def *l = nir_channel(b, nir_load_workgroup_id(b), 0);
-      nir_def *nx = nir_channel(b, n, 0), *ny = nir_channel(b, n, 1);
-      nir_def *q = nir_udiv(b, l, nx);
-      v = nir_vec3(b, nir_isub(b, l, nir_imul(b, q, nx)), nir_umod(b, q, ny), nir_udiv(b, q, ny));
+      /* the IDs rebuilt once at the entry (apple_build_wg_ids) */
+      v = ids[0];
    }
    nir_def_replace(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
    ((pco_data *)data)->common.apple_num_wgs = true;
    return true;
+}
+
+/*
+ * apple-g4p (9.69): the hardware's group ID load gives x only (r3 / r4 are not y / z): the dispatch is linear (X * Y
+ * * Z groups in x, pvr_compute_update_kernel_apple) and y / z come from the count. Built once at the entry, the
+ * divisions behind a uniform branch: a 1-D dispatch (Y * Z == 1) takes the index as is.
+ */
+static nir_def *apple_build_wg_ids(nir_shader *nir, nir_def **hw_load)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *n = nir_load_push_constant(&b, 3, 32, nir_imm_int(&b, PVR_APPLE_NUM_WGS_OFFSET), .base = 0,
+                                       .range = PVR_APPLE_NUM_WGS_OFFSET + 12);
+   *hw_load = nir_load_workgroup_id(&b);
+   nir_def *l = nir_channel(&b, *hw_load, 0);
+   nir_def *nx = nir_channel(&b, n, 0), *ny = nir_channel(&b, n, 1), *nz = nir_channel(&b, n, 2);
+   nir_push_if(&b, nir_ieq_imm(&b, nir_imul(&b, ny, nz), 1));
+   nir_def *v1 = nir_vec3(&b, l, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+   nir_push_else(&b, NULL);
+   nir_def *q = nir_udiv(&b, l, nx);
+   nir_def *v2 = nir_vec3(&b, nir_isub(&b, l, nir_imul(&b, q, nx)), nir_umod(&b, q, ny), nir_udiv(&b, q, ny));
+   nir_pop_if(&b, NULL);
+   return nir_if_phi(&b, v1, v2);
+}
+
+static bool apple_uses_wg_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_load_workgroup_id)
+      *(bool *)data = true;
+   return false;
 }
 
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
@@ -669,8 +694,17 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                });
       /* after the lowering above: it makes gl_GlobalInvocationIndex etc. read the workgroup count */
       if (ctx->apple_usc && !internal) {
-         bool progress = false;
-         NIR_PASS(progress, nir, nir_shader_intrinsics_pass, apple_lower_num_wgs, nir_metadata_control_flow, data);
+         bool progress = false, uses_wg = false;
+         nir_shader_intrinsics_pass(nir, apple_uses_wg_id, nir_metadata_all, &uses_wg);
+         nir_def *wg_ids[2] = { NULL, NULL };
+         if (uses_wg) {
+            wg_ids[0] = apple_build_wg_ids(nir, &wg_ids[1]);
+            data->common.apple_wg_ids = (void *)wg_ids;
+         }
+         /* the loads the entry block made are not rewritten: they sit before the ones the pass visits */
+         NIR_PASS(progress, nir, nir_shader_intrinsics_pass, apple_lower_num_wgs, nir_metadata_none, data);
+         data->common.apple_wg_ids = NULL;
+         progress |= uses_wg;
          if (progress)
             nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       }

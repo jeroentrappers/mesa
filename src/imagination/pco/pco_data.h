@@ -205,6 +205,7 @@ typedef struct _pco_common_data {
    /** apple-g4p: an A8 fragment shader, its constant-offset uniform buffer loads read from shareds (9.60). */
    bool apple_fs_ubo;
    bool apple_stub; /* apple-g4p: not encodable, a minimal A8 program stands in (9.69) */
+   void *apple_wg_ids; /* apple-g4p: compile-time only, the rebuilt workgroup IDs (pco_nir.c) */
    bool apple_num_wgs; /* apple-g4p: gl_NumWorkGroups read from the push constants (9.69) */
 
    /**
