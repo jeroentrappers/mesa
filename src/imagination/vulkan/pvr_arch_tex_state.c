@@ -246,7 +246,10 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    if (device->ws->features.apple_usc && getenv("G4P_A8TEX"))
       return pvr_pack_tex_state_apple(device, info, state);
 
-   if (info->type == VK_IMAGE_VIEW_TYPE_1D &&
+   /* apple-g4p (9.69): 1D views as 2D of height 1 (linear rows; the shaders' 1D ops are made 2D, pco_nir.c) */
+   const bool apple_1d = device->ws->features.apple_usc && !getenv("G4P_1D") &&
+                         (info->type == VK_IMAGE_VIEW_TYPE_1D || info->type == VK_IMAGE_VIEW_TYPE_1D_ARRAY);
+   if (info->type == VK_IMAGE_VIEW_TYPE_1D && !apple_1d &&
        info->mem_layout == PVR_MEMLAYOUT_LINEAR) {
       /* Change the memory layout to twiddled as there isn't a TEXSTATE_TEXTYPE
        * for 1D linear and 1D twiddled is equivalent.
@@ -260,6 +263,8 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       iview_type = VK_IMAGE_VIEW_TYPE_2D;
    else
       iview_type = info->type;
+   if (apple_1d)
+      iview_type = info->type == VK_IMAGE_VIEW_TYPE_1D ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 
    pvr_csb_pack (&state->words[0], TEXSTATE_IMAGE_WORD0, word0) {
       if (mem_layout == PVR_MEMLAYOUT_LINEAR) {

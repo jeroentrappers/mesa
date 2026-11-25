@@ -1138,6 +1138,37 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
    return true;
 }
 
+/*
+ * apple-g4p (9.69): 1D texture ops as 2D ones of height 1 (the A8's 1D views are 2D texture states,
+ * pvr_arch_tex_state.c): a y coordinate of 0.5 (0 for texel fetches) after x. Size / level queries stay 1D.
+ */
+static bool apple_lower_tex_1d(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D || tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+       tex->op == nir_texop_lod || tex->op == nir_texop_texture_samples || tex->op == nir_texop_txd)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      nir_def *s = tex->src[i].src.ssa, *n;
+      if (tex->src[i].src_type == nir_tex_src_coord) {
+         const bool f = nir_tex_instr_src_type(tex, i) == nir_type_float;
+         nir_def *y = f ? nir_imm_floatN_t(b, 0.5, s->bit_size) : nir_imm_intN_t(b, 0, s->bit_size);
+         n = tex->is_array ? nir_vec3(b, nir_channel(b, s, 0), y, nir_channel(b, s, 1)) : nir_vec2(b, s, y);
+      } else if (tex->src[i].src_type == nir_tex_src_offset) {
+         n = nir_vec2(b, nir_channel(b, s, 0), nir_imm_intN_t(b, 0, s->bit_size));
+      } else {
+         continue;
+      }
+      nir_src_rewrite(&tex->src[i].src, n);
+   }
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components++;
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -1291,6 +1322,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
 
+   if (ctx->apple_usc && !getenv("G4P_1D"))
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_1d, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
    NIR_PASS(_, nir, pco_nir_lower_atomics, data);
    NIR_PASS(_,
