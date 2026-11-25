@@ -1180,6 +1180,62 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
 }
 
 /*
+ * apple-g4p (9.69): cube texture ops as 2D-array ones: the A8's linear cube views are 2D-array stride states of six
+ * faces per cube (pvr_arch_tex_state.c), sampled as one tall image (pco_nir_tex.c). The direction picks the face and
+ * its (s, t) as GL's cube map selection does (major axis; layer = cube * 6 + face). No filtering across faces; size
+ * and level queries stay cube. G4P_NOCUBETEX=1: as before.
+ */
+static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
+      return false;
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+      break;
+   default:
+      return false;
+   }
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 || tex->is_shadow)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *x = nir_channel(b, coord, 0), *y = nir_channel(b, coord, 1), *z = nir_channel(b, coord, 2);
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *is_x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *is_y = nir_iand(b, nir_inot(b, is_x), nir_fge(b, ay, az));
+   nir_def *zero = nir_imm_floatN_t(b, 0.0, x->bit_size);
+   nir_def *xp = nir_fge(b, x, zero), *yp = nir_fge(b, y, zero), *zp = nir_fge(b, z, zero);
+   /* x: sc = -z (+x) / z (-x), tc = -y; y: sc = x, tc = z (+y) / -z (-y); z: sc = x (+z) / -x (-z), tc = -y */
+   nir_def *sc = nir_bcsel(b, is_x, nir_bcsel(b, xp, nir_fneg(b, z), z),
+                           nir_bcsel(b, is_y, x, nir_bcsel(b, zp, x, nir_fneg(b, x))));
+   nir_def *tc = nir_bcsel(b, is_y, nir_bcsel(b, yp, z, nir_fneg(b, z)), nir_fneg(b, y));
+   nir_def *ma = nir_bcsel(b, is_x, ax, nir_bcsel(b, is_y, ay, az));
+   nir_def *face = nir_bcsel(b, is_x, nir_b2iN(b, nir_inot(b, xp), 32),
+                             nir_bcsel(b, is_y, nir_iadd_imm(b, nir_b2iN(b, nir_inot(b, yp), 32), 2),
+                                       nir_iadd_imm(b, nir_b2iN(b, nir_inot(b, zp), 32), 4)));
+   nir_def *rcp = nir_frcp(b, nir_fmax(b, ma, nir_imm_floatN_t(b, 1e-20, x->bit_size)));
+   nir_def *half = nir_imm_floatN_t(b, 0.5, x->bit_size);
+   nir_def *s = nir_ffma(b, nir_fmul(b, sc, rcp), half, half);
+   nir_def *t = nir_ffma(b, nir_fmul(b, tc, rcp), half, half);
+   nir_def *layer = face;
+   if (tex->is_array) /* cube arrays: the fourth channel is the cube */
+      layer = nir_iadd(b, nir_imul_imm(b, nir_f2i32(b, nir_fround_even(b, nir_channel(b, coord, 3))), 6), face);
+   nir_src_rewrite(&tex->src[ci].src, nir_vec3(b, s, t, nir_i2fN(b, layer, x->bit_size)));
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_array = true;
+   tex->coord_components = 3;
+   return true;
+}
+
+/*
  * apple-g4p (9.69): 3D texture ops as 2D-array ones: the A8's linear 3D views are 2D-array stride states whose layers
  * are the slices of the view's base level (pvr_arch_image.c, pvr_arch_tex_state.c). The layer is the nearest slice:
  * floor(r * depth) for samples (no filtering between slices), z for fetches. Size and level queries stay 3D (the
@@ -1464,6 +1520,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
 
+   if (ctx->apple_usc && !getenv("G4P_NOCUBETEX"))
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_cube, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_NO3DTEX"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_3d, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_1D"))

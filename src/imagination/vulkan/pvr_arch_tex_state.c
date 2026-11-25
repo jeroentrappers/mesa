@@ -472,8 +472,8 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       uint32_t last;
       if (info->type == VK_IMAGE_VIEW_TYPE_3D)
          last = MAX2(info->extent.depth, 1) - 1;
-      else if (info->type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
-         last = MAX2(info->array_size / 6, 1) - 1;
+      else if (info->type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) /* the last face (cube samples are face layers, pco_nir.c) */
+         last = MAX2(info->array_size, 1) - 1;
       else
          last = MAX2(info->array_size, 1) - 1;
       state->meta[PCO_IMAGE_META_BUFFER_ELEMS] = 1u << 31 | (info->mip_levels & 0x7fff) << 16 | (last & 0xffff);

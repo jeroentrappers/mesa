@@ -677,11 +677,20 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    }
 
    /*
-    * apple-g4p (9.69): no rendering into 3D images on the A8 yet: the slice store / load of its linear 3D images
-    * reached past the image (MMU fault, hung GPU: GLES3.1 copy_image ... texture3d), and a hang breaks the next test
-    * processes too. G4P_3DRT=1: allowed.
+    * apple-g4p (9.69): rendering into 3D images was refused while the slice store / load of linear 3D images reached
+    * past the image (MMU fault, hung GPU: GLES3.1 copy_image ... texture3d). With the slice address, the render clip
+    * and 3D copies fixed, it is allowed for 8-bit RGBA / BGRA (the rgba8 copies into / out of 3D textures pass).
+    * G4P_NO3DRT=1: refused for all, G4P_3DRT=1: allowed for all.
     */
-   if (pdevice->ws->features.apple_usc && info->type == VK_IMAGE_TYPE_3D && !getenv("G4P_3DRT") &&
+   /* still refused for other formats: an RG8 3D target hung at its second level-1 render (cause not found yet) */
+   const bool apple_3drt_ok = !getenv("G4P_NO3DRT") &&
+                              (getenv("G4P_3DRT") || info->format == VK_FORMAT_R8G8B8A8_UNORM ||
+                               info->format == VK_FORMAT_B8G8R8A8_UNORM || info->format == VK_FORMAT_R8G8B8A8_SRGB ||
+                               info->format == VK_FORMAT_B8G8R8A8_SRGB ||
+                               /* Zink's decoded ASTC / ETC 3D textures: RGBA8's layout */
+                               info->format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 ||
+                               info->format == VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+   if (pdevice->ws->features.apple_usc && info->type == VK_IMAGE_TYPE_3D && !apple_3drt_ok &&
        (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
@@ -856,6 +865,9 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    return VK_SUCCESS;
 
 err_unsupported_format:
+   if (getenv("G4P_FMTDBG")) /* apple-g4p (9.69): which image shapes are refused */
+      mesa_loge("g4p: image format %d type %d tiling %d usage %#x flags %#x: not supported", info->format, info->type,
+                info->tiling, info->usage, info->flags);
    /* From the Vulkan 1.0.42 spec:
     *
     *    If the combination of parameters to

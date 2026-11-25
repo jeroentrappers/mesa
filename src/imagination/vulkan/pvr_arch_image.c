@@ -158,6 +158,12 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       info.offset = iview->vk.base_array_layer * slice;
       info.layer_size = slice;
       info.z_slice = 0;
+      /*
+       * 9.69: the slices the base level has (the view's layer count is the image's depth at level 0): a tall state of
+       * level 1 reached past the image (MMU fault, GLES3.1 copy_image ..._to_texture3d render-pass loads)
+       */
+      const uint32_t depth = u_minify(image->vk.extent.depth, iview->vk.base_mip_level);
+      info.array_size = MIN2(info.array_size, depth > iview->vk.base_array_layer ? depth - iview->vk.base_array_layer : 1);
    }
 
    /*

@@ -243,6 +243,24 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
    }
 
    image->total_size = offset;
+
+   /*
+    * apple-g4p (9.69): the A8 loads and stores colour targets in whole 32 x 32 tiles, so a level whose height (or
+    * width) is not a multiple of 32 is read / written up to 31 rows (and columns) past its end. In a layer or level
+    * that lands in the image's own memory, but past the last one it reached the next page: an MMU fault and a hung
+    * GPU in long runs (GLES3.1 copy_image ..._to_texture3d, "render did not finish (2)"; alone the next page was
+    * mapped). The memory runs on for 32 rows of the widest level and 32 pixels. brkosebay's A8 driver pads
+    * single-level 2D images the same way (pvr_g5p_image_a8_tile_pad_image(), MIT; Apple sizes an 800x600 texture to
+    * 608 rows). Imported memory keeps its size (the exporter sized it). G4P_NOTILEPAD=1: no pad.
+    */
+   if (pvr_apple_f16_outputs && image->memlayout == PVR_MEMLAYOUT_LINEAR && image->plane_count == 1 &&
+       vk_format_is_color(image->vk.format) && !vk_format_is_compressed(image->vk.format) &&
+       !image->vk.external_handle_types && image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       !getenv("G4P_NOTILEPAD")) {
+      const struct pvr_mip_level *ml = &image->planes[0].mip_levels[0];
+      const uint32_t cpp = vk_format_get_blocksize(image->vk.format);
+      image->total_size += (uint64_t)ml->pitch * 32 + (uint64_t)cpp * 32;
+   }
 }
 
 static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
