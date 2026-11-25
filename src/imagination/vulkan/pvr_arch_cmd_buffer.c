@@ -5016,6 +5016,28 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   /* apple-g4p (9.69): remember the rendering for clears after draws (rogue/pvr_blit.c apple_split_clear) */
+   if (device->ws->features.apple_usc && pRenderingInfo->colorAttachmentCount <= PVR_MAX_COLOR_ATTACHMENTS) {
+      state->apple_ri.valid = true;
+      state->apple_ri.info = *pRenderingInfo;
+      state->apple_ri.info.pNext = NULL;
+      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+         state->apple_ri.color[i] = pRenderingInfo->pColorAttachments[i];
+         state->apple_ri.color[i].pNext = NULL;
+      }
+      state->apple_ri.info.pColorAttachments = state->apple_ri.color;
+      if (pRenderingInfo->pDepthAttachment) {
+         state->apple_ri.depth = *pRenderingInfo->pDepthAttachment;
+         state->apple_ri.depth.pNext = NULL;
+         state->apple_ri.info.pDepthAttachment = &state->apple_ri.depth;
+      }
+      if (pRenderingInfo->pStencilAttachment) {
+         state->apple_ri.stencil = *pRenderingInfo->pStencilAttachment;
+         state->apple_ri.stencil.pNext = NULL;
+         state->apple_ri.info.pStencilAttachment = &state->apple_ri.stencil;
+      }
+   }
+
    /* apple-g4p (9.69): one colour target only (pvr_arch_pass.c) */
    if (device->ws->features.apple_usc && !getenv("G4P_MRT")) {
       uint32_t n = 0;
@@ -5163,6 +5185,8 @@ void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   state->apple_ri.valid = false;
 
    if (state->current_sub_cmd && state->current_sub_cmd->is_suspend) {
       return;

@@ -477,6 +477,14 @@ struct pvr_cmd_buffer_xfb_state {
 };
 
 struct pvr_cmd_buffer_state {
+   /* apple-g4p (9.69): the current vkCmdBeginRendering, for clears after draws done as a render split */
+   struct {
+      bool valid;
+      VkRenderingInfo info;
+      VkRenderingAttachmentInfo color[PVR_MAX_COLOR_ATTACHMENTS];
+      VkRenderingAttachmentInfo depth, stencil;
+   } apple_ri;
+
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
 

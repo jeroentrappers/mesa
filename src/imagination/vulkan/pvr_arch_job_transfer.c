@@ -6100,7 +6100,10 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
    const enum pipe_format dpf = vk_format_to_pipe_format(cmd->dst.vk_format);
    const struct util_format_description *dd = util_format_description(dpf);
 
-   if (!dst || (cmd->flags & (PVR_TRANSFER_CMD_FLAGS_DSMERGE | PVR_TRANSFER_CMD_FLAGS_PICKD)) || dbpp > 16)
+   /* depth / stencil merges: fills of a combined depth-stencil format only (one aspect of it, below) */
+   const bool merge = cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+   if (!dst || dbpp > 16 || (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL)) ||
+       ((cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD) && !merge))
       return false;
    const int32_t x0 = MAX2(cmd->scissor.offset.x, 0), y0 = MAX2(cmd->scissor.offset.y, 0);
    const int32_t x1 = MIN2(cmd->scissor.offset.x + (int32_t)cmd->scissor.extent.width, (int32_t)cmd->dst.width);
@@ -6112,7 +6115,26 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
          return false;
       if (util_format_is_depth_or_stencil(dpf)) {
          const bool z = util_format_has_depth(dd), st = util_format_has_stencil(dd);
-         if (z && st)
+         if (z && st) {
+            /*
+             * 9.69: Z32_FLOAT_S8X24 (the A8's D32S8: f32 depth, then the stencil byte): both, or with DSMERGE only
+             * the aspect PICKD names (depth) or the other one (stencil), the rest of each texel kept
+             */
+            if (dpf != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+               return false;
+            const bool wz = !merge || (cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD), ws8 = !merge || !wz;
+            const uint8_t s8 = cmd->clear_color[1].ui;
+            for (int32_t y = y0; y < y1; y++)
+               for (int32_t x = x0; x < x1; x++) {
+                  uint8_t *t = dst + apple_texel(&cmd->dst, x, y) * dbpp;
+                  if (wz)
+                     memcpy(t, &cmd->clear_color[0].f, 4);
+                  if (ws8)
+                     t[4] = s8;
+               }
+            return true;
+         }
+         if (merge)
             return false;
          if (z)
             util_format_pack_z_float(dpf, texel, &cmd->clear_color[0].f, 1);

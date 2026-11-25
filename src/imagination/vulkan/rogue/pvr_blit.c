@@ -344,10 +344,19 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
       const uint32_t max_dst_z = inverted_dst_z ? region->dstOffsets[0].z
                                                 : region->dstOffsets[1].z;
 
-      const uint32_t src_width =
-         region->srcOffsets[1].x - region->srcOffsets[0].x;
-      const uint32_t src_height =
-         region->srcOffsets[1].y - region->srcOffsets[0].y;
+      /*
+       * 9.69: a mirrored source (srcOffsets[1] < srcOffsets[0], Zink's y-flipped read-back) as a positive
+       * rectangle and a flip; the unsigned difference made a source height of ~4e9
+       */
+      const bool src_flip_x = region->srcOffsets[1].x < region->srcOffsets[0].x;
+      const bool src_flip_y = region->srcOffsets[1].y < region->srcOffsets[0].y;
+      const VkOffset3D src_off = {
+         .x = MIN2(region->srcOffsets[0].x, region->srcOffsets[1].x),
+         .y = MIN2(region->srcOffsets[0].y, region->srcOffsets[1].y),
+         .z = region->srcOffsets[0].z,
+      };
+      const uint32_t src_width = abs(region->srcOffsets[1].x - region->srcOffsets[0].x);
+      const uint32_t src_height = abs(region->srcOffsets[1].y - region->srcOffsets[0].y);
       uint32_t dst_width;
       uint32_t dst_height;
 
@@ -376,6 +385,8 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
          flip_y = true;
          dst_offset.y = region->dstOffsets[1].y;
       }
+      flip_x ^= src_flip_x;
+      flip_y ^= src_flip_y;
 
       /* If any of the extent regions is zero, then reject the blit and
        * continue.
@@ -460,7 +471,7 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                                     src,
                                     region->srcSubresource.baseArrayLayer + j,
                                     region->srcSubresource.mipLevel,
-                                    &region->srcOffsets[0],
+                                    &src_off,
                                     &src_extent,
                                     initial_depth_offset,
                                     vk_format_get_plane_aspect_format(
@@ -2834,6 +2845,107 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
    return true;
 }
 
+/*
+ * apple-g4p (9.69): vkCmdClearAttachments after draws as a render split: the rendering is ended (its attachments
+ * stored), each rectangle of each attachment is filled by the CPU transfer path (synchronous submission on the A8,
+ * so it runs between the two renders), and the rendering begins again with every attachment loaded. The geometry
+ * clear's static programs hang the A8. Dynamic rendering only (Zink's); render-pass objects keep the skip.
+ */
+static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer commandBuffer,
+                              uint32_t attachmentCount, const VkClearAttachment *pAttachments, uint32_t rectCount,
+                              const VkClearRect *pRects)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: split clear? saved rendering %d, level %d, flags %#x, %u attachments, %u rects",
+                state->apple_ri.valid, cmd_buffer->vk.level, state->apple_ri.info.flags, attachmentCount, rectCount);
+   if (!state->apple_ri.valid || getenv("G4P_NOSPLITCLEAR") || cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (state->apple_ri.info.flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+      return false;
+
+   /* a copy: CmdEndRendering clears the saved state, CmdBeginRendering saves it again */
+   VkRenderingInfo info = state->apple_ri.info;
+   VkRenderingAttachmentInfo color[PVR_MAX_COLOR_ATTACHMENTS], depth = state->apple_ri.depth,
+                                                                  stencil = state->apple_ri.stencil;
+   memcpy(color, state->apple_ri.color, sizeof(color));
+   info.pColorAttachments = color;
+   if (info.pDepthAttachment)
+      info.pDepthAttachment = &depth;
+   if (info.pStencilAttachment)
+      info.pStencilAttachment = &stencil;
+
+   pvr_rogue_CmdEndRendering(commandBuffer);
+
+   for (uint32_t a = 0; a < attachmentCount; a++) {
+      const VkClearAttachment *ca = &pAttachments[a];
+      VkImageView view = VK_NULL_HANDLE;
+      VkClearColorValue cv = { 0 };
+      uint32_t flags = 0;
+
+      if (ca->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+         if (ca->colorAttachment >= info.colorAttachmentCount)
+            continue;
+         view = color[ca->colorAttachment].imageView;
+         cv = ca->clearValue.color;
+      } else {
+         const VkRenderingAttachmentInfo *ds = (ca->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && info.pDepthAttachment
+                                                  ? &depth
+                                                  : info.pStencilAttachment ? &stencil : NULL;
+         if (!ds)
+            continue;
+         view = ds->imageView;
+         cv.float32[0] = ca->clearValue.depthStencil.depth;
+         cv.uint32[1] = ca->clearValue.depthStencil.stencil;
+      }
+      if (view == VK_NULL_HANDLE)
+         continue;
+      VK_FROM_HANDLE(pvr_image_view, iview, view);
+      const struct pvr_image *image = pvr_image_view_get_image(iview);
+      const VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      VkImageAspectFlags aspect = ca->aspectMask;
+      if (vk_format_aspects(image->vk.format) == ds_aspect && (aspect & ds_aspect) != ds_aspect &&
+          (aspect & ds_aspect)) {
+         flags |= PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+         if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+            flags |= PVR_TRANSFER_CMD_FLAGS_PICKD;
+      }
+      if (aspect & ds_aspect)
+         aspect = vk_format_aspects(image->vk.format) & ds_aspect;
+      const uint32_t level = iview->vk.base_mip_level;
+      VkExtent3D mip_extent;
+      pvr_calc_mip_level_extents(image, level, &mip_extent);
+
+      for (uint32_t r = 0; r < rectCount; r++) {
+         if (pRects[r].baseArrayLayer)
+            continue; /* no layered rendering on the A8 */
+         struct pvr_transfer_cmd *transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+         if (!transfer_cmd) {
+            vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            break;
+         }
+         transfer_cmd->flags |= flags | PVR_TRANSFER_CMD_FLAGS_FILL;
+         for (uint32_t i = 0; i < ARRAY_SIZE(transfer_cmd->clear_color); i++)
+            transfer_cmd->clear_color[i].ui = cv.uint32[i];
+         const VkOffset3D offset = { 0 };
+         pvr_setup_transfer_surface(cmd_buffer->device, &transfer_cmd->dst, &transfer_cmd->scissor, image,
+                                    iview->vk.base_array_layer, level, &offset, &mip_extent, 0, image->vk.format,
+                                    aspect);
+         transfer_cmd->scissor = pRects[r].rect;
+         if (pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd) != VK_SUCCESS) {
+            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+            break;
+         }
+      }
+   }
+
+   for (uint32_t i = 0; i < info.colorAttachmentCount; i++)
+      color[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   pvr_rogue_CmdBeginRendering(commandBuffer, &info);
+   return true;
+}
+
 void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                                    uint32_t attachmentCount,
                                    const VkClearAttachment *pAttachments,
@@ -2883,6 +2995,9 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
     * skipped by default again: the GL crash after a skipped clear was the musl thread-stack overflow (c11), and the
     * geometry clear hangs the A8 (GLES2 fragment_ops.depth_stencil: scissored clears; 621 tests run, none hang)
     */
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_GEOMCLEAR") &&
+       apple_split_clear(cmd_buffer, commandBuffer, attachmentCount, pAttachments, rectCount, pRects))
+      return;
    if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_GEOMCLEAR")) {
       mesa_logw_once("apple-g4p: attachment clears after draws in a render pass are skipped (not done yet)");
       return;
