@@ -6031,8 +6031,8 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
  * conversions, nearest / linear scaling and flips. False when a command is not handled here.
  */
 /*
- * a texel's index in a surface: linear rows, or Mesa's twiddled layout (Morton order over power-of-two extents, x in
- * the even bits; the larger dimension's extra bits above; G4P_TWYX=1 swaps x / y) for the G4P_TWIDDLE experiment
+ * a texel's index in a surface: linear rows, or Mesa's twiddled layout (Morton order over power-of-two extents, y in
+ * the even bits on the A8; the larger dimension's extra bits above; G4P_TWXY=1 swaps x / y) for the G4P_TWIDDLE experiment
  */
 static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_t x, uint32_t y)
 {
@@ -6040,7 +6040,8 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
       return (uint64_t)y * surf->stride + x;
    const uint32_t w = util_next_power_of_two(MAX2(surf->width, 1)), h = util_next_power_of_two(MAX2(surf->height, 1));
    const unsigned lw = util_logbase2(w), lh = util_logbase2(h), lm = MIN2(lw, lh);
-   if (getenv("G4P_TWYX")) {
+   /* the A8's order (9.69, g4pvk TRI=5: exact only so): y in the even bits; G4P_TWXY=1 the other way */
+   if (!getenv("G4P_TWXY")) {
       const uint32_t t = x;
       x = y;
       y = t;
