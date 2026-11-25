@@ -1108,6 +1108,33 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
       r = nir_iadd(b, hi, nir_iadd(b, sgn ? nir_ishr_imm(b, w1, 16) : nir_ushr_imm(b, w1, 16), w2));
       break;
    }
+   /*
+    * 9.69: unpacking normalised 8 / 16-bit fields (vertex attributes such as GL_UNSIGNED_BYTE colours) has no A8
+    * form: each field extracted with shift / mask, converted and scaled (signed: sign-extended, clamped to -1)
+    */
+   case nir_op_unpack_unorm_4x8:
+   case nir_op_unpack_snorm_4x8:
+   case nir_op_unpack_unorm_2x16:
+   case nir_op_unpack_snorm_2x16: {
+      const bool sn = alu->op == nir_op_unpack_snorm_4x8 || alu->op == nir_op_unpack_snorm_2x16;
+      const unsigned bits = alu->op == nir_op_unpack_unorm_4x8 || alu->op == nir_op_unpack_snorm_4x8 ? 8 : 16;
+      const unsigned n = 32 / bits;
+      const float maxv = sn ? (float)((1u << (bits - 1)) - 1) : (float)((1u << bits) - 1);
+      nir_def *c[4];
+      for (unsigned i = 0; i < n; i++) {
+         nir_def *f;
+         if (sn) {
+            nir_def *v = nir_ishr_imm(b, nir_ishl_imm(b, a, 32 - bits * (i + 1)), 32 - bits);
+            f = nir_fmax(b, nir_fmul_imm(b, nir_i2f32(b, v), 1.0 / maxv), nir_imm_float(b, -1.0f));
+         } else {
+            nir_def *v = nir_iand_imm(b, nir_ushr_imm(b, a, bits * i), (1u << bits) - 1);
+            f = nir_fmul_imm(b, nir_u2f32(b, v), 1.0 / maxv);
+         }
+         c[i] = f;
+      }
+      r = nir_vec(b, c, n);
+      break;
+   }
    case nir_op_ishl: {
       /*
        * 9.69: a left shift by a register has no A8 form (only by constants): x * 2^n, 2^n as the f32 bits
@@ -1496,6 +1523,52 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+/*
+ * apple-g4p (9.69): unpack_pco (vertex attribute formats, pco_nir_pvfio) has no A8 form for packed 8 / 16-bit
+ * fields: one-dword formats with equal channels are unpacked with shifts, masks, conversions and scales
+ */
+static bool apple_lower_unpack(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_unpack_pco)
+      return false;
+   const struct util_format_description *d = util_format_description(nir_intrinsic_format(intr));
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("pco/apple: unpack_pco %s, %u components", d->short_name, intr->def.num_components);
+   const int c0 = util_format_get_first_non_void_channel(d->format);
+   if (c0 < 0 || d->block.bits > 32 || d->nr_channels < 1 || d->nr_channels > 4)
+      return false;
+   const unsigned bits = d->channel[c0].size;
+   if (bits != 8 && bits != 16)
+      return false;
+   for (unsigned i = 0; i < d->nr_channels; i++)
+      if (d->channel[i].size != bits || d->channel[i].type != d->channel[c0].type ||
+          d->channel[i].normalized != d->channel[c0].normalized)
+         return false;
+   const bool sgn = d->channel[c0].type == UTIL_FORMAT_TYPE_SIGNED, norm = d->channel[c0].normalized;
+   if (!sgn && d->channel[c0].type != UTIL_FORMAT_TYPE_UNSIGNED)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *w = nir_channel(b, intr->src[0].ssa, 0), *c[4];
+   const unsigned n = intr->def.num_components;
+   for (unsigned i = 0; i < n; i++) {
+      if (i >= d->nr_channels) {
+         c[i] = nir_imm_int(b, 0);
+         continue;
+      }
+      nir_def *v = sgn ? nir_ishr_imm(b, nir_ishl_imm(b, w, 32 - bits * (i + 1)), 32 - bits)
+                       : nir_iand_imm(b, nir_ushr_imm(b, w, bits * i), (1u << bits) - 1);
+      if (norm) {
+         const float maxv = sgn ? (float)((1u << (bits - 1)) - 1) : (float)((1u << bits) - 1);
+         v = nir_fmul_imm(b, sgn ? nir_i2f32(b, v) : nir_u2f32(b, v), 1.0 / maxv);
+         if (sgn)
+            v = nir_fmax(b, v, nir_imm_float(b, -1.0f));
+      }
+      c[i] = v;
+   }
+   nir_def_replace(&intr->def, nir_vec(b, c, n));
+   return true;
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -1521,6 +1594,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
 
+   if (ctx->apple_usc && !getenv("G4P_UNPCK"))
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_unpack, nir_metadata_control_flow, NULL);
    /* apple-g4p: again, for what the late passes made (umul_high from divisions by constants) */
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);

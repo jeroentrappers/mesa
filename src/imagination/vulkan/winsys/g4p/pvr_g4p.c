@@ -46,6 +46,7 @@
 #include "util/vma.h"
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
+#include "util/u_atomic.h"
 #include "vk_log.h"
 #include "vk_sync.h"
 #include "util/log.h"
@@ -120,6 +121,7 @@ struct g4p_bo {
    int dmabuf_fd;           /* imported buffers: the dma-buf, for export (-1: none) */
    uint32_t display_handle; /* display buffers: the dumb buffer's handle on display_fd, kept open (0: none) */
    int display_fd;
+   void *apple_map; /* 9.69: the CPU transfer / query path's own mapping (pbo->map is the application's) */
 };
 
 struct g4p_vma {
@@ -329,6 +331,9 @@ static void g4p_buffer_destroy(struct pvr_winsys_bo *pbo)
    struct g4p_bo *bo = to_g4p_bo(pbo);
    struct g4p_winsys *g = to_g4p_ws(pbo->ws);
 
+   if (bo->apple_map)
+      munmap(bo->apple_map, pbo->size);
+
    /*
     * Vulkan allows freeing memory before destroying what is bound to it (the WSI does: FreeMemory, then
     * DestroyImage): unmap what is still mapped while the handle exists, the later vma_unmap is then a no-op
@@ -387,18 +392,29 @@ static VkResult g4p_buffer_map(struct pvr_winsys_bo *pbo, void *addr)
    void *map;
    VkResult result;
 
-   if (pbo->is_imported)
+   if (pbo->is_imported) {
+      mesa_loge("apple-g4p: map of an imported buffer (%" PRIu64 " bytes) refused", (uint64_t)pbo->size);
       return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED); /* no CPU mapping through apple-g4p */
+   }
    result = pvr_mmap(addr, pbo->size, PROT_READ | PROT_WRITE, MAP_SHARED, pbo->ws->render_fd, bo->mmap_offset,
                      &map);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      mesa_loge("apple-g4p: mmap of %" PRIu64 " bytes at offset %#" PRIx64 " failed (errno %d)", (uint64_t)pbo->size,
+                (uint64_t)bo->mmap_offset, errno);
       return result;
+   }
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p map: bo %p addr %p -> %p size %" PRIu64 " (old %p)", (void *)pbo, addr, map, (uint64_t)pbo->size,
+                pbo->map);
    pbo->map = map;
    return VK_SUCCESS;
 }
 
 static VkResult g4p_buffer_unmap(struct pvr_winsys_bo *pbo, bool reserve)
 {
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p unmap: bo %p map %p size %" PRIu64 " reserve %d", (void *)pbo, pbo->map, (uint64_t)pbo->size,
+                reserve);
    VkResult result = pvr_munmap(pbo->map, pbo->size, reserve);
 
    pbo->map = NULL;
@@ -1847,11 +1863,11 @@ static VkResult g4p_transfer_submit(const struct pvr_winsys_transfer_ctx *ctx,
 }
 
 /* 9.69: a CPU pointer for @va: the bound buffer holding it, mapped now if it is not yet */
-static void *g4p_apple_cpu_ptr(struct pvr_winsys *ws, uint64_t va)
+static void *g4p_apple_cpu_ptr(struct pvr_winsys *ws, uint64_t va, uint64_t *avail)
 {
    struct g4p_winsys *g = to_g4p_ws(ws);
    struct pvr_winsys_bo *bo = NULL;
-   uint64_t off = 0;
+   uint64_t off = 0, left = 0;
 
    pthread_mutex_lock(&g->maps_lock);
    for (unsigned i = 0; i < g->nmaps && !bo; i++) {
@@ -1862,14 +1878,35 @@ static void *g4p_apple_cpu_ptr(struct pvr_winsys *ws, uint64_t va)
       if (v->bo && va >= start && va < start + v->mapped_size - virt) {
          bo = v->bo;
          off = v->bo_offset + (va - start);
+         left = start + v->mapped_size - virt - va;
       }
    }
    pthread_mutex_unlock(&g->maps_lock);
    if (!bo)
       return NULL;
-   if (!bo->map && ws->ops->buffer_map(bo, NULL) != VK_SUCCESS)
-      return NULL;
-   return (uint8_t *)bo->map + off;
+   /*
+    * the application's mapping when there is one, otherwise a private one: setting bo->map made the next
+    * vkMapMemory fail ("already mapped") and Zink crash on it
+    */
+   void *base = bo->map;
+   if (!base) {
+      struct g4p_bo *gb = to_g4p_bo(bo);
+      if (bo->is_imported)
+         return NULL;
+      if (!gb->apple_map) {
+         void *m = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, ws->render_fd, gb->mmap_offset);
+         if (m == MAP_FAILED)
+            return NULL;
+         if (!p_atomic_cmpxchg(&gb->apple_map, NULL, m))
+            ;
+         else
+            munmap(m, bo->size);
+      }
+      base = gb->apple_map;
+   }
+   if (avail)
+      *avail = MIN2(left, bo->size > off ? bo->size - off : 0);
+   return (uint8_t *)base + off;
 }
 
 static VkResult g4p_null_job_submit(struct pvr_winsys *ws, struct vk_sync_wait *waits, uint32_t wait_count,

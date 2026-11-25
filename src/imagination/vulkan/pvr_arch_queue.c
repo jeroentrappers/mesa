@@ -237,6 +237,26 @@ static void pvr_update_job_syncs(struct pvr_device *device,
                                  struct vk_sync *new_signal_sync,
                                  enum pvr_job_type submitted_job_type)
 {
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p sync: type %d wait %p (%p) last %p (%p) new %p", submitted_job_type,
+                (void *)queue->next_job_wait_sync[submitted_job_type],
+                queue->next_job_wait_sync[submitted_job_type] ? (void *)queue->next_job_wait_sync[submitted_job_type]->type : NULL,
+                (void *)queue->last_job_signal_sync[submitted_job_type],
+                queue->last_job_signal_sync[submitted_job_type] ? (void *)queue->last_job_signal_sync[submitted_job_type]->type : NULL,
+                (void *)new_signal_sync);
+   if (getenv("G4P_SYNCDBG") && queue->next_job_wait_sync[submitted_job_type])
+      mesa_loge("g4p sync: wait type %p syncobj %p dummy %p timeline %p finish %p",
+                (void *)queue->next_job_wait_sync[submitted_job_type]->type, (void *)&device->pdevice->ws->syncobj_type,
+                (void *)&vk_sync_dummy_type, (void *)&device->pdevice->ws->timeline_syncobj_type,
+                (void *)queue->next_job_wait_sync[submitted_job_type]->type->finish);
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p sync: device %p transfer ctx %p alloc %p free %p realloc %p user %p", (void *)device,
+                (void *)queue->transfer_ctx, (void *)device->vk.alloc.pfnAllocation,
+                (void *)device->vk.alloc.pfnFree, (void *)device->vk.alloc.pfnReallocation, device->vk.alloc.pUserData);
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p sync: device %p provider %p destroy %p create %p", (void *)&device->vk, (void *)device->vk.sync,
+                device->vk.sync ? (void *)device->vk.sync->destroy : NULL,
+                device->vk.sync ? (void *)device->vk.sync->create : NULL);
    if (queue->next_job_wait_sync[submitted_job_type]) {
       vk_sync_destroy(&device->vk,
                       queue->next_job_wait_sync[submitted_job_type]);
@@ -426,6 +446,12 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
    struct vk_sync *sync;
    VkResult result;
 
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p layout (queue): vk_device.alloc %zu pvr_device %zu vk_device %zu transfer_ctx.device %zu",
+                offsetof(struct vk_device, alloc), sizeof(struct pvr_device), sizeof(struct vk_device),
+                offsetof(struct pvr_transfer_ctx, device));
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p xfer: before sync create, allocator free %p", (void *)device->vk.alloc.pfnFree);
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
                            0U,
@@ -433,6 +459,8 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
                            &sync);
    if (result != VK_SUCCESS)
       return result;
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p xfer: after sync create %p, allocator free %p", (void *)sync, (void *)device->vk.alloc.pfnFree);
 
    result = pvr_arch_transfer_job_submit(
       queue->transfer_ctx,
@@ -893,6 +921,17 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          mesa_loge("Unsupported sub-command type %d", sub_cmd->type);
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
+
+      if (getenv("G4P_SYNCDBG") && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+          queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG]) {
+         const void *before = (void *)device->vk.alloc.pfnFree;
+         vk_sync_wait(&device->vk, queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG], 0, VK_SYNC_WAIT_COMPLETE,
+                      UINT64_MAX);
+         mesa_loge("g4p sync: graphics job done: allocator free %p before the wait, %p after", before,
+                   (void *)device->vk.alloc.pfnFree);
+      }
+      if (getenv("G4P_SYNCDBG") && !device->vk.alloc.pfnFree)
+         mesa_loge("g4p sync: device allocator zeroed after sub-command type %d", sub_cmd->type);
 
       if (result != VK_SUCCESS)
          return result;

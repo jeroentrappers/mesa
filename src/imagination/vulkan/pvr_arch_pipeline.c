@@ -86,7 +86,11 @@
  */
 static bool pvr_apple_stub_refused(const struct pvr_device *device, pco_shader *shader)
 {
-   if (!device->ws->features.apple_usc || !pco_shader_data(shader)->common.apple_stub || getenv("G4P_STUBPIPE"))
+   /*
+    * opt-in (G4P_REFUSEPIPE=1, the Vulkan CTS runs): Zink does not expect a pipeline to fail and crashes, so GL keeps
+    * the stand-in (wrong pixels, no hang since the emit word and target count are right)
+    */
+   if (!device->ws->features.apple_usc || !pco_shader_data(shader)->common.apple_stub || !getenv("G4P_REFUSEPIPE"))
       return false;
    mesa_loge("apple-g4p: pipeline not created: a shader is not encodable for the A8 yet");
    return true;

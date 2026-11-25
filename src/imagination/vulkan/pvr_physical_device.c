@@ -1477,6 +1477,8 @@ VkResult pvr_CreateDevice(VkPhysicalDevice physicalDevice,
                          pAllocator,
                          pDevice);
 
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p sync: device created %p (%d)", (void *)*pDevice, result);
    return result;
 }
 
@@ -1484,6 +1486,8 @@ void pvr_DestroyDevice(VkDevice _device,
                        const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p sync: device destroyed %p", (void *)device);
 
    enum pvr_device_arch arch = device->pdevice->dev_info.ident.arch;
    PVR_ARCH_DISPATCH(destroy_device, arch, device, pAllocator);

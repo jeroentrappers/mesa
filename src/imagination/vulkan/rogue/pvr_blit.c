@@ -2879,7 +2879,8 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
     * (CTS occlusion_query.clear_attachments_with_draw) even with an A8 vertex passthrough: skipped with a warning
     * until it is done as a render split. G4P_GEOMCLEAR=1 draws it anyway.
     */
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_GEOMCLEAR")) {
+   /* only in the Vulkan CTS runs (G4P_REFUSEPIPE) or on request: under Zink the skip crashed the GL process */
+   if (cmd_buffer->device->ws->features.apple_usc && (getenv("G4P_SKIPGEOMCLEAR") || getenv("G4P_REFUSEPIPE"))) {
       mesa_logw_once("apple-g4p: attachment clears after draws in a render pass are skipped (not done yet)");
       return;
    }

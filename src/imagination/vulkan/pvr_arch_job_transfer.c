@@ -6059,10 +6059,30 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
        (surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED && surf->depth > 1) || surf->sample_count > 1 ||
        vk_format_is_compressed(surf->vk_format) || !surf->stride)
       return NULL;
-   uint8_t *p = ws->ops->apple_cpu_ptr(ws, surf->dev_addr.addr);
+   uint64_t avail = 0;
+   uint8_t *p = ws->ops->apple_cpu_ptr(ws, surf->dev_addr.addr, &avail);
    if (!p)
       return NULL;
    *bpp = vk_format_get_blocksize(surf->vk_format);
+   /*
+    * the whole surface must lie in the mapping (9.69: a surface larger than its buffer overwrote the heap next to a
+    * mapping and zeroed the device's allocator under Zink)
+    */
+   const uint64_t extent = surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED
+                              ? (uint64_t)util_next_power_of_two(MAX2(surf->width, 1)) *
+                                   util_next_power_of_two(MAX2(surf->height, 1)) * *bpp
+                              : ((uint64_t)(MAX2(surf->height, 1) - 1) * surf->stride + surf->width) * *bpp *
+                                   (surf->depth > 1 ? 1 : 1);
+   const uint64_t slice = surf->depth > 1 ? (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * *bpp : 0;
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p xfer: va %" PRIx64 " ptr %p avail %" PRIu64 " extent %" PRIu64 " %ux%u stride %u bpp %u layout %d",
+                surf->dev_addr.addr, (void *)p, avail, extent, surf->width, surf->height, surf->stride, *bpp,
+                surf->mem_layout);
+   if (slice + extent > avail) {
+      mesa_logw("apple-g4p: CPU transfer surface %ux%u (stride %u, %u bytes per texel) exceeds its buffer (%" PRIu64
+                " bytes): not done", surf->width, surf->height, surf->stride, *bpp, avail);
+      return NULL;
+   }
    if (surf->depth > 1) /* a slice of a 3D surface: linear slices one after another */
       p += (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * *bpp;
    return p;
@@ -6070,6 +6090,10 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
 
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
+   if (getenv("G4P_SYNCDBG"))
+      mesa_loge("g4p xfer: device %p flags %#x sources %u scissor %d,%d %ux%u", (void *)device, cmd->flags,
+                cmd->source_count, cmd->scissor.offset.x, cmd->scissor.offset.y, cmd->scissor.extent.width,
+                cmd->scissor.extent.height);
    struct pvr_winsys *ws = device->ws;
    uint32_t dbpp = 0, sbpp = 0;
    uint8_t *dst = apple_surface_ptr(ws, &cmd->dst, &dbpp);
@@ -6183,18 +6207,39 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                                       struct vk_sync *signal_sync)
 {
    if (ctx->device->ws->features.apple_usc && ctx->device->ws->ops->apple_cpu_ptr) {
+      if (getenv("G4P_SYNCDBG")) {
+         volatile char probe;
+         mesa_loge("g4p xfer: entry, stack %p device %p allocator free %p", (void *)&probe, (void *)ctx->device,
+                   (void *)ctx->device->vk.alloc.pfnFree);
+      }
       struct pvr_winsys_transfer_submit_info info = { .wait = wait_sync };
+      if (getenv("G4P_SYNCDBG"))
+         mesa_loge("g4p xfer: info at %p size %zu, allocator free %p", (void *)&info, sizeof(info),
+                   (void *)ctx->device->vk.alloc.pfnFree);
+      if (getenv("G4P_SYNCDBG"))
+         mesa_loge("g4p layout (transfer): vk_device.alloc %zu pvr_device %zu vk_device %zu transfer_ctx.device %zu",
+                   offsetof(struct vk_device, alloc), sizeof(struct pvr_device), sizeof(struct vk_device),
+                   offsetof(struct pvr_transfer_ctx, device));
+      if (getenv("G4P_SYNCDBG"))
+         mesa_loge("g4p xfer: before wait, ctx %p device %p allocator free %p", (void *)ctx, (void *)ctx->device,
+                   (void *)ctx->device->vk.alloc.pfnFree);
       VkResult result = ctx->device->ws->ops->transfer_submit(ctx->ws_ctx, &info, &ctx->device->pdevice->dev_info,
                                                              NULL);
       if (result != VK_SUCCESS)
          return result;
+      if (getenv("G4P_SYNCDBG"))
+         mesa_loge("g4p xfer: after wait, device allocator free %p", (void *)ctx->device->vk.alloc.pfnFree);
       list_for_each_entry (struct pvr_transfer_cmd, transfer_cmd, sub_cmd->transfer_cmds, link) {
+         if (getenv("G4P_NOCPUXFER"))
+            continue;
          if (!apple_cpu_transfer(ctx->device, transfer_cmd))
             mesa_logw("apple-g4p: transfer not done on the CPU (flags %#x, %u sources, format %d -> %d, layout %d)",
                       transfer_cmd->flags, transfer_cmd->source_count,
                       transfer_cmd->source_count ? transfer_cmd->sources[0].surface.vk_format : 0,
                       transfer_cmd->dst.vk_format, transfer_cmd->dst.mem_layout);
       }
+      if (getenv("G4P_SYNCDBG"))
+         mesa_loge("g4p xfer: after CPU work, device allocator free %p", (void *)ctx->device->vk.alloc.pfnFree);
       info.wait = NULL;
       return ctx->device->ws->ops->transfer_submit(ctx->ws_ctx, &info, &ctx->device->pdevice->dev_info,
                                                    signal_sync);

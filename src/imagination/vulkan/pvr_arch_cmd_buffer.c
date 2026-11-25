@@ -7288,8 +7288,9 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    struct pvr_winsys *ws = cmd_buffer->device->ws;
    if (ws->features.apple_usc && ws->ops->apple_cpu_ptr && !getenv("G4P_INDIRECT")) {
       /* apple-g4p (9.69): the group count at record time (CmdDrawIndirect's note) */
-      const uint32_t *g = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset);
-      if (g) {
+      uint64_t avail = 0;
+      const uint32_t *g = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset, &avail);
+      if (g && avail >= 12) {
          mesa_logw_once("apple-g4p: indirect dispatches emulated with the group count at record time");
          if (g[0] && g[1] && g[2] && (uint64_t)g[0] * g[1] * g[2] <= 65535)
             pvr_cmd_dispatch(cmd_buffer, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, (uint32_t[]){ g[0], g[1], g[2] });
@@ -9891,7 +9892,10 @@ static const uint32_t *apple_indirect_params(struct pvr_cmd_buffer *cmd_buffer, 
    struct pvr_winsys *ws = cmd_buffer->device->ws;
    if (!ws->features.apple_usc || !ws->ops->apple_cpu_ptr || getenv("G4P_INDIRECT"))
       return NULL;
-   const uint32_t *p = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset);
+   uint64_t avail = 0;
+   const uint32_t *p = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset, &avail);
+   if (p && avail < 20 * 1) /* at least one draw's parameters */
+      return NULL;
    if (p)
       mesa_logw_once("apple-g4p: indirect draws / dispatches emulated with the parameters at record time");
    return p;

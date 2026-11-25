@@ -469,17 +469,21 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
       VK_FROM_HANDLE(pvr_query_pool, pool, info->copy_query_results.query_pool);
       VK_FROM_HANDLE(pvr_buffer, buffer, info->copy_query_results.dst_buffer);
       const VkQueryResultFlags flags = info->copy_query_results.flags;
-      const uint32_t *avail = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+      const uint32_t *avail_words = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+      uint64_t avail = 0;
       uint8_t *dst = device->ws->ops->apple_cpu_ptr
                         ? device->ws->ops->apple_cpu_ptr(device->ws, buffer->dev_addr.addr +
-                                                                         info->copy_query_results.dst_offset)
+                                                                         info->copy_query_results.dst_offset, &avail)
                         : NULL;
-      if (!dst)
+      const uint64_t need = info->copy_query_results.query_count
+                               ? (uint64_t)(info->copy_query_results.query_count - 1) * info->copy_query_results.stride + 16
+                               : 0;
+      if (!dst || need > avail)
          break;
       for (uint32_t i = 0; i < info->copy_query_results.query_count; i++) {
          const uint32_t q = info->copy_query_results.first_query + i;
          uint8_t *d = dst + (size_t)i * info->copy_query_results.stride;
-         const bool available = avail[q] != 0;
+         const bool available = avail_words[q] != 0;
          uint64_t value = 0;
          if (pool->query_type == VK_QUERY_TYPE_OCCLUSION)
             pvr_occlusion_query_pool_get_result(device, pool, q, &value);

@@ -252,6 +252,25 @@ thrd_create(thrd_t *thr, thrd_start_t func, void *arg)
     if (!pack) return thrd_nomem;
     pack->func = func;
     pack->arg = arg;
+#if defined(__linux__) && !defined(__GLIBC__)
+    /*
+     * musl's default thread stack is 128 KiB (glibc: 8 MiB): Mesa's driver submission paths (Zink's flush thread into
+     * the PowerVR / apple-g4p queue code) ran past it and, with no guard page in the way, overwrote the heap below.
+     * Ask for glibc's size.
+     */
+    pthread_attr_t attr;
+    int created = -1;
+    if (pthread_attr_init(&attr) == 0) {
+        pthread_attr_setstacksize(&attr, 8u << 20);
+        created = pthread_create(thr, &attr, impl_thrd_routine, pack);
+        pthread_attr_destroy(&attr);
+    }
+    if (created != 0 && pthread_create(thr, NULL, impl_thrd_routine, pack) != 0) {
+        free(pack);
+        return thrd_error;
+    }
+    return thrd_success;
+#endif
     if (pthread_create(thr, NULL, impl_thrd_routine, pack) != 0) {
         free(pack);
         return thrd_error;

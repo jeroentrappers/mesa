@@ -445,7 +445,7 @@ struct pvr_winsys_ops {
     * apple-g4p: a CPU pointer for a GPU address (its buffer mapped on demand), for transfers run on the CPU; NULL
     * when the address is not in a bound buffer. Optional.
     */
-   void *(*apple_cpu_ptr)(struct pvr_winsys *ws, uint64_t dev_addr);
+   void *(*apple_cpu_ptr)(struct pvr_winsys *ws, uint64_t dev_addr, uint64_t *avail); /* avail: bytes left in it */
 
    VkResult (*transfer_submit)(
       const struct pvr_winsys_transfer_ctx *ctx,
