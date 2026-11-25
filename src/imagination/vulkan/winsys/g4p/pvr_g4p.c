@@ -1937,7 +1937,31 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    result = g4p_wait_syncs(ws, waits, 2);
    if (result != VK_SUCCESS)
       return result;
+   /*
+    * 9.69: G4P_RENDER_TIMEOUT=<ms>: a longer wait than the kernel's 2 s (APPLE_G4P_RENDER_TIMEOUT; a kernel without
+    * it refuses the flag, then the default). Not by default: the GLES3.1 draw_indirect 500 x 500 grids that ran
+    * past 2 s fill the parameter buffer (no PB grow / partial renders yet: the TA stalls), more time does not help.
+    */
+   static int render_timeout_ok = 1;
    struct drm_apple_g4p_submit_render s = { .ta_cmd = (uintptr_t)ta, .td_cmd = (uintptr_t)td };
+   if (render_timeout_ok && getenv("G4P_RENDER_TIMEOUT")) {
+      s.flags = APPLE_G4P_RENDER_TIMEOUT;
+      s.timeout_ms = (uint32_t)atoi(getenv("G4P_RENDER_TIMEOUT"));
+      int ret;
+      do
+         ret = ioctl(ws->render_fd, DRM_IOCTL_APPLE_G4P_SUBMIT_RENDER, &s);
+      while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+      if (ret && errno == EINVAL) {
+         render_timeout_ok = 0;
+         s.flags = 0;
+         s.timeout_ms = 0;
+      } else if (ret) {
+         mesa_loge("apple-g4p: render submit failed: %s", strerror(errno));
+         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+      } else {
+         goto render_done;
+      }
+   }
    if (getenv("G4P_TDDUMP")) { /* debug: the TA / 3D command words, for diffing two renders */
       for (unsigned i = 0; i < ARRAY_SIZE(ta); i += 8)
          mesa_loge("g4p: ta %03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, ta[i], ta[i + 1], ta[i + 2],
@@ -1949,6 +1973,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    result = g4p_ioctl(ws->render_fd, DRM_IOCTL_APPLE_G4P_SUBMIT_RENDER, &s, VK_ERROR_DEVICE_LOST);
    if (result != VK_SUCCESS)
       return result;
+render_done:
    if (s.status)
       return (mesa_loge("apple-g4p: render did not finish (%u)", s.status), vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: render did not finish (%u)", s.status));
    g4p_signal_syncs(ws, signals, 2);
@@ -1971,6 +1996,7 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
    VkResult result;
    bool waited = false;
    unsigned split_at = 0;
+   uint64_t wgs = 0;
 
    /* fw stream (pvr_compute_job_ws_submit_info_init): header, TPU_BORDER_COLOUR_TABLE_CDM, CDM_CTRL_STREAM_BASE */
    c.p = (const uint32_t *)info->fw_stream + KMD_STREAM_HDR_DWORDS;
@@ -2091,6 +2117,8 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
       memcpy(out + n, w, 4 * len);
       n += len;
       va += 4 * len;
+      if (type == 0) /* the workgroups (words 3..5: count - 1 per axis) */
+         wgs += ((uint64_t)w[3] + 1) * ((uint64_t)w[4] + 1) * ((uint64_t)w[5] + 1);
       if (type == 0 && w[0] == 0x000c000c) /* a fence kernel: a safe chunk boundary after it */
          split_at = n;
       if (type == 2)
@@ -2099,6 +2127,14 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
          return (mesa_loge("apple-g4p: CDM record %08x", w[0]), vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: CDM record %08x", w[0]));
    }
    img[6] = 4 * n;
+   /*
+    * 9.69: the job's timeout from its size: 1 s and 1 ms per 64 workgroups, at most 10 s (the kernel's cap): a
+    * 500 x 500 grid (250000 workgroups, GLES3.1 draw_indirect.compute_interop.large) ran past the 1 s default and
+    * lost the device. Workgroups in linked parts of the stream are not counted.
+    */
+   img[3] = (uint32_t)MIN2(1000 + wgs / 64, 10000);
+   if (dump)
+      mesa_loge("g4p: cdm %" PRIu64 " workgroups, timeout %u ms", wgs, img[3]);
 
    if (dump) {
       for (unsigned i = 0; i < n;) {
