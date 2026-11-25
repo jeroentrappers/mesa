@@ -378,6 +378,20 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
        util_format_get_max_channel_size(vk_format_to_pipe_format(vk_format)) == 32)
       flags &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
 
+   /*
+    * apple-g4p (9.69): integer, 16-bit normalised and signed-normalised targets were never brought up on the A8
+    * (the end of tile stores them as 8-bit / f16 data; R16_UNORM renders hung the GPU under the CTS): not render
+    * targets until they are. G4P_ALLRT=1 offers them again.
+    */
+   if (pdevice->ws->features.apple_usc && vk_format_is_color(vk_format) && !getenv("G4P_ALLRT")) {
+      const struct util_format_description *d = vk_format_description(vk_format);
+      const int c = util_format_get_first_non_void_channel(d->format);
+      const bool snorm = c >= 0 && d->channel[c].normalized && d->channel[c].type == UTIL_FORMAT_TYPE_SIGNED;
+      const bool norm16 = c >= 0 && d->channel[c].normalized && d->channel[c].size == 16;
+      if (vk_format_is_int(vk_format) || snorm || norm16)
+         flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
+   }
+
    return flags;
 }
 

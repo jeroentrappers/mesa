@@ -1974,6 +1974,12 @@ pvr_merge_subpass(const struct pvr_device *device,
                                      int_ds_attach,
                                      &alloc,
                                      &sp_dsts);
+   /*
+    * apple-g4p (9.69): each subpass its own render (merged subpasses keep several attachments in the output
+    * registers, a multiple-target end of tile the A8 does not have yet: hung). G4P_MERGE=1 merges as Rogue.
+    */
+   if (ret && ctx->hw_render && device->ws->features.apple_usc && !getenv("G4P_MERGE"))
+      ret = false;
    if (!ret) {
       result = pvr_close_render(device, ctx);
       if (result != VK_SUCCESS)
