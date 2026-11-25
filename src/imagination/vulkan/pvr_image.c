@@ -340,6 +340,8 @@ void pvr_image_init(struct pvr_device *device,
                                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
    if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format) && !apple_twiddle)
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
+   if (apple_twiddle && getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: twiddled image %ux%u format %d", image->vk.extent.width, image->vk.extent.height, image->vk.format);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    /*
     * Apple A8 (9.66): the ISP's depth / stencil load and store cover whole 32x32 tiles (ZLSCTL's extent is in tiles),
