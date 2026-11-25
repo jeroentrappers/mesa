@@ -1208,7 +1208,18 @@ static void pvr_setup_pbe_state(
       plane->layer_size * view_index +
          plane->mip_levels[iview->vk.base_mip_level].offset);
 
-   if (!iview->vk.storage.z_slice_offset) {
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D && image->memlayout == PVR_MEMLAYOUT_LINEAR) {
+      /*
+       * apple-g4p (9.69): a 2D (array) view of a linear 3D image: its base layer is a z slice of the level, one
+       * pitch x height_pitch apart (layer_size is the whole volume: the store ran past the image, MMU fault and a hung
+       * GPU, GLES3.1 copy_image ... texture3d)
+       */
+      const struct pvr_mip_level *ml = &plane->mip_levels[iview->vk.base_mip_level];
+      surface_params.addr =
+         PVR_DEV_ADDR_OFFSET(surface_params.addr,
+                             (uint64_t)(iview->vk.base_array_layer + iview->vk.storage.z_slice_offset) * ml->pitch *
+                                ml->height_pitch);
+   } else if (!iview->vk.storage.z_slice_offset) {
       surface_params.addr =
          PVR_DEV_ADDR_OFFSET(surface_params.addr,
                              iview->vk.base_array_layer * plane->layer_size);

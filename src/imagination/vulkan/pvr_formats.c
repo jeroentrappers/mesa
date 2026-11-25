@@ -675,6 +675,17 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       goto err_unsupported_format;
    }
 
+   /*
+    * apple-g4p (9.69): no rendering into 3D images on the A8 yet: the slice store / load of its linear 3D images
+    * reached past the image (MMU fault, hung GPU: GLES3.1 copy_image ... texture3d), and a hang breaks the next test
+    * processes too. G4P_3DRT=1: allowed.
+    */
+   if (pdevice->ws->features.apple_usc && info->type == VK_IMAGE_TYPE_3D && !getenv("G4P_3DRT") &&
+       (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
+      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      goto err_unsupported_format;
+   }
+
    if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *drm_format_mod_info =
          vk_find_struct_const(info->pNext,
