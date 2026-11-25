@@ -78,6 +78,7 @@
 #define ST_PBK 0x0900      /* target program (3D +0x3bc / +0x674 / +0x688) */
 #define ST_HLT 0x0980      /* halt block (3D +0x3d4) */
 #define ST_TAU 0x0a00      /* T40's one-instruction USC program */
+#define ST_TAU2 0x0a80     /* its two-target form (Apple's mrt2, 9.69) */
 #define ST_PBE 0x1000      /* per submission: Apple PBE state block (9.09) */
 #define ST_BGD 0x1200      /*   background DMA table: Mesa's, address without flag bits */
 #define ST_BG_USC2 0x1300  /*   background program with the clear colour as immediates (f16 pairs, 9.08) */
@@ -994,6 +995,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    (void)eot_info;
    /* the first emit's PBE state words, appended by Mesa (frag_stream_pbe_state_tail) */
    uint32_t pbe_state[2] = { 0 }, pbe_flags = 0, load_shareds = 0, load_temps = 0;
+   /* 9.69: the second colour target (Mesa's second tail record; used with G4P_MRT=1, still experimental) */
+   uint32_t pbe_state1[2] = { 0 }, pbe_flags1 = 0;
+   bool have_state1 = false;
    uint64_t load_usc = 0;
    bool have_state = false;
    {
@@ -1011,6 +1015,13 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                load_shareds = f[i + 6];
                load_temps = f[i + 7];
             }
+         }
+      for (unsigned i = n >= 16 ? n - 16 : 0; i + 4 <= n; i++)
+         if (f[i] == (0x47345000U | 4U)) {
+            pbe_state1[0] = f[i + 1];
+            pbe_state1[1] = f[i + 2];
+            pbe_flags1 = f[i + 3];
+            have_state1 = true;
          }
    }
 
@@ -1192,6 +1203,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       case VK_FORMAT_R32_SINT: fmt_word = 54 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
       case VK_FORMAT_R32G32B32A32_UINT:
       case VK_FORMAT_R32G32B32A32_SINT: fmt_word = 13 << 16 | 8, fmt_regs = 4, fmt_f32 = true; break;
+      /* 9.69: RG32 (float and integer): pack mode F32F32 (0x2a), two 32-bit output registers, as R32 / RGBA32 */
+      case VK_FORMAT_R32G32_SFLOAT: fmt_word = 0x2a << 16, fmt_regs = 2, fmt_f32 = true; break;
+      case VK_FORMAT_R32G32_UINT:
+      case VK_FORMAT_R32G32_SINT: fmt_word = 0x2a << 16 | 8, fmt_regs = 2, fmt_f32 = true; break;
       default:
          /* 565 / 5551 / 4444: packed by the shader, stored raw (U16, integer conversion; 9.67) */
          if (fmt0 && vk_format_is_color(fmt0) && vk_format_get_blocksize(fmt0) == 2 &&
@@ -1201,8 +1216,20 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          }
          break;
       }
+      /*
+       * 9.69: two RGBA8 / BGRA8 targets (G4P_MRT=1, experimental): target 1's {address, 0x122 (Apple's mrt2 format
+       * word), 0} after target 0's in the end of tile's DMA, Apple's two-target program, four output registers
+       */
+      const VkFormat fmt1 = (VkFormat)(pbe_flags1 >> 8);
+      const bool mrt2 = have_state1 && !getenv("G4P_NOMRT") && fmt_word == 2 && fmt_regs == 2 &&
+                        (fmt1 == VK_FORMAT_R8G8B8A8_UNORM || fmt1 == VK_FORMAT_B8G8R8A8_UNORM);
+      const uint64_t addr1 = ((uint64_t)(pbe_state1[1] & 0x3f) << 32 | pbe_state1[0]) << 2;
+      if (have_state1 && getenv("G4P_WSIDBG"))
+         mesa_loge("g4p: second target %#" PRIx64 " format %d words %08x %08x / first %08x %08x%s", addr1, fmt1, pbe_state1[0], pbe_state1[1], pbe_state[0], pbe_state[1], mrt2 ? " (two-target end of tile)" : "");
+      if (mrt2)
+         fmt_regs = 4;
       const uint16_t emit0 = (uint16_t)(fmt_regs << 12 | 0x11c);
-      memset(pb, 0, 0x60);
+      memset(pb, 0, 0x68);
       pb[0] = linear ? 0xc0002d84 : 0xc0002d81; /* r32 (9.24) */
       pb[1] = (h - 1) << 16 | (w - 1) * 4;
       pb[2] = (uint32_t)aw;
@@ -1215,12 +1242,19 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       pb[20] = getenv("G4P_PB20") ? (uint32_t)strtoul(getenv("G4P_PB20"), NULL, 0) : fmt_word;
       if (getenv("G4P_PB21"))
          pb[21] = (uint32_t)strtoul(getenv("G4P_PB21"), NULL, 0);
+      if (mrt2) {
+         pb[22] = (uint32_t)addr1;
+         pb[23] = (uint32_t)(addr1 >> 32);
+         if (getenv("G4P_MRTW1")) /* bring-up: Mesa's whole state word 1 (source_pos 14..15 and the flags) */
+            pb[23] = pbe_state1[1];
+         pb[24] = getenv("G4P_PB24") ? (uint32_t)strtoul(getenv("G4P_PB24"), NULL, 0) : 0x122;
+      }
       const uint32_t t0w[12] = { (uint32_t)pbe_va, (uint32_t)(pbe_va >> 32), (uint32_t)(pbe_va + 0x10),
                                  (uint32_t)((pbe_va + 0x10) >> 32), (uint32_t)(pbe_va + 0x20),
                                  (uint32_t)((pbe_va + 0x20) >> 32), 0x10000004, 0, 0x10008004, 0, 0x90010006, 0 };
       memcpy(t0, t0w, sizeof(t0w));
-      const uint32_t t40w[8] = { (uint32_t)(pbe_va + 0x48), (uint32_t)((pbe_va + 0x48) >> 32), 0x90000004, 0,
-                                 sbase + ST_TAU, 0x10, 0, 0 };
+      const uint32_t t40w[8] = { (uint32_t)(pbe_va + 0x48), (uint32_t)((pbe_va + 0x48) >> 32),
+                                 mrt2 ? 0x90000008 : 0x90000004, 0, sbase + (mrt2 ? ST_TAU2 : ST_TAU), 0x10, 0, 0 };
       memcpy(t40, t40w, sizeof(t40w));
       __sync_synchronize();
 
@@ -1415,6 +1449,27 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                n += g4p_mov_imm(prog + n, 0x0100, g4p_f16(c4[0]) | (uint32_t)g4p_f16(c4[1]) << 16);
                if (fmt_regs > 1)
                   n += g4p_mov_imm(prog + n, 0x0102, g4p_f16(c4[2]) | (uint32_t)g4p_f16(c4[3]) << 16);
+               if (mrt2) { /* 9.69: target 1's clear (Mesa's next packed RGBA8 word) in o2..o3 */
+                  float d4[4];
+                  for (unsigned k = 0; k < 4; k++)
+                     d4[k] = ((col[1] >> (8 * k)) & 0xff) / 255.0f;
+                  if (pbe_flags1 & 1) {
+                     const float t = d4[0];
+                     d4[0] = d4[2];
+                     d4[2] = t;
+                  }
+                  if (getenv("G4P_WSIDBG"))
+                     mesa_loge("g4p: two-target clear %08x %08x", col[0], col[1]);
+                  /* G4P_MRTSWAP=1: target 1 in o0..o1 and target 0 in o2..o3 (brkosebay: reverse order) */
+                  const bool sw = getenv("G4P_MRTSWAP");
+                  if (sw) {
+                     n = 0;
+                     n += g4p_mov_imm(prog + n, 0x0104, g4p_f16(c4[0]) | (uint32_t)g4p_f16(c4[1]) << 16);
+                     n += g4p_mov_imm(prog + n, 0x0106, g4p_f16(c4[2]) | (uint32_t)g4p_f16(c4[3]) << 16);
+                  }
+                  n += g4p_mov_imm(prog + n, sw ? 0x0100 : 0x0104, g4p_f16(d4[0]) | (uint32_t)g4p_f16(d4[1]) << 16);
+                  n += g4p_mov_imm(prog + n, sw ? 0x0102 : 0x0106, g4p_f16(d4[2]) | (uint32_t)g4p_f16(d4[3]) << 16);
+               }
             }
             prog[n++] = emit0;
             prog[n++] = 0x0900;
@@ -1424,7 +1479,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
             t[0] = sbase + ST_BG_USC2;
             t[1] = 0x10;
-            const uint16_t eot2[] = { emit0, 0x0900, 0x8200, 0x8000 };
+            const uint16_t eot2[] = { getenv("G4P_EOTEMIT") ? (uint16_t)strtoul(getenv("G4P_EOTEMIT"), NULL, 16) : emit0,
+                                      0x0900, 0x8200, 0x8000 };
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
          }
@@ -1494,9 +1550,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       for (unsigned sl = 0; sl < 3; sl++) {
          static const unsigned slots[3] = { 0x118, 0x4c0, 0x540 };
          w32(td, slots[sl], !rgba8 ? 0x96800000 : slot);
+         if (mrt2) /* target 1's channel selectors (its PBE register words are Mesa's, written above) */
+            w32(td, slots[sl] + 0x10, pbe_flags1 & 1 ? 0x60a00000 : 0x68800000);
       }
       pixel_output_ctrl = rgba8 ? fmt_regs : 2;
-      if (rgba8 && fmt_regs == 4) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
+      /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */
+      if ((rgba8 && fmt_regs == 4) || getenv("G4P_3CC")) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
          w32(td, 0x3cc, getenv("G4P_3CC") ? (uint32_t)strtoul(getenv("G4P_3CC"), NULL, 16) : 0x1fd);
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
    } else {
@@ -1666,7 +1725,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x684, sbase + ST_T40);
    w32(td, 0x688, sbase + ST_PBK);
    w32(td, 0x3d4, sbase + ST_HLT);
-   w32(td, 0x6a0, pixel_output_ctrl);
+   w32(td, 0x6a0, getenv("G4P_POC") ? (uint32_t)strtoul(getenv("G4P_POC"), NULL, 0) : pixel_output_ctrl);
    w32(td, 0x858, 1);
    w32(td, 0x87c, 0x10);
    w32(td, 0x8a0, 0x22b);
@@ -1821,8 +1880,11 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
           * split right after a fence kernel (the 000c000c record Mesa puts after each dispatch): a chunk starting with
           * the fence of the previous chunk's dispatch hung the GPU; the records after the fence move to the next chunk
           */
-         /* opt-in (G4P_CDMSPLIT=1): the GLES3.1 exp compute case then reached a kernel that hangs the A8 */
-         if (!split_at || !getenv("G4P_CDMSPLIT"))
+         /*
+          * on by default (9.69; G4P_NOCDMSPLIT=1: off): the GLES3.1 exp compute case then reaches a kernel that hangs
+          * the A8, but without the split every such command buffer lost the device anyway
+          */
+         if (!split_at || getenv("G4P_NOCDMSPLIT"))
             return (mesa_loge("apple-g4p: CDM stream too long"), vk_errorf(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY, "apple-g4p: CDM stream too long"));
          uint32_t rest[G4P_CDM_STREAM_MAX / 4];
          const unsigned nrest = n - split_at;
@@ -2057,10 +2119,29 @@ static VkResult g4p_static_setup(struct g4p_winsys *g)
    static const uint32_t pbk[17] = { 0xf0020000, 0xf4000202, 0xd3000000, [16] = 0xc0 };
    static const uint32_t hlt[17] = { 0x80, [16] = 0xd3000000 };
    uint16_t tau[33] = { 0x011e, 0x7000, 0x0100, 0x013c, 0x0000 };
+   /*
+    * 9.69: two targets (Apple's end of tile, brkosebay's a8-passcap mrt2 capture, g5p_mrt_eot_usc_mode(), MIT):
+    * 1c 01 00 70 (target 0), 4c 04, 1e 01 00 71 08 00 (target 1, from the DMA's second 4-dword block), the branch to
+    * the end at byte 64
+    */
+   uint16_t tau2[33] = { 0x011c, 0x7000, 0x044c, 0x011e, 0x7100, 0x0008, 0x0100, 0x0134, 0x0000 };
 
    for (unsigned i = 5; i < 32; i++)
       tau[i] = 0xc000;
    tau[32] = 0x8000;
+   /* G4P_TAU2=i:v,i:v: replace words of the two-target program (bring-up) */
+   for (const char *t = getenv("G4P_TAU2"); t && *t;) {
+      char *e;
+      const unsigned i = strtoul(t, &e, 0);
+      if (*e != ':' || i >= 9)
+         break;
+      tau2[i] = (uint16_t)strtoul(e + 1, &e, 0);
+      t = *e == ',' ? e + 1 : e;
+   }
+   for (unsigned i = 9; i < 32; i++)
+      tau2[i] = 0xc000;
+   tau2[32] = 0x8000;
+   memcpy(m + ST_TAU2, tau2, sizeof(tau2));
    memcpy(m + ST_BG_USC, bg_usc, sizeof(bg_usc));
    memcpy(m + ST_EOT_USC, eot_usc, sizeof(eot_usc));
    memcpy(m + ST_BG_CODE, bg_code, sizeof(bg_code));

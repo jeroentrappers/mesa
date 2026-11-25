@@ -780,9 +780,19 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
     */
    if (device->ws->features.apple_usc && !getenv("G4P_MRT")) {
       for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
-         uint32_t n = 0;
-         for (uint32_t j = 0; j < pCreateInfo->pSubpasses[i].colorAttachmentCount; j++)
-            n += pCreateInfo->pSubpasses[i].pColorAttachments[j].attachment != VK_ATTACHMENT_UNUSED;
+         uint32_t n = 0, a[2] = { 0 };
+         for (uint32_t j = 0; j < pCreateInfo->pSubpasses[i].colorAttachmentCount; j++) {
+            const uint32_t att = pCreateInfo->pSubpasses[i].pColorAttachments[j].attachment;
+            if (att != VK_ATTACHMENT_UNUSED && n < 2)
+               a[n] = att;
+            n += att != VK_ATTACHMENT_UNUSED;
+         }
+         if (n == 2) {
+            const VkAttachmentDescription2 *d0 = &pCreateInfo->pAttachments[a[0]], *d1 = &pCreateInfo->pAttachments[a[1]];
+            if (pvr_apple_mrt2_ok(d0->format, d1->format,
+                                  d0->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || d1->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD))
+               continue;
+         }
          if (n > 1) {
             mesa_loge("apple-g4p: render pass not created: %u colour attachments in a subpass (one only yet)", n);
             return vk_error(device, VK_ERROR_INITIALIZATION_FAILED); /* not OOM: dEQP aborts a run on OOM */

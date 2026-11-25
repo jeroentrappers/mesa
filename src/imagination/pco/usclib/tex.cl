@@ -99,6 +99,50 @@ usclib_tex_state_size(uint4 tex_state, uint num_comps, enum glsl_sampler_dim dim
    return size_comps;
 }
 
+/*
+ * apple-g4p (9.69): a stride (linear) state has no depth / layer count and its word 1 low bits are the row stride (the
+ * IMAGE_WORD1 depth and num_mip_levels read there were stride bits: array indices clamped to (stride - 1) >> 4, 2D
+ * arrays sized 1 deep). The A8's image views put them in the image meta word PCO_IMAGE_META_BUFFER_ELEMS instead:
+ * bit 31 set, the level count in bits 16..30, the last layer (array) or slice (3D) in bits 0..15.
+ */
+#define USCLIB_APPLE_META_VALID (1u << 31)
+
+uint
+usclib_tex_state_levels_m(uint4 tex_state, uint meta)
+{
+   if (meta & USCLIB_APPLE_META_VALID)
+      return (meta >> 16) & 0x7fff;
+   return usclib_tex_state_levels(tex_state);
+}
+
+uint
+usclib_tex_state_array_max_m(uint4 tex_state, uint meta)
+{
+   if (meta & USCLIB_APPLE_META_VALID)
+      return meta & 0xffff;
+   return usclib_tex_state_array_max(tex_state);
+}
+
+uint3
+usclib_tex_state_size_m(uint4 tex_state, uint meta, uint num_comps, enum glsl_sampler_dim dim, bool is_array,
+                        bool is_image, uint lod)
+{
+   uint3 size_comps = usclib_tex_state_size(tex_state, num_comps, dim, is_array, is_image, lod);
+
+   if (!(meta & USCLIB_APPLE_META_VALID))
+      return size_comps;
+
+   const uint last = meta & 0xffff;
+   if (dim == GLSL_SAMPLER_DIM_3D)
+      size_comps.z = MAX2((last + 1) >> lod, 1);
+   else if (is_array && dim == GLSL_SAMPLER_DIM_1D)
+      size_comps.y = last + 1;
+   else if (is_array)
+      size_comps.z = last + 1;
+
+   return size_comps;
+}
+
 uint
 usclib_tex_state_base_level(uint4 tex_state)
 {

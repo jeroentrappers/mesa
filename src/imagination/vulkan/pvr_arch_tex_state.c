@@ -463,6 +463,21 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 
    state->meta[PCO_IMAGE_META_LAYER_SIZE] = info->layer_size;
    state->meta[PCO_IMAGE_META_BUFFER_ELEMS] = info->buffer_elems;
+   /*
+    * apple-g4p (9.69): stride states have no depth / layer count (usclib tex.cl, *_m queries): bit 31, the level count
+    * (16..30) and the last layer, cube or slice (0..15) in the meta word buffer views use for their size
+    */
+   if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_LINEAR && !ycbcr &&
+       !(info->flags & PVR_TEXFLAGS_BUFFER) && !getenv("G4P_NOSTRIDEMETA")) {
+      uint32_t last;
+      if (info->type == VK_IMAGE_VIEW_TYPE_3D)
+         last = MAX2(info->extent.depth, 1) - 1;
+      else if (info->type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+         last = MAX2(info->array_size / 6, 1) - 1;
+      else
+         last = MAX2(info->array_size, 1) - 1;
+      state->meta[PCO_IMAGE_META_BUFFER_ELEMS] = 1u << 31 | (info->mip_levels & 0x7fff) << 16 | (last & 0xffff);
+   }
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
    state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format);
 

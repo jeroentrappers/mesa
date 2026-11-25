@@ -1180,6 +1180,54 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
 }
 
 /*
+ * apple-g4p (9.69): 3D texture ops as 2D-array ones: the A8's linear 3D views are 2D-array stride states whose layers
+ * are the slices of the view's base level (pvr_arch_image.c, pvr_arch_tex_state.c). The layer is the nearest slice:
+ * floor(r * depth) for samples (no filtering between slices), z for fetches. Size and level queries stay 3D (the
+ * depth comes from the image meta word, usclib tex.cl). G4P_NO3DTEX=1: as before (all slices read as slice 0).
+ */
+static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_3D || tex->is_array)
+      return false;
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txf:
+      break;
+   default:
+      return false;
+   }
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *coord = tex->src[ci].src.ssa, *layer;
+   if (tex->op == nir_texop_txf) {
+      layer = nir_channel(b, coord, 2);
+      const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+      if (oi >= 0)
+         layer = nir_iadd(b, layer, nir_channel(b, tex->src[oi].src.ssa, 2));
+   } else {
+      /* the depth at the sample's level (lod 0 without a level source) */
+      nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, 3, nir_type_int32, false, true);
+      nir_def *depth = nir_i2fN(b, nir_imax(b, nir_channel(b, size, 2), nir_imm_int(b, 1)), coord->bit_size);
+      layer = nir_ffloor(b, nir_fmul(b, nir_channel(b, coord, 2), depth));
+   }
+   nir_src_rewrite(&tex->src[ci].src, nir_vec3(b, nir_channel(b, coord, 0), nir_channel(b, coord, 1), layer));
+   const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   if (oi >= 0)
+      nir_src_rewrite(&tex->src[oi].src, nir_channels(b, tex->src[oi].src.ssa, 0x3));
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_array = true;
+   return true;
+}
+
+/*
  * apple-g4p (9.69): 1D texture ops as 2D ones of height 1 (the A8's 1D views are 2D texture states,
  * pvr_arch_tex_state.c): a y coordinate of 0.5 (0 for texel fetches) after x. Size / level queries stay 1D.
  */
@@ -1416,6 +1464,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
 
+   if (ctx->apple_usc && !getenv("G4P_NO3DTEX"))
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_3d, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_1D"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_1d, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_NOTXF"))

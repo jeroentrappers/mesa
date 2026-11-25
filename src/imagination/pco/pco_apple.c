@@ -2667,7 +2667,16 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       /* the four colour attachments' slots only (later slots carry other data, with formats in GLES3 cases) */
       for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++)
          ntargets += shader->data.fs.outputs[i].count > 0 && shader->data.fs.output_formats[i] != PIPE_FORMAT_NONE;
-      if (ntargets > 1 && !shader->is_internal && !getenv("G4P_MRT")) {
+      /*
+       * two 8-bit RGBA / BGRA UNORM targets (two output registers each, f16 pairs): the winsys's two-target end of
+       * tile (9.69; formats checked at render pass / rendering creation, pvr_apple_mrt2_ok()). G4P_NOMRT=1: refused.
+       */
+      bool mrt2 = ntargets == 2 && !getenv("G4P_NOMRT") && !shader->data.fs.output_tile_buffers;
+      for (unsigned i = FRAG_RESULT_DATA0; mrt2 && i < FRAG_RESULT_DATA0 + 4; i++)
+         if (shader->data.fs.outputs[i].count && shader->data.fs.output_formats[i] != PIPE_FORMAT_R8G8B8A8_UNORM &&
+             shader->data.fs.output_formats[i] != PIPE_FORMAT_B8G8R8A8_UNORM)
+            mrt2 = false;
+      if (ntargets > 1 && !mrt2 && !shader->is_internal && !getenv("G4P_MRT")) {
          for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
             if (shader->data.fs.outputs[i].count)
                mesa_loge("pco/apple: output %u: start %u count %u format %d", i - FRAG_RESULT_DATA0,

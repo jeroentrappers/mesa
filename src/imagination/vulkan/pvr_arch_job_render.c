@@ -1293,6 +1293,13 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          *stream_ptr++ = job->apple_load_shareds;
          *stream_ptr++ = job->apple_load_temps;
       }
+      /* the second target (9.69): {"G4P" | 4, its state words 0 and 1, flags as above (bit 0 swap, format 8..31)} */
+      if (job->pbe_emit_count > 1 && (uint8_t *)(stream_ptr + 4) <= state->fw_stream + ARRAY_SIZE(state->fw_stream)) {
+         *stream_ptr++ = 0x47345000U | 4U;
+         *stream_ptr++ = job->pbe_cs_words1[0];
+         *stream_ptr++ = job->pbe_cs_words1[1];
+         *stream_ptr++ = (job->pbe_swap_rb1 ? 1U : 0U) | ((uint32_t)job->pbe_format1 & 0xffffffU) << 8;
+      }
    }
 
    state->fw_stream_len = (uint8_t *)stream_ptr - (uint8_t *)state->fw_stream;

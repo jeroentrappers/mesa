@@ -14,6 +14,8 @@
 #ifndef PVR_PASS_H
 #define PVR_PASS_H
 
+#include <stdlib.h>
+
 #include "vk_object.h"
 
 #include "pvr_common.h"
@@ -131,5 +133,20 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,
                                base,
                                VkRenderPass,
                                VK_OBJECT_TYPE_RENDER_PASS)
+
+/*
+ * apple-g4p (9.69): the A8's two-target end of tile (winsys pvr_g4p.c, Apple's mrt2 program) is proven for two 8-bit
+ * RGBA / BGRA UNORM targets, cleared or drawn (g4pvk MRT=1); loads of two targets are not done yet.
+ * G4P_MRT=1: any count (bring-up), G4P_NOMRT=1: one target only.
+ */
+static inline bool pvr_apple_mrt2_format(VkFormat f)
+{
+   return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM;
+}
+
+static inline bool pvr_apple_mrt2_ok(VkFormat f0, VkFormat f1, bool load)
+{
+   return !getenv("G4P_NOMRT") && pvr_apple_mrt2_format(f0) && pvr_apple_mrt2_format(f1) && !load;
+}
 
 #endif /* PVR_PASS */

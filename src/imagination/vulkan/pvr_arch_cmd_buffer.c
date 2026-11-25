@@ -1558,6 +1558,9 @@ struct pvr_emit_state {
    bool swap_rb0;
    /* apple-g4p: the first emit's format (the winsys picks the A8 end-of-tile words from it, 9.67) */
    VkFormat format0;
+   /* apple-g4p (9.69): the second emit's (two-target end of tile) */
+   bool swap_rb1;
+   VkFormat format1;
 
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
@@ -1646,6 +1649,9 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
          if (emit_state->emit_count == 0) {
             emit_state->swap_rb0 = pvr_get_format_swizzle(iview->vk.format)[0] == PIPE_SWIZZLE_Z;
             emit_state->format0 = iview->vk.format;
+         } else if (emit_state->emit_count == 1) {
+            emit_state->swap_rb1 = pvr_get_format_swizzle(iview->vk.format)[0] == PIPE_SWIZZLE_Z;
+            emit_state->format1 = iview->vk.format;
          }
 
          pvr_setup_pbe_state(dev_info,
@@ -1787,6 +1793,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          memcpy(job->pbe_cs_words0,
                 emit_state.pbe_cs_words[0],
                 sizeof(job->pbe_cs_words0));
+      job->pbe_emit_count = emit_state.emit_count;
+      job->pbe_swap_rb1 = emit_state.swap_rb1;
+      job->pbe_format1 = emit_state.format1;
+      if (emit_state.emit_count > 1)
+         memcpy(job->pbe_cs_words1, emit_state.pbe_cs_words[1], sizeof(job->pbe_cs_words1));
    }
 
    if (sub_cmd->barrier_load) {
@@ -5058,6 +5069,14 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          mesa_loge("apple-g4p: rendering %u layers not supported yet", pRenderingInfo->layerCount);
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
          return;
+      }
+      if (n == 2 && pRenderingInfo->colorAttachmentCount == 2) {
+         VK_FROM_HANDLE(pvr_image_view, v0, pRenderingInfo->pColorAttachments[0].imageView);
+         VK_FROM_HANDLE(pvr_image_view, v1, pRenderingInfo->pColorAttachments[1].imageView);
+         if (pvr_apple_mrt2_ok(v0->vk.format, v1->vk.format,
+                               pRenderingInfo->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                                  pRenderingInfo->pColorAttachments[1].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD))
+            n = 1;
       }
       if (n > 1) {
          mesa_loge("apple-g4p: rendering with %u colour attachments not supported yet (one only)", n);

@@ -173,6 +173,16 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       info.base_level = 0;
    }
 
+   /*
+    * apple-g4p (9.69): 3D views of linear 3D images are 2D-array stride states (pvr_arch_tex_state.c) whose layers are
+    * the base level's slices (pco_nir.c apple_lower_tex_3d): one pitch x height_pitch apart
+    */
+   if (device->ws->features.apple_usc && image->memlayout == PVR_MEMLAYOUT_LINEAR &&
+       image->vk.image_type == VK_IMAGE_TYPE_3D && iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D) {
+      const struct pvr_mip_level *ml = &plane->mip_levels[iview->vk.base_mip_level];
+      info.layer_size = (uint64_t)ml->pitch * ml->height_pitch;
+   }
+
    if (getenv("G4P_VIEWDBG"))
       mesa_loge("g4p: view type %u fmt %u img %ux%ux%u levels %u: base %u count %u layer %u -> offset %#" PRIx64
                 " %ux%u stride %u base %u", iview->vk.view_type, pCreateInfo->format, image->vk.extent.width,
