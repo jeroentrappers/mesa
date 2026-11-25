@@ -849,8 +849,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * 9.69: a 32-bit device atomic (compute), from the iOS A8 corpus (mem.atomic_add / max / and / xchg):
        * `W0 (0x0500 | 2 d) (0x6000 | ext << 8 | 2 a) [op << 9]` + wait: a..a+2 = address lo, hi, value (pco's
        * address/data vector), d = the old value, the extension word = pco's atom_op (add needs none: `2510 0500
-       * 6000`; xchg `4510 0504 6104 0400`, imax `0e00`, and `1000`). W0 4510 (xchg, whose result iOS stores) or
-       * 2510 (G4P_ATOM2510=1). Not cmpxchg (two values).
+       * 6000`; xchg `4510 0504 6104 0400`, imax `0e00`, and `1000`). Not cmpxchg (two values).
        */
       const unsigned aop = pco_instr_get_mod(instr, PCO_OP_MOD_ATOM_OP);
       const pco_ref ad = group_src(igrp, instr->src[1]);
@@ -862,7 +861,11 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
       enc_alu2(e, REG(2), lo + 2, lo + 2, ALU_OR);
       e->max_temp = MAX2(e->max_temp, d + 1);
-      const uint16_t w0 = getenv("G4P_ATOM2510") ? 0x2510 : 0x4510;
+      /*
+       * W0 2510 for every op (9.69: GLES3.1 ssbo.atomic add / min / max / and / or / xor / exchange and the atomic
+       * counters pass with it, all failed with 4510, the old value included). G4P_ATOM4510=1: the 4510 form.
+       */
+      const uint16_t w0 = getenv("G4P_ATOM4510") ? 0x4510 : 0x2510;
       if (aop)
          EMIT(e, w0, (uint16_t)(0x0500 | 2 * d), 0x6100, (uint16_t)(aop << 9));
       else
