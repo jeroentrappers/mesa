@@ -2668,14 +2668,25 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++)
          ntargets += shader->data.fs.outputs[i].count > 0 && shader->data.fs.output_formats[i] != PIPE_FORMAT_NONE;
       /*
-       * two 8-bit RGBA / BGRA UNORM targets (two output registers each, f16 pairs): the winsys's two-target end of
-       * tile (9.69; formats checked at render pass / rendering creation, pvr_apple_mrt2_ok()). G4P_NOMRT=1: refused.
+       * several targets (9.69): up to four, RGBA8 / BGRA8 UNORM (two output registers each, f16 pairs) and R32 float /
+       * integer (one), at most four registers, each target's outputs right after the previous target's: the winsys's
+       * multi-target end of tile (formats checked at render pass / rendering creation, pvr_apple_mrt_ok()).
+       * G4P_NOMRT=1: refused.
        */
-      bool mrt2 = ntargets == 2 && !getenv("G4P_NOMRT") && !shader->data.fs.output_tile_buffers;
-      for (unsigned i = FRAG_RESULT_DATA0; mrt2 && i < FRAG_RESULT_DATA0 + 4; i++)
-         if (shader->data.fs.outputs[i].count && shader->data.fs.output_formats[i] != PIPE_FORMAT_R8G8B8A8_UNORM &&
-             shader->data.fs.output_formats[i] != PIPE_FORMAT_B8G8R8A8_UNORM)
+      bool mrt2 = ntargets > 1 && !getenv("G4P_NOMRT") && !shader->data.fs.output_tile_buffers;
+      unsigned mrt_reg = 0;
+      for (unsigned i = FRAG_RESULT_DATA0; mrt2 && i < FRAG_RESULT_DATA0 + ntargets; i++) {
+         const enum pipe_format f = shader->data.fs.output_formats[i];
+         const unsigned regs = f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_B8G8R8A8_UNORM ? 2
+                               : f == PIPE_FORMAT_R32_FLOAT || f == PIPE_FORMAT_R32_UINT || f == PIPE_FORMAT_R32_SINT
+                                  ? 1
+                                  : 0;
+         if (!regs || !shader->data.fs.outputs[i].count || shader->data.fs.outputs[i].start != mrt_reg)
             mrt2 = false;
+         mrt_reg += regs;
+      }
+      if (mrt_reg > 4)
+         mrt2 = false;
       if (ntargets > 1 && !mrt2 && !shader->is_internal && !getenv("G4P_MRT")) {
          for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
             if (shader->data.fs.outputs[i].count)

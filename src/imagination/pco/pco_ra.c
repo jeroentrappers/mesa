@@ -711,11 +711,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       const unsigned stride = entry.key;
       struct ra_class *ra_class = entry.data;
 
-      for (unsigned t = 0; t < ctx->allocable_temps - (stride - 1); ++t)
+      /*
+       * apple-g4p (9.69): a vector wider than the temporaries (the A8's smaller register budget) made
+       * allocable_temps - (stride - 1) wrap: registers past the set were added (assertion in ra_class_add_reg,
+       * GLES3 texturegradoffset). Such a class gets no registers; allocation then fails instead.
+       */
+      for (unsigned t = 0; t + (stride - 1) < ctx->allocable_temps; ++t)
          ra_class_add_reg(ra_class, t);
 
       for (unsigned t = ctx->allocable_temps;
-           t < ctx->allocable_temps + ctx->allocable_vtxins - (stride - 1);
+           t + (stride - 1) < ctx->allocable_temps + ctx->allocable_vtxins;
            ++t)
          ra_class_add_reg(ra_class, t);
    }

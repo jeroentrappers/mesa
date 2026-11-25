@@ -135,18 +135,38 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,
                                VK_OBJECT_TYPE_RENDER_PASS)
 
 /*
- * apple-g4p (9.69): the A8's two-target end of tile (winsys pvr_g4p.c, Apple's mrt2 program) is proven for two 8-bit
- * RGBA / BGRA UNORM targets, cleared or drawn (g4pvk MRT=1); loads of two targets are not done yet.
+ * apple-g4p (9.69): the A8's multi-target end of tile (winsys pvr_g4p.c, Apple's mrt2 program shape): up to four
+ * targets of 8-bit RGBA / BGRA UNORM (two output registers each) and R32 float / integer (one), at most four
+ * registers, cleared or drawn (two RGBA8: g4pvk MRT=1); loads of several targets are not done yet.
  * G4P_MRT=1: any count (bring-up), G4P_NOMRT=1: one target only.
  */
-static inline bool pvr_apple_mrt2_format(VkFormat f)
+static inline unsigned pvr_apple_mrt_regs(VkFormat f)
 {
-   return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM;
+   switch (f) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      return 2;
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+      return 1;
+   default:
+      return 0;
+   }
 }
 
-static inline bool pvr_apple_mrt2_ok(VkFormat f0, VkFormat f1, bool load)
+static inline bool pvr_apple_mrt_ok(const VkFormat *f, unsigned n, bool load)
 {
-   return !getenv("G4P_NOMRT") && pvr_apple_mrt2_format(f0) && pvr_apple_mrt2_format(f1) && !load;
+   unsigned regs = 0;
+   /* loads of several targets: Mesa's load-op program (winsys), G4P_MRTLOAD=1 while untested */
+   if (getenv("G4P_NOMRT") || (load && !getenv("G4P_MRTLOAD")) || n > 4)
+      return false;
+   for (unsigned i = 0; i < n; i++) {
+      if (!pvr_apple_mrt_regs(f[i]))
+         return false;
+      regs += pvr_apple_mrt_regs(f[i]);
+   }
+   return regs <= 4;
 }
 
 #endif /* PVR_PASS */

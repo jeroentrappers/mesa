@@ -1293,12 +1293,14 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          *stream_ptr++ = job->apple_load_shareds;
          *stream_ptr++ = job->apple_load_temps;
       }
-      /* the second target (9.69): {"G4P" | 4, its state words 0 and 1, flags as above (bit 0 swap, format 8..31)} */
-      if (job->pbe_emit_count > 1 && (uint8_t *)(stream_ptr + 4) <= state->fw_stream + ARRAY_SIZE(state->fw_stream)) {
-         *stream_ptr++ = 0x47345000U | 4U;
-         *stream_ptr++ = job->pbe_cs_words1[0];
-         *stream_ptr++ = job->pbe_cs_words1[1];
-         *stream_ptr++ = (job->pbe_swap_rb1 ? 1U : 0U) | ((uint32_t)job->pbe_format1 & 0xffffffU) << 8;
+      /* targets 1..3 (9.69): {"G4P" | 4 + (k - 1), its state words 0 and 1, flags as above (bit 0 swap, format 8..31)} */
+      for (unsigned k = 1; k < MIN2(job->pbe_emit_count, 4); k++) {
+         if ((uint8_t *)(stream_ptr + 4) > state->fw_stream + ARRAY_SIZE(state->fw_stream))
+            break;
+         *stream_ptr++ = 0x47345000U | (3U + k);
+         *stream_ptr++ = job->pbe_cs_wordsn[k - 1][0];
+         *stream_ptr++ = job->pbe_cs_wordsn[k - 1][1];
+         *stream_ptr++ = (job->pbe_swap_rbn[k - 1] ? 1U : 0U) | ((uint32_t)job->pbe_formatn[k - 1] & 0xffffffU) << 8;
       }
    }
 

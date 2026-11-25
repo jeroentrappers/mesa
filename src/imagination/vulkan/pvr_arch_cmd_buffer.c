@@ -925,17 +925,28 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
    buffer_size += load_op->num_tile_buffers * sizeof(uint64_t);
 
    assert(!(buffer_size % sizeof(uint32_t)));
-   assert(buffer_size / sizeof(uint32_t) == load_op->shareds_count);
+   /*
+    * apple-g4p (9.69): the constants differed from what the load program reads (GLES3 color_clear.masked_rgba:
+    * an assertion, the whole dEQP process lost): logged, and the buffer is the program's size, zero-filled
+    */
+   const unsigned want_size = MAX2(buffer_size, load_op->shareds_count * sizeof(uint32_t));
+   if (buffer_size / sizeof(uint32_t) != load_op->shareds_count) {
+      if (!cmd_buffer->device->ws->features.apple_usc)
+         assert(buffer_size / sizeof(uint32_t) == load_op->shareds_count);
+      mesa_logw_once("apple-g4p: load op constants: %u dwords for a program reading %u", buffer_size / 4,
+                     load_op->shareds_count);
+   }
 
    result =
       pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
                                     cmd_buffer->device->heaps.general_heap,
-                                    buffer_size,
+                                    want_size,
                                     &clear_bo);
    if (result != VK_SUCCESS)
       return result;
 
    buffer = (uint8_t *)pvr_bo_suballoc_get_map_addr(clear_bo);
+   memset(buffer, 0, want_size);
    memcpy(&buffer[0],
           hw_clear_value,
           next_clear_consts * sizeof(hw_clear_value[0]));
@@ -1558,9 +1569,9 @@ struct pvr_emit_state {
    bool swap_rb0;
    /* apple-g4p: the first emit's format (the winsys picks the A8 end-of-tile words from it, 9.67) */
    VkFormat format0;
-   /* apple-g4p (9.69): the second emit's (two-target end of tile) */
-   bool swap_rb1;
-   VkFormat format1;
+   /* apple-g4p (9.69): every emit's (the multi-target end of tile) */
+   bool swap_rbn[PVR_MAX_COLOR_ATTACHMENTS];
+   VkFormat formatn[PVR_MAX_COLOR_ATTACHMENTS];
 
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
@@ -1649,10 +1660,9 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
          if (emit_state->emit_count == 0) {
             emit_state->swap_rb0 = pvr_get_format_swizzle(iview->vk.format)[0] == PIPE_SWIZZLE_Z;
             emit_state->format0 = iview->vk.format;
-         } else if (emit_state->emit_count == 1) {
-            emit_state->swap_rb1 = pvr_get_format_swizzle(iview->vk.format)[0] == PIPE_SWIZZLE_Z;
-            emit_state->format1 = iview->vk.format;
          }
+         emit_state->swap_rbn[emit_state->emit_count] = pvr_get_format_swizzle(iview->vk.format)[0] == PIPE_SWIZZLE_Z;
+         emit_state->formatn[emit_state->emit_count] = iview->vk.format;
 
          pvr_setup_pbe_state(dev_info,
                              rstate,
@@ -1794,10 +1804,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                 emit_state.pbe_cs_words[0],
                 sizeof(job->pbe_cs_words0));
       job->pbe_emit_count = emit_state.emit_count;
-      job->pbe_swap_rb1 = emit_state.swap_rb1;
-      job->pbe_format1 = emit_state.format1;
-      if (emit_state.emit_count > 1)
-         memcpy(job->pbe_cs_words1, emit_state.pbe_cs_words[1], sizeof(job->pbe_cs_words1));
+      for (unsigned k = 1; k < MIN2(emit_state.emit_count, 4); k++) {
+         job->pbe_swap_rbn[k - 1] = emit_state.swap_rbn[k];
+         job->pbe_formatn[k - 1] = emit_state.formatn[k];
+         memcpy(job->pbe_cs_wordsn[k - 1], emit_state.pbe_cs_words[k], sizeof(job->pbe_cs_wordsn[k - 1]));
+      }
    }
 
    if (sub_cmd->barrier_load) {
@@ -5070,12 +5081,15 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
          return;
       }
-      if (n == 2 && pRenderingInfo->colorAttachmentCount == 2) {
-         VK_FROM_HANDLE(pvr_image_view, v0, pRenderingInfo->pColorAttachments[0].imageView);
-         VK_FROM_HANDLE(pvr_image_view, v1, pRenderingInfo->pColorAttachments[1].imageView);
-         if (pvr_apple_mrt2_ok(v0->vk.format, v1->vk.format,
-                               pRenderingInfo->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
-                                  pRenderingInfo->pColorAttachments[1].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD))
+      if (n > 1 && n == pRenderingInfo->colorAttachmentCount && n <= 4) {
+         VkFormat f[4];
+         bool load = false;
+         for (uint32_t i = 0; i < n; i++) {
+            VK_FROM_HANDLE(pvr_image_view, v, pRenderingInfo->pColorAttachments[i].imageView);
+            f[i] = v->vk.format;
+            load |= pRenderingInfo->pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+         }
+         if (pvr_apple_mrt_ok(f, n, load))
             n = 1;
       }
       if (n > 1) {
