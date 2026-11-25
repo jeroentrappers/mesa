@@ -2849,6 +2849,29 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
    if (getenv("G4P_WSIDBG"))
       mesa_loge("g4p: ClearAttachments: %u attachments, %u rects, first %ux%u", attachmentCount, rectCount,
                 rectCount ? pRects[0].rect.extent.width : 0, rectCount ? pRects[0].rect.extent.height : 0);
+   /*
+    * apple-g4p (9.69): no layered rendering on the A8 yet (clears of layers > 0 hung the GPU under the CTS): layer 0
+    * only, other layers skipped with a warning. G4P_LAYERS=1 keeps them.
+    */
+   VkClearRect apple_rects[16];
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_LAYERS")) {
+      uint32_t n = 0;
+      bool dropped = false;
+      for (uint32_t i = 0; i < rectCount; i++) {
+         if (pRects[i].baseArrayLayer || pRects[i].layerCount > 1)
+            dropped = true;
+         if (pRects[i].baseArrayLayer || n == ARRAY_SIZE(apple_rects))
+            continue;
+         apple_rects[n] = pRects[i];
+         apple_rects[n++].layerCount = 1;
+      }
+      if (dropped)
+         mesa_logw_once("apple-g4p: attachment clears of layers other than 0 skipped (no layered rendering yet)");
+      if (!n)
+         return;
+      rectCount = n;
+      pRects = apple_rects;
+   }
    if (apple_clear_attachments_as_load_op(cmd_buffer, attachmentCount, pAttachments, rectCount, pRects))
       return;
 

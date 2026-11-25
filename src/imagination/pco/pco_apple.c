@@ -50,6 +50,7 @@ struct apple_enc {
    unsigned home_skip;     /* experiment: homes start this far above r32 (G4P_HOMESKIP) */
    unsigned reload_taken;  /* reload registers r0..r2 taken as scratch in it (homes in use, 9.63) */
    unsigned disc_src;
+   unsigned idx_val[2]; /* compute: the register holding index register 0 / 1's value, +1 (0: none; 9.69) */
    bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */
    unsigned pos_reg;    /* fragment: the pixel position x (y in the next), loaded in the prologue; 0 = unused */   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
    bool cs;           /* compute: fixed register layout (CS_*) */
@@ -1588,6 +1589,79 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       }
       case PCO_OP_MBYP: {
          /* the group's single main-phase move: s0 -> w0 */
+         /*
+          * opt-in (G4P_SHM=1): on the GPU the address is ignored so far (every lane hits one word: the corpus
+          * kernel's `0d16 8106 000e` after its store, or an addressing bit, is still missing)
+          */
+         if (e->cs && getenv("G4P_SHM") && p == PCO_OP_PHASE_0 && igrp->hdr.rpt <= 1 && !igrp->hdr.end) {
+            const pco_ref sr = group_src(igrp, instr->src[0]), dr = igrp->dests.w[0];
+            const unsigned sh0 = e->shader->data.cs.shmem.start, shn = e->shader->data.cs.shmem.count;
+            /*
+             * 9.69: shared memory. pco keeps it in coefficient registers (cf<start>.. , indexed as cf<n>[idx0]);
+             * the A8 has threadgroup memory (iOS corpus tgmem): store `1514 (0x0500 | 2 d) (0x8001 | 2 a)`, load
+             * `1515 (0x0500 | 2 d) (2 a) 024d`, a = the byte offset. An index register's value is remembered.
+             */
+            const bool to_idx = (pco_ref_is_reg(dr) || pco_ref_is_idx_reg(dr)) && dr.reg_class == PCO_REG_CLASS_INDEX;
+            const unsigned idx_n = pco_ref_is_idx_reg(dr) ? dr.idx_reg.num : to_idx ? pco_ref_get_reg_index(dr) : 0;
+            if (to_idx && idx_n < 2) {
+               const unsigned r = int_src(e, sr);
+               if (r == ~0U || r > APPLE_MAX_REG) {
+                  unsupported(e, "index register source", instr->op);
+                  return;
+               }
+               /* a private copy: the source register may be reused before the access */
+               const unsigned c = new_scratch(e);
+               enc_alu2(e, REG(c), r, r, ALU_OR);
+               e->idx_val[idx_n] = c + 1;
+               break;
+            }
+            const bool st = pco_ref_get_reg_class(dr) == PCO_REG_CLASS_COEFF &&
+                            (pco_ref_is_idx_reg(dr) || pco_ref_is_reg(dr));
+            const bool ld = pco_ref_get_reg_class(sr) == PCO_REG_CLASS_COEFF &&
+                            (pco_ref_is_idx_reg(sr) || (pco_ref_is_reg(sr) && pco_ref_get_reg_index(sr) >= 3));
+            if ((st || ld) && shn) {
+               const pco_ref m = st ? dr : sr;
+               const bool ix = pco_ref_is_idx_reg(m);
+               const unsigned off = ix ? m.idx_reg.offset : pco_ref_get_reg_index(m);
+               const unsigned ir = ix ? e->idx_val[m.idx_reg.num & 1] : 0;
+               if (off < sh0 || (ix && !ir)) {
+                  unsupported(e, "shared memory access", instr->op);
+                  return;
+               }
+               const unsigned a = new_scratch(e);
+               enc_mov_imm(e, REG(a), off - sh0);
+               if (ix)
+                  enc_alu2(e, REG(a), a, ir - 1, ALU_IADD);
+               if (!getenv("G4P_SHMDW")) {
+                  enc_alu2(e, REG(a), a, a, ALU_IADD);
+                  enc_alu2(e, REG(a), a, a, ALU_IADD);
+               }
+               unsigned aw = a;
+               if (getenv("G4P_SHMR4")) { /* experiment: the corpus words with the address in r4 */
+                  enc_alu2(e, REG(4), a, a, ALU_OR);
+                  aw = 4;
+               }
+               if (st) {
+                  const unsigned dv = int_src(e, sr);
+                  if (dv == ~0U || dv > APPLE_MAX_REG) {
+                     unsupported(e, "shared store data", instr->op);
+                     return;
+                  }
+                  EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * dv), (uint16_t)(0x8001 | 2 * aw), 0x004d);
+               } else {
+                  const unsigned d = hw_reg(e, dr);
+                  if (d == ~0U || d > APPLE_MAX_REG) {
+                     unsupported(e, "shared load destination", instr->op);
+                     return;
+                  }
+                  e->max_temp = MAX2(e->max_temp, d + 1);
+                  EMIT(e, 0x1515, (uint16_t)(0x0500 | 2 * d), (uint16_t)(2 * aw), 0x024d);
+               }
+               if (e->failed)
+                  return;
+               break;
+            }
+         }
          const uint16_t dst = dst_word(e, igrp->dests.w[0]);
          {
             /* a negated / absolute move: the f32 move with its modifier bits (9.53) straight into the destination */
@@ -2463,6 +2537,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    struct apple_enc e = { .buf = &shader->binary, .shader = shader, .cs = shader->stage == MESA_SHADER_COMPUTE,
                           .disc_src = ~0U };
    unsigned mask_at = 0;
+   if (shader->data.common.apple_stub)
+      e.failed = true; /* register allocation gave up (pco_ra.c): the stand-in only */
    regs_count(shader, &e.nvtx, &e.nscratch);
    {
       /* 9.67: the emit covers the output registers written (iOS: 1 for R / RG targets, 2 for RGBA, 4 for RGBA32F) */

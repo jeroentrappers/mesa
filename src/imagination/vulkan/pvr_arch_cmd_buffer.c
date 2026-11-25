@@ -5021,6 +5021,11 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       uint32_t n = 0;
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
          n += pRenderingInfo->pColorAttachments[i].imageView != VK_NULL_HANDLE;
+      if (pRenderingInfo->layerCount > 1 && !getenv("G4P_LAYERS")) {
+         mesa_loge("apple-g4p: rendering %u layers not supported yet", pRenderingInfo->layerCount);
+         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
+         return;
+      }
       if (n > 1) {
          mesa_loge("apple-g4p: rendering with %u colour attachments not supported yet (one only)", n);
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);

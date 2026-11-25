@@ -111,7 +111,7 @@ static unsigned pco_encode_igrp(struct util_dynarray *buf, pco_igrp *igrp)
  */
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
 {
-   assert(shader->is_grouped);
+   assert(shader->is_grouped || (ctx->apple_usc && shader->data.common.apple_stub));
 
    if (ctx->apple_usc) {
       pco_encode_ir_apple(ctx, shader);

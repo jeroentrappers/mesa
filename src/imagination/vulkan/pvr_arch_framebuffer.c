@@ -239,6 +239,15 @@ PVR_PER_ARCH(CreateFramebuffer)(VkDevice _device,
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
 
+   /*
+    * apple-g4p (9.69): no layered rendering on the A8 yet (renders into multi-layer framebuffers hung the GPU under
+    * the CTS). G4P_LAYERS=1 creates them anyway.
+    */
+   if (device->ws->features.apple_usc && pCreateInfo->layers > 1 && !getenv("G4P_LAYERS")) {
+      mesa_loge("apple-g4p: framebuffer with %u layers not created (no layered rendering yet)", pCreateInfo->layers);
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
+
    pImageless = vk_find_struct_const(pCreateInfo->pNext,
                                      FRAMEBUFFER_ATTACHMENTS_CREATE_INFO);
 

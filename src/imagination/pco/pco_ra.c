@@ -985,6 +985,14 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ralloc_free(ra_regs);
          return true;
       }
+      if (spill_index == ~0 && func->parent_shader->ctx->apple_usc) {
+         /* apple-g4p (9.69): not allocatable: the shader is not encoded (its pipeline is not created), no abort */
+         mesa_loge("pco/apple: register allocation failed (nothing left to spill)");
+         func->parent_shader->data.common.apple_stub = true;
+         ctx->state = PCO_RA_CTX_STATE_DONE;
+         ralloc_free(ra_regs);
+         return false;
+      }
       if (spill_index == ~0) {
          fprintf(stderr, "FATAL: Failed to get best spill node.\n");
          abort();
