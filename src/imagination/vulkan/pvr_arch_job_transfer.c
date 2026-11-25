@@ -6030,9 +6030,32 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
  * synchronous, so doing them at submission keeps queue order). Linear single-sampled surfaces: fills, copies, format
  * conversions, nearest / linear scaling and flips. False when a command is not handled here.
  */
+/*
+ * a texel's index in a surface: linear rows, or Mesa's twiddled layout (Morton order over power-of-two extents, x in
+ * the even bits; the larger dimension's extra bits above; G4P_TWYX=1 swaps x / y) for the G4P_TWIDDLE experiment
+ */
+static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_t x, uint32_t y)
+{
+   if (surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED)
+      return (uint64_t)y * surf->stride + x;
+   const uint32_t w = util_next_power_of_two(MAX2(surf->width, 1)), h = util_next_power_of_two(MAX2(surf->height, 1));
+   const unsigned lw = util_logbase2(w), lh = util_logbase2(h), lm = MIN2(lw, lh);
+   if (getenv("G4P_TWYX")) {
+      const uint32_t t = x;
+      x = y;
+      y = t;
+   }
+   uint64_t o = 0;
+   for (unsigned b = 0; b < lm; b++)
+      o |= (uint64_t)((x >> b) & 1) << (2 * b) | (uint64_t)((y >> b) & 1) << (2 * b + 1);
+   o |= (uint64_t)(lw > lh ? x >> lm : y >> lm) << (2 * lm);
+   return o;
+}
+
 static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf, uint32_t *bpp)
 {
-   if (surf->mem_layout != PVR_MEMLAYOUT_LINEAR || surf->sample_count > 1 ||
+   if ((surf->mem_layout != PVR_MEMLAYOUT_LINEAR && surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED) ||
+       (surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED && surf->depth > 1) || surf->sample_count > 1 ||
        vk_format_is_compressed(surf->vk_format) || !surf->stride)
       return NULL;
    uint8_t *p = ws->ops->apple_cpu_ptr(ws, surf->dev_addr.addr);
@@ -6085,7 +6108,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
       }
       for (int32_t y = y0; y < y1; y++)
          for (int32_t x = x0; x < x1; x++)
-            memcpy(dst + ((uint64_t)y * cmd->dst.stride + x) * dbpp, texel, dbpp);
+            memcpy(dst + apple_texel(&cmd->dst, x, y) * dbpp, texel, dbpp);
       return true;
    }
 
@@ -6121,10 +6144,10 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
             if (src->mappings[m].flip_x)
                u = 1.0f - u;
             const float fx = sr->offset.x + u * sr->extent.width;
-            uint8_t *dp = dst + ((uint64_t)dy * cmd->dst.stride + dx) * dbpp;
+            uint8_t *dp = dst + apple_texel(&cmd->dst, dx, dy) * dbpp;
             if (!linear) {
                const int32_t sx = CLAMP((int32_t)floorf(fx), 0, sw - 1), sy = CLAMP((int32_t)floorf(fy), 0, sh - 1);
-               const uint8_t *t = sp + ((uint64_t)sy * src->surface.stride + sx) * sbpp;
+               const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sbpp;
                if (same) {
                   memcpy(dp, t, dbpp);
                } else {
@@ -6142,7 +6165,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
                const int32_t sx = CLAMP(ix + (int32_t)(k & 1), 0, sw - 1), sy = CLAMP(iy + (int32_t)(k >> 1), 0, sh - 1);
                const float w = (k & 1 ? wx : 1.0f - wx) * (k >> 1 ? wy : 1.0f - wy);
                float c[4];
-               util_format_unpack_rgba(spf, c, sp + ((uint64_t)sy * src->surface.stride + sx) * sbpp, 1);
+               util_format_unpack_rgba(spf, c, sp + apple_texel(&src->surface, sx, sy) * sbpp, 1);
                for (unsigned i = 0; i < 4; i++)
                   acc[i] += w * c[i];
             }

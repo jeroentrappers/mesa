@@ -329,7 +329,16 @@ void pvr_image_init(struct pvr_device *device,
     * Apple A8: images are linear (re/GPU-BRINGUP.md 9.32: the TPU samples linear images with the PBE's linear words;
     * the twiddle order of Mesa's TWIDDLED layout is not checked against the A8's yet), so uploads are row copies
     */
-   if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format))
+   /*
+    * experiment (9.69, G4P_TWIDDLE=1): sample-only optimal 2D / cube images stay in Mesa's twiddled layout (cube and
+    * other view types need it), filled by the CPU transfer path's Morton addressing
+    */
+   const bool apple_twiddle = getenv("G4P_TWIDDLE") && image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+                              image->vk.image_type == VK_IMAGE_TYPE_2D && image->vk.samples == 1 &&
+                              !(image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
+   if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format) && !apple_twiddle)
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    /*

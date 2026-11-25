@@ -1116,8 +1116,17 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    }
    case PCO_OP_PCK: {
       const uint16_t dst = dst_word(e, igrp->dests.w[0]);
-      const unsigned rs = hw_reg(e, igrp->srcs.s[2]);
+      unsigned rs = hw_reg(e, igrp->srcs.s[2]);
       const unsigned fmt = pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT);
+      /* 9.69: the pixel position (int(gl_FragCoord.xy)): its registers, as enc_move's */
+      const pco_ref ps = igrp->srcs.s[2];
+      if (rs == ~0U && e->fs && e->pos_reg && pco_ref_is_reg(ps) && pco_ref_get_reg_class(ps) == PCO_REG_CLASS_SPEC &&
+          (pco_ref_get_reg_index(ps) == PCO_SR_X_P || pco_ref_get_reg_index(ps) == PCO_SR_Y_P))
+         rs = e->pos_reg + (pco_ref_get_reg_index(ps) == PCO_SR_Y_P);
+      if (getenv("G4P_WSIDBG"))
+         mesa_loge("pco/apple: pck fmt %u rpt %u roundzero %u scale %u src class %d index %u", fmt, igrp->hdr.rpt,
+                   pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO), pco_instr_get_mod(instr, PCO_OP_MOD_SCALE),
+                   pco_ref_is_reg(ps) ? (int)pco_ref_get_reg_class(ps) : -1, pco_ref_is_reg(ps) ? pco_ref_get_reg_index(ps) : 0);
       if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
           igrp->hdr.rpt <= 1 && dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
          /* f32 -> u32 / s32, truncating (conv.f2u / f2i): `1199 d (0x11 / 0x13 | (0x01 | s << 2) << 8) 0120 0460` */
@@ -2537,8 +2546,10 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    struct apple_enc e = { .buf = &shader->binary, .shader = shader, .cs = shader->stage == MESA_SHADER_COMPUTE,
                           .disc_src = ~0U };
    unsigned mask_at = 0;
-   if (shader->data.common.apple_stub)
-      e.failed = true; /* register allocation gave up (pco_ra.c): the stand-in only */
+   if (shader->data.common.apple_stub) {
+      e.failed = true; /* register allocation gave up (pco_ra.c): ungrouped IR, the stand-in only */
+      goto stand_in;
+   }
    regs_count(shader, &e.nvtx, &e.nscratch);
    {
       /* 9.67: the emit covers the output registers written (iOS: 1 for R / RG targets, 2 for RGBA, 4 for RGBA32F) */
@@ -2729,6 +2740,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       enc_jump_to_block_end(&e); /* the end word at a 64-byte boundary (8.62; no frame needed: g4pframe) */
       EMIT(&e, 0x8000);
    }
+stand_in:
    if (e.failed) {
       util_dynarray_fini(&shader->binary);
       util_dynarray_init(&shader->binary, shader);
