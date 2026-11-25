@@ -7237,6 +7237,15 @@ static void pvr_cmd_dispatch(
    struct pvr_sub_cmd_compute *sub_cmd;
    VkResult result;
 
+   /*
+    * apple-g4p (9.69): a compute shader the A8 cannot encode runs as a stand-in, which hung compute jobs (GLES3.1
+    * builtin precision compute cases): its dispatches are skipped, as stand-in draws are. G4P_STUBDRAW=1 runs them.
+    */
+   if (cmd_buffer->device->ws->features.apple_usc && cs_data->common.apple_stub && !getenv("G4P_STUBDRAW")) {
+      mesa_logw_once("apple-g4p: dispatches with a compute shader the A8 cannot encode yet are skipped");
+      return;
+   }
+
    PVR_TRACE_BEGIN_COMPUTE(cmd_buffer);
 
    pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);

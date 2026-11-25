@@ -1787,6 +1787,8 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
    unsigned n = 0, nk = 0, drop = dbg && strstr(dbg, "cdmdrop=") ? strtoul(strstr(dbg, "cdmdrop=") + 8, NULL, 0) : 0;
    struct stream_cursor c;
    VkResult result;
+   bool waited = false;
+   unsigned split_at = 0;
 
    /* fw stream (pvr_compute_job_ws_submit_info_init): header, TPU_BORDER_COLOUR_TABLE_CDM, CDM_CTRL_STREAM_BASE */
    c.p = (const uint32_t *)info->fw_stream + KMD_STREAM_HDR_DWORDS;
@@ -1809,8 +1811,41 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
             return (mesa_loge("apple-g4p: CDM kernel %08x", w[0]), vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "apple-g4p: CDM kernel %08x", w[0]));
          len = (w[0] & (1U << 29)) ? 6 : 7;
       }
-      if (4 * (n + len) > G4P_CDM_STREAM_MAX)
-         return (mesa_loge("apple-g4p: CDM stream too long"), vk_errorf(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY, "apple-g4p: CDM stream too long"));
+      if (4 * (n + len + 1) > G4P_CDM_STREAM_MAX) {
+         /*
+          * 9.69: longer than one job image (the kernel's G4P_JOB_STREAM_MAX): this chunk ends with a terminate record
+          * and runs to completion first (stronger ordering than the stream's own), then collection continues
+          * (GLES3.1's compute precision tests: "CDM stream too long", device lost)
+          */
+         /*
+          * split right after a fence kernel (the 000c000c record Mesa puts after each dispatch): a chunk starting with
+          * the fence of the previous chunk's dispatch hung the GPU; the records after the fence move to the next chunk
+          */
+         /* opt-in (G4P_CDMSPLIT=1): the GLES3.1 exp compute case then reached a kernel that hangs the A8 */
+         if (!split_at || !getenv("G4P_CDMSPLIT"))
+            return (mesa_loge("apple-g4p: CDM stream too long"), vk_errorf(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY, "apple-g4p: CDM stream too long"));
+         uint32_t rest[G4P_CDM_STREAM_MAX / 4];
+         const unsigned nrest = n - split_at;
+         memcpy(rest, out + split_at, 4 * nrest);
+         n = split_at;
+         out[n++] = 0x80000000; /* STREAM_TERMINATE */
+         img[6] = 4 * n;
+         if (!waited) {
+            result = g4p_wait_syncs(ws, &info->wait, 1);
+            if (result != VK_SUCCESS)
+               return result;
+            waited = true;
+         }
+         struct drm_apple_g4p_submit cs = { .job = (uintptr_t)img, .job_size = 4 * 7 + img[6] };
+         result = g4p_ioctl(ws->render_fd, DRM_IOCTL_APPLE_G4P_SUBMIT, &cs, VK_ERROR_DEVICE_LOST);
+         if (result != VK_SUCCESS)
+            return result;
+         if (cs.status)
+            return (mesa_loge("apple-g4p: compute job did not finish (%u)", cs.status), vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: compute job did not finish (%u)", cs.status));
+         memcpy(out, rest, 4 * nrest);
+         n = nrest;
+         split_at = 0;
+      }
       if (type == 0 && (drop >> nk++) & 1) { /* G4P_DEBUG cdmdrop=<mask>: leave kernels out */
          va += 4 * len;
          continue;
@@ -1818,6 +1853,8 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
       memcpy(out + n, w, 4 * len);
       n += len;
       va += 4 * len;
+      if (type == 0 && w[0] == 0x000c000c) /* a fence kernel: a safe chunk boundary after it */
+         split_at = n;
       if (type == 2)
          break;
       if (type != 0)
@@ -1850,9 +1887,11 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
       }
    }
 
-   result = g4p_wait_syncs(ws, &info->wait, 1);
-   if (result != VK_SUCCESS)
-      return result;
+   if (!waited) {
+      result = g4p_wait_syncs(ws, &info->wait, 1);
+      if (result != VK_SUCCESS)
+         return result;
+   }
    struct drm_apple_g4p_submit s = { .job = (uintptr_t)img, .job_size = 4 * 7 + img[6] };
    result = g4p_ioctl(ws->render_fd, DRM_IOCTL_APPLE_G4P_SUBMIT, &s, VK_ERROR_DEVICE_LOST);
    if (result != VK_SUCCESS)
