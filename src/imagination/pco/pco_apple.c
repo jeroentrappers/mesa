@@ -2062,6 +2062,27 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          else if (igrp->hdr.end && !e->cs)
             unsupported(e, "end on a nop", instr->op);
          break;
+      case PCO_OP_FDSX:
+      case PCO_OP_FDSXF:
+      case PCO_OP_FDSY:
+      case PCO_OP_FDSYF: {
+         /*
+          * 9.69: screen-space derivatives (fragment), the A9's form (brkosebay g5p_usc_derivative, from Apple's A9
+          * output) in our fragment move's layout: `0198 d (0x0100 | s << 2) 0144 0200` (x) / `... 0400` (y).
+          * G4P_NODERIV=1: refuse as before.
+          */
+         const uint16_t dst = dst_word(e, igrp->dests.w[0]);
+         const pco_ref sr = group_src(igrp, instr->src[0]);
+         const unsigned r = src_to_reg(e, sr, e->nscratch);
+         if (!e->fs || getenv("G4P_NODERIV") || p != PCO_OP_PHASE_0 || !dst || r > APPLE_MAX_REG || igrp->hdr.end) {
+            unsupported(e, pco_op_info[instr->op].str, instr->op);
+            return;
+         }
+         e->max_temp = MAX2(e->max_temp, r + 1);
+         const bool y = instr->op == PCO_OP_FDSY || instr->op == PCO_OP_FDSYF;
+         EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), 0x0144, y ? 0x0400 : 0x0200);
+         break;
+      }
       default:
          unsupported(e, pco_op_info[instr->op].str, instr->op);
          return;

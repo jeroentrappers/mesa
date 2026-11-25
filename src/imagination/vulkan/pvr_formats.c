@@ -388,8 +388,14 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       const int c = util_format_get_first_non_void_channel(d->format);
       const bool snorm = c >= 0 && d->channel[c].normalized && d->channel[c].type == UTIL_FORMAT_TYPE_SIGNED;
       const bool norm16 = c >= 0 && d->channel[c].normalized && d->channel[c].size == 16;
-      if (vk_format_is_int(vk_format) || snorm || norm16)
+      /* 32-bit integer R / RGBA: the format words of pvr_g4p.c (9.69, being brought up; G4P_NOINT32RT=1 removes) */
+      const bool int32 = (vk_format == VK_FORMAT_R32_UINT || vk_format == VK_FORMAT_R32_SINT ||
+                          vk_format == VK_FORMAT_R32G32B32A32_UINT || vk_format == VK_FORMAT_R32G32B32A32_SINT) &&
+                         !getenv("G4P_NOINT32RT");
+      if ((vk_format_is_int(vk_format) && !int32) || snorm || norm16)
          flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
+      else if (int32)
+         flags &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
    }
 
    return flags;

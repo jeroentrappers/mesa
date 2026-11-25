@@ -11,6 +11,7 @@
  */
 
 #include "nir/nir_builder.h"
+#include "nir/nir_builtin_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_xfb_info.h"
 #include "pco.h"
@@ -1196,6 +1197,57 @@ static bool apple_lower_tex_1d(nir_builder *b, nir_instr *instr, UNUSED void *da
    return true;
 }
 
+/*
+ * apple-g4p (9.69): texel fetches (txf) as explicit-level samples at texel centres, ((x + 0.5) / w, (y + 0.5) / h)
+ * with the level's size from a size query: the A8's sample has no unnormalised-coordinate form known (pco's
+ * nncoords is ignored by the encoder, so a fetch at (50, 30) clamped to the edge: Zink's R32UI read-back conversion
+ * returned 0). 2D / 2D-array / 3D only; multisample and buffer fetches stay. G4P_NOTXF=1: as before.
+ */
+static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_txf ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_RECT))
+      return false;
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *coord = tex->src[ci].src.ssa;
+   const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   const unsigned n = tex->coord_components, spatial = n - (tex->is_array ? 1 : 0);
+   if (oi >= 0) { /* texelFetchOffset: the offset added to the spatial coordinates */
+      nir_def *off = tex->src[oi].src.ssa, *c[4];
+      for (unsigned i = 0; i < n; i++)
+         c[i] = i < spatial ? nir_iadd(b, nir_channel(b, coord, i), nir_channel(b, off, i)) : nir_channel(b, coord, i);
+      coord = nir_vec(b, c, n);
+   }
+   /* the size at the fetch's level (the query takes the level source) */
+   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, n,
+                                           nir_type_int32, false, true);
+   nir_def *f[4];
+   for (unsigned i = 0; i < n; i++) {
+      nir_def *ci32 = nir_i2f32(b, nir_channel(b, coord, i));
+      f[i] = i < spatial && tex->sampler_dim != GLSL_SAMPLER_DIM_RECT
+                ? nir_fdiv(b, nir_fadd_imm(b, ci32, 0.5f), nir_i2f32(b, nir_imax(b, nir_channel(b, size, i), nir_imm_int(b, 1))))
+                : i < spatial ? nir_fadd_imm(b, ci32, 0.5f) : ci32;
+   }
+   nir_src_rewrite(&tex->src[ci].src, nir_vec(b, f, n));
+   if (oi >= 0)
+      nir_tex_instr_remove_src(tex, oi);
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   if (li >= 0)
+      nir_src_rewrite(&tex->src[li].src, nir_i2f32(b, tex->src[li].src.ssa));
+   else
+      nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
+   tex->op = nir_texop_txl;
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -1351,6 +1403,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (ctx->apple_usc && !getenv("G4P_1D"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_1d, nir_metadata_control_flow, NULL);
+   if (ctx->apple_usc && !getenv("G4P_NOTXF"))
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txf, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
    NIR_PASS(_, nir, pco_nir_lower_atomics, data);
    NIR_PASS(_,

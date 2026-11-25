@@ -1184,6 +1184,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       case VK_FORMAT_B10G11R11_UFLOAT_PACK32: fmt_word = 29 << 16; break; /* F10F11F11 (28 packs R / G as 10-bit) */
       case VK_FORMAT_R32_SFLOAT: fmt_word = 54 << 16, fmt_regs = 1, fmt_f32 = true; break;
       case VK_FORMAT_R32G32B32A32_SFLOAT: fmt_word = 13 << 16, fmt_regs = 4, fmt_f32 = true; break;
+      /*
+       * 9.69: 32-bit integer targets (GLES3's shader executor writes floatBitsToUint into them): the float formats'
+       * pack modes with the integer / raw conversion (8, as the shader-packed 16-bit targets), untested
+       */
+      case VK_FORMAT_R32_UINT:
+      case VK_FORMAT_R32_SINT: fmt_word = 54 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
+      case VK_FORMAT_R32G32B32A32_UINT:
+      case VK_FORMAT_R32G32B32A32_SINT: fmt_word = 13 << 16 | 8, fmt_regs = 4, fmt_f32 = true; break;
       default:
          /* 565 / 5551 / 4444: packed by the shader, stored raw (U16, integer conversion; 9.67) */
          if (fmt0 && vk_format_is_color(fmt0) && vk_format_get_blocksize(fmt0) == 2 &&
@@ -1249,6 +1257,17 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             memcpy(m + ST_LOAD_USC, apple_load, sizeof(apple_load));
             if (fmt_regs == 1) /* its final emit (bytes 116..117, `1c21`): one register (R / RG in the first pair) */
                m[ST_LOAD_USC + 117] = 0x11;
+            /*
+             * 9.69: 32-bit targets (R32F, RGBA32F, 32-bit integers): the sample (bytes 102..113) in its 32-bit
+             * result form, byte 1 0x79 for 0x59 (brkosebay's sample_g4p(): Apple's R32F and RGBA8UI load
+             * backgrounds; one register per channel), emitting fmt_regs registers. The narrow f16 form kept half of
+             * each texel (G4PVK_LOAD: 12345678 -> 00005678). G4P_NOLOAD32=1: the narrow form.
+             */
+            if (fmt_f32 && !getenv("G4P_NOLOAD32")) {
+               assert(m[ST_LOAD_USC + 102] == 0x1a && m[ST_LOAD_USC + 103] == 0x59);
+               m[ST_LOAD_USC + 103] = 0x79;
+               m[ST_LOAD_USC + 117] = (uint8_t)(fmt_regs << 4 | 1);
+            }
             memset(m + ST_LOAD_USC + sizeof(apple_load), 0, 0x80 - sizeof(apple_load));
             uint32_t *lc = (uint32_t *)(m + ST_LOADC);
             static const float ident[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
@@ -1385,6 +1404,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                   rgba[k] = ((*col >> (8 * k)) & 0xff) / 255.0f;
                util_format_pack_rgba(vk_format_to_pipe_format(fmt0), &packed, rgba, 1);
                n += g4p_mov_imm(prog + n, 0x0100, packed);
+            } else if (fmt_f32 && pf != PIPE_FORMAT_NONE && util_format_is_pure_integer(pf)) {
+               /* 9.69: 32-bit integer targets: Mesa's packed clear words are the values, one register per channel */
+               for (unsigned k = 0; k < fmt_regs; k++)
+                  n += g4p_mov_imm(prog + n, (uint16_t)(0x0100 | 2 * k), col[k]);
             } else if (fmt_f32) { /* 32-bit outputs: one register per channel */
                for (unsigned k = 0; k < fmt_regs; k++)
                   n += g4p_mov_imm(prog + n, (uint16_t)(0x0100 | 2 * k), fui(c4[k]));
