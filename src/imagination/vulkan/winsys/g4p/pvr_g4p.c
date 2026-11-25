@@ -1977,6 +1977,34 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
    rd64(&c);
    uint64_t va = rd64(&c);
 
+   /*
+    * 9.69: the stream's last kernel record (Mesa's end-of-job kernel before the terminate): every split chunk ends
+    * with it too (without it the next chunk never started: stamp 0, a 1 s timeout, GLES3.1 precision compute cases)
+    */
+   uint32_t last_kernel[7];
+   unsigned last_kernel_len = 0;
+   {
+      uint64_t pva = va;
+      for (unsigned guard = 0; guard <= 4096; guard++) {
+         const uint32_t *w = g4p_cpu_ptr(g, pva);
+         if (!w)
+            break;
+         const unsigned type = w[0] >> 30;
+         if (type == 1) {
+            pva = (uint64_t)(w[0] & 0xff) << 32 | (w[1] & ~3U);
+            continue;
+         }
+         if (type == 2)
+            break;
+         const unsigned len = type == 0 ? ((w[0] & (1U << 29)) ? 6 : 7) : 1;
+         if (type == 0) {
+            memcpy(last_kernel, w, 4 * len);
+            last_kernel_len = len;
+         }
+         pva += 4 * len;
+      }
+   }
+
    /* the CDM control stream (csbgen rogue/cdm.xml), copied record by record, links followed */
    for (unsigned guard = 0;; guard++) {
       const uint32_t *w = g4p_cpu_ptr(g, va);
@@ -1993,7 +2021,22 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
             return (mesa_loge("apple-g4p: CDM kernel %08x", w[0]), vk_errorf(NULL, VK_ERROR_FEATURE_NOT_PRESENT, "apple-g4p: CDM kernel %08x", w[0]));
          len = (w[0] & (1U << 29)) ? 6 : 7;
       }
-      if (4 * (n + len + 1) > G4P_CDM_STREAM_MAX) {
+      const unsigned cdm_max =
+         getenv("G4P_CDMMAX") ? MIN2(strtoul(getenv("G4P_CDMMAX"), NULL, 0), G4P_CDM_STREAM_MAX) : G4P_CDM_STREAM_MAX;
+      /*
+       * 9.69: longer than one job image: a STREAM_LINK to the rest of Mesa's stream where it is (GPU memory the job
+       * reaches like its kernels' code and data): the CDM follows it to the stream's own links and terminate. The
+       * split into several jobs (G4P_CDMSPLIT=1) left every job after the first unstarted (stamp 0, a 1 s timeout,
+       * GLES3.1 precision compute cases).
+       */
+      if (4 * (n + len + 2) > cdm_max && !getenv("G4P_CDMSPLIT") && !drop) {
+         out[n++] = 1U << 30 | ((uint32_t)(va >> 32) & 0xff); /* STREAM_LINK0 */
+         out[n++] = (uint32_t)va & ~3U;                      /* STREAM_LINK1 */
+         if (dump)
+            mesa_loge("g4p: cdm stream linked to %#" PRIx64 " after %u dwords", va, n);
+         break;
+      }
+      if (getenv("G4P_CDMSPLIT") && 4 * (n + len + 1 + last_kernel_len) > cdm_max) {
          /*
           * 9.69: longer than one job image (the kernel's G4P_JOB_STREAM_MAX): this chunk ends with a terminate record
           * and runs to completion first (stronger ordering than the stream's own), then collection continues
@@ -2003,16 +2046,16 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
           * split right after a fence kernel (the 000c000c record Mesa puts after each dispatch): a chunk starting with
           * the fence of the previous chunk's dispatch hung the GPU; the records after the fence move to the next chunk
           */
-         /*
-          * on by default (9.69; G4P_NOCDMSPLIT=1: off): the GLES3.1 exp compute case then reaches a kernel that hangs
-          * the A8, but without the split every such command buffer lost the device anyway
-          */
-         if (!split_at || getenv("G4P_NOCDMSPLIT"))
+         if (!split_at)
             return (mesa_loge("apple-g4p: CDM stream too long"), vk_errorf(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY, "apple-g4p: CDM stream too long"));
          uint32_t rest[G4P_CDM_STREAM_MAX / 4];
          const unsigned nrest = n - split_at;
          memcpy(rest, out + split_at, 4 * nrest);
          n = split_at;
+         if (!getenv("G4P_NOCHUNKEND")) {
+            memcpy(out + n, last_kernel, 4 * last_kernel_len);
+            n += last_kernel_len;
+         }
          out[n++] = 0x80000000; /* STREAM_TERMINATE */
          img[6] = 4 * n;
          if (!waited) {
@@ -2021,8 +2064,18 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
                return result;
             waited = true;
          }
+         if (dump) { /* the chunk's records (9.69) */
+            for (unsigned i = 0; i < n;) {
+               const unsigned len = out[i] >> 30 == 1 ? 2 : out[i] >> 30 ? 1 : (out[i] & (1U << 29)) ? 6 : 7;
+               mesa_loge("g4p: cdm chunk record %3u: %08x %08x %08x %08x", i, out[i], len > 1 ? out[i + 1] : 0,
+                         len > 2 ? out[i + 2] : 0, len > 3 ? out[i + 3] : 0);
+               i += len;
+            }
+         }
          struct drm_apple_g4p_submit cs = { .job = (uintptr_t)img, .job_size = 4 * 7 + img[6] };
          result = g4p_ioctl(ws->render_fd, DRM_IOCTL_APPLE_G4P_SUBMIT, &cs, VK_ERROR_DEVICE_LOST);
+         if (dump)
+            mesa_loge("g4p: cdm chunk of %u dwords: status %u, %u us, stamp %#x, fault %#" PRIx64, n, cs.status, cs.elapsed_us, cs.stamp, (uint64_t)cs.fault[0]);
          if (result != VK_SUCCESS)
             return result;
          if (cs.status)
@@ -2049,7 +2102,7 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
 
    if (dump) {
       for (unsigned i = 0; i < n;) {
-         const unsigned len = out[i] >> 30 ? 1 : (out[i] & (1U << 29)) ? 6 : 7;
+         const unsigned len = out[i] >> 30 == 1 ? 2 : out[i] >> 30 ? 1 : (out[i] & (1U << 29)) ? 6 : 7;
          char line[1600];
          unsigned l = 0;
          for (unsigned k = 0; k < len; k++)
