@@ -452,7 +452,9 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
        * registers 0.. (9.60)
        */
       if (!e->tile_loaded) {
-         EMIT(e, 0x211c, 0x2900, 0x0200, 0x004d);
+         /* the dword count as the emit's (9.69: a fixed 211c loaded half of a 4-dword RGBA32F pixel for blending) */
+         EMIT(e, e->emit_word && !getenv("G4P_TILELD2") ? (uint16_t)((e->emit_word & 0xf000) | 0x11c) : 0x211c,
+              0x2900, 0x0200, 0x004d);
          e->tile_loaded = true;
       }
       EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | pco_ref_get_reg_index(src) << 2), 0x0154, 0x0038);
@@ -1127,6 +1129,18 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          mesa_loge("pco/apple: pck fmt %u rpt %u roundzero %u scale %u src class %d index %u", fmt, igrp->hdr.rpt,
                    pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO), pco_instr_get_mod(instr, PCO_OP_MOD_SCALE),
                    pco_ref_is_reg(ps) ? (int)pco_ref_get_reg_class(ps) : -1, pco_ref_is_reg(ps) ? pco_ref_get_reg_index(ps) : 0);
+      if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
+          igrp->hdr.rpt <= 1 && dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) &&
+          e->nscratch + 1 <= APPLE_MAX_REG && !getenv("G4P_NOPCKRN")) {
+         /* 9.69: rounding to nearest (array layers): floor(x + 0.5), then the truncating conversion */
+         const unsigned h = new_scratch(e), t = new_scratch(e);
+         enc_mov_imm(e, REG(h), 0x3f000000u);
+         enc_alu2(e, REG(t), rs, h, ALU_FADD);
+         EMIT(e, e->fs ? 0x019c : 0x219c, REG(h), (uint16_t)(0x0100 | t << 2), 0x0040);
+         EMIT(e, e->fs ? 0x0199 : 0x1199, dst,
+              (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | h << 2) << 8), 0x0120, 0x0460);
+         return !e->failed;
+      }
       if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
           igrp->hdr.rpt <= 1 && dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
          /* f32 -> u32 / s32, truncating (conv.f2u / f2i): `1199 d (0x11 / 0x13 | (0x01 | s << 2) << 8) 0120 0460` */
@@ -1656,7 +1670,8 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                      unsupported(e, "shared store data", instr->op);
                      return;
                   }
-                  EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * dv), (uint16_t)(0x8001 | 2 * aw), 0x004d);
+                  EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * dv),
+                       (uint16_t)(getenv("G4P_SHMFMTS") ? (0x8001 | aw << 2) : (0x8001 | 2 * aw)), 0x004d);
                } else {
                   const unsigned d = hw_reg(e, dr);
                   if (d == ~0U || d > APPLE_MAX_REG) {
@@ -1664,7 +1679,8 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                      return;
                   }
                   e->max_temp = MAX2(e->max_temp, d + 1);
-                  EMIT(e, 0x1515, (uint16_t)(0x0500 | 2 * d), (uint16_t)(2 * aw), 0x024d);
+                  EMIT(e, 0x1515, (uint16_t)(0x0500 | 2 * d),
+                       (uint16_t)(getenv("G4P_SHMFMTL") ? (0x0001 | aw << 2) : (2 * aw)), 0x024d);
                }
                if (e->failed)
                   return;

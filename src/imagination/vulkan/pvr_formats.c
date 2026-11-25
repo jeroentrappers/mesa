@@ -371,11 +371,11 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
 
    /*
-    * apple-g4p (9.67): blending into 32-bit float targets is wrong (RGBA32F: about half the pixels); they stay render
-    * targets without COLOR_ATTACHMENT_BLEND (GLES needs EXT_float_blend for it anyway)
+    * apple-g4p (9.67): blending into 32-bit float targets was wrong (RGBA32F: about half the pixels): the blend's tile
+    * load read 2 dwords of the 4 (fixed 9.69, pco_apple.c); G4P_NOF32BLEND=1 takes COLOR_ATTACHMENT_BLEND away again
     */
    if (pdevice->ws->features.apple_usc && vk_format_is_color(vk_format) && vk_format_is_float(vk_format) &&
-       util_format_get_max_channel_size(vk_format_to_pipe_format(vk_format)) == 32)
+       util_format_get_max_channel_size(vk_format_to_pipe_format(vk_format)) == 32 && getenv("G4P_NOF32BLEND"))
       flags &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
 
    /*
