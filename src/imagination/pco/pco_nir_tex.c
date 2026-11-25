@@ -84,6 +84,7 @@ static bool lower_tex_query_basic(nir_builder *b,
       nir_def *size_comps = usclib_tex_state_size_m(b,
                                                     tex_state,
                                                     nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                                                    nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
                                                     num_comps,
                                                     dim,
                                                     is_array,
@@ -654,7 +655,31 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       lod_set = true;
    }
 
-   if (tex->is_array && tex->op != nir_texop_lod) {
+   /*
+    * apple-g4p (9.69): the A8's sample has no array form and pco_apple.c ignores the address override: the layers
+    * are one tall 2D image (pvr_arch_tex_state.c) and the layer moves v into its rows (usclib_apple_tall_v; a
+    * state without the tall meta flag keeps v: layer 0, as before). G4P_NOTALL=1: the address override.
+    */
+   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTALL")) {
+      nir_def *array_max =
+         usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
+      if (is_cube_array)
+         layer = nir_imul_imm(b, layer, 6);
+      nir_def *layer_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+      nir_def *elems_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+      nir_def *c = params.coords;
+      if (use_int_coords) {
+         nir_def *rows = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0),
+                                   nir_iand_imm(b, layer_meta, 0x7fffffff), nir_imm_int(b, 0));
+         nir_def *y = nir_iadd(b, nir_channel(b, c, 1), nir_imul(b, layer, rows));
+         params.coords = nir_vector_insert_imm(b, c, y, 1);
+      } else {
+         nir_def *v = usclib_apple_tall_v(b, tex_state, layer_meta, elems_meta, nir_channel(b, c, 1), layer);
+         params.coords = nir_vector_insert_imm(b, c, v, 1);
+      }
+      data->common.uses.usclib = true;
+   } else if (tex->is_array && tex->op != nir_texop_lod) {
       if (hw_array_support) {
          params.array_index = int_array_index;
          UNREACHABLE("Hardware support for array indexing not implemented");

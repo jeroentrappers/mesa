@@ -195,6 +195,39 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    if (image->vk.array_layers > 1)
       plane->layer_size = align64(plane->layer_size, image->alignment);
 
+   /*
+    * apple-g4p (9.69): A8 linear colour arrays are level-major (each level holds all its layers): the layers of a
+    * level are sampled as one tall 2D image (pvr_arch_tex_state.c, pco_nir_tex.c: the A8's sample has no array form),
+    * which needs them a whole number of that level's rows apart and within the state's 16384 rows (a layer-major
+    * stride of a whole chain was too many rows at the small levels). A level's layer size is a multiple of its row
+    * pitch and of 64 bytes (a layer rendered to needs a 64-byte base). Levels past a view's
+    * first are then not the hardware chain of a layer: such views sample their first level. G4P_NOLEVELMAJOR=1: off.
+    */
+   plane->level_major = false;
+   if (pvr_apple_f16_outputs && image->memlayout == PVR_MEMLAYOUT_LINEAR && image->vk.array_layers > 1 &&
+       image->vk.image_type != VK_IMAGE_TYPE_3D && image->plane_count == 1 &&
+       !vk_format_is_compressed(image->vk.format) && !vk_format_is_depth_or_stencil(image->vk.format) &&
+       !getenv("G4P_NOLEVELMAJOR")) {
+      VkDeviceSize offset = 0;
+      for (uint32_t m = 0; m < image->vk.mip_levels; m++) {
+         struct pvr_mip_level *ml = &plane->mip_levels[m];
+         uint64_t a = 64, b = ml->pitch, g = a, t; /* 64: the PBE base (the page-size image alignment made small levels thousands of rows) */
+         while (b) {
+            t = g % b;
+            g = b;
+            b = t;
+         }
+         const uint64_t l = ml->pitch ? a / g * ml->pitch : a;
+         ml->size = (uint32_t)(DIV_ROUND_UP((uint64_t)ml->size, l) * l);
+         ml->offset = (uint32_t)offset;
+         offset += (VkDeviceSize)ml->size * image->vk.array_layers;
+      }
+      plane->level_major = true;
+      plane->layer_size = plane->mip_levels[0].size; /* only meaningful per level: pvr_image_layer_stride() */
+      plane->size = offset;
+      return;
+   }
+
    plane->size = plane->layer_size * image->vk.array_layers;
 }
 
@@ -456,11 +489,10 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
       &plane->mip_levels[subresource->mipLevel];
 
    layout->offset = plane->offset +
-                    subresource->arrayLayer * plane->layer_size +
-                    mip_level->offset;
+                    pvr_image_layer_offset(plane, subresource->mipLevel, subresource->arrayLayer);
    layout->rowPitch = mip_level->pitch;
    layout->depthPitch = mip_level->pitch * mip_level->height_pitch;
-   layout->arrayPitch = plane->layer_size;
+   layout->arrayPitch = pvr_image_layer_stride(plane, subresource->mipLevel);
    layout->size = mip_level->size;
 }
 

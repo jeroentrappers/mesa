@@ -123,14 +123,48 @@ usclib_tex_state_array_max_m(uint4 tex_state, uint meta)
    return usclib_tex_state_array_max(tex_state);
 }
 
+/*
+ * apple-g4p (9.69): the A8's linear layers as one tall 2D image (pvr_arch_tex_state.c): the meta layer-size word is
+ * bit 31 | R (the layer stride in rows) and the state's height H spans every layer; a layer is h = H - last R rows
+ */
+uint
+usclib_apple_tall_height(uint4 tex_state, uint layer_meta, uint meta)
+{
+   uint32_t texstate_image_word0[] = {tex_state.x, tex_state.y};
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 texstate_image_struct0;
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct0);
+   const uint tall = texstate_image_struct0.height + 1;
+   if (!(layer_meta & USCLIB_APPLE_META_VALID) || !(meta & USCLIB_APPLE_META_VALID))
+      return tall;
+   return tall - (meta & 0xffff) * (layer_meta & 0x7fffffff);
+}
+
+/* the v coordinate of layer `layer` in the tall image: (v h + layer R) / H */
+float
+usclib_apple_tall_v(uint4 tex_state, uint layer_meta, uint meta, float v, uint layer)
+{
+   if (!(layer_meta & USCLIB_APPLE_META_VALID))
+      return v;
+   uint32_t texstate_image_word0[] = {tex_state.x, tex_state.y};
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 texstate_image_struct0;
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct0);
+   const float tall = (float)(texstate_image_struct0.height + 1);
+   const float h = (float)usclib_apple_tall_height(tex_state, layer_meta, meta);
+   return (v * h + (float)(layer * (layer_meta & 0x7fffffff))) / tall;
+}
+
 uint3
-usclib_tex_state_size_m(uint4 tex_state, uint meta, uint num_comps, enum glsl_sampler_dim dim, bool is_array,
-                        bool is_image, uint lod)
+usclib_tex_state_size_m(uint4 tex_state, uint meta, uint layer_meta, uint num_comps, enum glsl_sampler_dim dim,
+                        bool is_array, bool is_image, uint lod)
 {
    uint3 size_comps = usclib_tex_state_size(tex_state, num_comps, dim, is_array, is_image, lod);
 
    if (!(meta & USCLIB_APPLE_META_VALID))
       return size_comps;
+
+   /* a tall image's height is one layer's (the state's spans them all) */
+   if (layer_meta & USCLIB_APPLE_META_VALID)
+      size_comps.y = MAX2(usclib_apple_tall_height(tex_state, layer_meta, meta) >> lod, 1);
 
    const uint last = meta & 0xffff;
    if (dim == GLSL_SAMPLER_DIM_3D)

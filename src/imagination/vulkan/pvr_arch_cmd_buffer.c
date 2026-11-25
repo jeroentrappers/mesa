@@ -745,7 +745,7 @@ static VkResult pvr_setup_texture_state_words(
       word1 = image_word1;
       word1.texaddr =
          PVR_DEV_ADDR_OFFSET(word1.texaddr,
-                             plane->layer_size * view_index);
+                             pvr_image_layer_stride(plane, image_view->vk.base_mip_level) * view_index);
    }
 
    if (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
@@ -1216,7 +1216,7 @@ static void pvr_setup_pbe_state(
     */
    surface_params.addr = PVR_DEV_ADDR_OFFSET(
       image->vma->dev_addr,
-      plane->layer_size * view_index +
+      pvr_image_layer_stride(plane, iview->vk.base_mip_level) * view_index +
          plane->mip_levels[iview->vk.base_mip_level].offset);
 
    if (image->vk.image_type == VK_IMAGE_TYPE_3D && image->memlayout == PVR_MEMLAYOUT_LINEAR) {
@@ -1233,7 +1233,7 @@ static void pvr_setup_pbe_state(
    } else if (!iview->vk.storage.z_slice_offset) {
       surface_params.addr =
          PVR_DEV_ADDR_OFFSET(surface_params.addr,
-                             iview->vk.base_array_layer * plane->layer_size);
+                             iview->vk.base_array_layer * pvr_image_layer_stride(plane, iview->vk.base_mip_level));
    }
 
    surface_params.mem_layout = image->memlayout;
@@ -1633,7 +1633,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
              image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED) {
             const struct pvr_image_plane *plane = pvr_single_plane_const(image);
 
-            emit_state->layer_size[emit_state->emit_count] = plane->layer_size;
+            emit_state->layer_size[emit_state->emit_count] = pvr_image_layer_stride(plane, iview->vk.base_mip_level);
          }
 
          if (surface->need_resolve) {
@@ -1669,10 +1669,10 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             const struct pvr_image *img = pvr_image_view_get_image(iview);
             const struct pvr_image_plane *pl = &img->planes[0];
             const struct pvr_mip_level *ml = &pl->mip_levels[iview->vk.base_mip_level];
-            const uint64_t a = img->dev_addr.addr + pl->offset + ml->offset +
+            const uint64_t a = img->dev_addr.addr + pl->offset +
                                (img->vk.image_type == VK_IMAGE_TYPE_3D
-                                   ? (uint64_t)iview->vk.base_array_layer * ml->pitch * ml->height_pitch
-                                   : (uint64_t)iview->vk.base_array_layer * pl->layer_size);
+                                   ? ml->offset + (uint64_t)iview->vk.base_array_layer * ml->pitch * ml->height_pitch
+                                   : pvr_image_layer_offset(pl, iview->vk.base_mip_level, iview->vk.base_array_layer));
             if (img->memlayout == PVR_MEMLAYOUT_LINEAR && (ml->pitch % 16 || a % 64))
                emit_state->apple_unstorable = true;
          }

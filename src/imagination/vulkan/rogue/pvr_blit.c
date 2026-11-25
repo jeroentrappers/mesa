@@ -930,11 +930,12 @@ static bool apple_img_span(const struct pvr_image *img,
       return false;
    const uint64_t slice = (uint64_t)mip->pitch * mip->height_pitch;
    out->addr = PVR_DEV_ADDR_OFFSET(img->dev_addr,
-                                   plane->offset + (is3d ? (uint64_t)off.z * slice
-                                                         : (uint64_t)sub->baseArrayLayer * plane->layer_size) +
-                                      mip->offset + (uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp);
+                                   plane->offset +
+                                      (is3d ? mip->offset + (uint64_t)off.z * slice
+                                            : pvr_image_layer_offset(plane, sub->mipLevel, sub->baseArrayLayer)) +
+                                      (uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp);
    out->pitch = mip->pitch;
-   out->layer = is3d ? slice : plane->layer_size;
+   out->layer = is3d ? slice : pvr_image_layer_stride(plane, sub->mipLevel);
    return true;
 }
 
@@ -1604,8 +1605,9 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
       const uint32_t h = u_minify(img->vk.extent.height, range->baseMipLevel + l);
       for (uint32_t a = 0; a < layers && *result == VK_SUCCESS; a++) {
          const pvr_dev_addr_t base =
-            PVR_DEV_ADDR_OFFSET(img->dev_addr, plane->offset + (uint64_t)(range->baseArrayLayer + a) * plane->layer_size +
-                                                  mip->offset);
+            PVR_DEV_ADDR_OFFSET(img->dev_addr,
+                                plane->offset + pvr_image_layer_offset(plane, range->baseMipLevel + l,
+                                                                       range->baseArrayLayer + a));
          if ((base.addr | mip->pitch) & 3)
             return a == 0 && l == 0 ? false : (*result = VK_ERROR_FORMAT_NOT_SUPPORTED, true);
          *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_INVALID, 0, base, mip->pitch, w * 4, h, packed, 1);

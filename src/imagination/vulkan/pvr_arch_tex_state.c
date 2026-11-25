@@ -477,6 +477,28 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       else
          last = MAX2(info->array_size, 1) - 1;
       state->meta[PCO_IMAGE_META_BUFFER_ELEMS] = 1u << 31 | (info->mip_levels & 0x7fff) << 16 | (last & 0xffff);
+      /*
+       * 9.69: the layers (array layers, cube faces, 3D slices) as one tall 2D image: the A8's sample has no array
+       * form and pco_apple.c ignored the per-layer address override (every layer read layer 0: GLES3.1 copy_image
+       * ... Layer 1 failed, GLES3 2D-array textures). The state's height spans every layer, R rows apart (the layer
+       * stride in rows: whole rows, pvr_image.c), and the shader moves v into layer L's rows (pco_nir_tex.c):
+       * v' = (v h + L R) / H. The meta layer-size word is then 1 << 31 | R. Levels past the view's first are not
+       * reachable this way (the tall image's own chain is not the layers'). G4P_NOTALL=1: as before.
+       */
+      const uint32_t cpp = vk_format_get_blocksize(info->format);
+      const uint32_t nlayers = info->type == VK_IMAGE_VIEW_TYPE_3D ? MAX2(info->extent.depth, 1)
+                               : info->type == VK_IMAGE_VIEW_TYPE_CUBE ? 6
+                                                                       : MAX2(info->array_size, 1);
+      const uint64_t pitch = (uint64_t)info->stride * cpp;
+      if (nlayers > 1 && pitch && !(info->layer_size % pitch) && !getenv("G4P_NOTALL")) {
+         const uint64_t rows = info->layer_size / pitch;
+         const uint64_t h = MAX2(info->extent.height, 1);
+         const uint64_t tall = (nlayers - 1) * rows + h;
+         if (rows && rows < (1u << 31) && tall <= (1u << 14)) {
+            state->words[0] = (state->words[0] & ~(((uint64_t)0x3fff) << 48)) | (tall - 1) << 48;
+            state->meta[PCO_IMAGE_META_LAYER_SIZE] = 1u << 31 | (uint32_t)rows;
+         }
+      }
    }
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
    state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format);

@@ -47,8 +47,27 @@ struct pvr_image_plane {
    VkDeviceSize size;
    VkDeviceSize offset;
 
+   /*
+    * apple-g4p (9.69): level-major layout (A8 linear colour arrays): each level holds all layers, mip_levels[].offset
+    * is the level's start in the plane and a layer is mip_levels[].size further (pvr_image_layer_offset())
+    */
+   bool level_major;
+
    struct pvr_mip_level mip_levels[14];
 };
+
+/* a layer of a level, from the plane's start (both layouts) */
+static inline uint64_t pvr_image_layer_offset(const struct pvr_image_plane *plane, uint32_t level, uint32_t layer)
+{
+   return plane->mip_levels[level].offset +
+          (uint64_t)layer * (plane->level_major ? plane->mip_levels[level].size : plane->layer_size);
+}
+
+/* the distance between two layers of a level */
+static inline uint64_t pvr_image_layer_stride(const struct pvr_image_plane *plane, uint32_t level)
+{
+   return plane->level_major ? plane->mip_levels[level].size : plane->layer_size;
+}
 
 struct pvr_image {
    struct vk_image vk;
