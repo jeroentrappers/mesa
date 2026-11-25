@@ -1070,6 +1070,18 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
       r = nir_iadd(b, hi, nir_iadd(b, sgn ? nir_ishr_imm(b, w1, 16) : nir_ushr_imm(b, w1, 16), w2));
       break;
    }
+   case nir_op_ishl: {
+      /*
+       * 9.69: a left shift by a register has no A8 form (only by constants): x * 2^n, 2^n as the f32 bits
+       * (n + 127) << 23 converted to an integer (exact for n = 0..31)
+       */
+      if (nir_src_is_const(alu->src[1].src))
+         return false;
+      nir_def *n = nir_iand_imm(b, nir_ssa_for_alu_src(b, alu, 1), 31);
+      nir_def *p = nir_f2u32(b, nir_ishl_imm(b, nir_iadd_imm(b, n, 127), 23));
+      r = nir_imul(b, a, p);
+      break;
+   }
    case nir_op_uadd_sat: {
       /* 9.69: pco's form needs the add's carry out (no A8 form): a wrapped sum is below either operand */
       nir_def *sum = nir_iadd(b, a, nir_ssa_for_alu_src(b, alu, 1));
@@ -1092,7 +1104,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
 
-   if (ctx->apple_usc && !internal)
+   /* internal (driver) shaders too: only ops the A8 has no form for are rewritten */
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);
 
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
@@ -1438,7 +1451,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
 
    /* apple-g4p: again, for what the late passes made (umul_high from divisions by constants) */
-   if (ctx->apple_usc && !nir->info.internal)
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);
 
    pco_nir_opt(ctx, nir, data, false);

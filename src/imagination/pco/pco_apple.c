@@ -841,21 +841,72 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       EMIT(e, 0x004d);
       return true;
    }
+   case PCO_OP_ATOMIC: {
+      /*
+       * 9.69: a 32-bit device atomic (compute), from the iOS A8 corpus (mem.atomic_add / max / and / xchg):
+       * `W0 (0x0500 | 2 d) (0x6000 | ext << 8 | 2 a) [op << 9]` + wait: a..a+2 = address lo, hi, value (pco's
+       * address/data vector), d = the old value, the extension word = pco's atom_op (add needs none: `2510 0500
+       * 6000`; xchg `4510 0504 6104 0400`, imax `0e00`, and `1000`). W0 4510 (xchg, whose result iOS stores) or
+       * 2510 (G4P_ATOM2510=1). Not cmpxchg (two values).
+       */
+      const unsigned aop = pco_instr_get_mod(instr, PCO_OP_MOD_ATOM_OP);
+      const pco_ref ad = group_src(igrp, instr->src[1]);
+      const unsigned d = hw_reg(e, group_src(igrp, instr->dest[0])), lo = hw_reg(e, ad);
+      if (!e->cs || getenv("G4P_NOATOMIC") || aop == PCO_ATOM_OP_CMPXCHG || aop > PCO_ATOM_OP_XOR || d == ~0U ||
+          d > APPLE_MAX_REG || lo == ~0U || lo + 2 > APPLE_MAX_REG || ref_has_mods(ad))
+         return false;
+      enc_alu2(e, REG(0), lo, lo, ALU_OR);
+      enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
+      enc_alu2(e, REG(2), lo + 2, lo + 2, ALU_OR);
+      e->max_temp = MAX2(e->max_temp, d + 1);
+      const uint16_t w0 = getenv("G4P_ATOM2510") ? 0x2510 : 0x4510;
+      if (aop)
+         EMIT(e, w0, (uint16_t)(0x0500 | 2 * d), 0x6100, (uint16_t)(aop << 9));
+      else
+         EMIT(e, w0, (uint16_t)(0x0500 | 2 * d), 0x6000);
+      EMIT(e, 0x004d);
+      return true;
+   }
    case PCO_OP_ST: {
       /* st data (s0), size, drc, count 1, address vector (lo, hi, ...): r2 -> [r0:r1] (8.52) */
       const pco_ref addr = group_src(igrp, instr->src[4]);
-      if (!ref_const(instr->src[3], &k) || k != 1 || !ref_const(instr->src[1], &k) || k != 2)
+      uint32_t count = 0, size = 0;
+      /* 9.69: up to four words (vector stores), one store per word at address + 4 c (no carry, as add64_32) */
+      if (!ref_const(instr->src[3], &count) || !count || count > 4 || !ref_const(instr->src[1], &size) || size != 2) {
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("pco/apple: st refused: count %u size %u", count, size);
          return false;
+      }
       const unsigned lo = hw_reg(e, addr);
-      const unsigned data = int_src(e, group_src(igrp, instr->src[0]));
-      if (lo == ~0U || lo + 1 > APPLE_MAX_REG || data == ~0U || ref_has_mods(addr))
+      const pco_ref dref = group_src(igrp, instr->src[0]);
+      if (lo == ~0U || lo + 1 > APPLE_MAX_REG || ref_has_mods(addr)) {
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("pco/apple: st refused: address class %d index %u",
+                      pco_ref_is_reg(addr) ? (int)pco_ref_get_reg_class(addr) : -1,
+                      pco_ref_is_reg(addr) ? pco_ref_get_reg_index(addr) : 0);
          return false;
+      }
       e->max_temp = MAX2(e->max_temp, lo + 2);
-      enc_alu2(e, REG(0), lo, lo, ALU_OR);
-      enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
-      enc_alu2(e, REG(2), data, data, ALU_OR);
-      EMIT(e, 0x2510, 0x0504, 0x8100, 0x4020);
-      return true;
+      for (unsigned c = 0; c < count; c++) {
+         const unsigned data =
+            int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
+         if (data == ~0U) {
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("pco/apple: st refused: data class %d", pco_ref_is_reg(dref) ? (int)pco_ref_get_reg_class(dref) : -1);
+            return false;
+         }
+         if (c) {
+            const unsigned four = new_scratch(e);
+            enc_mov_imm(e, REG(four), 4 * c);
+            enc_alu2(e, REG(0), lo, four, ALU_IADD);
+         } else {
+            enc_alu2(e, REG(0), lo, lo, ALU_OR);
+         }
+         enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
+         enc_alu2(e, REG(2), data, data, ALU_OR);
+         EMIT(e, 0x2510, 0x0504, 0x8100, 0x4020);
+      }
+      return !e->failed;
    }
    default:
       return false;
@@ -1821,6 +1872,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          if (e->failed)
             return;
          break;
+      case PCO_OP_ATOMIC:
       case PCO_OP_LD:
       case PCO_OP_SHIFT:
       case PCO_OP_ADD64_32:
