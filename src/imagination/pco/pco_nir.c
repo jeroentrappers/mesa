@@ -281,6 +281,14 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
 {
    nir_shader_intrinsics_pass(nir, gather_fs_data_pass, nir_metadata_all, data);
 
+   /*
+    * apple-g4p (9.69): w always (the A8 encoder iterates noperspective varyings as perspective ones, dividing by the
+    * W coefficients at 0: without w those held the varying itself; Zink's blit read-backs of R8 / RG / R32 targets
+    * came out black, g4pvk G4PVK_NP=1 202/4096). G4P_NOFORCEW=1: as before.
+    */
+   if (data->fs.apple && !getenv("G4P_NOFORCEW"))
+      data->fs.uses.w = true;
+
    /* If any inputs use smooth shading, then w is needed. */
    if (!data->fs.uses.w) {
       nir_foreach_shader_in_variable (var, nir) {
@@ -1240,7 +1248,9 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
    if (oi >= 0)
       nir_tex_instr_remove_src(tex, oi);
    const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   if (li >= 0)
+   if (li >= 0 && getenv("G4P_TXFLOD0")) /* experiment: level 0 */
+      nir_src_rewrite(&tex->src[li].src, nir_imm_float(b, 0.0f));
+   else if (li >= 0)
       nir_src_rewrite(&tex->src[li].src, nir_i2f32(b, tex->src[li].src.ssa));
    else
       nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
@@ -1677,6 +1687,19 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_dce);
 
    NIR_PASS(_, nir, nir_trivialize_registers);
+
+   /*
+    * apple-g4p (9.69): the A8's ALU lowering again: later passes (nir_opt_idiv_const in pco_lower_nir's IO lowering)
+    * create imul_high / umul_high after the first run (signed division by a constant reached imadd64: not encodable)
+    */
+   if (ctx->apple_usc && !getenv("G4P_NOLATEALU")) {
+      bool late = false;
+      NIR_PASS(late, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);
+      if (late) { /* no nir_opt_algebraic: it could rebuild the forms just lowered */
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    if (!internal) {
       nir_shader_instructions_pass(nir,
