@@ -1260,6 +1260,7 @@ static __thread pco_ref movc_ft_ref[2];
 static bool movc_operand(pco_igrp *igrp, pco_ref ref, pco_ref *out, bool *zero, unsigned depth)
 {
    *zero = false;
+   *out = pco_ref_null(); /* the pck.zero path sets only *zero (an uninitialised ref read as an immediate asserted) */
    if (depth > 4)
       return false;
    if (!pco_ref_is_io(ref)) {
@@ -1312,7 +1313,7 @@ static bool movc_operand(pco_igrp *igrp, pco_ref ref, pco_ref *out, bool *zero, 
 /* an operand in a register: zero / constants / shared registers through a scratch register */
 static unsigned movc_reg(struct apple_enc *e, pco_ref ref, bool zero, unsigned sc)
 {
-   if (pco_ref_is_imm(ref) && sc <= APPLE_MAX_REG) {
+   if (!zero && pco_ref_is_imm(ref) && sc <= APPLE_MAX_REG) {
       e->max_temp = MAX2(e->max_temp, sc + 1);
       enc_mov_imm(e, reg_word(e, sc), pco_ref_get_imm(ref));
       return sc;
