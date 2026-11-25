@@ -7285,6 +7285,18 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   struct pvr_winsys *ws = cmd_buffer->device->ws;
+   if (ws->features.apple_usc && ws->ops->apple_cpu_ptr && !getenv("G4P_INDIRECT")) {
+      /* apple-g4p (9.69): the group count at record time (CmdDrawIndirect's note) */
+      const uint32_t *g = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset);
+      if (g) {
+         mesa_logw_once("apple-g4p: indirect dispatches emulated with the group count at record time");
+         if (g[0] && g[1] && g[2] && (uint64_t)g[0] * g[1] * g[2] <= 65535)
+            pvr_cmd_dispatch(cmd_buffer, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, (uint32_t[]){ g[0], g[1], g[2] });
+         return;
+      }
+   }
+
    pvr_cmd_dispatch(cmd_buffer,
                     PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset),
                     (uint32_t[]){ 0, 0, 0 },
@@ -9868,6 +9880,23 @@ end_cmd_draw_indexed:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
+/*
+ * apple-g4p (9.69): indirect draws / dispatches were never brought up on the A8 (they hung the GPU under the CTS):
+ * the parameters are read at record time through the winsys's CPU mapping and the direct call is made (wrong only
+ * when the GPU writes them later in the same command buffer). G4P_INDIRECT=1 keeps the hardware path.
+ */
+static const uint32_t *apple_indirect_params(struct pvr_cmd_buffer *cmd_buffer, struct pvr_buffer *buffer,
+                                             VkDeviceSize offset)
+{
+   struct pvr_winsys *ws = cmd_buffer->device->ws;
+   if (!ws->features.apple_usc || !ws->ops->apple_cpu_ptr || getenv("G4P_INDIRECT"))
+      return NULL;
+   const uint32_t *p = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset);
+   if (p)
+      mesa_logw_once("apple-g4p: indirect draws / dispatches emulated with the parameters at record time");
+   return p;
+}
+
 void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
                                           VkBuffer _buffer,
                                           VkDeviceSize offset,
@@ -9887,6 +9916,17 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   const uint32_t *ap = apple_indirect_params(cmd_buffer, buffer, offset);
+   if (ap) {
+      for (uint32_t i = 0; i < drawCount; i++) {
+         const uint32_t *d = (const uint32_t *)((const uint8_t *)ap + (size_t)i * (drawCount > 1 ? stride : 20));
+         /* implausible counts (parameters a GPU job writes later, read too early) are skipped: they hung the GPU */
+         if (d[0] && d[1] && d[0] <= (1u << 24) && d[1] <= (1u << 16) && d[2] <= (1u << 26))
+            PVR_PER_ARCH(CmdDrawIndexed)(commandBuffer, d[0], d[1], d[2], (int32_t)d[3], d[4]);
+      }
+      return;
+   }
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
 
@@ -9931,6 +9971,16 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   const uint32_t *ap = apple_indirect_params(cmd_buffer, buffer, offset);
+   if (ap) {
+      for (uint32_t i = 0; i < drawCount; i++) {
+         const uint32_t *d = (const uint32_t *)((const uint8_t *)ap + (size_t)i * (drawCount > 1 ? stride : 16));
+         if (d[0] && d[1] && d[0] <= (1u << 24) && d[1] <= (1u << 16) && d[2] <= (1u << 26))
+            PVR_PER_ARCH(CmdDraw)(commandBuffer, d[0], d[1], d[2], d[3]);
+      }
+      return;
+   }
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
 

@@ -727,7 +727,11 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
-   if (!internal) {
+   /*
+    * apple-g4p (9.69): no scratch (per-instance local) memory on the A8 path yet (LOCAL_ADDR_INST_NUM): indirectly
+    * indexed local arrays become if / else trees below instead. G4P_SCRATCH=1: scratch as on Rogue.
+    */
+   if (!internal && (!ctx->apple_usc || getenv("G4P_SCRATCH"))) {
       /* TODO: test with different size_threshold values. */
       NIR_PASS(_,
                nir,
