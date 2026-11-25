@@ -1253,6 +1253,10 @@ static bool enc_minmax_group(struct apple_enc *e, pco_igrp *igrp)
 }
 
 /* an operand of a group's tst / movc as a register-file reference (S, IS, FT0/1 via the main moves); zero for pck.zero */
+/* 9.69: ft0 / ft1 produced by a phase-0 / 1 ALU operation, encoded first into a register (enc_movc_group) */
+static __thread bool movc_ft_set[2];
+static __thread pco_ref movc_ft_ref[2];
+
 static bool movc_operand(pco_igrp *igrp, pco_ref ref, pco_ref *out, bool *zero, unsigned depth)
 {
    *zero = false;
@@ -1281,6 +1285,10 @@ static bool movc_operand(pco_igrp *igrp, pco_ref ref, pco_ref *out, bool *zero, 
       return movc_operand(igrp, igrp->iss.is[io - PCO_IO_IS0], out, zero, depth + 1);
    if (io == PCO_IO_FTE)
       return movc_operand(igrp, igrp->iss.is[0], out, zero, depth + 1);
+   if ((io == PCO_IO_FT0 || io == PCO_IO_FT1) && movc_ft_set[io == PCO_IO_FT1]) {
+      *out = movc_ft_ref[io == PCO_IO_FT1];
+      return true;
+   }
    if (io == PCO_IO_FT0 || io == PCO_IO_FT1) {
       const pco_instr *mv = igrp->instrs[io == PCO_IO_FT0 ? PCO_OP_PHASE_0 : PCO_OP_PHASE_1];
       if (!mv || mv->op != PCO_OP_MBYP)
@@ -1328,7 +1336,48 @@ static unsigned movc_reg(struct apple_enc *e, pco_ref ref, bool zero, unsigned s
  */
 static void fs_mask_op(struct apple_enc *e, uint16_t op, bool imm_src, bool last);
 
+static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp);
+
+/*
+ * 9.69: a select whose phase-0 / 1 instruction is an ALU operation (fmul.sat in GLES2's acos / asin) rather than a
+ * move: the operation is encoded first into a scratch register past the select's own scratch, which the select then
+ * reads as ft0 / ft1
+ */
 static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
+{
+   const unsigned saved = e->nscratch;
+   movc_ft_set[0] = movc_ft_set[1] = false;
+   for (unsigned ph = 0; ph < 2 && !getenv("G4P_NOMOVCALU"); ph++) {
+      const pco_instr *a = igrp->instrs[ph ? PCO_OP_PHASE_1 : PCO_OP_PHASE_0];
+      if (!a || (a->op != PCO_OP_FADD && a->op != PCO_OP_FMUL))
+         continue;
+      if (!igrp->instrs[PCO_OP_PHASE_2_TST] || !igrp->instrs[PCO_OP_PHASE_2_MOV])
+         return false;
+      /* the result register first (kept), then the operands' scratch (reused) */
+      const unsigned t = e->nscratch;
+      if (t + 3 > APPLE_MAX_REG)
+         return false;
+      e->nscratch = t + 1;
+      const unsigned ra = src_to_reg(e, group_src(igrp, a->src[0]), t + 1);
+      const unsigned rb = src_to_reg(e, group_src(igrp, a->src[1]), t + 2);
+      if (ra > APPLE_MAX_REG || rb > APPLE_MAX_REG) {
+         e->nscratch = saved;
+         return false;
+      }
+      const uint16_t sat = pco_instr_has_mod(a, PCO_OP_MOD_SAT) && pco_instr_get_mod(a, PCO_OP_MOD_SAT) ? 2 : 0;
+      e->max_temp = MAX2(e->max_temp, t + 3);
+      enc_alu2(e, reg_word(e, t), ra, rb, (a->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat);
+      movc_ft_set[ph] = true;
+      movc_ft_ref[ph] = pco_ref_hwreg(t - e->nvtx, PCO_REG_CLASS_TEMP);
+      e->nscratch = t + 1;
+   }
+   const bool ok = enc_movc_group_inner(e, igrp);
+   movc_ft_set[0] = movc_ft_set[1] = false;
+   e->nscratch = saved;
+   return ok;
+}
+
+static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
 {
    const pco_instr *t = igrp->instrs[PCO_OP_PHASE_2_TST], *m = igrp->instrs[PCO_OP_PHASE_2_MOV];
    pco_ref ra, rb, rx, ry;
