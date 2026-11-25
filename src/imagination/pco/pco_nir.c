@@ -286,8 +286,13 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
     * W coefficients at 0: without w those held the varying itself; Zink's blit read-backs of R8 / RG / R32 targets
     * came out black, g4pvk G4PVK_NP=1 202/4096). G4P_NOFORCEW=1: as before.
     */
-   if (data->fs.apple && !getenv("G4P_NOFORCEW"))
-      data->fs.uses.w = true;
+   if (data->fs.apple && !getenv("G4P_NOFORCEW")) {
+      /* noperspective inputs only: forcing w for flat-only shaders broke 2 / 4-component flat integer varyings */
+      nir_foreach_shader_in_variable (var, nir) {
+         if (var->data.interpolation == INTERP_MODE_NOPERSPECTIVE)
+            data->fs.uses.w = true;
+      }
+   }
 
    /* If any inputs use smooth shading, then w is needed. */
    if (!data->fs.uses.w) {

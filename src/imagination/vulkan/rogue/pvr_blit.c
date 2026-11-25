@@ -2851,6 +2851,31 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
  * so it runs between the two renders), and the rendering begins again with every attachment loaded. The geometry
  * clear's static programs hang the A8. Dynamic rendering only (Zink's); render-pass objects keep the skip.
  */
+/*
+ * apple-g4p (9.69): a full barrier around the split clear's fills. Zink issues none (its clear is inside the
+ * rendering): the CPU fill could run before the ended rendering stored depth / stencil, or the next rendering load
+ * before the fill (GLES2 / GLES3 fragment_ops.depth_stencil: the last cleared row of stencil cells wrong).
+ * G4P_NOSPLITBARRIER=1: no barriers.
+ */
+static void apple_split_barrier(VkCommandBuffer commandBuffer)
+{
+   if (getenv("G4P_NOSPLITBARRIER"))
+      return;
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo di = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   pvr_rogue_CmdPipelineBarrier2(commandBuffer, &di);
+}
+
 static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer commandBuffer,
                               uint32_t attachmentCount, const VkClearAttachment *pAttachments, uint32_t rectCount,
                               const VkClearRect *pRects)
@@ -2875,6 +2900,7 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
       info.pStencilAttachment = &stencil;
 
    pvr_rogue_CmdEndRendering(commandBuffer);
+   apple_split_barrier(commandBuffer);
 
    for (uint32_t a = 0; a < attachmentCount; a++) {
       const VkClearAttachment *ca = &pAttachments[a];
@@ -2942,6 +2968,7 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
       color[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
    depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
    stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   apple_split_barrier(commandBuffer);
    pvr_rogue_CmdBeginRendering(commandBuffer, &info);
    return true;
 }
