@@ -43,6 +43,8 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_xfb.h"
+#include "pvr_buffer.h"
+#include "pvr_winsys.h"
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "vk_log.h"
@@ -427,4 +429,79 @@ void pvr_ResetQueryPool(VkDevice _device,
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
 
    memset(availability + firstQuery, 0, sizeof(uint32_t) * queryCount);
+}
+
+/*
+ * apple-g4p (9.69): the query programs (availability write, reset, copy of results) as the host does them, run at
+ * submission: the precompiled query compute shaders are Rogue code and hung the A8 (device lost under the CTS). The
+ * A8's submissions are synchronous, so earlier jobs are complete.
+ */
+void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info *info)
+{
+   const uint32_t core_count = device->pdevice->dev_runtime_info.core_count;
+
+   switch (info->type) {
+   case PVR_QUERY_TYPE_AVAILABILITY_WRITE: {
+      const uint32_t *idx = pvr_bo_suballoc_get_map_addr(info->availability_write.index_bo);
+      uint32_t *avail = pvr_bo_suballoc_get_map_addr(info->availability_write.availability_bo);
+      for (uint32_t i = 0; i < info->availability_write.num_query_indices; i++)
+         if (idx[i] < info->availability_write.num_queries)
+            avail[idx[i]] = 1;
+      break;
+   }
+   case PVR_QUERY_TYPE_RESET_QUERY_POOL: {
+      VK_FROM_HANDLE(pvr_query_pool, pool, info->reset_query_pool.query_pool);
+      uint32_t *res = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      uint32_t *avail = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+      for (uint32_t q = info->reset_query_pool.first_query;
+           q < info->reset_query_pool.first_query + info->reset_query_pool.query_count; q++) {
+         avail[q] = 0;
+         if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+            for (uint32_t c = 0; c < core_count; c++)
+               res[pool->result_stride * c + q] = 0;
+         } else {
+            memset((uint8_t *)res + (size_t)q * pool->result_elem_stride, 0, pool->result_elem_stride);
+         }
+      }
+      break;
+   }
+   case PVR_QUERY_TYPE_COPY_QUERY_RESULTS: {
+      VK_FROM_HANDLE(pvr_query_pool, pool, info->copy_query_results.query_pool);
+      VK_FROM_HANDLE(pvr_buffer, buffer, info->copy_query_results.dst_buffer);
+      const VkQueryResultFlags flags = info->copy_query_results.flags;
+      const uint32_t *avail = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+      uint8_t *dst = device->ws->ops->apple_cpu_ptr
+                        ? device->ws->ops->apple_cpu_ptr(device->ws, buffer->dev_addr.addr +
+                                                                         info->copy_query_results.dst_offset)
+                        : NULL;
+      if (!dst)
+         break;
+      for (uint32_t i = 0; i < info->copy_query_results.query_count; i++) {
+         const uint32_t q = info->copy_query_results.first_query + i;
+         uint8_t *d = dst + (size_t)i * info->copy_query_results.stride;
+         const bool available = avail[q] != 0;
+         uint64_t value = 0;
+         if (pool->query_type == VK_QUERY_TYPE_OCCLUSION)
+            pvr_occlusion_query_pool_get_result(device, pool, q, &value);
+         else
+            pvr_xfb_query_pool_get_result(device, pool, q, &value);
+         const bool write = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
+         if (flags & VK_QUERY_RESULT_64_BIT) {
+            if (write)
+               memcpy(d, &value, 8);
+            if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+               const uint64_t a = available;
+               memcpy(d + 8, &a, 8);
+            }
+         } else {
+            const uint32_t v = (uint32_t)value, a = available;
+            if (write)
+               memcpy(d, &v, 4);
+            if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+               memcpy(d + 4, &a, 4);
+         }
+      }
+      break;
+   }
+   }
 }

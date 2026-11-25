@@ -78,6 +78,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_query_pool,
                                VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
 
+struct pvr_device;
+/* apple-g4p (9.69): a query program's work on the CPU (the precompiled query shaders are Rogue code) */
+void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info *info);
+
 #ifdef PVR_PER_ARCH
 
 VkResult PVR_PER_ARCH(device_create_compute_query_programs)(

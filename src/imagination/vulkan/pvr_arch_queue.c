@@ -456,6 +456,11 @@ static VkResult pvr_process_query_cmd(struct pvr_device *device,
    struct vk_sync *sync;
    VkResult result;
 
+   if (sub_cmd->apple_cpu_query) {
+      pvr_apple_cpu_query(device, &sub_cmd->apple_query);
+      return VK_SUCCESS;
+   }
+
    /* TODO: Currently we add barrier event sub commands to handle the sync
     * necessary for the different query types. Would we get any speed
     * up in processing the queue by doing that sync here without using event sub

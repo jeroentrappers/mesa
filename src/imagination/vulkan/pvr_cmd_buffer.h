@@ -20,6 +20,7 @@
 #include "pvr_framebuffer.h"
 #include "pvr_job_render.h"
 #include "pvr_hw_pass.h"
+#include "pvr_query.h"
 #include "pvr_types.h"
 
 #include "util/perf/u_trace.h"
@@ -233,6 +234,10 @@ struct pvr_sub_cmd_gfx {
 struct pvr_sub_cmd_compute {
    /* Control stream builder object. */
    struct pvr_csb control_stream;
+
+   /* apple-g4p (9.69): a query operation done on the CPU at submission (pvr_apple_cpu_query) */
+   bool apple_cpu_query;
+   struct pvr_query_info apple_query;
 
    uint32_t num_shared_regs;
 

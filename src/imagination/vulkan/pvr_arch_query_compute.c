@@ -418,6 +418,14 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
       query_info->is_dynamic_render;
    cmd_buffer->state.current_sub_cmd->is_suspend = query_info->is_suspend;
 
+   /* apple-g4p (9.69): on the CPU at submission (pvr_apple_cpu_query); G4P_QUERYGPU=1 the compute programs */
+   if (device->ws->features.apple_usc && !getenv("G4P_QUERYGPU")) {
+      struct pvr_sub_cmd_compute *qc = &cmd_buffer->state.current_sub_cmd->compute;
+      qc->apple_cpu_query = true;
+      qc->apple_query = *query_info;
+      return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   }
+
    switch (query_info->type) {
    case PVR_QUERY_TYPE_AVAILABILITY_WRITE:
       /* Adds a compute shader (fenced on the last 3D) that writes a non-zero
