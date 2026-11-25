@@ -141,6 +141,45 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
          (iview->vk.storage.z_slice_count << PVR_SLICED_VIEW_COUNT_OFFSET);
    }
 
+   /*
+    * apple-g4p (9.69): 2D (array) views of linear 3D images (the A8's): slices are one level pitch x height_pitch
+    * apart, not layer_size (the whole volume): the slice offset and the layer stride (the render-pass load of a 3D
+    * slice read past the image: MMU fault, GLES3.1 copy_image ... texture3d)
+    */
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D && image->memlayout == PVR_MEMLAYOUT_LINEAR &&
+       (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D || iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) {
+      const struct pvr_mip_level *ml = &plane->mip_levels[iview->vk.base_mip_level];
+      const uint64_t slice = (uint64_t)ml->pitch * ml->height_pitch;
+      info.offset = iview->vk.base_array_layer * slice;
+      info.layer_size = slice;
+      info.z_slice = 0;
+   }
+
+   /*
+    * apple-g4p (9.69): a stride (linear) texture state has no base level (word 1's bits 60..63 are the mip count), so
+    * the hardware always started at level 0: views with a base level > 0 sampled level 0 (GLES3.1 copy_image: every
+    * level past 0 failed; GLES3 mipmap.*.base_level). Start the state at the base level instead: its address, extent
+    * and row stride; the levels after it follow in the packed chain (pvr_image_plane_setup_mip_levels).
+    * G4P_NOLINEARBASE: the old state.
+    */
+   if (device->ws->features.apple_usc && image->memlayout == PVR_MEMLAYOUT_LINEAR && info.base_level &&
+       !vk_format_is_compressed(image->vk.format) && !getenv("G4P_NOLINEARBASE")) {
+      const struct pvr_mip_level *ml = &plane->mip_levels[info.base_level];
+      info.offset += ml->offset;
+      info.extent.width = u_minify(info.extent.width, info.base_level);
+      info.extent.height = u_minify(info.extent.height, info.base_level);
+      info.extent.depth = u_minify(info.extent.depth, info.base_level);
+      info.stride = ml->pitch / vk_format_get_blocksize(image->vk.format);
+      info.base_level = 0;
+   }
+
+   if (getenv("G4P_VIEWDBG"))
+      mesa_loge("g4p: view type %u fmt %u img %ux%ux%u levels %u: base %u count %u layer %u -> offset %#" PRIx64
+                " %ux%u stride %u base %u", iview->vk.view_type, pCreateInfo->format, image->vk.extent.width,
+                image->vk.extent.height, image->vk.extent.depth, image->vk.mip_levels, iview->vk.base_mip_level,
+                iview->vk.level_count, iview->vk.base_array_layer, (uint64_t)info.offset, info.extent.width,
+                info.extent.height, info.stride, info.base_level);
+
    pvr_adjust_non_compressed_view(image, plane, &info);
 
    if (ycbcr_iview) {
