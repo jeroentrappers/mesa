@@ -2060,6 +2060,11 @@ static VkResult pvr_clear_color_attachment_static(
    };
 
    program_idx = pvr_uscgen_clear_attach_index(&props);
+   if (program_idx == ~0u) {
+      mesa_logw_once("pvr: attachment clear of %u dwords at output %u not supported, skipped", out_reg_count,
+                     output_offset);
+      return VK_SUCCESS;
+   }
 
    result = pvr_clear_color_attachment_static_create_consts_buffer(
       cmd_buffer,

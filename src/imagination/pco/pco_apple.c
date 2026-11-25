@@ -2485,6 +2485,17 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          }
       }
       npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : 4;
+      /*
+       * 9.69: one colour target only (no multiple-render-target end of tile on the A8 yet; a render with several
+       * hung the GPU): a shader writing more is not encoded (its pipeline is not created). G4P_MRT=1: try anyway.
+       */
+      unsigned ntargets = 0;
+      for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
+         ntargets += shader->data.fs.outputs[i].count > 0;
+      if (ntargets > 1 && !shader->is_internal && !getenv("G4P_MRT")) {
+         mesa_loge("pco/apple: %u colour targets: not encodable yet (one only)", ntargets);
+         e.failed = true;
+      }
       if (getenv("G4P_EMIT2"))
          npo = 2;
       e.emit_word = (uint16_t)(npo << 12 | 0x11c);
@@ -2645,6 +2656,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    if (e.failed) {
       util_dynarray_fini(&shader->binary);
       util_dynarray_init(&shader->binary, shader);
+      shader->data.common.apple_stub = true;
       if (getenv("G4P_ROGUEFALLBACK"))
          return; /* the old way: pco then encodes for Rogue (it does not run on the A8 and hangs it) */
       /*
@@ -2655,7 +2667,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       if (shader->stage == MESA_SHADER_VERTEX) {
          EMIT(&e, 0x155e, 0xc100, 0x0000);
       } else if (shader->stage == MESA_SHADER_FRAGMENT) {
-         EMIT(&e, 0x211c, 0x0900, 0x8200, 0x8000);
+         /* the emit word of this shader's outputs (a fixed 211c hung renders of 1- / 4-dword targets) */
+         EMIT(&e, e.emit_word ? e.emit_word : 0x211c, 0x0900, 0x8200, 0x8000);
       } else {
          enc_jump_to_block_end(&e); /* compute: the end word at a 64-byte boundary (8.62) */
          EMIT(&e, 0x8000);

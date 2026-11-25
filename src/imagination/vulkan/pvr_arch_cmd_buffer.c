@@ -5016,6 +5016,18 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   /* apple-g4p (9.69): one colour target only (pvr_arch_pass.c) */
+   if (device->ws->features.apple_usc && !getenv("G4P_MRT")) {
+      uint32_t n = 0;
+      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
+         n += pRenderingInfo->pColorAttachments[i].imageView != VK_NULL_HANDLE;
+      if (n > 1) {
+         mesa_loge("apple-g4p: rendering with %u colour attachments not supported yet (one only)", n);
+         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
+         return;
+      }
+   }
+
    /* TODO: Check not in renderpass? */
 
    suspend = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT_KHR;

@@ -79,6 +79,19 @@
 *****************************************************************************/
 
 /* If allocator == NULL, the internal one will be used. */
+/*
+ * apple-g4p (9.69): a user pipeline with a shader the A8 encoder cannot encode fails to create: the stand-in program
+ * gave wrong pixels at best and hung renders with several targets (device lost under the CTS). G4P_STUBPIPE=1 keeps
+ * the stand-in.
+ */
+static bool pvr_apple_stub_refused(const struct pvr_device *device, pco_shader *shader)
+{
+   if (!device->ws->features.apple_usc || !pco_shader_data(shader)->common.apple_stub || getenv("G4P_STUBPIPE"))
+      return false;
+   mesa_loge("apple-g4p: pipeline not created: a shader is not encodable for the A8 yet");
+   return true;
+}
+
 static VkResult pvr_pds_coeff_program_create_and_upload(
    struct pvr_device *device,
    const VkAllocationCallbacks *allocator,
@@ -928,6 +941,10 @@ static VkResult pvr_compute_pipeline_compile(
 
    pco_process_ir(pco_ctx, cs);
    pco_encode_ir(pco_ctx, cs);
+   if (pvr_apple_stub_refused(device, cs)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      goto err_free_build_context;
+   }
 
    pvr_compute_state_save(compute_pipeline, cs);
 
@@ -3288,6 +3305,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
       pco_process_ir(pco_ctx, *pco);
       pco_encode_ir(pco_ctx, *pco);
+      if (pvr_apple_stub_refused(device, *pco)) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         goto err_free_build_context;
+      }
    }
 
    pvr_vertex_state_save(gfx_pipeline, *vs);

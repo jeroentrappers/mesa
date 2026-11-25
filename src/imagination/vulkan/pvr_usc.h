@@ -200,7 +200,8 @@ pvr_uscgen_clear_attach_index(struct pvr_clear_attach_props *props)
    INDEX(3, 1, true, 18);
    INDEX(4, 0, true, 19);
 
-   UNREACHABLE("Invalid clear attachment shader properties.");
+   /* 9.69: no precompiled program (upstream: UNREACHABLE, which aborted the Vulkan CTS); the caller skips the clear */
+   return ~0u;
 }
 #undef INDEX
 

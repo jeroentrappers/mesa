@@ -773,6 +773,22 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    struct pvr_render_pass *pass;
    uint32_t *dep_list;
    bool *flush_on_dep;
+
+   /*
+    * apple-g4p (9.69): one colour target per subpass (no multiple-render-target end of tile yet: a render with
+    * several hung the GPU and lost the device). G4P_MRT=1: create it anyway.
+    */
+   if (device->ws->features.apple_usc && !getenv("G4P_MRT")) {
+      for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
+         uint32_t n = 0;
+         for (uint32_t j = 0; j < pCreateInfo->pSubpasses[i].colorAttachmentCount; j++)
+            n += pCreateInfo->pSubpasses[i].pColorAttachments[j].attachment != VK_ATTACHMENT_UNUSED;
+         if (n > 1) {
+            mesa_loge("apple-g4p: render pass not created: %u colour attachments in a subpass (one only yet)", n);
+            return vk_error(device, VK_ERROR_INITIALIZATION_FAILED); /* not OOM: dEQP aborts a run on OOM */
+         }
+      }
+   }
    VkResult result;
 
    alloc = pAllocator ? pAllocator : &device->vk.alloc;

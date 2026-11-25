@@ -514,6 +514,9 @@ VkResult pvr_arch_spm_init_eot_state(
       /* Store off-chip tile data (i.e. tile buffers). */
 
       for (uint32_t i = 0; i < hw_render->tile_buffers_count; i++) {
+         /* apple-g4p: no SPM (pvr_arch_framebuffer.c): its programs are never run, the tile buffers not needed */
+         if (device->ws->features.apple_usc)
+            break;
          assert(!"Add support for tile buffers in EOT");
          pvr_finishme("Add support for tile buffers in EOT");
 
