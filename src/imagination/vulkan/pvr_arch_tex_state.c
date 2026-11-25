@@ -265,6 +265,15 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       iview_type = info->type;
    if (apple_1d)
       iview_type = info->type == VK_IMAGE_VIEW_TYPE_1D ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+   /*
+    * apple-g4p (9.69): cube and 3D views of the A8's linear images have no texture type (Rogue's are twiddled-only):
+    * a 2D-array (stride) state, so the view exists (Zink crashed when vkCreateImageView failed: GLES3 cube
+    * textures); sampling them as cubes / volumes is not supported yet (no such A8 sample form)
+    */
+   if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_LINEAR && !getenv("G4P_NOCUBEARRAY") &&
+       (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
+        iview_type == VK_IMAGE_VIEW_TYPE_3D))
+      iview_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 
    pvr_csb_pack (&state->words[0], TEXSTATE_IMAGE_WORD0, word0) {
       if (mem_layout == PVR_MEMLAYOUT_LINEAR) {
