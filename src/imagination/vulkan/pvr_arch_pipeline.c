@@ -3309,6 +3309,11 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
       pco_process_ir(pco_ctx, *pco);
       pco_encode_ir(pco_ctx, *pco);
+      if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub) {
+         gfx_pipeline->apple_stub = true;
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("g4p: pipeline %p stage %d is the stand-in", (void *)gfx_pipeline, stage);
+      }
       if (pvr_apple_stub_refused(device, *pco)) {
          result = VK_ERROR_INITIALIZATION_FAILED;
          goto err_free_build_context;

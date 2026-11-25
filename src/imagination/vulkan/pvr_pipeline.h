@@ -129,6 +129,9 @@ struct pvr_compute_pipeline {
 struct pvr_graphics_pipeline {
    struct pvr_pipeline base;
 
+   /* apple-g4p (9.69): a stage is the A8 stand-in program (not encodable): its draws are skipped */
+   bool apple_stub;
+
    struct vk_dynamic_graphics_state dynamic_state;
 
    /* Derived and other state */

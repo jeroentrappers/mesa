@@ -856,6 +856,15 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   /*
+    * apple-g4p (9.69): no transform feedback on the A8 yet (its draws are skipped, pvr_arch_cmd_buffer.c): only the
+    * active flag, no counter programs (renders hung even with the draws skipped). G4P_XFB=1: as on Rogue.
+    */
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+      xfb_state->is_active = true;
+      return;
+   }
+
    xfb_state->counter_buffer_count = counterBufferCount;
 
    for (uint32_t i = 0; i < ARRAY_SIZE(xfb_state->bindings); i++) {
@@ -903,6 +912,11 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+      xfb_state->is_active = false;
+      return;
+   }
 
    xfb_state->counter_buffer_count = counterBufferCount;
 
@@ -1171,6 +1185,13 @@ void PVR_PER_ARCH(xfb_query_pool_begin)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkResult result;
 
+   /* apple-g4p (9.69): no transform feedback programs on the A8 (they hung renders): the query bookkeeping only */
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+      state->query_pool_indices[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = query_idx;
+      state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = pool;
+      return;
+   }
+
    if (!pvr_xfb_query_begin_program_generate(cmd_buffer, pool, query_idx))
       return;
 
@@ -1194,6 +1215,11 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkResult result;
+
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+      state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = NULL;
+      return;
+   }
 
    if (!pvr_xfb_query_store_program_generate(cmd_buffer, pool, query_idx))
       return;

@@ -2642,7 +2642,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        * hung the GPU): a shader writing more is not encoded (its pipeline is not created). G4P_MRT=1: try anyway.
        */
       unsigned ntargets = 0;
-      for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
+      /* the four colour attachments' slots only (later slots carry other data, with formats in GLES3 cases) */
+      for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++)
          ntargets += shader->data.fs.outputs[i].count > 0 && shader->data.fs.output_formats[i] != PIPE_FORMAT_NONE;
       if (ntargets > 1 && !shader->is_internal && !getenv("G4P_MRT")) {
          for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)

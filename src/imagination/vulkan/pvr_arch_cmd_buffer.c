@@ -9815,6 +9815,26 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
    pvr_csb_clear_relocation_mark(csb);
 }
 
+/*
+ * apple-g4p (9.69): draws with a pipeline whose shader is the A8 stand-in are skipped: the stand-in hung renders with
+ * many varyings / transform feedback, and under Zink a lost device ends the process. G4P_STUBDRAW=1 draws them.
+ */
+static bool apple_skip_stub_draw(struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_graphics_pipeline *p = cmd_buffer->state.gfx_pipeline;
+   if (!cmd_buffer->device->ws->features.apple_usc || getenv("G4P_STUBDRAW"))
+      return false;
+   /* transform feedback: its vertex-stage buffer stores are not encodable on the A8 (renders hung, GLES3 CTS) */
+   if (cmd_buffer->state.xfb_state.is_active) {
+      mesa_logw_once("apple-g4p: draws during transform feedback are skipped (not supported yet)");
+      return true;
+   }
+   if (!p || !p->apple_stub)
+      return false;
+   mesa_logw_once("apple-g4p: draws with a pipeline the A8 cannot encode yet are skipped");
+   return true;
+}
+
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            uint32_t vertexCount,
                            uint32_t instanceCount,
@@ -9833,6 +9853,8 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (apple_skip_stub_draw(cmd_buffer))
+      return;
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
 
@@ -9879,6 +9901,8 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (apple_skip_stub_draw(cmd_buffer))
+      return;
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED);
 
@@ -9944,6 +9968,8 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (apple_skip_stub_draw(cmd_buffer))
+      return;
 
    const uint32_t *ap = apple_indirect_params(cmd_buffer, buffer, offset);
    if (ap) {
@@ -9999,6 +10025,8 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (apple_skip_stub_draw(cmd_buffer))
+      return;
 
    const uint32_t *ap = apple_indirect_params(cmd_buffer, buffer, offset);
    if (ap) {
