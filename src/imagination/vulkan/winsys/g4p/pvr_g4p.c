@@ -985,7 +985,26 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    struct pvr_winsys *ws = ctx->ws;
    struct g4p_rt_dataset *rt = to_g4p_rt(info->rt_dataset);
    uint32_t ta[APPLE_G4P_TA_CMD_SIZE / 4] = { 0 }, td[APPLE_G4P_3D_CMD_SIZE / 4] = { 0 };
-   const uint32_t w = rt->width, h = rt->height, tx = DIV_ROUND_UP(w, 32), ty = DIV_ROUND_UP(h, 32);
+   /*
+    * 9.69: the render's size clipped to the first target's (Mesa's PBE REG_WORD1 maxclip, read ahead from the
+    * fragment stream): a render into a small level of a larger framebuffer stored tiles past the level (MMU fault,
+    * GLES3.1 copy_image ..._to_texture3d: 65x65 renders into a 1x1 level). G4P_NOPBECLIP=1: the framebuffer's size.
+    */
+   uint32_t w0 = rt->width, h0 = rt->height;
+   {
+      const unsigned at = KMD_STREAM_HDR_DWORDS + 12 + (PVR_HAS_FEATURE(dev_info, requires_fb_cdc_zls_setup) ? 2 : 0);
+      if (!getenv("G4P_NOPBECLIP") && 4 * (at + 4) <= info->fragment.fw_stream_len) {
+         const uint32_t *f = (const uint32_t *)info->fragment.fw_stream + at;
+         const uint64_t r0 = (uint64_t)f[1] << 32 | f[0], r1 = (uint64_t)f[3] << 32 | f[2];
+         if (r0 || r1) {
+            w0 = MIN2(w0, (uint32_t)((r1 >> 32) & 0x3fff) + 1);
+            h0 = MIN2(h0, (uint32_t)(r1 & 0x3fff) + 1);
+            if (getenv("G4P_WSIDBG") && (w0 != rt->width || h0 != rt->height))
+               mesa_loge("g4p: render clipped to %ux%u (framebuffer %ux%u)", w0, h0, rt->width, rt->height);
+         }
+      }
+   }
+   const uint32_t w = w0, h = h0, tx = DIV_ROUND_UP(w, 32), ty = DIV_ROUND_UP(h, 32);
    const uint32_t mx = tx > 16 ? ALIGN_POT(tx, 16) : 16, my = ty > 16 ? ALIGN_POT(ty, 16) : 16;
    const uint64_t scr = rt->scratch_va;
    const uint32_t sbase = (uint32_t)(G4P_STATIC_VA - G4P_CODE_BASE);
@@ -1078,6 +1097,20 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             pbe_flagsn[k] = f[i + 3];
             nextra = MAX2(nextra, k + 1);
          }
+   }
+
+   /*
+    * 9.69: a linear target the A8's PBE cannot store (Mesa's flag: rows not 16-byte multiples or a base not 64-byte
+    * aligned, e.g. a 1x1 RG8 mip level): the render is not run (it hung the GPU, MMU fault) and its syncs signalled.
+    * G4P_STOREALL=1: run it anyway.
+    */
+   if (have_state && (pbe_flags & 8) && !getenv("G4P_STOREALL")) {
+      mesa_logw_once("apple-g4p: renders into targets the A8 cannot store (row pitch / alignment) are skipped");
+      VkResult r = g4p_wait_syncs(ws, waits, 2);
+      if (r != VK_SUCCESS)
+         return r;
+      g4p_signal_syncs(ws, signals, 2);
+      return VK_SUCCESS;
    }
 
    /* TA command body (9.03, 9.10; the kernel fills the firmware words) */
@@ -1634,6 +1667,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          w32(td, slots[sl], !rgba8 ? 0x96800000 : slot);
          for (unsigned k = 1; mrtn && k < nt; k++) /* the targets' channel selectors (their PBE register words: Mesa's) */
             w32(td, slots[sl] + 0x10 * k, mt[k].regs == 1 ? 0x96800000 : mt[k].swap ? 0x60a00000 : 0x68800000);
+         /*
+          * 9.69: targets the end of tile does not store (more than it takes): their slots empty, as for unused
+          * targets (Mesa's register words there hung the GPU before the multi-target end of tile existed)
+          */
+         for (unsigned k = mrtn ? nt : 1; k < 8; k++) {
+            w64(td, slots[sl] + 0x10 * k, 0x40);
+            w64(td, slots[sl] + 0x10 * k + 8, (uint64_t)0x4000 << 32);
+         }
       }
       pixel_output_ctrl = rgba8 ? fmt_regs : 2;
       /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */

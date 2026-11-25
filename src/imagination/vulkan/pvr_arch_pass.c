@@ -798,10 +798,16 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
          /* the targets in order, no unused slot between them (the outputs are packed in target order) */
          if (n > 1 && !gap && pvr_apple_mrt_ok(f, n, load))
             continue;
-         if (n > 1) {
+         /*
+          * 9.69: other shapes: created, the end of tile then stores the first target only (the others' draws are
+          * wrong, not a lost device: Zink aborted the whole process on the error). G4P_MRTREFUSE=1: refused as before.
+          */
+         if (n > 1 && getenv("G4P_MRTREFUSE")) {
             mesa_loge("apple-g4p: render pass not created: %u colour attachments in a subpass (one only yet)", n);
             return vk_error(device, VK_ERROR_INITIALIZATION_FAILED); /* not OOM: dEQP aborts a run on OOM */
          }
+         if (n > 1)
+            mesa_logw_once("apple-g4p: render passes with these colour attachments store the first only");
       }
    }
    VkResult result;

@@ -919,15 +919,22 @@ static bool apple_img_span(const struct pvr_image *img,
    const struct pvr_mip_level *mip = &plane->mip_levels[sub->mipLevel];
    const uint32_t bpp = vk_format_get_blocksize(img->vk.format);
 
+   /*
+    * apple-g4p (9.69): 3D images too: a z slice is one pitch x height_pitch of the level (the transfer path the copy
+    * fell back to hung the A8: GLES3.1 copy_image ..._to_texture3d, "render did not finish")
+    */
+   const bool is3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
    if (img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 ||
-       vk_format_is_compressed(img->vk.format) || vk_format_is_depth_or_stencil(img->vk.format) || off.z ||
-       img->vk.image_type == VK_IMAGE_TYPE_3D)
+       vk_format_is_compressed(img->vk.format) || vk_format_is_depth_or_stencil(img->vk.format) ||
+       (off.z && !is3d) || (is3d && getenv("G4P_NO3DCOPY")))
       return false;
+   const uint64_t slice = (uint64_t)mip->pitch * mip->height_pitch;
    out->addr = PVR_DEV_ADDR_OFFSET(img->dev_addr,
-                                   plane->offset + (uint64_t)sub->baseArrayLayer * plane->layer_size + mip->offset +
-                                      (uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp);
+                                   plane->offset + (is3d ? (uint64_t)off.z * slice
+                                                         : (uint64_t)sub->baseArrayLayer * plane->layer_size) +
+                                      mip->offset + (uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp);
    out->pitch = mip->pitch;
-   out->layer = plane->layer_size;
+   out->layer = is3d ? slice : plane->layer_size;
    return true;
 }
 
@@ -969,7 +976,8 @@ static bool apple_buffer_image_region(struct pvr_cmd_buffer *cmd_buffer,
 {
    struct apple_img_span sp;
 
-   if (!cmd_buffer->device->ws->features.apple_usc || region->imageExtent.depth != 1 ||
+   if (!cmd_buffer->device->ws->features.apple_usc ||
+       (region->imageExtent.depth != 1 && img->vk.image_type != VK_IMAGE_TYPE_3D) ||
        !apple_img_span(img, &region->imageSubresource, region->imageOffset, &sp))
       return false;
    const uint32_t bpp = vk_format_get_blocksize(img->vk.format);
@@ -977,7 +985,10 @@ static bool apple_buffer_image_region(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t img_h = region->bufferImageHeight ? region->bufferImageHeight : region->imageExtent.height;
    const pvr_dev_addr_t buf = PVR_DEV_ADDR_OFFSET(buffer_addr, region->bufferOffset);
    const uint64_t buf_layer = (uint64_t)row_len * img_h * bpp;
-   const uint32_t layers = vk_image_subresource_layer_count(&img->vk, &region->imageSubresource);
+   /* 3D: the slices (imageExtent.depth) as layers, one buffer image apart */
+   const uint32_t layers = img->vk.image_type == VK_IMAGE_TYPE_3D
+                              ? region->imageExtent.depth
+                              : vk_image_subresource_layer_count(&img->vk, &region->imageSubresource);
 
    if (to_image)
       return apple_copy_layers(cmd_buffer, buf, row_len * bpp, buf_layer, sp.addr, sp.pitch, sp.layer,
@@ -1012,13 +1023,18 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
       struct apple_img_span ss, ds;
 
       /* apple-g4p: linear images of the same texel size: rectangle copies (apple_copy_layers) */
-      if (cmd_buffer->device->ws->features.apple_usc && r->extent.depth == 1 &&
+      /* 3D (9.69): its slices are the layers (extent.depth; the 2D side's layer count is the same) */
+      const bool any3d = src->vk.image_type == VK_IMAGE_TYPE_3D || dst->vk.image_type == VK_IMAGE_TYPE_3D;
+      const uint32_t ncopy = src->vk.image_type == VK_IMAGE_TYPE_3D
+                                ? r->extent.depth
+                                : vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
+      if (cmd_buffer->device->ws->features.apple_usc && (r->extent.depth == 1 || any3d) &&
           vk_format_get_blocksize(src->vk.format) == vk_format_get_blocksize(dst->vk.format) &&
           apple_img_span(src, &r->srcSubresource, r->srcOffset, &ss) &&
           apple_img_span(dst, &r->dstSubresource, r->dstOffset, &ds) &&
           apple_copy_layers(cmd_buffer, ss.addr, ss.pitch, ss.layer, ds.addr, ds.pitch, ds.layer,
                             r->extent.width * vk_format_get_blocksize(src->vk.format), r->extent.height,
-                            vk_image_subresource_layer_count(&src->vk, &r->srcSubresource), &result)) {
+                            ncopy, &result)) {
          if (result != VK_SUCCESS)
             break;
          continue;

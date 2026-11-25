@@ -1571,6 +1571,8 @@ struct pvr_emit_state {
    VkFormat format0;
    /* apple-g4p (9.69): every emit's (the multi-target end of tile) */
    bool swap_rbn[PVR_MAX_COLOR_ATTACHMENTS];
+   /* apple-g4p (9.69): a linear target the A8's PBE cannot store (rows not 16-byte multiples or base not 64-aligned) */
+   bool apple_unstorable;
    VkFormat formatn[PVR_MAX_COLOR_ATTACHMENTS];
 
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
@@ -1607,6 +1609,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                  "The loop below needs adjusting.");
 
    emit_state->emit_count = 0;
+   emit_state->apple_unstorable = false;
    for (uint32_t resource_type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
         resource_type <= USC_MRT_RESOURCE_TYPE_MEMORY;
         resource_type++) {
@@ -1662,6 +1665,17 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             emit_state->format0 = iview->vk.format;
          }
          emit_state->swap_rbn[emit_state->emit_count] = pvr_get_format_swizzle(iview->vk.format)[0] == PIPE_SWIZZLE_Z;
+         {
+            const struct pvr_image *img = pvr_image_view_get_image(iview);
+            const struct pvr_image_plane *pl = &img->planes[0];
+            const struct pvr_mip_level *ml = &pl->mip_levels[iview->vk.base_mip_level];
+            const uint64_t a = img->dev_addr.addr + pl->offset + ml->offset +
+                               (img->vk.image_type == VK_IMAGE_TYPE_3D
+                                   ? (uint64_t)iview->vk.base_array_layer * ml->pitch * ml->height_pitch
+                                   : (uint64_t)iview->vk.base_array_layer * pl->layer_size);
+            if (img->memlayout == PVR_MEMLAYOUT_LINEAR && (ml->pitch % 16 || a % 64))
+               emit_state->apple_unstorable = true;
+         }
          emit_state->formatn[emit_state->emit_count] = iview->vk.format;
 
          pvr_setup_pbe_state(dev_info,
@@ -1804,6 +1818,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                 emit_state.pbe_cs_words[0],
                 sizeof(job->pbe_cs_words0));
       job->pbe_emit_count = emit_state.emit_count;
+      job->apple_unstorable = emit_state.apple_unstorable;
       for (unsigned k = 1; k < MIN2(emit_state.emit_count, 4); k++) {
          job->pbe_swap_rbn[k - 1] = emit_state.swap_rbn[k];
          job->pbe_formatn[k - 1] = emit_state.formatn[k];
@@ -5092,11 +5107,14 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          if (pvr_apple_mrt_ok(f, n, load))
             n = 1;
       }
-      if (n > 1) {
+      /* 9.69: other shapes store the first target only (pvr_arch_pass.c); G4P_MRTREFUSE=1: an error as before */
+      if (n > 1 && getenv("G4P_MRTREFUSE")) {
          mesa_loge("apple-g4p: rendering with %u colour attachments not supported yet (one only)", n);
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
          return;
       }
+      if (n > 1)
+         mesa_logw_once("apple-g4p: rendering with these colour attachments stores the first only");
    }
 
    /* TODO: Check not in renderpass? */
