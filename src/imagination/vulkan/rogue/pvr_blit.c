@@ -2874,6 +2874,15 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
    }
    if (apple_clear_attachments_as_load_op(cmd_buffer, attachmentCount, pAttachments, rectCount, pRects))
       return;
+   /*
+    * apple-g4p (9.69): a clear after draws is drawn as geometry with the static clear programs, which hung the A8
+    * (CTS occlusion_query.clear_attachments_with_draw) even with an A8 vertex passthrough: skipped with a warning
+    * until it is done as a render split. G4P_GEOMCLEAR=1 draws it anyway.
+    */
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_GEOMCLEAR")) {
+      mesa_logw_once("apple-g4p: attachment clears after draws in a render pass are skipped (not done yet)");
+      return;
+   }
 
    /* TODO: There are some optimizations that can be made here:
     *  - For a full screen clear, update the clear values for the corresponding

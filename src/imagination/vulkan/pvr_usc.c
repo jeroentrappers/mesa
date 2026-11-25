@@ -1333,6 +1333,17 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
    return build_shader(ctx, b.shader, &data);
 }
 
+/* gl_Position = vec4(in.xyz, 1.0), as usclib's vs_passthrough_common */
+pco_shader *pvr_uscgen_vs_passthrough(pco_ctx *ctx)
+{
+   pco_data data = { 0 };
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, pco_nir_options(), "vs_passthrough");
+   /* uvsw_write_pco(offset, data) */
+   nir_uvsw_write_pco(&b, nir_imm_int(&b, 0), nir_load_vtxin_pco(&b, 3, nir_imm_int(&b, 0)));
+   nir_uvsw_write_pco(&b, nir_imm_int(&b, 3), nir_imm_float(&b, 1.0f));
+   return build_shader(ctx, b.shader, &data);
+}
+
 pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
                                     struct pvr_clear_attach_props *props)
 {

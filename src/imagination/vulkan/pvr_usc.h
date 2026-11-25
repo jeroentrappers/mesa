@@ -159,6 +159,8 @@ pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
                           struct pvr_tq_frag_sh_reg_layout *sh_reg_layout);
 
 pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op);
+/* apple-g4p (9.69): the static clear's vertex passthrough, encoded at run time (the precompiled one is Rogue code) */
+pco_shader *pvr_uscgen_vs_passthrough(pco_ctx *ctx);
 
 /* Clear attachment shader generation. */
 struct pvr_clear_attach_props {

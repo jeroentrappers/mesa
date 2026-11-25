@@ -506,6 +506,16 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
    }
 
    precomp_data = (pco_precomp_data *)pco_usclib_common[VS_PASSTHROUGH_COMMON];
+   unsigned apple_vs_temps = 0;
+   if (device->ws->features.apple_usc && !getenv("G4P_PRECOMPVS")) {
+      /* apple-g4p (9.69): encoded for the A8 at run time (the precompiled passthrough is Rogue code: clears
+       * drawn as geometry hung the GPU) */
+      pco_shader *vs = pvr_uscgen_vs_passthrough(device->pdevice->pco_ctx);
+      apple_vs_temps = pco_shader_data(vs)->common.temps;
+      result = pvr_gpu_upload_usc(device, pco_shader_binary_data(vs), pco_shader_binary_size(vs), cache_line_size,
+                                  &state->usc_vertex_shader_bo);
+      ralloc_free(vs);
+   } else
    result = pvr_gpu_upload_usc(device,
                                precomp_data->binary,
                                precomp_data->size_dwords * sizeof(uint32_t),
@@ -521,6 +531,9 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
 
    pvr_pds_clear_vertex_shader_program_init_base(&pds_program,
                                                  state->usc_vertex_shader_bo);
+   if (apple_vs_temps)
+      pvr_pds_setup_doutu(&pds_program.usc_task_control, state->usc_vertex_shader_bo->dev_addr.addr, apple_vs_temps,
+                          ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE, false);
 
    result =
       pvr_pds_clear_vertex_shader_program_create_and_upload(&pds_program,
