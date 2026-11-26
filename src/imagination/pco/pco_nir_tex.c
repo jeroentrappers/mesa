@@ -665,11 +665,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * apple-g4p (9.69, probe P1, open): the layer alone as the third coordinate, no tall mapping, for experiments
     * with twiddled array states (they read layer 0 so far). G4P_HWARRAY=1 (G4P_HWARRAYF=1: the layer as a float).
     */
-   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && getenv("G4P_TAO") &&
+   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTAO") &&
        !use_int_coords && tex->op != nir_texop_txd) {
       /*
        * apple-g4p (9.69, probe P1): the layer by texture address override, as iOS samples arrays and as Rogue's
-       * path below: address = state base + layer x layer size (bytes; no tall state with G4P_TAO=1). G4P_TAO=1.
+       * path below: address = state base + layer x layer size (bytes; no tall state). Default; G4P_NOTAO=1: the tall emulation.
        */
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));

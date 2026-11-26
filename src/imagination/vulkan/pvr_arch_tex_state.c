@@ -519,7 +519,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
                                : info->type == VK_IMAGE_VIEW_TYPE_CUBE ? 6
                                                                        : MAX2(info->array_size, 1);
       const uint64_t pitch = (uint64_t)info->stride * cpp;
-      if (nlayers > 1 && pitch && !(info->layer_size % pitch) && !getenv("G4P_NOTALL") && !getenv("G4P_TAO")) {
+      if (nlayers > 1 && pitch && !(info->layer_size % pitch) && !getenv("G4P_NOTALL") && getenv("G4P_NOTAO")) {
          const uint64_t rows = info->layer_size / pitch;
          const uint64_t h = MAX2(info->extent.height, 1);
          const uint64_t tall = (nlayers - 1) * rows + h;

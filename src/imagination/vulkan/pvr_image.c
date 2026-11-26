@@ -207,7 +207,7 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    if (pvr_apple_f16_outputs && image->memlayout == PVR_MEMLAYOUT_LINEAR && image->vk.array_layers > 1 &&
        image->vk.image_type != VK_IMAGE_TYPE_3D && image->plane_count == 1 &&
        !vk_format_is_compressed(image->vk.format) && !vk_format_is_depth_or_stencil(image->vk.format) &&
-       !getenv("G4P_NOLEVELMAJOR") && !getenv("G4P_TAO")) {
+       !getenv("G4P_NOLEVELMAJOR") && getenv("G4P_NOTAO")) {
       VkDeviceSize offset = 0;
       for (uint32_t m = 0; m < image->vk.mip_levels; m++) {
          struct pvr_mip_level *ml = &plane->mip_levels[m];

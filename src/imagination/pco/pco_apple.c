@@ -1037,12 +1037,10 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * base + layer x the layer size from a DMA'd block; Rogue's .tao takes the same vector)
        */
       const bool tao = pco_instr_get_mod(instr, PCO_OP_MOD_TAO);
-      /* the explicit-level form (W3 0x09a8, u, v, level, address) is not in the captures: G4P_TAOLOD=1 */
-      /* vertex shaders: G4P_TAOVTX=1 (W3 0x09a8, the fragment explicit-level form) / 2 (W3 0x05a8), probe */
-      const char *taovtx = getenv("G4P_TAOVTX");
-      if (tao && ((e->shader->stage != MESA_SHADER_FRAGMENT && !(e->shader->stage == MESA_SHADER_VERTEX && taovtx)) ||
+      /* the explicit-level form (W3 0x09a8, u, v, level, address): not in the captures, works (GLES3 cube mipmap sizes) */
+      if (tao && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX) ||
                   dim != PCO_DIM_2D ||
-                  (lod != PCO_LOD_MODE_BIAS && !(lod == PCO_LOD_MODE_REPLACE && getenv("G4P_TAOLOD"))) ||
+                  (lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE) ||
                   coords + 5 > APPLE_MAX_REG + 1))
          return false;
       if (tao)
@@ -1071,6 +1069,23 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * copied next to u, v in scratch registers)
        */
       const bool vtx = e->shader->stage == MESA_SHADER_VERTEX, xlod = !vtx && lod == PCO_LOD_MODE_REPLACE;
+      /*
+       * 9.69: a vertex address-override sample takes the address right after u, v (the vertex form's level is not in
+       * its vector: ISA.md "Sampling"); with the level there it read the level as the address (MMU fault). u, v and
+       * the address are copied together into scratch registers (GLES3 texture_functions.texture.*2darray*_vertex,
+       * isamplercube_vertex pass)
+       */
+      if (vtx && tao) {
+         const unsigned sc = e->nscratch;
+         if (sc + 4 > APPLE_MAX_REG + 1)
+            return false;
+         enc_alu2(e, reg_word(e, sc), coords, coords, ALU_OR);
+         enc_alu2(e, reg_word(e, sc + 1), coords + 1, coords + 1, ALU_OR);
+         enc_alu2(e, reg_word(e, sc + 2), coords + 3, coords + 3, ALU_OR);
+         enc_alu2(e, reg_word(e, sc + 3), coords + 4, coords + 4, ALU_OR);
+         e->max_temp = MAX2(e->max_temp, sc + 4);
+         cr = sc;
+      }
       if (xlod && dim == PCO_DIM_3D) {
          const unsigned sc = e->nscratch;
          if (sc + 3 > APPLE_MAX_REG + 1)
@@ -1097,10 +1112,8 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned slot = smp / 4;
       /* G4P_ARRBITS=1: iOS's array bits (they hung with Mesa's twiddled array states: the layer is read anyway) */
       const bool arrbits = (arr && getenv("G4P_ARRBITS")) || tao;
-      /* G4P_TAOVTX=3: a vertex address-override sample in the fragment encoding (391a, W3 0x09a8), probe */
-      const bool vfrag = vtx && tao && taovtx && taovtx[0] == '3';
-      EMIT(e, (uint16_t)((vtx && !vfrag ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
-           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? (tao && taovtx && (taovtx[0] == '1' || taovtx[0] == '3') ? 0x09a8 : 0x05a8) : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
+      EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
+           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
            (uint16_t)(0x0100 | 2 * cr), vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);

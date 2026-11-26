@@ -1265,8 +1265,8 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    case nir_texop_txb:
    case nir_texop_txl:
       break;
-   case nir_texop_txd: /* textureGrad: the level from the given direction gradients (G4P_TAO=1) */
-      if (!getenv("G4P_TAO") || getenv("G4P_NOCUBELOD"))
+   case nir_texop_txd: /* textureGrad: the level from the given direction gradients (default; G4P_NOTAO=1: off) */
+      if (getenv("G4P_NOTAO") || getenv("G4P_NOCUBELOD"))
          return false;
       break;
    default:
@@ -1298,7 +1298,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    nir_def *s = nir_ffma(b, nir_fmul(b, sc, rcp), half, half);
    nir_def *t = nir_ffma(b, nir_fmul(b, tc, rcp), half, half);
    /*
-    * apple-g4p (9.69): with real mip chains per face (G4P_TAO=1, address overrides) the hardware's implicit level
+    * apple-g4p (9.69): with real mip chains per face (address overrides, the default) the hardware's implicit level
     * comes from the face coordinates' derivatives, which jump where a 2x2 quad spans two faces (the face edges read
     * a far smaller level: GLES3 texture.size.cube.*_mipmap). The level instead from the direction's derivatives
     * projected on each pixel's own face: ds = (dsc ma - sc dma) / (2 ma^2), lod = log2(max |d(s, t)| x size).
@@ -1307,7 +1307,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    const bool grad = tex->op == nir_texop_txd;
    if ((grad || ((tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
                  b->shader->info.stage == MESA_SHADER_FRAGMENT)) &&
-       getenv("G4P_TAO") && !getenv("G4P_NOCUBELOD") && x->bit_size == 32) {
+       !getenv("G4P_NOTAO") && !getenv("G4P_NOCUBELOD") && x->bit_size == 32) {
       nir_def *size = nir_channel(b, nir_build_texture_query(b, tex, nir_texop_txs, tex->is_array ? 3 : 2,
                                                              nir_type_int32, false, false), 0);
       nir_def *sizef = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
@@ -1354,7 +1354,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
 
 /*
  * apple-g4p (9.69): textureGrad on 2D textures and 2D arrays (and the cube faces / 3D slices lowered to them) as an
- * explicit level: the A8 encoder has bias / level forms only (the address override too, G4P_TAO=1). G4P_NOTXD=1: off. lod = log2(max(|ddx| w, |ddy| h)) with the
+ * explicit level: the A8 encoder has bias / level forms only (the address override too). G4P_NOTXD=1: off. lod = log2(max(|ddx| w, |ddy| h)) with the
  * gradients scaled per axis (isotropic, as Rogue's lower_txd).
  */
 static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void *data)
@@ -1362,8 +1362,8 @@ static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void 
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   /* 2D arrays need the override path (G4P_TAO=1); plain 2D takes the explicit-level sample already */
-   if (tex->op != nir_texop_txd || (tex->is_array && !getenv("G4P_TAO")) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+   /* 2D arrays need the override path (default; G4P_NOTAO=1: off); plain 2D takes the explicit-level sample already */
+   if (tex->op != nir_texop_txd || (tex->is_array && getenv("G4P_NOTAO")) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
        tex->is_shadow ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
