@@ -900,17 +900,15 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * registers vary), per word at address + 4c from a copied pair. G4P_NOGFXST=1: stores refused outside compute.
        */
       if (!e->cs) {
-         unsigned base = lo, t = ~0U, four = ~0U;
+         /* word c at the pair (t, hi) = (lo + 4c, lo + 1); a store writes no register, so lo:lo+1 stays valid */
+         const unsigned base = lo;
+         unsigned t = ~0U, four = ~0U;
          if (count > 1) {
-            base = new_scratch(e);
-            const unsigned b1 = new_scratch(e);
             t = new_scratch(e);
             const unsigned t1 = new_scratch(e);
             four = new_scratch(e);
-            if (e->failed || b1 != base + 1 || t1 != t + 1)
+            if (e->failed || t1 != t + 1)
                return false;
-            enc_alu2(e, REG(base), lo, lo, ALU_OR);
-            enc_alu2(e, REG(base + 1), lo + 1, lo + 1, ALU_OR);
             enc_alu2(e, REG(t + 1), lo + 1, lo + 1, ALU_OR);
          }
          for (unsigned c = 0; c < count; c++) {
@@ -1205,7 +1203,9 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           (pco_ref_get_reg_index(ps) == PCO_SR_X_P || pco_ref_get_reg_index(ps) == PCO_SR_Y_P))
          rs = e->pos_reg + (pco_ref_get_reg_index(ps) == PCO_SR_Y_P);
       if (getenv("G4P_WSIDBG"))
-         mesa_loge("pco/apple: pck fmt %u rpt %u roundzero %u scale %u src class %d index %u", fmt, igrp->hdr.rpt,
+         mesa_loge("pco/apple: pck fmt %u rpt %u dst %04x class %d chans %u roundzero %u scale %u src class %d index %u", fmt,
+                   igrp->hdr.rpt, dst, pco_ref_is_reg(igrp->dests.w[0]) ? (int)pco_ref_get_reg_class(igrp->dests.w[0]) : -1,
+                   pco_ref_get_chans(igrp->srcs.s[2]),
                    pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO), pco_instr_get_mod(instr, PCO_OP_MOD_SCALE),
                    pco_ref_is_reg(ps) ? (int)pco_ref_get_reg_class(ps) : -1, pco_ref_is_reg(ps) ? pco_ref_get_reg_index(ps) : 0);
       if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&

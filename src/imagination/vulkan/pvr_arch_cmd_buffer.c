@@ -6062,6 +6062,9 @@ static VkResult pvr_setup_descriptor_mappings(
                   return result;
             }
 
+            if (getenv("G4P_XFBDBG"))
+               mesa_loge("g4p: stage %d descriptor program: push constants from %#" PRIx64, stage,
+                         state->push_consts[stage].dev_addr.addr);
             PVR_WRITE(qword_buffer,
                       state->push_consts[stage].dev_addr.addr,
                       special_buff_entry->const_offset,
@@ -7269,6 +7272,10 @@ static VkResult pvr_cmd_upload_push_consts(struct pvr_cmd_buffer *cmd_buffer,
 
    push_consts->dev_addr = suballoc_bo->dev_addr;
    push_consts->dirty = false;
+   if (getenv("G4P_XFBDBG") && stage == PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY)
+      mesa_loge("g4p: vs push constants uploaded: %u bytes at %#" PRIx64 ", dwords 36/37 %08x %08x",
+                push_consts->bytes_updated, suballoc_bo->dev_addr.addr, ((uint32_t *)push_consts->data)[36],
+                ((uint32_t *)push_consts->data)[37]);
 
    return VK_SUCCESS;
 }
@@ -9912,28 +9919,38 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
    struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
    if (getenv("G4P_XFBDBG"))
       mesa_loge("g4p: xfb hook active %d pipeline %p", xs->apple_active, (void *)state->gfx_pipeline);
-   if (!cmd_buffer->device->ws->features.apple_usc || !xs->apple_active || !state->gfx_pipeline)
+   if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline)
       return;
    const nir_xfb_info *xi = state->gfx_pipeline->vs_data.vs.xfb_info;
-   if (!xi)
+   if (!xi || getenv("G4P_NOSWXFB"))
       return;
+   /*
+    * a capturing pipeline drawn while transform feedback is inactive (deqp's comparison render): its vertex shader
+    * stores anyway, so the records go to scratch memory (with a zero block they faulted at address 0)
+    */
+   const bool active = xs->apple_active;
    uint32_t blk[9] = { 0 };
    bool captured = false;
+   /* whole primitives only (GL): a draw of 64 triangle-list vertices writes 63 records */
+   const VkPrimitiveTopology topo = cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
+   const uint32_t vpp = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1 : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2 : 3;
+   const uint32_t whole = count - count % vpp;
    for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++) {
       const struct pvr_xfb_binding *bd = &xs->bindings[b];
       const uint64_t stride = xi->buffers[b].stride;
-      if (!(xi->buffers_written & (1u << b)) || !bd->buffer_addr.addr || !stride)
+      if (!(xi->buffers_written & (1u << b)) || !stride || (active && !bd->buffer_addr.addr))
          continue;
-      const uint64_t need = (uint64_t)count * MAX2(instances, 1) * stride;
+      const uint64_t need = (uint64_t)whole * MAX2(instances, 1) * stride;
       const uint64_t cap = bd->buffer_limit.addr > bd->buffer_addr.addr ? bd->buffer_limit.addr - bd->buffer_addr.addr : 0;
       const uint64_t room = cap > xs->apple_written[b] ? cap - xs->apple_written[b] : 0;
       uint64_t base = bd->buffer_addr.addr + xs->apple_written[b];
-      if (need > room) {
+      if (!active || need > room) {
          struct pvr_suballoc_bo *scratch;
          if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, need, &scratch) != VK_SUCCESS)
             continue;
          base = scratch->dev_addr.addr;
-         mesa_logw_once("apple-g4p: transform feedback overflow: the draw's records are not captured");
+         if (active)
+            mesa_logw_once("apple-g4p: transform feedback overflow: the draw's records are not captured");
       } else {
          xs->apple_written[b] += need;
          captured = true;
@@ -9949,11 +9966,8 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
                 (unsigned long long)xs->apple_written[1]);
    update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_APPLE_XFB_OFFSET,
                          PVR_APPLE_XFB_SIZE, blk);
-   if (captured) { /* whole primitives of the topology (lists: ES 3.0 captures with the draw's own mode) */
-      const VkPrimitiveTopology topo = cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
-      const uint32_t vpp = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1 : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2 : 3;
-      xs->apple_prims += (uint64_t)(count / MAX2(vpp, 1)) * MAX2(instances, 1);
-   }
+   if (captured) /* whole primitives of the topology (lists: ES 3.0 captures with the draw's own mode) */
+      xs->apple_prims += (uint64_t)(count / vpp) * MAX2(instances, 1);
 }
 
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,

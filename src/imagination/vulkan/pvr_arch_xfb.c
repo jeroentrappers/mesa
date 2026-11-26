@@ -1248,9 +1248,20 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
    VkResult result;
 
    if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
-      /* the count, queued for the end of the command buffer (a query program would split a render here) */
+      /*
+       * the count: written right away in command order when no render is open (Zink copies query results within the
+       * command buffer), else queued for the end of the command buffer (a query program would split the render)
+       */
       state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = NULL;
-      if (xfb_state->apple_nresults < ARRAY_SIZE(xfb_state->apple_results)) {
+      if (!state->current_sub_cmd || state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+         struct pvr_query_info qi = { .type = PVR_QUERY_TYPE_APPLE_XFB_RESULT };
+         qi.apple_xfb_result.query_pool = pvr_query_pool_to_handle(pool);
+         qi.apple_xfb_result.query = query_idx;
+         qi.apple_xfb_result.value = (uint32_t)(xfb_state->apple_prims - xfb_state->apple_qstart);
+         result = pvr_arch_add_query_program(cmd_buffer, &qi);
+         if (result != VK_SUCCESS)
+            pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+      } else if (xfb_state->apple_nresults < ARRAY_SIZE(xfb_state->apple_results)) {
          xfb_state->apple_results[xfb_state->apple_nresults].pool = pool;
          xfb_state->apple_results[xfb_state->apple_nresults].query = query_idx;
          xfb_state->apple_results[xfb_state->apple_nresults].value =

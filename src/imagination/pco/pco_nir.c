@@ -1782,10 +1782,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    /*
     * apple-g4p (9.69): software transform feedback, while the outputs are intrinsics (they become variables again
     * below): the xfb info onto them (it also sets info.xfb_stride), then the stores and their system values
-    * (apple_lower_xfb_sysvals). Opt-in (G4P_SWXFB=1): the vertex-shader stores fault at a constant address
-    * (0x0e00_0000_0000) although the record bases arrive in the block as written [open, re/HANDOFF-GPU.md].
+    * (apple_lower_xfb_sysvals). Every draw of such a pipeline stores (the driver points inactive draws at scratch
+    * memory). G4P_NOSWXFB=1: off.
     */
-   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info && !internal && getenv("G4P_SWXFB")) {
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info && !internal && !getenv("G4P_NOSWXFB")) {
       const nir_lower_xfb_to_stores_options xo = { .address_format = nir_address_format_64bit_global,
                                                    .keep_outputs = true };
       NIR_PASS(_, nir, nir_io_add_intrinsic_xfb_info);
