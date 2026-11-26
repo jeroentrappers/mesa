@@ -1216,8 +1216,14 @@ static void pvr_setup_pbe_state(
        * apple-g4p (9.69): linear images (all of the A8's): the subresource's address for every image type
        * (pvr_image_subresource_offset(): array layers in both layouts, a 3D level's z slices; re/A8-GPU-MODEL.md 1)
        */
-      const uint32_t index = iview->vk.base_array_layer + view_index +
-                             (image->vk.image_type == VK_IMAGE_TYPE_3D ? iview->vk.storage.z_slice_offset : 0);
+      /*
+       * the 3D slice once (9.69): a 2D view of a 3D image has the slice as its base array layer and as its storage
+       * z slice offset both; the sum put slice n at 2n slices, past the image from the middle (GLES3.1 copy_image
+       * ..._to_texture3d: renders into slices 7 / 8 of a 65x65x9 image wrote into the next buffer, a VDM stream: hang)
+       */
+      const uint32_t slice = iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D ? iview->vk.storage.z_slice_offset
+                                                                         : iview->vk.base_array_layer;
+      const uint32_t index = (image->vk.image_type == VK_IMAGE_TYPE_3D ? slice : iview->vk.base_array_layer) + view_index;
       surface_params.addr = PVR_DEV_ADDR_OFFSET(
          image->vma->dev_addr, pvr_image_subresource_offset(image, plane, iview->vk.base_mip_level, index));
    } else {
@@ -1291,7 +1297,30 @@ static void pvr_setup_pbe_state(
 
 #undef PVR_DEC_IF_NOT_ZERO
 
-   render_params.slice = iview->vk.storage.z_slice_offset;
+   /*
+    * apple-g4p (9.69): a linear image's surface address above already holds the 3D slice: the PBE's zslice must not
+    * add it again. G4P_ZSLICE=1: as before.
+    */
+   render_params.slice = image->memlayout == PVR_MEMLAYOUT_LINEAR &&
+                               container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc &&
+                               !getenv("G4P_ZSLICE")
+                            ? 0
+                            : iview->vk.storage.z_slice_offset;
+   if (getenv("G4P_PBEDBG")) /* debug (9.69): the target's subresource and address */
+      mesa_loge("g4p pbe: image %s %ux%ux%u levels %u layers %u bo %#" PRIx64 "+%#" PRIx64 " view type %d level %u "
+                "layer %u z_slice_offset %u view_index %u -> addr %#" PRIx64 " stride %u depth %u size %ux%u",
+                image->vk.image_type == VK_IMAGE_TYPE_3D ? "3D" : "2D", image->vk.extent.width, image->vk.extent.height,
+                image->vk.extent.depth, image->vk.mip_levels, image->vk.array_layers, image->vma->dev_addr.addr,
+                (uint64_t)image->vma->size, iview->vk.view_type, iview->vk.base_mip_level, iview->vk.base_array_layer,
+                iview->vk.storage.z_slice_offset, view_index, surface_params.addr.addr, surface_params.stride,
+                surface_params.depth, surface_params.width, surface_params.height);
+   if (getenv("G4P_PBEDBG"))
+      mesa_loge("g4p pbe: plane size %#" PRIx64 " layer_size %#" PRIx64 " physical %ux%ux%u level %u pitch %u height_pitch %u "
+                "size %#x offset %#x", (uint64_t)plane->size, (uint64_t)plane->layer_size, plane->physical_extent.width,
+                plane->physical_extent.height, plane->physical_extent.depth, iview->vk.base_mip_level,
+                plane->mip_levels[iview->vk.base_mip_level].pitch, plane->mip_levels[iview->vk.base_mip_level].height_pitch,
+                (unsigned)plane->mip_levels[iview->vk.base_mip_level].size,
+                (unsigned)plane->mip_levels[iview->vk.base_mip_level].offset);
 
    render_params.mrt_index = mrt_index;
 

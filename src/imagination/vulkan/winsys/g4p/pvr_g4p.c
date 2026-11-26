@@ -2135,6 +2135,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    if (result != VK_SUCCESS)
       return result;
 render_done:
+   if (getenv("G4P_WATCHVA")) { /* debug (9.69): which job changes 16 bytes at a GPU address */
+      const uint32_t *w = g4p_cpu_ptr(to_g4p_ws(ws), strtoull(getenv("G4P_WATCHVA"), NULL, 0));
+      if (w)
+         mesa_loge("g4p watch: after render (stream %#" PRIx64 "): %08x %08x %08x %08x", vdm_stream, w[0], w[1], w[2],
+                   w[3]);
+   }
    if (s.status)
       return (mesa_loge("apple-g4p: render did not finish (%u)", s.status), vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "apple-g4p: render did not finish (%u)", s.status));
    g4p_signal_syncs(ws, signals, 2);

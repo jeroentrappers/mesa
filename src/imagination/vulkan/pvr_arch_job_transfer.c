@@ -6259,6 +6259,14 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                       transfer_cmd->flags, transfer_cmd->source_count,
                       transfer_cmd->source_count ? transfer_cmd->sources[0].surface.vk_format : 0,
                       transfer_cmd->dst.vk_format, transfer_cmd->dst.mem_layout);
+         if (getenv("G4P_WATCHVA")) { /* debug (9.69): which job changes 16 bytes at a GPU address */
+            uint64_t avail = 0;
+            const uint32_t *w = ctx->device->ws->ops->apple_cpu_ptr(ctx->device->ws, strtoull(getenv("G4P_WATCHVA"), NULL, 0), &avail);
+            if (w && avail >= 16)
+               mesa_loge("g4p watch: after CPU transfer to %#" PRIx64 " %ux%u z %d (fmt %d): %08x %08x %08x %08x",
+                         transfer_cmd->dst.dev_addr.addr, transfer_cmd->dst.width, transfer_cmd->dst.height,
+                         (int)transfer_cmd->dst.z_position, transfer_cmd->dst.vk_format, w[0], w[1], w[2], w[3]);
+         }
       }
       if (getenv("G4P_SYNCDBG"))
          mesa_loge("g4p xfer: after CPU work, device allocator free %p", (void *)ctx->device->vk.alloc.pfnFree);

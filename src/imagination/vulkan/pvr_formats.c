@@ -695,9 +695,13 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
     * and 3D copies fixed, it is allowed for 8-bit RGBA / BGRA (the rgba8 copies into / out of 3D textures pass).
     * G4P_NO3DRT=1: refused for all, G4P_3DRT=1: allowed for all.
     */
-   /* still refused for other formats: an RG8 3D target hung at its second level-1 render (cause not found yet) */
+   /*
+    * 9.69: all formats. The hangs ("an RG8 3D target hung at its second level-1 render") were renders into slices
+    * past the image: the slice was counted twice in the target address (pvr_arch_cmd_buffer.c pvr_setup_pbe_state),
+    * the overrun corrupted the next buffer (a VDM stream). G4P_NO3DRT=1: refused for all, G4P_3DRT8=1: RGBA8 only.
+    */
    const bool apple_3drt_ok = !getenv("G4P_NO3DRT") &&
-                              (getenv("G4P_3DRT") || info->format == VK_FORMAT_R8G8B8A8_UNORM ||
+                              (!getenv("G4P_3DRT8") || info->format == VK_FORMAT_R8G8B8A8_UNORM ||
                                info->format == VK_FORMAT_B8G8R8A8_UNORM || info->format == VK_FORMAT_R8G8B8A8_SRGB ||
                                info->format == VK_FORMAT_B8G8R8A8_SRGB ||
                                /* Zink's decoded ASTC / ETC 3D textures: RGBA8's layout */
