@@ -602,6 +602,19 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       }
    }
 
+   if (getenv("G4P_SHDBG")) /* apple-g4p: the stage's shared-register count (what the hardware allocates) */
+      mesa_loge("g4p sh: stage %d shareds %u", stage, data->common.shareds);
+   if (getenv("G4P_SHDBG")) { /* apple-g4p: the stage's shared-register DMA plan */
+      for (unsigned i = 0; i < program.descriptor_set_count; i++)
+         mesa_loge("g4p sh: stage %d set %u -> sh%u..%u", stage, program.descriptor_sets[i].descriptor_set,
+                   program.descriptor_sets[i].destination,
+                   program.descriptor_sets[i].destination + program.descriptor_sets[i].size_in_dwords - 1);
+      for (unsigned i = 0; i < program.buffer_count; i++)
+         mesa_loge("g4p sh: stage %d buffer type %d set %u src dw %u -> sh%u..%u", stage, program.buffers[i].type,
+                   program.buffers[i].desc_set, program.buffers[i].source_offset, program.buffers[i].destination,
+                   program.buffers[i].destination + program.buffers[i].size_in_dwords - 1);
+   }
+
    if (data->common.push_consts.range.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_PUSH_CONSTS,

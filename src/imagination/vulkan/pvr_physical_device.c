@@ -1316,11 +1316,12 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
          supported_features.multiDraw = false;
       }
       /*
-       * vertex-stage stores work (Apple's general store form; g4pvk TRI=S), but vertex-stage image / buffer reads hung
-       * renders (Vulkan synchronization *_read_image_vertex / *_read_ssbo_vertex: 16 "render did not finish" in 169
-       * cases, 9.69): off until those loads are right. G4P_VTXSTORES=1: on.
+       * vertex-stage stores (Apple's general store form; g4pvk TRI=S). The "hangs" of the vertex-stage reads (Vulkan
+       * synchronization *_read_image_vertex: 16 render timeouts in 169 cases) were the firmware's lockup detection
+       * stopping jobs of more than ~22 ms (apple-g4p lockup_detect, off since 9.69): 2 left, a multi-draw case.
+       * G4P_NOVTXSTORES=1: off.
        */
-      supported_features.vertexPipelineStoresAndAtomics = getenv("G4P_VTXSTORES") != NULL;
+      supported_features.vertexPipelineStoresAndAtomics = !getenv("G4P_NOVTXSTORES");
    }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,

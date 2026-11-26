@@ -478,6 +478,9 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
                 (uint64_t)b.gpu_va, (uint64_t)b.offset, (uint64_t)b.size, pbo->is_imported ? " (imported)" : "");
       return result;
    }
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: vm_bind handle %u va %#" PRIx64 "..%#" PRIx64 " (%#" PRIx64 " bytes)", bo->handle,
+                (uint64_t)b.gpu_va, (uint64_t)(b.gpu_va + b.size), (uint64_t)b.size);
    vma->bo = pbo;
    vma->bo_offset = offset;
    vma->mapped_size = aligned_size;
