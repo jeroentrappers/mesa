@@ -1418,10 +1418,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       /*
        * 9.69: no background data (a render that neither clears nor loads, e.g. Zink's PBO upload into an RGBA8I
        * texture): it read address 0 (MMU fault, hung GPU, GLES3 teximage2d_pbo.rgba8i). It runs as a clear to zero
-       * from a static zero block, so the target's words are set up as for any clear. G4P_NOZEROBG=1: as before.
+       * from a static zero block, so the target's words are set up as for any clear. Opt-in (G4P_ZEROBG=1): it
+       * turned -0.0 results into NaN (GLES3 shaders.builtin_functions.precision.*: 0 / x, 54 cases) and the PBO
+       * uploads it was for still hang without it as with it.
        */
       uint32_t zero_mbg[4];
-      const bool zero_bg = !mbg && !bg_data && !load_usc && !getenv("G4P_NOZEROBG");
+      const bool zero_bg = !mbg && !bg_data && !load_usc && getenv("G4P_ZEROBG");
       if (zero_bg) {
          const uint64_t zva = G4P_STATIC_VA + ST_BGZERO;
          memset(m + ST_BGZERO, 0, 64);
