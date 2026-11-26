@@ -671,6 +671,33 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
       params.array_index = getenv("G4P_HWARRAYF") ? nir_i2f32(b, layer) : layer;
       data->common.uses.usclib = true;
+   } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTALL") &&
+              !getenv("G4P_NOLAYERCOORD")) {
+      /*
+       * apple-g4p (9.69): one sample for both layouts, decided at run time: the layer as the third coordinate (a
+       * twiddled 2D-array state reads it natively, re/A8-GPU-MODEL.md P1; a linear stride state ignores it) and v
+       * mapped into the layer's rows only for a tall state (usclib_apple_tall_v keeps v otherwise).
+       * G4P_NOLAYERCOORD=1: the tall mapping alone.
+       */
+      nir_def *array_max =
+         usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
+      if (is_cube_array)
+         layer = nir_imul_imm(b, layer, 6);
+      nir_def *layer_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+      nir_def *elems_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+      nir_def *c = params.coords;
+      if (use_int_coords) {
+         nir_def *rows = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0),
+                                   nir_iand_imm(b, layer_meta, 0x7fffffff), nir_imm_int(b, 0));
+         params.coords = nir_vector_insert_imm(b, c, nir_iadd(b, nir_channel(b, c, 1), nir_imul(b, layer, rows)), 1);
+         params.array_index = layer;
+      } else {
+         nir_def *v = usclib_apple_tall_v(b, tex_state, layer_meta, elems_meta, nir_channel(b, c, 1), layer);
+         params.coords = nir_vector_insert_imm(b, c, v, 1);
+         params.array_index = nir_i2f32(b, layer);
+      }
+      data->common.uses.usclib = true;
    } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTALL")) {
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
