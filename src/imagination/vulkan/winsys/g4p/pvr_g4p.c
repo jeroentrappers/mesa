@@ -1291,6 +1291,24 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       case VK_FORMAT_R32_SINT: fmt_word = 54 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
       case VK_FORMAT_R32G32B32A32_UINT:
       case VK_FORMAT_R32G32B32A32_SINT: fmt_word = 13 << 16 | 8, fmt_regs = 4, fmt_f32 = true; break;
+      /*
+       * 9.69: 8-bit integer RGBA: pack mode U8U8U8U8 (0) with the raw conversion (8), Apple's RGBA8UI end-of-tile word
+       * (brkosebay's A8 captures: 0x00000008); one output register (the shader's packed bytes), the clear raw
+       */
+      case VK_FORMAT_R8G8B8A8_UINT:
+      case VK_FORMAT_R8G8B8A8_SINT: fmt_word = 8, fmt_regs = 1, fmt_f32 = true; break;
+      /* 9.69: the other 8 / 16-bit integer targets the same way, their pack modes (g4pvk TRI=Q) */
+      case VK_FORMAT_R8_UINT:
+      case VK_FORMAT_R8_SINT: fmt_word = 0x2f << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
+      case VK_FORMAT_R8G8_UINT:
+      case VK_FORMAT_R8G8_SINT: fmt_word = 0x23 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
+      case VK_FORMAT_R16_UINT:
+      case VK_FORMAT_R16_SINT: fmt_word = 0x31 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
+      case VK_FORMAT_R16G16_UINT:
+      case VK_FORMAT_R16G16_SINT: fmt_word = 0x25 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
+      case VK_FORMAT_R16G16B16A16_UINT:
+      case VK_FORMAT_R16G16B16A16_SINT: fmt_word = 0x08 << 16 | 8, fmt_regs = 2, fmt_f32 = true; break;
+      case VK_FORMAT_A2B10G10R10_UINT_PACK32: fmt_word = 0x0e << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
       /* 9.69: RG32 (float and integer): pack mode F32F32 (0x2a), two 32-bit output registers, as R32 / RGBA32 */
       case VK_FORMAT_R32G32_SFLOAT: fmt_word = 0x2a << 16, fmt_regs = 2, fmt_f32 = true; break;
       case VK_FORMAT_R32G32_UINT:
@@ -1641,6 +1659,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       case VK_FORMAT_R8_UNORM:
       case VK_FORMAT_R16_SFLOAT:
       case VK_FORMAT_R32_SFLOAT:
+      case VK_FORMAT_R8_UINT:
+      case VK_FORMAT_R8_SINT:
+      case VK_FORMAT_R16_UINT:
+      case VK_FORMAT_R16_SINT:
          slot = 0x96800000; /* R 0 0 1 */
          break;
       case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
@@ -1648,6 +1670,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          break;
       case VK_FORMAT_R8G8_UNORM:
       case VK_FORMAT_R16G16_SFLOAT:
+      case VK_FORMAT_R8G8_UINT:
+      case VK_FORMAT_R8G8_SINT:
+      case VK_FORMAT_R16G16_UINT:
+      case VK_FORMAT_R16G16_SINT:
          slot = 0x94800000; /* R G 0 1 */
          break;
       default:

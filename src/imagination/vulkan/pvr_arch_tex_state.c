@@ -229,10 +229,39 @@ static VkResult pvr_pack_tex_state_apple(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+/*
+ * apple-g4p (9.69): 8 / 16-bit integer textures read wrong on the A8 (GLES3 texture.format.sized.2d.rgba8ui: the
+ * TPU's integer formats; R32UI reads right): sampled as the UNORM format of the same layout, the shader turns the
+ * value back into the integer (pco_nir_tex.c, the kind in PCK_INFO bits 24..26: 1 u8, 2 s8, 3 u16, 4 s16)
+ */
+static VkFormat pvr_apple_int_as_unorm(VkFormat f, uint32_t *kind)
+{
+   switch (f) {
+   case VK_FORMAT_R8_UINT: *kind = 1; return VK_FORMAT_R8_UNORM;
+   case VK_FORMAT_R8_SINT: *kind = 2; return VK_FORMAT_R8_UNORM;
+   case VK_FORMAT_R8G8_UINT: *kind = 1; return VK_FORMAT_R8G8_UNORM;
+   case VK_FORMAT_R8G8_SINT: *kind = 2; return VK_FORMAT_R8G8_UNORM;
+   case VK_FORMAT_R8G8B8A8_UINT: *kind = 1; return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_R8G8B8A8_SINT: *kind = 2; return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_R16_UINT: *kind = 3; return VK_FORMAT_R16_UNORM;
+   case VK_FORMAT_R16_SINT: *kind = 4; return VK_FORMAT_R16_UNORM;
+   case VK_FORMAT_R16G16_UINT: *kind = 3; return VK_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_R16G16_SINT: *kind = 4; return VK_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_R16G16B16A16_UINT: *kind = 3; return VK_FORMAT_R16G16B16A16_UNORM;
+   case VK_FORMAT_R16G16B16A16_SINT: *kind = 4; return VK_FORMAT_R16G16B16A16_UNORM;
+   default: *kind = 0; return f;
+   }
+}
+
 VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
                                  const struct pvr_texture_state_info *info,
                                  struct pvr_image_descriptor *state)
 {
+   uint32_t apple_int_kind = 0;
+   const VkFormat apple_tex_format =
+      device->ws->features.apple_usc && info->tex_state_type == PVR_TEXTURE_STATE_SAMPLE && !getenv("G4P_NOINTUNORM")
+         ? pvr_apple_int_as_unorm(info->format, &apple_int_kind)
+         : info->format;
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    const struct vk_format_ycbcr_info *ycbcr =
       vk_format_get_ycbcr_info(info->format);
@@ -327,7 +356,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
        * to avoid this.
        */
       word0.texformat =
-         pvr_arch_get_tex_format_aspect(info->format, info->aspect_mask);
+         pvr_arch_get_tex_format_aspect(apple_tex_format, info->aspect_mask);
 
       if (info->swap_chroma) {
          word0.texformat = pvr_chroma_swap_format(word0.texformat);
@@ -501,7 +530,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       }
    }
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
-   state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format);
+   state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format) | apple_int_kind << 24;
 
    return VK_SUCCESS;
 }

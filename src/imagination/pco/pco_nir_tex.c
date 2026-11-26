@@ -804,6 +804,30 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
       result = lower_tex_shadow(b, result, comparator, compare_op);
    }
+
+   /*
+    * apple-g4p (9.69): 8 / 16-bit integer textures are sampled as UNORM on the A8 (pvr_arch_tex_state.c, the kind in
+    * PCK_INFO bits 24..26): the value back to the integer, round(v (2^n - 1)), sign-extended for the signed kinds
+    */
+   const nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
+   if (ctx->apple_usc && (base == nir_type_uint || base == nir_type_int) && !getenv("G4P_NOINTUNORM") &&
+       result->bit_size == 32) {
+      nir_def *pck = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+      nir_def *kind = nir_ubitfield_extract_imm(b, pck, 24, 3);
+      nir_def *chans[4];
+      for (unsigned c = 0; c < result->num_components; c++) {
+         nir_def *v = nir_channel(b, result, c);
+         nir_def *wide = nir_uge_imm(b, kind, 3);
+         nir_def *scale = nir_bcsel(b, wide, nir_imm_float(b, 65535.0f), nir_imm_float(b, 255.0f));
+         nir_def *u = nir_f2u32(b, nir_ffma(b, v, scale, nir_imm_float(b, 0.5f)));
+         nir_def *sh = nir_bcsel(b, wide, nir_imm_int(b, 16), nir_imm_int(b, 24));
+         nir_def *sx = nir_ishr(b, nir_ishl(b, u, sh), sh);
+         nir_def *is_signed = nir_ieq_imm(b, nir_iand_imm(b, kind, 1), 0); /* 2, 4 */
+         nir_def *conv = nir_bcsel(b, is_signed, sx, u);
+         chans[c] = nir_bcsel(b, nir_ieq_imm(b, kind, 0), v, conv);
+      }
+      result = nir_vec(b, chans, result->num_components);
+   }
    nir_def_rewrite_uses(&tex->def, result);
    return true;
 }

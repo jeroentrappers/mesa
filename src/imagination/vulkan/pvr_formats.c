@@ -389,7 +389,18 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       const bool snorm = c >= 0 && d->channel[c].normalized && d->channel[c].type == UTIL_FORMAT_TYPE_SIGNED;
       const bool norm16 = c >= 0 && d->channel[c].normalized && d->channel[c].size == 16;
       /* 32-bit integer R / RGBA: the format words of pvr_g4p.c (9.69, being brought up; G4P_NOINT32RT=1 removes) */
-      const bool int32 = (vk_format == VK_FORMAT_R32_UINT || vk_format == VK_FORMAT_R32_SINT ||
+      /*
+       * 9.69: 8 / 16-bit integer R / RG / RGBA targets (pack mode with the raw conversion, the shader's packed
+       * bytes in one or two registers; g4pvk RTFMT=* TRI=Q exact). RGB10A2UI is not (its store was wrong).
+       */
+      const bool int_small = (vk_format == VK_FORMAT_R8_UINT || vk_format == VK_FORMAT_R8_SINT ||
+                              vk_format == VK_FORMAT_R8G8_UINT || vk_format == VK_FORMAT_R8G8_SINT ||
+                              vk_format == VK_FORMAT_R8G8B8A8_UINT || vk_format == VK_FORMAT_R8G8B8A8_SINT ||
+                              vk_format == VK_FORMAT_R16_UINT || vk_format == VK_FORMAT_R16_SINT ||
+                              vk_format == VK_FORMAT_R16G16_UINT || vk_format == VK_FORMAT_R16G16_SINT ||
+                              vk_format == VK_FORMAT_R16G16B16A16_UINT || vk_format == VK_FORMAT_R16G16B16A16_SINT) &&
+                             !getenv("G4P_NOINTRT");
+      const bool int32 = int_small || (vk_format == VK_FORMAT_R32_UINT || vk_format == VK_FORMAT_R32_SINT ||
                           vk_format == VK_FORMAT_R32G32_UINT || vk_format == VK_FORMAT_R32G32_SINT ||
                           vk_format == VK_FORMAT_R32G32B32A32_UINT || vk_format == VK_FORMAT_R32G32B32A32_SINT) &&
                          !getenv("G4P_NOINT32RT");
