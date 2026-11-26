@@ -303,3 +303,15 @@ usclib_twiddle3d(uint3 coords, uint3 size)
 
     return cubeoffset + r;
 }
+
+/* apple-g4p (9.69): a stride (linear) state's row stride in pixels (word 1 bits 0..14, stride - 1) */
+uint
+usclib_apple_tex_state_stride(uint4 tex_state)
+{
+   uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
+   struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 texstate_image_struct;
+
+   ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
+
+   return texstate_image_struct.stride + 1;
+}

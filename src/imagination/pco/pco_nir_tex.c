@@ -14,6 +14,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
+#include "nir_format_convert.h"
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_common.h"
@@ -660,7 +661,17 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * are one tall 2D image (pvr_arch_tex_state.c) and the layer moves v into its rows (usclib_apple_tall_v; a
     * state without the tall meta flag keeps v: layer 0, as before). G4P_NOTALL=1: the address override.
     */
-   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTALL")) {
+   /*
+    * apple-g4p (9.69, probe P1): the A8's native array sample (iOS's B-tex-2darray: W1 bit 15, W3 0x0810; the layer
+    * after u, v), for twiddled array states. G4P_HWARRAY=1 (G4P_HWARRAYF=1: the layer as a float).
+    */
+   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && getenv("G4P_HWARRAY")) {
+      nir_def *array_max =
+         usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
+      params.array_index = getenv("G4P_HWARRAYF") ? nir_i2f32(b, layer) : layer;
+      data->common.uses.usclib = true;
+   } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTALL")) {
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
       nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
@@ -939,6 +950,96 @@ image_desc_has_nonatomic_io(nir_shader *shader, unsigned desc_set, unsigned bind
    return ctx.has_nonatomic_io;
 }
 
+
+/*
+ * apple-g4p (9.69): the A8's image loads / stores as memory accesses: its images are linear (stride states), and no
+ * A8 image write form is known (the sample with write data is not encoded). The texel's address is the state's base
+ * + (y stride + x) bpp + layer * the layer stride (a tall state's R rows, else the meta byte stride); the data are
+ * packed / unpacked per format in whole 32-bit words: formats of 4, 8 or 16 bytes a texel with channels of one size.
+ */
+static bool apple_image_format_ok(enum pipe_format f)
+{
+   const struct util_format_description *d = util_format_description(f);
+   if (f == PIPE_FORMAT_NONE || !d || d->layout != UTIL_FORMAT_LAYOUT_PLAIN || d->block.bits % 32 ||
+       d->block.bits > 128 || d->is_mixed || d->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+      return false;
+   const int c0 = util_format_get_first_non_void_channel(f);
+   if (c0 < 0)
+      return false;
+   for (unsigned c = 0; c < d->nr_channels; c++)
+      if (d->channel[c].size != d->channel[c0].size || d->channel[c].type != d->channel[c0].type ||
+          d->channel[c].normalized != d->channel[c0].normalized)
+         return false;
+   return d->channel[c0].size == 8 || d->channel[c0].size == 16 || d->channel[c0].size == 32;
+}
+
+static nir_def *apple_image_pack(nir_builder *b, enum pipe_format f, nir_def *v, unsigned *nwords)
+{
+   const struct util_format_description *d = util_format_description(f);
+   const int c0 = util_format_get_first_non_void_channel(f);
+   const unsigned size = d->channel[c0].size, n = d->nr_channels;
+   const bool norm = d->channel[c0].normalized, sgn = d->channel[c0].type == UTIL_FORMAT_TYPE_SIGNED,
+              flt = d->channel[c0].type == UTIL_FORMAT_TYPE_FLOAT;
+   const unsigned bits[4] = { size, size, size, size };
+   nir_def *c = nir_trim_vector(b, v, n);
+   nir_def *words[4];
+   *nwords = d->block.bits / 32;
+   if (size == 32) {
+      for (unsigned i = 0; i < n; i++)
+         words[i] = nir_channel(b, c, i);
+      return nir_vec(b, words, *nwords);
+   }
+   if (flt) {
+      nir_def *h[4];
+      for (unsigned i = 0; i < n; i++)
+         h[i] = nir_unpack_32_2x16_split_x(b, nir_pack_half_2x16_split(b, nir_channel(b, v, i), nir_imm_float(b, 0)));
+      for (unsigned i = 0; i < n; i++)
+         h[i] = nir_u2u32(b, h[i]);
+      c = nir_vec(b, h, n);
+   } else if (norm) {
+      c = sgn ? nir_format_float_to_snorm(b, c, bits) : nir_format_float_to_unorm(b, c, bits);
+   }
+   const unsigned per_word = 32 / size;
+   for (unsigned w = 0; w < *nwords; w++) {
+      const unsigned first = w * per_word, cnt = MIN2(per_word, n - first);
+      words[w] = nir_format_pack_uint(b, nir_channels(b, c, BITFIELD_MASK(cnt) << first), bits, cnt);
+   }
+   return nir_vec(b, words, *nwords);
+}
+
+static nir_def *apple_image_unpack(nir_builder *b, enum pipe_format f, nir_def *words)
+{
+   const struct util_format_description *d = util_format_description(f);
+   const int c0 = util_format_get_first_non_void_channel(f);
+   const unsigned size = d->channel[c0].size, n = d->nr_channels;
+   const bool norm = d->channel[c0].normalized, sgn = d->channel[c0].type == UTIL_FORMAT_TYPE_SIGNED,
+              flt = d->channel[c0].type == UTIL_FORMAT_TYPE_FLOAT;
+   const unsigned bits[4] = { size, size, size, size };
+   nir_def *c[4];
+   const unsigned per_word = 32 / size;
+   for (unsigned i = 0; i < n; i++) {
+      nir_def *w = nir_channel(b, words, i / per_word);
+      nir_def *x = size == 32 ? w : nir_ubitfield_extract_imm(b, w, (i % per_word) * size, size);
+      if (size < 32 && !flt && sgn)
+         x = nir_ibitfield_extract_imm(b, w, (i % per_word) * size, size);
+      c[i] = x;
+   }
+   nir_def *r = nir_vec(b, c, n);
+   if (size < 32 && flt) {
+      for (unsigned i = 0; i < n; i++)
+         c[i] = nir_channel(b, nir_unpack_half_2x16(b, c[i]), 0);
+      r = nir_vec(b, c, n);
+   } else if (size < 32 && norm) {
+      r = sgn ? nir_format_snorm_to_float(b, r, bits) : nir_format_unorm_to_float(b, r, bits);
+   }
+   /* the missing channels: 0, 0, 0, 1 (float one or integer one) */
+   nir_def *one = flt || norm ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+   for (unsigned i = n; i < 4; i++)
+      c[i] = i == 3 ? one : nir_imm_int(b, 0);
+   for (unsigned i = 0; i < n; i++)
+      c[i] = nir_channel(b, r, i);
+   return nir_vec(b, c, 4);
+}
 static bool
 lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -1525,6 +1626,43 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                     &int_coords,
                                     &float_array_index,
                                     &int_array_index);
+
+   /* apple-g4p (9.69): image loads / stores as memory accesses (apple_image_pack()); G4P_NOIMGMEM=1: off */
+   const enum pipe_format apple_fmt = nir_intrinsic_format(intr);
+   if (ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !msaa && apple_image_format_ok(apple_fmt) &&
+       (intr->intrinsic == nir_intrinsic_image_deref_store || intr->intrinsic == nir_intrinsic_image_deref_load) &&
+       (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D)) {
+      const unsigned bpp = util_format_get_blocksize(apple_fmt);
+      nir_def *tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
+                                                .binding = binding);
+      nir_def *ic = int_coords;
+      nir_def *x = nir_channel(b, ic, 0), *y = ic->num_components > 1 ? nir_channel(b, ic, 1) : nir_imm_int(b, 0);
+      nir_def *layer = is_array ? int_array_index
+                       : image_dim == GLSL_SAMPLER_DIM_3D && ic->num_components > 2 ? nir_channel(b, ic, 2)
+                                                                                     : nir_imm_int(b, 0);
+      nir_def *stride = usclib_apple_tex_state_stride(b, tex_state); /* pixels */
+      nir_def *layer_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+      nir_def *tall = nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0);
+      nir_def *layer_bytes = nir_bcsel(b, tall, nir_imul(b, nir_iand_imm(b, layer_meta, 0x7fffffff),
+                                                          nir_imul_imm(b, stride, bpp)),
+                                       layer_meta);
+      nir_def *off = nir_iadd(b, nir_imul_imm(b, nir_iadd(b, nir_imul(b, y, stride), x), bpp),
+                              nir_imul(b, layer, layer_bytes));
+      nir_def *base = usclib_tex_state_address(b, tex_state);
+      nir_def *addr = nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1), off);
+      data->common.uses.usclib = true;
+      if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+         unsigned nw;
+         nir_def *words = apple_image_pack(b, apple_fmt, intr->src[3].ssa, &nw);
+         nir_store_global_2x32(b, words, addr, .write_mask = BITFIELD_MASK(nw), .align_mul = 4);
+      } else {
+         nir_def *words = nir_load_global_2x32(b, bpp / 4, 32, addr, .align_mul = 4);
+         nir_def *v = apple_image_unpack(b, apple_fmt, words);
+         nir_def_rewrite_uses(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
 
    pco_smp_params params = {
       .tex_state = tex_state,

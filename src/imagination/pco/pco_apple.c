@@ -1024,6 +1024,13 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * 3D textures, bias]
        */
       const unsigned dim = pco_instr_get_mod(instr, PCO_OP_MOD_DIM), lod = pco_instr_get_mod(instr, PCO_OP_MOD_LOD_MODE);
+      /*
+       * 9.69 (probe P1): the array form, iOS's B-tex-2darray: W1 bit 15 and W3 0x0810 on the 2D sample (`591a c100 0100
+       * 0998 0100 8000`), the layer after u, v in the coordinate vector; implicit level, fragment only (captured form)
+       */
+      const bool arr = pco_instr_get_mod(instr, PCO_OP_MOD_ARRAY);
+      if (arr && (e->shader->stage != MESA_SHADER_FRAGMENT || dim != PCO_DIM_2D || lod != PCO_LOD_MODE_NORMAL))
+         return false;
       if (!ref_const(instr->src[5], &k) || !k || k > 4 || tex == ~0U || tex % 4 || tex > 0x7c || smp == ~0U ||
           smp % 4 || smp > 44 || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
           (!pco_ref_is_null(group_src(igrp, instr->src[4])) && lod != PCO_LOD_MODE_BIAS) ||
@@ -1072,8 +1079,10 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       /* the sampler field is absolute: shared offset / 4, 0..12 (g4pvk TRI=4, 9.60); pipeline puts them there */
       /* the sampler's four-dword slot 0..11: W0 bits 15:14 and W2 bits 10:9 (brkosebay's multi-image form) */
       const unsigned slot = smp / 4;
-      EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)(0x4100 | 2 * sd),
-           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? 0x05a8 : xlod ? 0x09a8 : 0x0188,
+      /* G4P_ARRBITS=1: iOS's array bits (they hung with Mesa's twiddled array states: the layer is read anyway) */
+      const bool arrbits = arr && getenv("G4P_ARRBITS");
+      EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
+           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
            (uint16_t)(0x0100 | 2 * cr), vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
