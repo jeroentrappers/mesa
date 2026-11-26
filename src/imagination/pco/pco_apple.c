@@ -2920,6 +2920,23 @@ stand_in:
    while (shader->binary.size % 64)
       util_dynarray_append_typed(&shader->binary, uint16_t, 0x0000);
 
+   /*
+    * G4P_CODEDUMP=FILE: append the program as a JSON line {"name", "stage", "usc": hex}, the format of the iOS
+    * capture corpus, for tools/g4pisa/a8isa.py (our encodings checked against Apple's)
+    */
+   const char *dump = getenv("G4P_CODEDUMP");
+   if (dump) {
+      FILE *f = fopen(dump, "a");
+      if (f) {
+         fprintf(f, "{\"name\": \"%s\", \"stage\": %d, \"usc\": \"", shader->name ? shader->name : "?", shader->stage);
+         const uint8_t *b8 = shader->binary.data;
+         for (unsigned i = 0; i < shader->binary.size; i++)
+            fprintf(f, "%02x", b8[i]);
+         fprintf(f, "\"}\n");
+         fclose(f);
+      }
+   }
+
    if (pco_should_print_binary(shader))
       pco_print_binary(shader, stdout, "after Apple encoding");
 }
