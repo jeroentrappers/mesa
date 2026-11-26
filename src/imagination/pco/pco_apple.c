@@ -910,8 +910,11 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       /* st data (s0), size, drc, count 1, address vector (lo, hi, ...): r2 -> [r0:r1] (8.52) */
       const pco_ref addr = group_src(igrp, instr->src[4]);
       uint32_t count = 0, size = 0;
-      /* 9.69: up to four words (vector stores), one store per word at address + 4 c (no carry, as add64_32) */
-      if (!ref_const(instr->src[3], &count) || !count || count > 4 || !ref_const(instr->src[1], &size) || size != 2) {
+      /*
+       * 9.69: up to 16 words (vector stores, unrolled loops: an 8-word vertex store was refused, g4pvk VL=1), one store
+       * per word at address + 4 c (no carry, as add64_32)
+       */
+      if (!ref_const(instr->src[3], &count) || !count || count > 16 || !ref_const(instr->src[1], &size) || size != 2) {
          if (getenv("G4P_WSIDBG"))
             mesa_loge("pco/apple: st refused: count %u size %u", count, size);
          return false;
@@ -960,6 +963,9 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          return !e->failed;
       }
       /* compute: the one store form verified first, r2 -> [r0:r1] (8.52); the encoder owns r0..r2 there */
+      const unsigned four = count > 1 ? new_scratch(e) : ~0U;
+      if (e->failed)
+         return false;
       for (unsigned c = 0; c < count; c++) {
          const unsigned data =
             int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
@@ -969,7 +975,6 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             return false;
          }
          if (c) {
-            const unsigned four = new_scratch(e);
             enc_mov_imm(e, REG(four), 4 * c);
             enc_alu2(e, REG(0), lo, four, ALU_IADD);
          } else {
