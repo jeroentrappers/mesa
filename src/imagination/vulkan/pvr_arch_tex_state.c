@@ -303,6 +303,15 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
        (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
         iview_type == VK_IMAGE_VIEW_TYPE_3D))
       iview_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+   /*
+    * apple-g4p (9.69): twiddled (compressed) cube views too: cube samples are face-layer samples by address override
+    * (pco_nir.c apple_lower_tex_cube, pco_nir_tex.c), and that 2D sample on a CUBE-type state hung the GPU (GLES3.1
+    * copy_image.compressed.*eac*.cubemap_to_cubemap); as a 2D-array state of the faces it reads its face
+    */
+   if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_TWIDDLED && !getenv("G4P_NOTAO") &&
+       !(info->flags & PVR_TEXFLAGS_BUFFER) &&
+       (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY))
+      iview_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 
    pvr_csb_pack (&state->words[0], TEXSTATE_IMAGE_WORD0, word0) {
       if (mem_layout == PVR_MEMLAYOUT_LINEAR) {
