@@ -273,6 +273,33 @@ static bool apple_blit_region(struct pvr_cmd_buffer *cmd_buffer, const struct pv
    const int32_t dw = r->dstOffsets[1].x - r->dstOffsets[0].x, dh = r->dstOffsets[1].y - r->dstOffsets[0].y;
    struct apple_img_span s, d;
 
+   /*
+    * apple-g4p (9.69): a same-size vertical flip (Zink's PBO uploads blit y-flipped, src 65 x -37): one row copy per
+    * row, the last source row first. It took the transfer path, which hangs the A8 (GLES3 teximage2d_pbo.*).
+    * G4P_NOFLIPBLIT=1: as before.
+    */
+   if (cmd_buffer->device->ws->features.apple_usc && src->vk.format == dst->vk.format && sw == dw && sw > 0 &&
+       sh == -dh && dh > 0 && r->srcOffsets[1].z - r->srcOffsets[0].z == 1 &&
+       r->dstOffsets[1].z - r->dstOffsets[0].z == 1 && !getenv("G4P_NOFLIPBLIT")) {
+      /* sh < 0: the source runs from srcOffsets[0].y down to srcOffsets[1].y; destination row y is source row
+       * srcOffsets[0].y - 1 - y, so s is the row at srcOffsets[0].y (one past the first copied) */
+      const VkOffset3D so = { r->srcOffsets[0].x, r->srcOffsets[0].y, r->srcOffsets[0].z };
+      if (!apple_img_span(src, &r->srcSubresource, so, &s) || !apple_img_span(dst, &r->dstSubresource, r->dstOffsets[0], &d))
+         return false;
+      const uint32_t bpp = vk_format_get_blocksize(src->vk.format);
+      if ((s.addr.addr | d.addr.addr | s.pitch | d.pitch | (dw * bpp)) & 3)
+         return false;
+      const uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
+      *result = VK_SUCCESS;
+      for (uint32_t l = 0; l < layers && *result == VK_SUCCESS; l++)
+         for (int32_t y = 0; y < dh && *result == VK_SUCCESS; y++)
+            *result = pvr_arch_apple_rect_op(cmd_buffer,
+                                             PVR_DEV_ADDR_OFFSET(s.addr, l * s.layer + (y + 1) * (int64_t)-s.pitch),
+                                             s.pitch, PVR_DEV_ADDR_OFFSET(d.addr, l * d.layer + y * (uint64_t)d.pitch),
+                                             d.pitch, dw * bpp, 1, 0, 1);
+      return true;
+   }
+
    if (!cmd_buffer->device->ws->features.apple_usc || src->vk.format != dst->vk.format ||
        vk_format_get_blocksize(src->vk.format) != 4 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
        /* same size, or a 2:1 step per axis: 2n or 2n + 1 (odd mip sizes, the last row / column dropped) -> n */
