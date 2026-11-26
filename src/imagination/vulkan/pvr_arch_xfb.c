@@ -1207,6 +1207,78 @@ pvr_xfb_query_store_program_generate(struct pvr_cmd_buffer *cmd_buffer,
    return true;
 }
 
+/*
+ * apple-g4p: a CPU-counted query result: written right away in command order when no render is open (Zink copies
+ * query results within the command buffer), else queued for the end of the command buffer (a query program would
+ * split the render)
+ */
+static void apple_query_result(struct pvr_cmd_buffer *cmd_buffer, struct pvr_query_pool *pool, uint32_t query_idx,
+                               uint32_t value, uint32_t value2)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   if (!state->current_sub_cmd || state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+      struct pvr_query_info qi = { .type = PVR_QUERY_TYPE_APPLE_XFB_RESULT };
+      qi.apple_xfb_result.query_pool = pvr_query_pool_to_handle(pool);
+      qi.apple_xfb_result.query = query_idx;
+      qi.apple_xfb_result.value = value;
+      qi.apple_xfb_result.value2 = value2;
+      const VkResult result = pvr_arch_add_query_program(cmd_buffer, &qi);
+      if (result != VK_SUCCESS)
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+   } else if (xfb_state->apple_nresults < ARRAY_SIZE(xfb_state->apple_results)) {
+      xfb_state->apple_results[xfb_state->apple_nresults].pool = pool;
+      xfb_state->apple_results[xfb_state->apple_nresults].query = query_idx;
+      xfb_state->apple_results[xfb_state->apple_nresults].value = value;
+      xfb_state->apple_results[xfb_state->apple_nresults].value2 = value2;
+      xfb_state->apple_nresults++;
+   } else {
+      mesa_logw_once("apple-g4p: too many queries ended within a render: results lost");
+   }
+}
+
+/* the queued results (apple_query_result), outside a render pass: at EndCommandBuffer and before a query copy */
+VkResult PVR_PER_ARCH(apple_flush_query_results)(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+
+   for (unsigned i = 0; i < xfb_state->apple_nresults; i++) {
+      struct pvr_query_info qi = { .type = PVR_QUERY_TYPE_APPLE_XFB_RESULT };
+      qi.apple_xfb_result.query_pool = pvr_query_pool_to_handle(xfb_state->apple_results[i].pool);
+      qi.apple_xfb_result.query = xfb_state->apple_results[i].query;
+      qi.apple_xfb_result.value = xfb_state->apple_results[i].value;
+      qi.apple_xfb_result.value2 = xfb_state->apple_results[i].value2;
+      const VkResult result = pvr_arch_add_query_program(cmd_buffer, &qi);
+      if (result != VK_SUCCESS)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+   }
+   xfb_state->apple_nresults = 0;
+   return VK_SUCCESS;
+}
+
+/* VK_EXT_primitives_generated_query (apple-g4p, 9.69): counted on the CPU (apple_count_prims) */
+void PVR_PER_ARCH(primitives_generated_query_begin)(struct pvr_cmd_buffer *cmd_buffer,
+                                                    struct pvr_query_pool *pool,
+                                                    uint32_t query_idx)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+
+   xfb_state->apple_gen_pool = pool;
+   xfb_state->apple_gen_query = query_idx;
+   xfb_state->apple_gen_qstart = xfb_state->apple_gen;
+}
+
+void PVR_PER_ARCH(primitives_generated_query_end)(struct pvr_cmd_buffer *cmd_buffer,
+                                                  struct pvr_query_pool *pool,
+                                                  uint32_t query_idx)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+
+   xfb_state->apple_gen_pool = NULL;
+   apple_query_result(cmd_buffer, pool, query_idx, (uint32_t)(xfb_state->apple_gen - xfb_state->apple_gen_qstart), 0);
+}
+
 void PVR_PER_ARCH(xfb_query_pool_begin)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_query_pool *pool,
                                         uint32_t query_idx)
@@ -1220,6 +1292,7 @@ void PVR_PER_ARCH(xfb_query_pool_begin)(struct pvr_cmd_buffer *cmd_buffer,
       state->query_pool_indices[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = query_idx;
       state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = pool;
       xfb_state->apple_qstart = xfb_state->apple_prims;
+      xfb_state->apple_qstart_needed = xfb_state->apple_needed;
       return;
    }
 
@@ -1253,21 +1326,8 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
        * command buffer), else queued for the end of the command buffer (a query program would split the render)
        */
       state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = NULL;
-      if (!state->current_sub_cmd || state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
-         struct pvr_query_info qi = { .type = PVR_QUERY_TYPE_APPLE_XFB_RESULT };
-         qi.apple_xfb_result.query_pool = pvr_query_pool_to_handle(pool);
-         qi.apple_xfb_result.query = query_idx;
-         qi.apple_xfb_result.value = (uint32_t)(xfb_state->apple_prims - xfb_state->apple_qstart);
-         result = pvr_arch_add_query_program(cmd_buffer, &qi);
-         if (result != VK_SUCCESS)
-            pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-      } else if (xfb_state->apple_nresults < ARRAY_SIZE(xfb_state->apple_results)) {
-         xfb_state->apple_results[xfb_state->apple_nresults].pool = pool;
-         xfb_state->apple_results[xfb_state->apple_nresults].query = query_idx;
-         xfb_state->apple_results[xfb_state->apple_nresults].value =
-            (uint32_t)(xfb_state->apple_prims - xfb_state->apple_qstart);
-         xfb_state->apple_nresults++;
-      }
+      apple_query_result(cmd_buffer, pool, query_idx, (uint32_t)(xfb_state->apple_prims - xfb_state->apple_qstart),
+                         (uint32_t)(xfb_state->apple_needed - xfb_state->apple_qstart_needed));
       return;
    }
 

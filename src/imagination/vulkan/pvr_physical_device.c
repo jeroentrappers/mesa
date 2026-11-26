@@ -218,6 +218,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
+      .EXT_multi_draw = true, /* apple-g4p (9.69): draw loops (pvr_arch_cmd_buffer.c) */
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
       .EXT_primitive_topology_list_restart = true,
@@ -262,6 +263,7 @@ static void pvr_physical_device_get_supported_features(
       .dualSrcBlend = false,
       .logicOp = true,
       .multiDrawIndirect = true,
+      .multiDraw = true,
       .drawIndirectFirstInstance = true,
       .depthClamp = false,
       .depthBiasClamp = true,
@@ -277,7 +279,7 @@ static void pvr_physical_device_get_supported_features(
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
-      .vertexPipelineStoresAndAtomics = false,
+      .vertexPipelineStoresAndAtomics = false, /* apple-g4p: see the A8 block in pvr_physical_device_init */
       .fragmentStoresAndAtomics = true,
       .shaderTessellationAndGeometryPointSize = false,
       .shaderImageGatherExtended = true,
@@ -765,6 +767,7 @@ static bool pvr_physical_device_get_properties(
 
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = 2U * 1024U * 1024U * 1024U,
+      .maxMultiDrawCount = 2048,
       .maxSamplerLodBias = 16.0f,
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
       .maxViewports = 1U, /* Requires multiViewport */
@@ -1011,7 +1014,8 @@ static bool pvr_physical_device_get_properties(
       .maxTransformFeedbackStreamDataSize = PVR_XFB_MAX_DATA_SIZE,
       .maxTransformFeedbackBufferDataSize = PVR_XFB_MAX_DATA_SIZE,
       .maxTransformFeedbackBufferDataStride = PVR_XFB_MAX_DATA_STRIDE,
-      .transformFeedbackQueries = false,
+      /* apple-g4p (9.69): CPU-counted {written, needed} (pvr_arch_xfb.c) */
+      .transformFeedbackQueries = pdevice->ws->features.apple_usc && !getenv("G4P_NOXFBQ"),
       .transformFeedbackStreamsLinesTriangles = false,
       .transformFeedbackRasterizationStreamSelect = false,
       .transformFeedbackDraw = true,
@@ -1303,6 +1307,20 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
        */
       supported_extensions.EXT_color_write_enable = false;
       supported_features.colorWriteEnable = false;
+      /* primitives generated queries: counted on the CPU from the draw parameters (pvr_arch_cmd_buffer.c, 9.69) */
+      supported_extensions.EXT_primitives_generated_query = !getenv("G4P_NOPGQ");
+      supported_features.primitivesGeneratedQuery = !getenv("G4P_NOPGQ");
+      supported_features.primitivesGeneratedQueryWithRasterizerDiscard = !getenv("G4P_NOPGQ");
+      if (getenv("G4P_NOMULTIDRAW")) {
+         supported_extensions.EXT_multi_draw = false;
+         supported_features.multiDraw = false;
+      }
+      /*
+       * vertex-stage stores work (Apple's general store form; g4pvk TRI=S), but vertex-stage image / buffer reads hung
+       * renders (Vulkan synchronization *_read_image_vertex / *_read_ssbo_vertex: 16 "render did not finish" in 169
+       * cases, 9.69): off until those loads are right. G4P_VTXSTORES=1: on.
+       */
+      supported_features.vertexPipelineStoresAndAtomics = getenv("G4P_VTXSTORES") != NULL;
    }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,

@@ -117,6 +117,16 @@ pvr_xfb_get_counter_bytes(const struct pvr_device_info *const dev_info)
 
 #ifdef PVR_PER_ARCH
 
+VkResult PVR_PER_ARCH(apple_flush_query_results)(struct pvr_cmd_buffer *cmd_buffer);
+
+void PVR_PER_ARCH(primitives_generated_query_begin)(struct pvr_cmd_buffer *cmd_buffer,
+                                                    struct pvr_query_pool *pool,
+                                                    uint32_t query_idx);
+
+void PVR_PER_ARCH(primitives_generated_query_end)(struct pvr_cmd_buffer *cmd_buffer,
+                                                  struct pvr_query_pool *pool,
+                                                  uint32_t query_idx);
+
 void PVR_PER_ARCH(xfb_query_pool_begin)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_query_pool *pool,
                                         uint32_t query_idx);

@@ -471,9 +471,18 @@ struct pvr_cmd_buffer_xfb_state {
    unsigned apple_ncounters;
    /* primitives captured since Begin of the command buffer, a stream query's start, results queued for End */
    uint64_t apple_prims, apple_qstart;
+   /* primitives the active draws needed (captured or not, the stream query's second value) and its query start */
+   uint64_t apple_needed, apple_qstart_needed;
+   /*
+    * VK_EXT_primitives_generated_query (9.69): primitives of every draw since Begin of the command buffer (counted
+    * on the CPU from the draw parameters), the active query and its start
+    */
+   uint64_t apple_gen, apple_gen_qstart;
+   struct pvr_query_pool *apple_gen_pool;
+   uint32_t apple_gen_query;
    struct {
       struct pvr_query_pool *pool;
-      uint32_t query, value;
+      uint32_t query, value, value2;
    } apple_results[16];
    unsigned apple_nresults;
 

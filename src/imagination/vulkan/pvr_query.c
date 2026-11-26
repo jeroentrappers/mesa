@@ -60,6 +60,9 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
       /* {prims written, prims needed} */
       return 2u;
 
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: /* apple-g4p: CPU-counted (9.69) */
+      return 1u;
+
    default:
       break;
    }
@@ -136,6 +139,7 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
       return pvr_occlusion_query_pool_setup(device, pool);
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
       return pvr_xfb_query_pool_setup(device, pool);
 
    default:
@@ -166,6 +170,7 @@ static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
       break;
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
       pvr_xfb_query_pool_cleanup(pool);
       break;
 
@@ -389,11 +394,32 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
          break;
 
       case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+      case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
          pvr_xfb_query_pool_get_result(device, pool, query_idx, &count);
          break;
 
       default:
          UNREACHABLE("Unsupported query type");
+      }
+
+      /*
+       * apple-g4p (9.69): a transform feedback stream query returns {primitives written, primitives needed} (two
+       * values, the availability after them); the sum of both was returned as one value
+       */
+      const bool two = device->ws->features.apple_usc && pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+      if (two) {
+         const volatile uint32_t *w = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+         const size_t o = (size_t)query_idx * pool->result_elem_stride / 4;
+         if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+            pvr_write_query_to_buffer(data, flags, 0, w[o]);
+            pvr_write_query_to_buffer(data, flags, 1, w[o + 1]);
+         } else {
+            result = VK_NOT_READY;
+         }
+         if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+            pvr_write_query_to_buffer(data, flags, 2, is_available);
+         data += stride;
+         continue;
       }
 
       if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
@@ -456,6 +482,8 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
       uint32_t q = info->apple_xfb_result.query;
       memset((uint8_t *)res + (size_t)q * pool->result_elem_stride, 0, pool->result_elem_stride);
       res[(size_t)q * pool->result_elem_stride / 4] = info->apple_xfb_result.value;
+      if (pool->query_report_count > 1)
+         res[(size_t)q * pool->result_elem_stride / 4 + 1] = info->apple_xfb_result.value2;
       avail[q] = 1;
       break;
    }
@@ -486,7 +514,7 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
                                                                          info->copy_query_results.dst_offset, &avail)
                         : NULL;
       const uint64_t need = info->copy_query_results.query_count
-                               ? (uint64_t)(info->copy_query_results.query_count - 1) * info->copy_query_results.stride + 16
+                               ? (uint64_t)(info->copy_query_results.query_count - 1) * info->copy_query_results.stride + 24
                                : 0;
       if (!dst || need > avail)
          break;
@@ -495,11 +523,27 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
          uint8_t *d = dst + (size_t)i * info->copy_query_results.stride;
          const bool available = avail_words[q] != 0;
          uint64_t value = 0;
+         const bool write = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
+         if (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+            /* {primitives written, primitives needed}, then the availability */
+            const uint32_t *w = (const uint32_t *)pvr_bo_suballoc_get_map_addr(pool->result_buffer) +
+                                (size_t)q * pool->result_elem_stride / 4;
+            const uint64_t v[3] = { w[0], w[1], available };
+            const unsigned n = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 3 : 2;
+            for (unsigned k = write ? 0 : 2; k < n; k++) {
+               if (flags & VK_QUERY_RESULT_64_BIT) {
+                  memcpy(d + 8 * k, &v[k], 8);
+               } else {
+                  const uint32_t v32 = (uint32_t)v[k];
+                  memcpy(d + 4 * k, &v32, 4);
+               }
+            }
+            continue;
+         }
          if (pool->query_type == VK_QUERY_TYPE_OCCLUSION)
             pvr_occlusion_query_pool_get_result(device, pool, q, &value);
          else
             pvr_xfb_query_pool_get_result(device, pool, q, &value);
-         const bool write = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
          if (flags & VK_QUERY_RESULT_64_BIT) {
             if (write)
                memcpy(d, &value, 8);

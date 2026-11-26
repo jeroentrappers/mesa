@@ -64,7 +64,8 @@ struct pvr_query_info {
       struct {
          VkQueryPool query_pool;
          uint32_t query;
-         uint32_t value;
+         uint32_t value;  /* the first report: primitives written (stream query) / generated */
+         uint32_t value2; /* the second (stream queries): primitives needed */
       } apple_xfb_result;
 
       struct {

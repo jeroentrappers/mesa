@@ -1597,8 +1597,10 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
  * apple-g4p (9.69): transform feedback as stores from the vertex shader (re/HANDOFF-GPU.md "Transform feedback on the
  * A8"; nir_lower_xfb_to_stores): its system values from the driver's push-constant block (PVR_APPLE_XFB_OFFSET,
  * written per draw by pvr_arch_xfb.c): the record base of buffer b (the draw's first vertex folded in by the driver)
- * and the vertex count; the raw vertex index is the hardware's, its offset 0. The 64-bit stores as store_global_2x32,
- * the form the A8 encoder takes.
+ * and the vertex count; the raw vertex index is the hardware's clamped to the block's limit (dword 9: an indexed
+ * draw's vertex index is an index value, unbounded: its stores went past the scratch records and corrupted memory, a
+ * device loss in the next GLES3 test), its offset 0. The 64-bit stores as store_global_2x32, the form the A8 encoder
+ * takes.
  */
 static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
@@ -1617,7 +1619,9 @@ static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, U
                                     .range = PVR_APPLE_XFB_OFFSET + PVR_APPLE_XFB_SIZE);
       break;
    case nir_intrinsic_load_raw_vertex_id:
-      repl = nir_load_vertex_id(b);
+      repl = nir_umin(b, nir_load_vertex_id(b),
+                      nir_load_push_constant(b, 1, 32, nir_imm_int(b, (PVR_APPLE_XFB_OFFSET + 36) / 4), .base = 0,
+                                             .range = PVR_APPLE_XFB_OFFSET + PVR_APPLE_XFB_SIZE));
       break;
    case nir_intrinsic_load_raw_vertex_offset:
       repl = nir_imm_int(b, 0);

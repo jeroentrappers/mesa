@@ -5,6 +5,7 @@
  */
 
 #include "pvr_cmd_buffer.h"
+#include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_hw_pass.h"
 #include "pvr_macros.h"
@@ -87,6 +88,13 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
 
    if (queryCount == 0)
       return;
+
+   /* apple-g4p: CPU-counted results queued within a render pass come first (copies are outside render passes) */
+   if (cmd_buffer->device->ws->features.apple_usc) {
+      result = PVR_PER_ARCH(apple_flush_query_results)(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return;
+   }
 
    query_info.type = PVR_QUERY_TYPE_COPY_QUERY_RESULTS;
 
@@ -240,6 +248,10 @@ void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       PVR_PER_ARCH(xfb_query_pool_begin)(cmd_buffer, pool, query);
       break;
 
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+      PVR_PER_ARCH(primitives_generated_query_begin)(cmd_buffer, pool, query);
+      break;
+
    default:
       UNREACHABLE("unsupported query type");
    }
@@ -263,6 +275,10 @@ void PVR_PER_ARCH(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       assert(index < PVR_XFB_MAX_STREAMS);
       PVR_PER_ARCH(xfb_query_pool_end)(cmd_buffer, pool, query);
+      break;
+
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+      PVR_PER_ARCH(primitives_generated_query_end)(cmd_buffer, pool, query);
       break;
 
    default:

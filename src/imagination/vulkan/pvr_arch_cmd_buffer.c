@@ -9907,6 +9907,104 @@ static bool apple_skip_stub_draw(struct pvr_cmd_buffer *cmd_buffer)
 }
 
 /*
+ * VK_EXT_primitives_generated_query (apple-g4p, 9.69): the primitives a draw of @count vertices generates, from the
+ * topology (no primitive restart accounting: deqp's queries draw without it)
+ */
+static uint64_t apple_topo_prims(VkPrimitiveTopology topo, uint32_t count)
+{
+   uint64_t n;
+
+   switch (topo) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: n = count; break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: n = count / 2; break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: n = count >= 2 ? count - 1 : 0; break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: n = count / 3; break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: n = count >= 3 ? count - 2 : 0; break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: n = count / 4; break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: n = count >= 4 ? count - 3 : 0; break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: n = count / 6; break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: n = count >= 6 ? (count - 4) / 2 : 0; break;
+   default: n = 0; break;
+   }
+   return n;
+}
+
+static void apple_count_prims(struct pvr_cmd_buffer *cmd_buffer, uint32_t count, uint32_t instances)
+{
+   if (!cmd_buffer->device->ws->features.apple_usc)
+      return;
+   cmd_buffer->state.xfb_state.apple_gen +=
+      apple_topo_prims(cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology, count) * instances;
+}
+
+/*
+ * apple-g4p (9.69): an active transform feedback draw of a list topology that does not fit its buffers: the primitives
+ * that fit, how many vertices (Vulkan captures those and drops the rest; the whole draw went to scratch). 0 when the
+ * draw fits, is instanced or no list.
+ */
+static uint32_t apple_xfb_fit(struct pvr_cmd_buffer *cmd_buffer, uint32_t count, uint32_t instances)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
+
+   if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline || !xs->apple_active || instances > 1 ||
+       getenv("G4P_NOXFBSPLIT"))
+      return 0;
+   const nir_xfb_info *xi = state->gfx_pipeline->vs_data.vs.xfb_info;
+   if (!xi || getenv("G4P_NOSWXFB"))
+      return 0;
+   const VkPrimitiveTopology topo = cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
+   const uint32_t vpp = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST  ? 1
+                        : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2
+                        : topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ? 3 : 0;
+   if (!vpp)
+      return 0;
+   uint64_t fit = count / vpp;
+   for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++) {
+      const struct pvr_xfb_binding *bd = &xs->bindings[b];
+      const uint64_t stride = xi->buffers[b].stride;
+      if (!(xi->buffers_written & (1u << b)) || !stride || !bd->buffer_addr.addr)
+         continue;
+      const uint64_t cap = bd->buffer_limit.addr > bd->buffer_addr.addr ? bd->buffer_limit.addr - bd->buffer_addr.addr : 0;
+      const uint64_t room = cap > xs->apple_written[b] ? cap - xs->apple_written[b] : 0;
+      fit = MIN2(fit, room / (vpp * stride));
+   }
+   return fit < count / vpp ? (uint32_t)fit * vpp : 0;
+}
+
+/*
+ * apple-g4p (9.69): a draw with a capturing pipeline whose vertex indices the driver cannot bound (indexed draws: the
+ * index values): every record to one scratch record (vertex count 0, index limit 0). Not captured.
+ */
+static void apple_xfb_sink(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
+
+   if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline)
+      return;
+   const nir_xfb_info *xi = state->gfx_pipeline->vs_data.vs.xfb_info;
+   if (!xi || getenv("G4P_NOSWXFB"))
+      return;
+   uint64_t size = 64;
+   for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++)
+      size = MAX2(size, xi->buffers[b].stride + 16);
+   struct pvr_suballoc_bo *scratch;
+   if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, size, &scratch) != VK_SUCCESS)
+      return;
+   uint32_t blk[10] = { 0 };
+   for (unsigned b = 0; b < 4; b++) {
+      blk[2 * b] = (uint32_t)scratch->dev_addr.addr;
+      blk[2 * b + 1] = (uint32_t)(scratch->dev_addr.addr >> 32);
+   }
+   if (xs->apple_active)
+      mesa_logw_once("apple-g4p: transform feedback of indexed draws is not captured");
+   update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_APPLE_XFB_OFFSET,
+                         PVR_APPLE_XFB_SIZE, blk);
+}
+
+/*
  * apple-g4p (9.69): a draw while capturing (software transform feedback, pco_nir.c apple_lower_xfb_sysvals): the
  * vertex stage's push-constant block (PVR_APPLE_XFB_OFFSET) gets each buffer's record base for this draw, the first
  * vertex folded in (the shader adds hardware vertex index x stride), and the vertex count; then the bytes written
@@ -9929,18 +10027,23 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
     * stores anyway, so the records go to scratch memory (with a zero block they faulted at address 0)
     */
    const bool active = xs->apple_active;
-   uint32_t blk[9] = { 0 };
+   uint32_t blk[10] = { 0 };
    bool captured = false;
    /* whole primitives only (GL): a draw of 64 triangle-list vertices writes 63 records */
    const VkPrimitiveTopology topo = cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
    const uint32_t vpp = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1 : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2 : 3;
    const uint32_t whole = count - count % vpp;
+   const uint64_t n_inst = MAX2(instances, 1);
    for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++) {
       const struct pvr_xfb_binding *bd = &xs->bindings[b];
       const uint64_t stride = xi->buffers[b].stride;
       if (!(xi->buffers_written & (1u << b)) || !stride || (active && !bd->buffer_addr.addr))
          continue;
-      const uint64_t need = (uint64_t)whole * MAX2(instances, 1) * stride;
+      /*
+       * the shader writes a record for every vertex (the tail of an incomplete primitive too): room for all of them,
+       * the counter advances by the whole primitives (the tail is overwritten by the next draw)
+       */
+      const uint64_t need = (uint64_t)count * n_inst * stride, used = (uint64_t)whole * n_inst * stride;
       const uint64_t cap = bd->buffer_limit.addr > bd->buffer_addr.addr ? bd->buffer_limit.addr - bd->buffer_addr.addr : 0;
       const uint64_t room = cap > xs->apple_written[b] ? cap - xs->apple_written[b] : 0;
       uint64_t base = bd->buffer_addr.addr + xs->apple_written[b];
@@ -9952,7 +10055,7 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
          if (active)
             mesa_logw_once("apple-g4p: transform feedback overflow: the draw's records are not captured");
       } else {
-         xs->apple_written[b] += need;
+         xs->apple_written[b] += used;
          captured = true;
       }
       base -= (uint64_t)first * stride;
@@ -9960,6 +10063,7 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
       blk[2 * b + 1] = (uint32_t)(base >> 32);
    }
    blk[8] = count;
+   blk[9] = count ? first + count - 1 : 0; /* the shader's vertex index limit (pco_nir.c apple_lower_xfb_sysvals) */
    if (getenv("G4P_XFBDBG"))
       mesa_loge("g4p: xfb draw first %u count %u inst %u: b0 %08x%08x b1 %08x%08x written %llu %llu", first, count,
                 instances, blk[1], blk[0], blk[3], blk[2], (unsigned long long)xs->apple_written[0],
@@ -9968,6 +10072,8 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
                          PVR_APPLE_XFB_SIZE, blk);
    if (captured) /* whole primitives of the topology (lists: ES 3.0 captures with the draw's own mode) */
       xs->apple_prims += (uint64_t)(count / vpp) * MAX2(instances, 1);
+   if (active)
+      xs->apple_needed += apple_topo_prims(topo, count) * MAX2(instances, 1);
 }
 
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
@@ -9988,6 +10094,16 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   {
+      /* the part that fits the transform feedback buffers, then the rest (to scratch) */
+      const uint32_t fit = apple_xfb_fit(cmd_buffer, vertexCount, instanceCount);
+      if (fit && fit < vertexCount) {
+         PVR_PER_ARCH(CmdDraw)(commandBuffer, fit, instanceCount, firstVertex, firstInstance);
+         PVR_PER_ARCH(CmdDraw)(commandBuffer, vertexCount - fit, instanceCount, firstVertex + fit, firstInstance);
+         return;
+      }
+   }
+   apple_count_prims(cmd_buffer, vertexCount, instanceCount);
    if (apple_skip_stub_draw(cmd_buffer))
       return;
 
@@ -10017,6 +10133,37 @@ end_cmd_draw:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
+/* VK_EXT_multi_draw: one draw per entry (apple-g4p, 9.69) */
+void PVR_PER_ARCH(CmdDrawMultiEXT)(VkCommandBuffer commandBuffer,
+                                   uint32_t drawCount,
+                                   const VkMultiDrawInfoEXT *pVertexInfo,
+                                   uint32_t instanceCount,
+                                   uint32_t firstInstance,
+                                   uint32_t stride)
+{
+   const uint8_t *p = (const uint8_t *)pVertexInfo;
+   for (uint32_t i = 0; i < drawCount; i++, p += stride) {
+      const VkMultiDrawInfoEXT *d = (const VkMultiDrawInfoEXT *)p;
+      PVR_PER_ARCH(CmdDraw)(commandBuffer, d->vertexCount, instanceCount, d->firstVertex, firstInstance);
+   }
+}
+
+void PVR_PER_ARCH(CmdDrawMultiIndexedEXT)(VkCommandBuffer commandBuffer,
+                                          uint32_t drawCount,
+                                          const VkMultiDrawIndexedInfoEXT *pIndexInfo,
+                                          uint32_t instanceCount,
+                                          uint32_t firstInstance,
+                                          uint32_t stride,
+                                          const int32_t *pVertexOffset)
+{
+   const uint8_t *p = (const uint8_t *)pIndexInfo;
+   for (uint32_t i = 0; i < drawCount; i++, p += stride) {
+      const VkMultiDrawIndexedInfoEXT *d = (const VkMultiDrawIndexedInfoEXT *)p;
+      PVR_PER_ARCH(CmdDrawIndexed)(commandBuffer, d->indexCount, instanceCount, d->firstIndex,
+                                   pVertexOffset ? *pVertexOffset : d->vertexOffset, firstInstance);
+   }
+}
+
 void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
                                   uint32_t indexCount,
                                   uint32_t instanceCount,
@@ -10037,11 +10184,13 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   apple_count_prims(cmd_buffer, indexCount, instanceCount);
    if (apple_skip_stub_draw(cmd_buffer))
       return;
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED);
 
+   apple_xfb_sink(cmd_buffer);
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -10120,6 +10269,7 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
 
+   apple_xfb_sink(cmd_buffer); /* GPU-side parameters: indices unknown */
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -10176,6 +10326,7 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
 
+   apple_xfb_sink(cmd_buffer); /* GPU-side parameters: indices unknown */
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -11431,17 +11582,10 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    if (vk_command_buffer_has_error(&cmd_buffer->vk))
       return vk_command_buffer_end(&cmd_buffer->vk);
 
-   /* apple-g4p (9.69): the transform feedback stream queries' counts (pvr_arch_xfb.c), outside any render pass */
-   for (unsigned i = 0; i < state->xfb_state.apple_nresults; i++) {
-      struct pvr_query_info qi = { .type = PVR_QUERY_TYPE_APPLE_XFB_RESULT };
-      qi.apple_xfb_result.query_pool = pvr_query_pool_to_handle(state->xfb_state.apple_results[i].pool);
-      qi.apple_xfb_result.query = state->xfb_state.apple_results[i].query;
-      qi.apple_xfb_result.value = state->xfb_state.apple_results[i].value;
-      result = pvr_arch_add_query_program(cmd_buffer, &qi);
-      if (result != VK_SUCCESS)
-         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-   }
-   state->xfb_state.apple_nresults = 0;
+   /* apple-g4p (9.69): CPU-counted query results queued within renders (pvr_arch_xfb.c), outside any render pass */
+   result = PVR_PER_ARCH(apple_flush_query_results)(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
 
    /* TODO: We should be freeing all the resources, allocated for recording,
     * here.
