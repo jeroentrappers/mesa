@@ -87,6 +87,30 @@ struct pvr_image {
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
 };
 
+/*
+ * apple-g4p (9.69): a subresource's start from the plane's start and the distance to the next one, for every image
+ * type: array layers (both layouts, pvr_image_layer_offset()) and the z slices of a 3D image's level (pitch x
+ * height_pitch apart, re/A8-GPU-MODEL.md section 1). `index` is the layer, or the slice of a 3D image.
+ */
+static inline uint64_t pvr_image_subresource_stride(const struct pvr_image *image,
+                                                    const struct pvr_image_plane *plane,
+                                                    uint32_t level)
+{
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D)
+      return (uint64_t)plane->mip_levels[level].pitch * plane->mip_levels[level].height_pitch;
+   return pvr_image_layer_stride(plane, level);
+}
+
+static inline uint64_t pvr_image_subresource_offset(const struct pvr_image *image,
+                                                    const struct pvr_image_plane *plane,
+                                                    uint32_t level,
+                                                    uint32_t index)
+{
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D)
+      return plane->mip_levels[level].offset + (uint64_t)index * pvr_image_subresource_stride(image, plane, level);
+   return pvr_image_layer_offset(plane, level, index);
+}
+
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.
  */

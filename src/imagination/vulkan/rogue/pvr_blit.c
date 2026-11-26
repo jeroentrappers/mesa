@@ -958,11 +958,11 @@ static bool apple_img_span(const struct pvr_image *img,
    const uint64_t slice = (uint64_t)mip->pitch * mip->height_pitch;
    out->addr = PVR_DEV_ADDR_OFFSET(img->dev_addr,
                                    plane->offset +
-                                      (is3d ? mip->offset + (uint64_t)off.z * slice
-                                            : pvr_image_layer_offset(plane, sub->mipLevel, sub->baseArrayLayer)) +
+                                      pvr_image_subresource_offset(img, plane, sub->mipLevel,
+                                                                   is3d ? (uint32_t)off.z : sub->baseArrayLayer) +
                                       (uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp);
    out->pitch = mip->pitch;
-   out->layer = is3d ? slice : pvr_image_layer_stride(plane, sub->mipLevel);
+   out->layer = pvr_image_subresource_stride(img, plane, sub->mipLevel);
    return true;
 }
 

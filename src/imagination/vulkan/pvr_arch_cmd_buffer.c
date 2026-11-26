@@ -1211,29 +1211,28 @@ static void pvr_setup_pbe_state(
    surface_params.pbe_packmode = pvr_arch_get_pbe_packmode(iview->vk.format);
    surface_params.nr_components = vk_format_get_nr_components(iview->vk.format);
 
-   /* FIXME: Should we have an inline function to return the address of a mip
-    * level?
-    */
-   surface_params.addr = PVR_DEV_ADDR_OFFSET(
-      image->vma->dev_addr,
-      pvr_image_layer_stride(plane, iview->vk.base_mip_level) * view_index +
-         plane->mip_levels[iview->vk.base_mip_level].offset);
-
-   if (image->vk.image_type == VK_IMAGE_TYPE_3D && image->memlayout == PVR_MEMLAYOUT_LINEAR) {
+   if (image->memlayout == PVR_MEMLAYOUT_LINEAR) {
       /*
-       * apple-g4p (9.69): a 2D (array) view of a linear 3D image: its base layer is a z slice of the level, one
-       * pitch x height_pitch apart (layer_size is the whole volume: the store ran past the image, MMU fault and a hung
-       * GPU, GLES3.1 copy_image ... texture3d)
+       * apple-g4p (9.69): linear images (all of the A8's): the subresource's address for every image type
+       * (pvr_image_subresource_offset(): array layers in both layouts, a 3D level's z slices; re/A8-GPU-MODEL.md 1)
        */
-      const struct pvr_mip_level *ml = &plane->mip_levels[iview->vk.base_mip_level];
-      surface_params.addr =
-         PVR_DEV_ADDR_OFFSET(surface_params.addr,
-                             (uint64_t)(iview->vk.base_array_layer + iview->vk.storage.z_slice_offset) * ml->pitch *
-                                ml->height_pitch);
-   } else if (!iview->vk.storage.z_slice_offset) {
-      surface_params.addr =
-         PVR_DEV_ADDR_OFFSET(surface_params.addr,
-                             iview->vk.base_array_layer * pvr_image_layer_stride(plane, iview->vk.base_mip_level));
+      const uint32_t index = iview->vk.base_array_layer + view_index +
+                             (image->vk.image_type == VK_IMAGE_TYPE_3D ? iview->vk.storage.z_slice_offset : 0);
+      surface_params.addr = PVR_DEV_ADDR_OFFSET(
+         image->vma->dev_addr, pvr_image_subresource_offset(image, plane, iview->vk.base_mip_level, index));
+   } else {
+      /* FIXME: Should we have an inline function to return the address of a mip
+       * level?
+       */
+      surface_params.addr = PVR_DEV_ADDR_OFFSET(
+         image->vma->dev_addr,
+         plane->layer_size * view_index +
+            plane->mip_levels[iview->vk.base_mip_level].offset);
+      if (!iview->vk.storage.z_slice_offset) {
+         surface_params.addr =
+            PVR_DEV_ADDR_OFFSET(surface_params.addr,
+                                iview->vk.base_array_layer * plane->layer_size);
+      }
    }
 
    surface_params.mem_layout = image->memlayout;
@@ -1670,9 +1669,8 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             const struct pvr_image_plane *pl = &img->planes[0];
             const struct pvr_mip_level *ml = &pl->mip_levels[iview->vk.base_mip_level];
             const uint64_t a = img->dev_addr.addr + pl->offset +
-                               (img->vk.image_type == VK_IMAGE_TYPE_3D
-                                   ? ml->offset + (uint64_t)iview->vk.base_array_layer * ml->pitch * ml->height_pitch
-                                   : pvr_image_layer_offset(pl, iview->vk.base_mip_level, iview->vk.base_array_layer));
+                               pvr_image_subresource_offset(img, pl, iview->vk.base_mip_level,
+                                                            iview->vk.base_array_layer);
             if (img->memlayout == PVR_MEMLAYOUT_LINEAR && (ml->pitch % 16 || a % 64))
                emit_state->apple_unstorable = true;
          }
