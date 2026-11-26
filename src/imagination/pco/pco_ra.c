@@ -926,9 +926,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       const bool homes = func->parent_shader->ctx->apple_usc &&
                          (func->parent_shader->stage == MESA_SHADER_FRAGMENT ||
                           (func->parent_shader->stage == MESA_SHADER_VERTEX && !getenv("G4P_NOVSHOMES")) ||
-                          (func->parent_shader->stage == MESA_SHADER_COMPUTE && getenv("G4P_CSHOMES")));
+                          (func->parent_shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSHOMES")));
       if (homes && ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
-         /* apple-g4p: spills into registers above r31; r0..r2 take the values moved back (rotating) */
+         /*
+          * apple-g4p: spills into registers above r31; r0..r2 take the values moved back (rotating). Compute (9.69):
+          * a shader that does not fit 24 temporaries spills with 16 (r9 + 16 + the frame mask leaves the per-group
+          * scratch below r32 that spilling code needs; a fitting shader keeps 24, its selects borrowing r0..r4).
+          */
+         if (func->parent_shader->stage == MESA_SHADER_COMPUTE)
+            ctx->allocable_temps =
+               MIN2(ctx->allocable_temps, getenv("G4P_CSTEMPS") ? (unsigned)atoi(getenv("G4P_CSTEMPS")) : 16u);
          ctx->spill_data = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->allocable_temps -= 3;
          ctx->temp_alloc_offset = 3;
@@ -1323,9 +1330,7 @@ bool pco_ra(pco_shader *shader)
                            shader->stage == MESA_SHADER_FRAGMENT ? (getenv("G4P_FSTEMPS") ? atoi(getenv("G4P_FSTEMPS")) : 22) : /* 22 (9.64): at 18 glmark2 terrain's noise came out wrong (19 homes; cause open), exact at 22 / 24; scratch below r32 then comes from the reload temporaries when short */
                            shader->stage == MESA_SHADER_VERTEX
                               ? MAX2(10, MIN2(24, 25 - MIN2(MIN2(nvi, getenv("G4P_NOVINRELOC") ? 15 : PCO_APPLE_VIN_KEEP), 15)))
-                              : (shader->stage == MESA_SHADER_COMPUTE && getenv("G4P_CSHOMES"))
-                                   ? 16 /* r9.. (CS_TEMPS) + the frame mask + 6 scratch below r32; the rest to homes */
-                                   : 24; /* selects need 6 scratch; the rest goes to homes */
+                              : 24; /* selects need 6 scratch (compute: r0..r4 borrowed); the rest goes to homes */
       max_temps = MIN2(max_temps, lim);
       opt_temps = MIN2(opt_temps, lim);
    }

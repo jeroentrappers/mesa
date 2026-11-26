@@ -209,7 +209,7 @@ static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
          return e->vin_home + pco_ref_get_reg_index(ref) - PCO_APPLE_VIN_KEEP;
       return pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_TEMP:
-      if ((!e->cs || getenv("G4P_CSHOMES")) && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) { /* a home above r31 (pco_ra's spills) */
+      if ((!e->cs || !getenv("G4P_NOCSHOMES")) && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) { /* a home above r31 (pco_ra's spills) */
          const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
          return 32 + e->home_skip + (e->home_mapped && h < ARRAY_SIZE(e->home_map) ? e->home_map[h] : h);
       }
@@ -326,6 +326,20 @@ static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
  */
 static unsigned reload_scratch(struct apple_enc *e)
 {
+   /*
+    * 9.69: compute: r0..r4 are the encoder's (the store's address / data, the prologue's group ID loads; pco's
+    * temporaries start at CS_TEMPS): free within any group that is not a store, so a select out of scratch below r32
+    * takes them (GLES3.1 ssbo.layout / program_interface_query: "select not encoded", scratch from r31).
+    * reload_taken bits 16..20. G4P_NOCSLOWSC=1: off.
+    */
+   if (e->cs && e->cur_igrp && !getenv("G4P_NOCSLOWSC")) {
+      for (unsigned r = 0; r < 5; r++)
+         if (!((e->reload_taken >> (16 + r)) & 1)) {
+            e->reload_taken |= 1u << (16 + r);
+            return r;
+         }
+      return ~0U;
+   }
    if (!e->shader->data.common.spilled_temps || !e->cur_igrp || getenv("G4P_NORELOADSC"))
       return ~0U;
    if (getenv("G4P_RELOADDBG"))
@@ -556,10 +570,27 @@ static bool ref_known(struct apple_enc *e, pco_ref ref, uint32_t *val)
    return false;
 }
 
+static unsigned reload_scratch(struct apple_enc *e);
+
+/* a group whose compute store / atomic uses r0..r2 itself (no borrowing there) */
+static bool cs_group_owns_low(const pco_igrp *g)
+{
+   for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++)
+      if (g->instrs[p] && (g->instrs[p]->op == PCO_OP_ST || g->instrs[p]->op == PCO_OP_ATOMIC))
+         return true;
+   return false;
+}
+
 static unsigned new_scratch(struct apple_enc *e)
 {
    const unsigned r = e->nscratch++;
 
+   /* 9.69: compute, past r31: r0..r4 (reload_scratch) in a group that does not store (GLES3.1 builtin precision) */
+   if (r > APPLE_MAX_REG && e->cs && e->cur_igrp && !cs_group_owns_low(e->cur_igrp) && !getenv("G4P_NOCSLOWSC")) {
+      const unsigned b = reload_scratch(e);
+      if (b <= APPLE_MAX_REG)
+         return b;
+   }
    if (r > APPLE_MAX_REG)
       unsupported(e, "scratch registers", r);
    e->max_temp = MAX2(e->max_temp, r + 1);
@@ -1593,7 +1624,7 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       if (var == _s && _s == nxt)                                    \
          nxt++;                                                      \
       else if (var != _s && _s != nxt)                               \
-         e->reload_taken &= ~(1u << (_s - e->nvtx));                 \
+         e->reload_taken &= ~(1u << (e->cs && _s < 5 ? 16 + _s : _s - e->nvtx)); \
    } while (0)
    unsigned regx, regy, rega, regb;
    MOVC_TAKE(regx, rx, zx);
@@ -1604,13 +1635,15 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
    if (regx > APPLE_MAX_REG || regy > APPLE_MAX_REG || rega > APPLE_MAX_REG || regb > APPLE_MAX_REG)
       return false;
    if (xr) { /* a == b <=> (a ^ b) == 0 */
-      if (nxt + 1 > APPLE_MAX_REG)
+      /* two scratch registers, not necessarily adjacent (9.69: from r31 the pair did not fit: compute selects) */
+      const unsigned ra2 = nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
+      const unsigned rb2 = nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
+      if (ra2 > APPLE_MAX_REG || rb2 > APPLE_MAX_REG)
          return false;
-      enc_alu2(e, reg_word(e, nxt), rega, regb, ALU_XOR);
-      enc_mov_imm(e, reg_word(e, nxt + 1), 0);
-      rega = nxt;
-      regb = nxt + 1;
-      nxt += 2;
+      enc_alu2(e, reg_word(e, ra2), rega, regb, ALU_XOR);
+      enc_mov_imm(e, reg_word(e, rb2), 0);
+      rega = ra2;
+      regb = rb2;
    }
    unsigned cmpd;
    if (rega >= sc + 1 && rega < nxt)
@@ -2829,7 +2862,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.emit_word = (uint16_t)(npo << 12 | 0x11c);
    }
    e.home_skip = getenv("G4P_HOMESKIP") ? atoi(getenv("G4P_HOMESKIP")) : 0;
-   if ((!e.cs || getenv("G4P_CSHOMES")) && shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE") &&
+   if ((!e.cs || !getenv("G4P_NOCSHOMES")) && shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE") &&
        !apple_map_homes(&e, shader))
       mesa_loge("pco/apple: home reuse failed: more than %u values live above r31 at once", PCO_APPLE_MAX_HOMES);
    if (e.cs) {
@@ -2908,7 +2941,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
     * + 1) runs into the homes, which start at r32: they then start above the scratch (6 for a group, up to 4 more in the
     * sample / unpck paths)
     */
-   if ((!e.cs || getenv("G4P_CSHOMES")) && shader->data.common.spilled_temps && e.grp_scratch + 10 > 32)
+   if ((!e.cs || !getenv("G4P_NOCSHOMES")) && shader->data.common.spilled_temps && e.grp_scratch + 10 > 32)
       e.home_skip = MAX2(e.home_skip, e.grp_scratch + 10 - 32);
    if (getenv("G4P_REGDBG"))
       mesa_loge("pco/apple: stage %d: nvtx %u, ring %u x %u, group scratch from r%u, RA temps %u, homes from r%u", shader->stage,

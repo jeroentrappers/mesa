@@ -835,7 +835,8 @@ static bool pvr_physical_device_get_properties(
       .nonCoherentAtomSize = 1U,
 
       /* Vulkan 1.1 */
-      .subgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
+      /* apple-g4p (9.69): subgroups of one invocation (pco_nir.c apple_lower_subgroups1) */
+      .subgroupSize = pdevice->ws->features.apple_usc && !getenv("G4P_SUBGROUP32") ? 1 : ROGUE_MAX_INSTANCES_PER_TASK,
       .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
                                      VK_SUBGROUP_FEATURE_VOTE_BIT |
@@ -974,9 +975,10 @@ static bool pvr_physical_device_get_properties(
       .integerDotProductAccumulatingSaturating64BitMixedSignednessAccelerated = false,
 
       /* Vulkan 1.3 / VK_EXT_subgroup_size_control */
-      .minSubgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
-      .maxSubgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
-      .maxComputeWorkgroupSubgroups = 128U / ROGUE_MAX_INSTANCES_PER_TASK,
+      .minSubgroupSize = pdevice->ws->features.apple_usc && !getenv("G4P_SUBGROUP32") ? 1 : ROGUE_MAX_INSTANCES_PER_TASK,
+      .maxSubgroupSize = pdevice->ws->features.apple_usc && !getenv("G4P_SUBGROUP32") ? 1 : ROGUE_MAX_INSTANCES_PER_TASK,
+      .maxComputeWorkgroupSubgroups =
+         pdevice->ws->features.apple_usc && !getenv("G4P_SUBGROUP32") ? 128U : 128U / ROGUE_MAX_INSTANCES_PER_TASK,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.2 / VK_KHR_timeline_semaphore */

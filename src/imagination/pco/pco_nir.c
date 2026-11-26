@@ -666,6 +666,94 @@ static bool apple_uses_wg_id(nir_builder *b, nir_intrinsic_instr *intr, void *da
    return false;
 }
 
+/*
+ * apple-g4p (9.69): subgroups of one invocation. The A8 encoder has no cross-lane forms (subgroup_first_invocation's
+ * link register: setl / savl, refused in 49 Vulkan compute shaders); with a subgroup size of 1 every subgroup operation
+ * has its single-invocation value: elect true, invocation 0, masks 1 / 0, ballot bit 0, votes their value (equality
+ * true), reads / shuffles / broadcasts the value, reductions and inclusive scans the value, exclusive scans the
+ * operation's identity; subgroup IDs are invocation indices.
+ */
+static bool apple_lower_subgroups1(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *r = NULL;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_subgroup_invocation:
+   case nir_intrinsic_first_invocation:
+      r = nir_imm_intN_t(b, 0, intr->def.bit_size);
+      break;
+   case nir_intrinsic_load_subgroup_size:
+      r = nir_imm_intN_t(b, 1, intr->def.bit_size);
+      break;
+   case nir_intrinsic_elect:
+      r = nir_imm_true(b);
+      break;
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_ge_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+   case nir_intrinsic_load_subgroup_gt_mask:
+   case nir_intrinsic_load_subgroup_lt_mask: {
+      const bool one = intr->intrinsic == nir_intrinsic_load_subgroup_eq_mask ||
+                       intr->intrinsic == nir_intrinsic_load_subgroup_ge_mask ||
+                       intr->intrinsic == nir_intrinsic_load_subgroup_le_mask;
+      nir_def *c[4];
+      for (unsigned i = 0; i < intr->def.num_components; i++)
+         c[i] = nir_imm_intN_t(b, i == 0 && one ? 1 : 0, intr->def.bit_size);
+      r = nir_vec(b, c, intr->def.num_components);
+      break;
+   }
+   case nir_intrinsic_ballot: {
+      nir_def *c[4];
+      for (unsigned i = 0; i < intr->def.num_components; i++)
+         c[i] = i == 0 ? nir_b2iN(b, intr->src[0].ssa, intr->def.bit_size) : nir_imm_intN_t(b, 0, intr->def.bit_size);
+      r = nir_vec(b, c, intr->def.num_components);
+      break;
+   }
+   case nir_intrinsic_inverse_ballot:
+      r = nir_ine_imm(b, nir_iand_imm(b, nir_channel(b, intr->src[0].ssa, 0), 1), 0);
+      break;
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all:
+      r = intr->src[0].ssa;
+      break;
+   case nir_intrinsic_vote_ieq:
+   case nir_intrinsic_vote_feq:
+      r = nir_imm_true(b);
+      break;
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_rotate:
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+      r = intr->src[0].ssa;
+      break;
+   case nir_intrinsic_exclusive_scan: {
+      const nir_const_value id = nir_alu_binop_identity(nir_intrinsic_reduction_op(intr), intr->def.bit_size);
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < intr->def.num_components; i++)
+         c[i] = nir_build_imm(b, 1, intr->def.bit_size, &id);
+      r = nir_vec(b, c, intr->def.num_components);
+      break;
+   }
+   case nir_intrinsic_load_subgroup_id:
+      r = nir_load_local_invocation_index(b);
+      break;
+   case nir_intrinsic_load_num_subgroups: {
+      nir_def *ws = nir_load_workgroup_size(b);
+      r = nir_imul(b, nir_imul(b, nir_channel(b, ws, 0), nir_channel(b, ws, 1)), nir_channel(b, ws, 2));
+      break;
+   }
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, r);
+   return true;
+}
+
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -724,8 +812,12 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
    }
 
+   /* apple-g4p (9.69): subgroups of one invocation (apple_lower_subgroups1); G4P_SUBGROUP32=1: as Rogue */
+   const bool apple_sg1 = ctx->apple_usc && !getenv("G4P_SUBGROUP32");
+   if (apple_sg1)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_subgroups1, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
-         .subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK,
+         .subgroup_size = apple_sg1 ? 1 : ROGUE_MAX_INSTANCES_PER_TASK,
          .ballot_bit_size = 32,
          .ballot_components = 1,
          .lower_to_scalar = true,
@@ -744,7 +836,8 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          .lower_boolean_shuffle = true,
       });
 
-   NIR_PASS(_, nir, pco_nir_lower_subgroups);
+   if (!apple_sg1) /* Rogue's 32-wide lowering; size 1 left nothing for it */
+      NIR_PASS(_, nir, pco_nir_lower_subgroups);
 
    NIR_PASS(_,
             nir,
