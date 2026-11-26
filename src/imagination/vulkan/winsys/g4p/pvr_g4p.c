@@ -929,6 +929,80 @@ static void g4p_fix_ppp(struct g4p_winsys *g, uint32_t *ms, uint8_t *m, uint32_t
    }
 }
 
+/*
+ * A colour target's end-of-tile description (re/A8-GPU-MODEL.md section 4): the format word (PBE pack mode << 16 |
+ * conversion: 2 normalised, 0 float, 8 raw / integer), the output registers the pixel emits, whether those are raw
+ * 32-bit values (the clear / load write them unconverted), whether a 16-bit value is packed by the shader, the 3D
+ * slot's channel selectors (0: RGBA, or BGRA when red / blue are swapped) and whether the multi-target end of tile
+ * is proven with it. Every entry was checked with g4pvk RTFMT=<fmt> (raw bytes) or the CTS (BRINGUP 9.67, 9.69).
+ */
+struct g4p_target_fmt {
+   uint32_t word;
+   uint8_t regs;
+   bool raw32, raw16, mrt;
+   uint32_t slot;
+};
+
+#define G4P_SLOT_R001 0x96800000u
+#define G4P_SLOT_RG01 0x94800000u
+#define G4P_SLOT_RGB1 0x88800000u
+#define G4P_SLOT_RGBA 0x68800000u
+#define G4P_SLOT_BGRA 0x60a00000u
+
+static struct g4p_target_fmt g4p_target_format(VkFormat f)
+{
+   /* the default: 8-bit RGBA / BGRA / sRGB, f16 pairs in two registers, normalised */
+   struct g4p_target_fmt t = { .word = 2, .regs = 2 };
+   switch (f) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_UNORM: t.mrt = true; break;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32: t.word = 14 << 16 | 2; break;
+   case VK_FORMAT_R8_UNORM: t = (struct g4p_target_fmt){ 47 << 16 | 2, 1, .slot = G4P_SLOT_R001 }; break;
+   case VK_FORMAT_R8G8_UNORM: t = (struct g4p_target_fmt){ 35 << 16 | 2, 1, .slot = G4P_SLOT_RG01 }; break;
+   case VK_FORMAT_R16_SFLOAT: t = (struct g4p_target_fmt){ 51 << 16, 1, .slot = G4P_SLOT_R001 }; break;
+   case VK_FORMAT_R16G16_SFLOAT: t = (struct g4p_target_fmt){ 39 << 16, 1, .slot = G4P_SLOT_RG01 }; break;
+   case VK_FORMAT_R16G16B16A16_SFLOAT: t.word = 10 << 16; break;
+   /* F10F11F11 (Mesa's name for 29; 28 packs R / G as 10-bit floats in their 11-bit fields) */
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32: t = (struct g4p_target_fmt){ 29 << 16, 2, .slot = G4P_SLOT_RGB1 }; break;
+   /* 32-bit channels: one raw register each */
+   case VK_FORMAT_R32_SFLOAT:
+      t = (struct g4p_target_fmt){ 54 << 16, 1, .raw32 = true, .mrt = true, .slot = G4P_SLOT_R001 };
+      break;
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+      t = (struct g4p_target_fmt){ 54 << 16 | 8, 1, .raw32 = true, .mrt = true, .slot = G4P_SLOT_R001 };
+      break;
+   case VK_FORMAT_R32G32_SFLOAT: t = (struct g4p_target_fmt){ 0x2a << 16, 2, .raw32 = true }; break;
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT: t = (struct g4p_target_fmt){ 0x2a << 16 | 8, 2, .raw32 = true }; break;
+   case VK_FORMAT_R32G32B32A32_SFLOAT: t = (struct g4p_target_fmt){ 13 << 16, 4, .raw32 = true }; break;
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT: t = (struct g4p_target_fmt){ 13 << 16 | 8, 4, .raw32 = true }; break;
+   /* 8 / 16-bit integers: the shader's packed bytes, raw (RGBA8UI's word is Apple's, brkosebay's captures) */
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_R8G8B8A8_SINT: t = (struct g4p_target_fmt){ 0 << 16 | 8, 1, .raw32 = true }; break;
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT: t = (struct g4p_target_fmt){ 0x2f << 16 | 8, 1, .raw32 = true, .slot = G4P_SLOT_R001 }; break;
+   case VK_FORMAT_R8G8_UINT:
+   case VK_FORMAT_R8G8_SINT: t = (struct g4p_target_fmt){ 0x23 << 16 | 8, 1, .raw32 = true, .slot = G4P_SLOT_RG01 }; break;
+   case VK_FORMAT_R16_UINT:
+   case VK_FORMAT_R16_SINT: t = (struct g4p_target_fmt){ 0x31 << 16 | 8, 1, .raw32 = true, .slot = G4P_SLOT_R001 }; break;
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R16G16_SINT: t = (struct g4p_target_fmt){ 0x25 << 16 | 8, 1, .raw32 = true, .slot = G4P_SLOT_RG01 }; break;
+   case VK_FORMAT_R16G16B16A16_UINT:
+   case VK_FORMAT_R16G16B16A16_SINT: t = (struct g4p_target_fmt){ 0x08 << 16 | 8, 2, .raw32 = true }; break;
+   /* stores the wrong bits (g4pvk RTFMT=rgb10a2ui TRI=Q); not offered as a render target (pvr_formats.c) */
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32: t = (struct g4p_target_fmt){ 0x0e << 16 | 8, 1, .raw32 = true }; break;
+   default:
+      /* 565 / 5551 / 4444: packed by the shader into one register, stored raw (U16 | 8) */
+      if (f && vk_format_is_color(f) && vk_format_get_blocksize(f) == 2 && vk_format_get_nr_components(f) >= 3 &&
+          !vk_format_is_int(f))
+         t = (struct g4p_target_fmt){ 49 << 16 | 8, 1, .raw16 = true, .slot = G4P_SLOT_R001 };
+      break;
+   }
+   return t;
+}
+
 /* 9.69: a colour target of a multi-target end of tile */
 struct g4p_mrt_target {
    VkFormat fmt;
@@ -937,19 +1011,17 @@ struct g4p_mrt_target {
    unsigned regs; /* output registers */
    unsigned reg;  /* first output register */
    bool swap;     /* red / blue swapped (BGRA) */
+   uint32_t slot; /* the channel selectors (0: RGBA / BGRA by swap) */
 };
 
 /* the formats a multi-target end of tile takes (their single-target words, pvr_g4p.c / 9.67) */
 static bool g4p_mrt_format(struct g4p_mrt_target *t)
 {
-   switch (t->fmt) {
-   case VK_FORMAT_R8G8B8A8_UNORM:
-   case VK_FORMAT_B8G8R8A8_UNORM: t->word = 2, t->regs = 2; return true;
-   case VK_FORMAT_R32_SFLOAT: t->word = 54 << 16, t->regs = 1; return true;
-   case VK_FORMAT_R32_UINT:
-   case VK_FORMAT_R32_SINT: t->word = 54 << 16 | 8, t->regs = 1; return true;
-   default: return false;
-   }
+   const struct g4p_target_fmt f = g4p_target_format(t->fmt);
+   t->word = f.word;
+   t->regs = f.regs;
+   t->slot = f.slot;
+   return f.mrt;
 }
 
 /*
@@ -1271,58 +1343,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * RGB10A2 0x000e0002, R32F 0x00360000). fmt_regs: the output registers the pixel emits (1 for R / RG f16
        * pairs and R32F, 4 for RGBA32F); fmt_f32: the outputs are 32-bit floats.
        */
-      uint32_t fmt_word = 2;
-      unsigned fmt_regs = 2;
-      bool fmt_f32 = false, fmt_raw16 = false;
-      switch (fmt0) {
-      case VK_FORMAT_A2B10G10R10_UNORM_PACK32: fmt_word = 14 << 16 | 2; break;
-      case VK_FORMAT_R8_UNORM: fmt_word = 47 << 16 | 2, fmt_regs = 1; break;
-      case VK_FORMAT_R8G8_UNORM: fmt_word = 35 << 16 | 2, fmt_regs = 1; break;
-      case VK_FORMAT_R16_SFLOAT: fmt_word = 51 << 16, fmt_regs = 1; break;
-      case VK_FORMAT_R16G16_SFLOAT: fmt_word = 39 << 16, fmt_regs = 1; break;
-      case VK_FORMAT_R16G16B16A16_SFLOAT: fmt_word = 10 << 16; break;
-      case VK_FORMAT_B10G11R11_UFLOAT_PACK32: fmt_word = 29 << 16; break; /* F10F11F11 (28 packs R / G as 10-bit) */
-      case VK_FORMAT_R32_SFLOAT: fmt_word = 54 << 16, fmt_regs = 1, fmt_f32 = true; break;
-      case VK_FORMAT_R32G32B32A32_SFLOAT: fmt_word = 13 << 16, fmt_regs = 4, fmt_f32 = true; break;
-      /*
-       * 9.69: 32-bit integer targets (GLES3's shader executor writes floatBitsToUint into them): the float formats'
-       * pack modes with the integer / raw conversion (8, as the shader-packed 16-bit targets), untested
-       */
-      case VK_FORMAT_R32_UINT:
-      case VK_FORMAT_R32_SINT: fmt_word = 54 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
-      case VK_FORMAT_R32G32B32A32_UINT:
-      case VK_FORMAT_R32G32B32A32_SINT: fmt_word = 13 << 16 | 8, fmt_regs = 4, fmt_f32 = true; break;
-      /*
-       * 9.69: 8-bit integer RGBA: pack mode U8U8U8U8 (0) with the raw conversion (8), Apple's RGBA8UI end-of-tile word
-       * (brkosebay's A8 captures: 0x00000008); one output register (the shader's packed bytes), the clear raw
-       */
-      case VK_FORMAT_R8G8B8A8_UINT:
-      case VK_FORMAT_R8G8B8A8_SINT: fmt_word = 8, fmt_regs = 1, fmt_f32 = true; break;
-      /* 9.69: the other 8 / 16-bit integer targets the same way, their pack modes (g4pvk TRI=Q) */
-      case VK_FORMAT_R8_UINT:
-      case VK_FORMAT_R8_SINT: fmt_word = 0x2f << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
-      case VK_FORMAT_R8G8_UINT:
-      case VK_FORMAT_R8G8_SINT: fmt_word = 0x23 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
-      case VK_FORMAT_R16_UINT:
-      case VK_FORMAT_R16_SINT: fmt_word = 0x31 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
-      case VK_FORMAT_R16G16_UINT:
-      case VK_FORMAT_R16G16_SINT: fmt_word = 0x25 << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
-      case VK_FORMAT_R16G16B16A16_UINT:
-      case VK_FORMAT_R16G16B16A16_SINT: fmt_word = 0x08 << 16 | 8, fmt_regs = 2, fmt_f32 = true; break;
-      case VK_FORMAT_A2B10G10R10_UINT_PACK32: fmt_word = 0x0e << 16 | 8, fmt_regs = 1, fmt_f32 = true; break;
-      /* 9.69: RG32 (float and integer): pack mode F32F32 (0x2a), two 32-bit output registers, as R32 / RGBA32 */
-      case VK_FORMAT_R32G32_SFLOAT: fmt_word = 0x2a << 16, fmt_regs = 2, fmt_f32 = true; break;
-      case VK_FORMAT_R32G32_UINT:
-      case VK_FORMAT_R32G32_SINT: fmt_word = 0x2a << 16 | 8, fmt_regs = 2, fmt_f32 = true; break;
-      default:
-         /* 565 / 5551 / 4444: packed by the shader, stored raw (U16, integer conversion; 9.67) */
-         if (fmt0 && vk_format_is_color(fmt0) && vk_format_get_blocksize(fmt0) == 2 &&
-             vk_format_get_nr_components(fmt0) >= 3 && !vk_format_is_int(fmt0)) {
-            fmt_word = 49 << 16 | 8, fmt_regs = 1;
-            fmt_raw16 = true;
-         }
-         break;
-      }
+      const struct g4p_target_fmt tf0 = g4p_target_format(fmt0);
+      uint32_t fmt_word = tf0.word;
+      unsigned fmt_regs = tf0.regs;
+      bool fmt_f32 = tf0.raw32, fmt_raw16 = tf0.raw16;
       /*
        * 9.69: several targets (up to four; RGBA8 / BGRA8 UNORM two output registers each, R32 float / integer one;
        * at most four registers): each target's {address, format word, 0} block in the end of tile's DMA, the
@@ -1671,33 +1695,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * the pack follows the number of output registers emitted (fmt_regs: 1 for R / RG targets, iOS clearfmt-r8 /
        * rg8 / r16f). (The PBE page's format word 0 does not change the store.)
        */
-      uint32_t slot = bgra ? 0x60a00000 : 0x68800000;
-      switch (fmt0) {
-      case VK_FORMAT_R8_UNORM:
-      case VK_FORMAT_R16_SFLOAT:
-      case VK_FORMAT_R32_SFLOAT:
-      case VK_FORMAT_R8_UINT:
-      case VK_FORMAT_R8_SINT:
-      case VK_FORMAT_R16_UINT:
-      case VK_FORMAT_R16_SINT:
-         slot = 0x96800000; /* R 0 0 1 */
-         break;
-      case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
-         slot = 0x88800000; /* R G B 1 */
-         break;
-      case VK_FORMAT_R8G8_UNORM:
-      case VK_FORMAT_R16G16_SFLOAT:
-      case VK_FORMAT_R8G8_UINT:
-      case VK_FORMAT_R8G8_SINT:
-      case VK_FORMAT_R16G16_UINT:
-      case VK_FORMAT_R16G16_SINT:
-         slot = 0x94800000; /* R G 0 1 */
-         break;
-      default:
-         break;
-      }
-      if (fmt_raw16)
-         slot = 0x96800000; /* the packed value in the first channel */
+      uint32_t slot = tf0.slot ? tf0.slot : bgra ? G4P_SLOT_BGRA : G4P_SLOT_RGBA;
       if (getenv("G4P_SLOTWORD"))
          slot = (uint32_t)strtoul(getenv("G4P_SLOTWORD"), NULL, 16);
       if (getenv("G4P_WSIDBG"))
@@ -1709,7 +1707,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          static const unsigned slots[3] = { 0x118, 0x4c0, 0x540 };
          w32(td, slots[sl], !rgba8 ? 0x96800000 : slot);
          for (unsigned k = 1; mrtn && k < nt; k++) /* the targets' channel selectors (their PBE register words: Mesa's) */
-            w32(td, slots[sl] + 0x10 * k, mt[k].regs == 1 ? 0x96800000 : mt[k].swap ? 0x60a00000 : 0x68800000);
+            w32(td, slots[sl] + 0x10 * k, mt[k].slot ? mt[k].slot : mt[k].swap ? G4P_SLOT_BGRA : G4P_SLOT_RGBA);
          /*
           * 9.69: targets the end of tile does not store (more than it takes): their slots empty, as for unused
           * targets (Mesa's register words there hung the GPU before the multi-target end of tile existed)
