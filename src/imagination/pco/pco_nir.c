@@ -1275,8 +1275,9 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0 ||
-       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 || tex->is_shadow)
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
       return false;
+   /* shadow cube samples too (9.69): the comparator is its own source, kept; compared in ALU code (pco_nir_tex.c) */
    b->cursor = nir_before_instr(instr);
    nir_def *coord = tex->src[ci].src.ssa;
    nir_def *x = nir_channel(b, coord, 0), *y = nir_channel(b, coord, 1), *z = nir_channel(b, coord, 2);
@@ -1364,7 +1365,6 @@ static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void 
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    /* 2D arrays need the override path (default; G4P_NOTAO=1: off); plain 2D takes the explicit-level sample already */
    if (tex->op != nir_texop_txd || (tex->is_array && getenv("G4P_NOTAO")) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
-       tex->is_shadow ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
       return false;
@@ -1479,7 +1479,16 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
       /* the depth at the sample's level (lod 0 without a level source) */
       nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, 3, nir_type_int32, false, true);
       nir_def *depth = nir_i2fN(b, nir_imax(b, nir_channel(b, size, 2), nir_imm_int(b, 1)), coord->bit_size);
-      layer = nir_ffloor(b, nir_fmul(b, nir_channel(b, coord, 2), depth));
+      /*
+       * the slice coordinate r x depth, unfloored, with APPLE_TEX3D (pco_nir_tex.c: the nearest slice, or the two
+       * nearest blended for a linear sampler); floored here without the address override (G4P_NOTAO=1) or with
+       * G4P_NO3DLINEAR=1
+       */
+      layer = nir_fmul(b, nir_channel(b, coord, 2), depth);
+      if (!getenv("G4P_NOTAO") && !getenv("G4P_NO3DLINEAR"))
+         tex->backend_flags |= APPLE_TEX3D;
+      else
+         layer = nir_ffloor(b, layer);
    }
    nir_src_rewrite(&tex->src[ci].src, nir_vec3(b, nir_channel(b, coord, 0), nir_channel(b, coord, 1), layer));
    const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
@@ -1574,6 +1583,70 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
    return true;
 }
 
+/*
+ * apple-g4p (9.69): transform feedback as stores from the vertex shader (re/HANDOFF-GPU.md "Transform feedback on the
+ * A8"; nir_lower_xfb_to_stores): its system values from the driver's push-constant block (PVR_APPLE_XFB_OFFSET,
+ * written per draw by pvr_arch_xfb.c): the record base of buffer b (the draw's first vertex folded in by the driver)
+ * and the vertex count; the raw vertex index is the hardware's, its offset 0. The 64-bit stores as store_global_2x32,
+ * the form the A8 encoder takes.
+ */
+static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *repl;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_xfb_address: {
+      /* dword offsets: this runs after pco_nir_lower_io turned push-constant byte offsets into dwords */
+      nir_def *a = nir_load_push_constant(b, 2, 32, nir_imm_int(b, (PVR_APPLE_XFB_OFFSET + 8 * nir_intrinsic_base(intr)) / 4),
+                                          .base = 0, .range = PVR_APPLE_XFB_OFFSET + PVR_APPLE_XFB_SIZE);
+      repl = intr->def.bit_size == 64 ? nir_pack_64_2x32(b, a) : nir_channel(b, a, 0);
+      break;
+   }
+   case nir_intrinsic_load_num_vertices:
+      repl = nir_load_push_constant(b, 1, 32, nir_imm_int(b, (PVR_APPLE_XFB_OFFSET + 32) / 4), .base = 0,
+                                    .range = PVR_APPLE_XFB_OFFSET + PVR_APPLE_XFB_SIZE);
+      break;
+   case nir_intrinsic_load_raw_vertex_id:
+      repl = nir_load_vertex_id(b);
+      break;
+   case nir_intrinsic_load_raw_vertex_offset:
+      repl = nir_imm_int(b, 0);
+      break;
+   case nir_intrinsic_store_global: {
+      nir_def *addr = intr->src[1].ssa;
+      if (addr->bit_size != 64)
+         return false;
+      /*
+       * the record address iadd(pack_64_2x32(base), u2u64(offset)) from 32-bit halves with the carry (uadd64_32):
+       * the 64-bit add became a pack the A8 encoder has no form for (GLES3 transform_feedback.*: the vertex shader
+       * refused)
+       */
+      nir_def *a2 = NULL;
+#define APPLE_ALU_OF(src) (nir_def_instr_type((src).ssa) == nir_instr_type_alu ? nir_instr_as_alu(nir_def_instr((src).ssa)) : NULL)
+      nir_alu_instr *add = APPLE_ALU_OF(intr->src[1]);
+      if (add && add->op == nir_op_iadd) {
+         for (unsigned k = 0; k < 2 && !a2; k++) {
+            nir_alu_instr *pk = APPLE_ALU_OF(add->src[k].src);
+            nir_alu_instr *cv = APPLE_ALU_OF(add->src[1 - k].src);
+            if (pk && pk->op == nir_op_pack_64_2x32 && cv && cv->op == nir_op_u2u64) {
+               nir_def *v = nir_ssa_for_alu_src(b, pk, 0);
+               a2 = nir_uadd64_32(b, nir_channel(b, v, 0), nir_channel(b, v, 1), nir_ssa_for_alu_src(b, cv, 0));
+            }
+         }
+      }
+#undef APPLE_ALU_OF
+      nir_store_global_2x32(b, intr->src[0].ssa, a2 ? a2 : nir_unpack_64_2x32(b, addr),
+                            .write_mask = nir_intrinsic_write_mask(intr), .align_mul = 4);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, repl);
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -1584,6 +1657,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
       pco_nir_link_clip_cull_vars(nir, NULL);
+
 
    NIR_PASS(_,
             nir,
@@ -1704,6 +1778,22 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             glsl_type_size,
             nir_lower_io_lower_64bit_to_32 |
                nir_lower_io_use_interpolated_input_intrinsics);
+
+   /*
+    * apple-g4p (9.69): software transform feedback, while the outputs are intrinsics (they become variables again
+    * below): the xfb info onto them (it also sets info.xfb_stride), then the stores and their system values
+    * (apple_lower_xfb_sysvals). Opt-in (G4P_SWXFB=1): the vertex-shader stores fault at a constant address
+    * (0x0e00_0000_0000) although the record bases arrive in the block as written [open, re/HANDOFF-GPU.md].
+    */
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info && !internal && getenv("G4P_SWXFB")) {
+      const nir_lower_xfb_to_stores_options xo = { .address_format = nir_address_format_64bit_global,
+                                                   .keep_outputs = true };
+      NIR_PASS(_, nir, nir_io_add_intrinsic_xfb_info);
+      NIR_PASS(_, nir, nir_lower_xfb_to_stores, &xo);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_xfb_sysvals, nir_metadata_control_flow, NULL);
+      if (getenv("G4P_XFBDBG"))
+         nir_print_shader(nir, stderr);
+   }
 
    nir_variable_mode vec_modes = nir->info.stage == MESA_SHADER_FRAGMENT
                                     ? nir_var_shader_out

@@ -9893,15 +9893,67 @@ static bool apple_skip_stub_draw(struct pvr_cmd_buffer *cmd_buffer)
    const struct pvr_graphics_pipeline *p = cmd_buffer->state.gfx_pipeline;
    if (!cmd_buffer->device->ws->features.apple_usc || getenv("G4P_STUBDRAW"))
       return false;
-   /* transform feedback: its vertex-stage buffer stores are not encodable on the A8 (renders hung, GLES3 CTS) */
-   if (cmd_buffer->state.xfb_state.is_active) {
-      mesa_logw_once("apple-g4p: draws during transform feedback are skipped (not supported yet)");
-      return true;
-   }
    if (!p || !p->apple_stub)
       return false;
    mesa_logw_once("apple-g4p: draws with a pipeline the A8 cannot encode yet are skipped");
    return true;
+}
+
+/*
+ * apple-g4p (9.69): a draw while capturing (software transform feedback, pco_nir.c apple_lower_xfb_sysvals): the
+ * vertex stage's push-constant block (PVR_APPLE_XFB_OFFSET) gets each buffer's record base for this draw, the first
+ * vertex folded in (the shader adds hardware vertex index x stride), and the vertex count; then the bytes written
+ * advance. A draw whose records do not fit stores into scratch memory instead (nothing captured; partial captures
+ * are not done yet). ES 3.0 allows only non-indexed draws while capturing.
+ */
+static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, uint32_t count, uint32_t instances)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
+   if (getenv("G4P_XFBDBG"))
+      mesa_loge("g4p: xfb hook active %d pipeline %p", xs->apple_active, (void *)state->gfx_pipeline);
+   if (!cmd_buffer->device->ws->features.apple_usc || !xs->apple_active || !state->gfx_pipeline)
+      return;
+   const nir_xfb_info *xi = state->gfx_pipeline->vs_data.vs.xfb_info;
+   if (!xi)
+      return;
+   uint32_t blk[9] = { 0 };
+   bool captured = false;
+   for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++) {
+      const struct pvr_xfb_binding *bd = &xs->bindings[b];
+      const uint64_t stride = xi->buffers[b].stride;
+      if (!(xi->buffers_written & (1u << b)) || !bd->buffer_addr.addr || !stride)
+         continue;
+      const uint64_t need = (uint64_t)count * MAX2(instances, 1) * stride;
+      const uint64_t cap = bd->buffer_limit.addr > bd->buffer_addr.addr ? bd->buffer_limit.addr - bd->buffer_addr.addr : 0;
+      const uint64_t room = cap > xs->apple_written[b] ? cap - xs->apple_written[b] : 0;
+      uint64_t base = bd->buffer_addr.addr + xs->apple_written[b];
+      if (need > room) {
+         struct pvr_suballoc_bo *scratch;
+         if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, need, &scratch) != VK_SUCCESS)
+            continue;
+         base = scratch->dev_addr.addr;
+         mesa_logw_once("apple-g4p: transform feedback overflow: the draw's records are not captured");
+      } else {
+         xs->apple_written[b] += need;
+         captured = true;
+      }
+      base -= (uint64_t)first * stride;
+      blk[2 * b] = (uint32_t)base;
+      blk[2 * b + 1] = (uint32_t)(base >> 32);
+   }
+   blk[8] = count;
+   if (getenv("G4P_XFBDBG"))
+      mesa_loge("g4p: xfb draw first %u count %u inst %u: b0 %08x%08x b1 %08x%08x written %llu %llu", first, count,
+                instances, blk[1], blk[0], blk[3], blk[2], (unsigned long long)xs->apple_written[0],
+                (unsigned long long)xs->apple_written[1]);
+   update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_APPLE_XFB_OFFSET,
+                         PVR_APPLE_XFB_SIZE, blk);
+   if (captured) { /* whole primitives of the topology (lists: ES 3.0 captures with the draw's own mode) */
+      const VkPrimitiveTopology topo = cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
+      const uint32_t vpp = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1 : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2 : 3;
+      xs->apple_prims += (uint64_t)(count / MAX2(vpp, 1)) * MAX2(instances, 1);
+   }
 }
 
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
@@ -9927,6 +9979,7 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
 
+   apple_xfb_draw(cmd_buffer, firstVertex, vertexCount, instanceCount);
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -11363,6 +11416,18 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 
    if (vk_command_buffer_has_error(&cmd_buffer->vk))
       return vk_command_buffer_end(&cmd_buffer->vk);
+
+   /* apple-g4p (9.69): the transform feedback stream queries' counts (pvr_arch_xfb.c), outside any render pass */
+   for (unsigned i = 0; i < state->xfb_state.apple_nresults; i++) {
+      struct pvr_query_info qi = { .type = PVR_QUERY_TYPE_APPLE_XFB_RESULT };
+      qi.apple_xfb_result.query_pool = pvr_query_pool_to_handle(state->xfb_state.apple_results[i].pool);
+      qi.apple_xfb_result.query = state->xfb_state.apple_results[i].query;
+      qi.apple_xfb_result.value = state->xfb_state.apple_results[i].value;
+      result = pvr_arch_add_query_program(cmd_buffer, &qi);
+      if (result != VK_SUCCESS)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+   }
+   state->xfb_state.apple_nresults = 0;
 
    /* TODO: We should be freeing all the resources, allocated for recording,
     * here.

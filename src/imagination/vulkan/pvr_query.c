@@ -449,6 +449,16 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
             avail[idx[i]] = 1;
       break;
    }
+   case PVR_QUERY_TYPE_APPLE_XFB_RESULT: { /* the stream query's count (first report counter) and its availability */
+      VK_FROM_HANDLE(pvr_query_pool, pool, info->apple_xfb_result.query_pool);
+      uint32_t *res = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      uint32_t *avail = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+      uint32_t q = info->apple_xfb_result.query;
+      memset((uint8_t *)res + (size_t)q * pool->result_elem_stride, 0, pool->result_elem_stride);
+      res[(size_t)q * pool->result_elem_stride / 4] = info->apple_xfb_result.value;
+      avail[q] = 1;
+      break;
+   }
    case PVR_QUERY_TYPE_RESET_QUERY_POOL: {
       VK_FROM_HANDLE(pvr_query_pool, pool, info->reset_query_pool.query_pool);
       uint32_t *res = pvr_bo_suballoc_get_map_addr(pool->result_buffer);

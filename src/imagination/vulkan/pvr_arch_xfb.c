@@ -861,7 +861,23 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
     * active flag, no counter programs (renders hung even with the draws skipped). G4P_XFB=1: as on Rogue.
     */
    if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
-      xfb_state->is_active = true;
+      /*
+       * apple-g4p (9.69): software transform feedback: the Rogue stream-out (is_active, counter programs) hung the A8
+       * and stays off; capture state only. A counter buffer resumes from the value End wrote to it earlier in this
+       * command buffer (0 otherwise).
+       */
+      xfb_state->apple_active = true;
+      for (uint32_t i = 0; i < PVR_XFB_MAX_BUFFERS; i++) {
+         xfb_state->apple_written[i] = 0;
+         if (i < firstCounterBuffer || i >= firstCounterBuffer + counterBufferCount || !pCounterBuffers ||
+             pCounterBuffers[i - firstCounterBuffer] == VK_NULL_HANDLE)
+            continue;
+         VK_FROM_HANDLE(pvr_buffer, cbuf, pCounterBuffers[i - firstCounterBuffer]);
+         const uint64_t ca = cbuf->dev_addr.addr + (pCounterBufferOffsets ? pCounterBufferOffsets[i - firstCounterBuffer] : 0);
+         for (unsigned k = 0; k < xfb_state->apple_ncounters; k++)
+            if (xfb_state->apple_counters[k].addr == ca)
+               xfb_state->apple_written[i] = xfb_state->apple_counters[k].value;
+      }
       return;
    }
 
@@ -914,7 +930,21 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
-      xfb_state->is_active = false;
+      xfb_state->apple_active = false;
+      for (uint32_t i = 0; pCounterBuffers && i < counterBufferCount; i++) {
+         if (pCounterBuffers[i] == VK_NULL_HANDLE || firstCounterBuffer + i >= PVR_XFB_MAX_BUFFERS)
+            continue;
+         VK_FROM_HANDLE(pvr_buffer, cbuf, pCounterBuffers[i]);
+         const uint64_t ca = cbuf->dev_addr.addr + (pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0);
+         unsigned k = 0;
+         while (k < xfb_state->apple_ncounters && xfb_state->apple_counters[k].addr != ca)
+            k++;
+         if (k == ARRAY_SIZE(xfb_state->apple_counters))
+            continue;
+         xfb_state->apple_counters[k].addr = ca;
+         xfb_state->apple_counters[k].value = xfb_state->apple_written[firstCounterBuffer + i];
+         xfb_state->apple_ncounters = MAX2(xfb_state->apple_ncounters, k + 1);
+      }
       return;
    }
 
@@ -1189,6 +1219,7 @@ void PVR_PER_ARCH(xfb_query_pool_begin)(struct pvr_cmd_buffer *cmd_buffer,
    if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
       state->query_pool_indices[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = query_idx;
       state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = pool;
+      xfb_state->apple_qstart = xfb_state->apple_prims;
       return;
    }
 
@@ -1217,7 +1248,15 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
    VkResult result;
 
    if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+      /* the count, queued for the end of the command buffer (a query program would split a render here) */
       state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = NULL;
+      if (xfb_state->apple_nresults < ARRAY_SIZE(xfb_state->apple_results)) {
+         xfb_state->apple_results[xfb_state->apple_nresults].pool = pool;
+         xfb_state->apple_results[xfb_state->apple_nresults].query = query_idx;
+         xfb_state->apple_results[xfb_state->apple_nresults].value =
+            (uint32_t)(xfb_state->apple_prims - xfb_state->apple_qstart);
+         xfb_state->apple_nresults++;
+      }
       return;
    }
 

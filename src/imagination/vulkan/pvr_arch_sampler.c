@@ -119,6 +119,10 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       }
    }
 
+   /* apple-g4p (9.69): the filters for the A8's shader-side shadow PCF (pco_nir_tex.c): bit 0 mag, bit 1 min linear */
+   sampler->descriptor.meta[PCO_SAMPLER_META_RSVD0] = (pCreateInfo->magFilter == VK_FILTER_LINEAR) |
+                                                      (pCreateInfo->minFilter == VK_FILTER_LINEAR) << 1;
+
    if (pCreateInfo->compareEnable) {
       sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] =
          pCreateInfo->compareOp;

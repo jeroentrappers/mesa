@@ -110,8 +110,8 @@ static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
 {
    /* Mesa's internal shaders (clears, copies, ...) are not all encodable yet: only the application's are errors */
    if (!e->failed && !e->shader->is_internal) {
-      mesa_loge("pco/apple: %s (%u) not encodable yet: shader left in Rogue encoding (does not run on the A8)", what,
-                arg);
+      mesa_loge("pco/apple: %s (%u) not encodable yet: %s shader '%s' left in Rogue encoding (does not run on the A8)",
+                what, arg, _mesa_shader_stage_to_abbrev(e->shader->stage), e->shader->name ? e->shader->name : "");
       if (cur_igrp && getenv("G4P_WSIDBG")) {
          fflush(stdout);
          pco_print_igrp(e->shader, cur_igrp);
@@ -893,6 +893,42 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          return false;
       }
       e->max_temp = MAX2(e->max_temp, lo + 2);
+      /*
+       * 9.69: vertex / fragment programs (transform feedback, image stores) keep live values in r0..r2, so not the
+       * compute form below: Apple's general store, `2510 (0x0500 | 2 data) (0x8100 | 2 pair) 4020` (iOS corpus: in
+       * all ~460 stores address-word bit 15 and the last word 4020 come together, loads have neither; data and pair
+       * registers vary), per word at address + 4c from a copied pair. G4P_NOGFXST=1: stores refused outside compute.
+       */
+      if (!e->cs) {
+         unsigned base = lo, t = ~0U, four = ~0U;
+         if (count > 1) {
+            base = new_scratch(e);
+            const unsigned b1 = new_scratch(e);
+            t = new_scratch(e);
+            const unsigned t1 = new_scratch(e);
+            four = new_scratch(e);
+            if (e->failed || b1 != base + 1 || t1 != t + 1)
+               return false;
+            enc_alu2(e, REG(base), lo, lo, ALU_OR);
+            enc_alu2(e, REG(base + 1), lo + 1, lo + 1, ALU_OR);
+            enc_alu2(e, REG(t + 1), lo + 1, lo + 1, ALU_OR);
+         }
+         for (unsigned c = 0; c < count; c++) {
+            const unsigned data =
+               int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
+            if (data == ~0U)
+               return false;
+            unsigned a = base;
+            if (c) {
+               enc_mov_imm(e, REG(four), 4 * c);
+               enc_alu2(e, REG(t), base, four, ALU_IADD);
+               a = t;
+            }
+            EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
+         }
+         return !e->failed;
+      }
+      /* compute: the one store form verified first, r2 -> [r0:r1] (8.52); the encoder owns r0..r2 there */
       for (unsigned c = 0; c < count; c++) {
          const unsigned data =
             int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
@@ -2073,7 +2109,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
           * compute; vertex and fragment programs: loads, their 64-bit address adds (9.53, 9.60) and shifts (9.67: the
           * packing of 565 / 5551 targets), not stores
           */
-         if ((!e->cs && instr->op == PCO_OP_ST) || igrp->hdr.end ||
+         if ((!e->cs && instr->op == PCO_OP_ST && getenv("G4P_NOGFXST")) || igrp->hdr.end ||
              !enc_int(e, igrp, instr))
             unsupported(e, pco_op_info[instr->op].str, instr->op);
          if (e->failed)

@@ -2547,6 +2547,9 @@ static void pvr_setup_descriptors(pco_data *data,
          .start = data->common.shareds,
          .count = count,
       };
+      if (getenv("G4P_XFBDBG"))
+         mesa_loge("g4p: stage %d push constants: used %u -> shareds %u + %u", stage, data->common.push_consts.used,
+                   data->common.push_consts.range.start, count);
 
       data->common.shareds += count;
    }

@@ -41,6 +41,12 @@
 #define PVR_MAX_PUSH_CONSTANTS_SIZE 128U
 /* apple-g4p (9.69): gl_NumWorkGroups as three dwords after the API's push constants (filled at dispatch) */
 #define PVR_APPLE_NUM_WGS_OFFSET PVR_MAX_PUSH_CONSTANTS_SIZE
+/*
+ * apple-g4p: the transform feedback block of a capturing vertex shader (pco_nir.c apple_lower_xfb_sysvals): four
+ * 64-bit record base addresses, then the draw's vertex count
+ */
+#define PVR_APPLE_XFB_OFFSET (PVR_MAX_PUSH_CONSTANTS_SIZE + 16)
+#define PVR_APPLE_XFB_SIZE 36
 
 #define PVR_LINE_WIDTH_MIN (1.0f / 16.0f)
 #define PVR_LINE_WIDTH_MAX 16.0f

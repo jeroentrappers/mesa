@@ -435,7 +435,8 @@ struct pvr_cmd_buffer_draw_state {
 };
 
 struct pvr_push_constants {
-   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE + 16]; /* + apple-g4p: the workgroup count (PVR_APPLE_NUM_WGS_OFFSET) */
+   /* + apple-g4p: the workgroup count (PVR_APPLE_NUM_WGS_OFFSET), the transform feedback block (PVR_APPLE_XFB_OFFSET) */
+   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE + 16 + 48];
    unsigned bytes_updated;
    pvr_dev_addr_t dev_addr;
    bool dirty;
@@ -457,6 +458,24 @@ struct pvr_program_info {
 struct pvr_cmd_buffer_xfb_state {
    /* Whether transform feedback is currently active for the cmd_buffer. */
    bool is_active;
+
+   /*
+    * apple-g4p: software transform feedback (vertex-shader stores, pco_nir.c apple_lower_xfb_sysvals): capturing,
+    * the bytes written per buffer since Begin, and the counter values End wrote in this command buffer
+    */
+   bool apple_active;
+   uint64_t apple_written[PVR_XFB_MAX_BUFFERS];
+   struct {
+      uint64_t addr, value;
+   } apple_counters[8];
+   unsigned apple_ncounters;
+   /* primitives captured since Begin of the command buffer, a stream query's start, results queued for End */
+   uint64_t apple_prims, apple_qstart;
+   struct {
+      struct pvr_query_pool *pool;
+      uint32_t query, value;
+   } apple_results[16];
+   unsigned apple_nresults;
 
    /* Cached output primitive vertex count used for active XFB programs. */
    uint32_t output_primitive_vertex_count;

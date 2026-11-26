@@ -185,6 +185,7 @@ enum pvr_query_type {
    PVR_QUERY_TYPE_AVAILABILITY_WRITE,
    PVR_QUERY_TYPE_RESET_QUERY_POOL,
    PVR_QUERY_TYPE_COPY_QUERY_RESULTS,
+   PVR_QUERY_TYPE_APPLE_XFB_RESULT, /* apple-g4p: a stream query's primitive count, known when recorded */
 };
 
 struct pvr_buffer_descriptor {

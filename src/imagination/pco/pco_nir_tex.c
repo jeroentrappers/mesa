@@ -445,6 +445,36 @@ static nir_def *lower_tex_shadow(nir_builder *b,
    return nir_vec(b, result_comps, data->num_components);
 }
 
+/*
+ * apple-g4p (9.69): the depth compare as ALU code: the A8 encoder has no alphatst (pco_apple.c refused every shadow
+ * sample: GLES3 texture.shadow.*, ~44 of the sample's failures). VkCompareOp from the sampler meta word, at run time:
+ * result = Dref op texel ? 1.0 : 0.0 (0 never, 1 <, 2 ==, 3 <=, 4 >, 5 !=, 6 >=, 7 always).
+ */
+/* a + (b - a) f: flrp is lowered before this pass runs (pco_trans_nir has no flrp) */
+static nir_def *apple_lerp(nir_builder *b, nir_def *x, nir_def *y, nir_def *f)
+{
+   return nir_ffma(b, nir_fsub(b, y, x), f, x);
+}
+
+static nir_def *apple_tex_shadow(nir_builder *b, nir_def *data, nir_def *ref, nir_def *op)
+{
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned u = 0; u < data->num_components; ++u) {
+      nir_def *d = nir_channel(b, data, u);
+      nir_def *lt = nir_flt(b, ref, d), *eq = nir_feq(b, ref, d), *gt = nir_flt(b, d, ref);
+      nir_def *r = nir_imm_true(b); /* 7: always */
+      r = nir_bcsel(b, nir_ieq_imm(b, op, 6), nir_ior(b, gt, eq), r);
+      r = nir_bcsel(b, nir_ieq_imm(b, op, 5), nir_inot(b, eq), r);
+      r = nir_bcsel(b, nir_ieq_imm(b, op, 4), gt, r);
+      r = nir_bcsel(b, nir_ieq_imm(b, op, 3), nir_ior(b, lt, eq), r);
+      r = nir_bcsel(b, nir_ieq_imm(b, op, 2), eq, r);
+      r = nir_bcsel(b, nir_ieq_imm(b, op, 1), lt, r);
+      r = nir_bcsel(b, nir_ieq_imm(b, op, 0), nir_imm_false(b), r);
+      comps[u] = nir_b2f32(b, r);
+   }
+   return nir_vec(b, comps, data->num_components);
+}
+
 /**
  * \brief Lowers a texture instruction.
  *
@@ -617,6 +647,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    nir_def *int_coords;
    nir_def *float_array_index;
    nir_def *int_array_index;
+   nir_def *tex3d_max = NULL; /* APPLE_TEX3D: the last slice (the override path) */
    process_coords(b,
                   tex->is_array && tex->op != nir_texop_lod,
                   tex_src_is_float(tex, nir_tex_src_coord),
@@ -673,9 +704,12 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        */
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
-      nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
+      /* a 3D sample (APPLE_TEX3D): the slice coordinate is unfloored, the nearest slice is floor(r x depth) */
+      nir_def *li = (tex->backend_flags & APPLE_TEX3D) ? nir_f2i32(b, nir_ffloor(b, float_array_index)) : int_array_index;
+      nir_def *layer = nir_iclamp(b, li, nir_imm_int(b, 0), array_max);
       if (is_cube_array)
          layer = nir_imul_imm(b, layer, 6);
+      tex3d_max = array_max;
       nir_def *offset = nir_imul(b, layer, nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
       nir_def *base_addr = usclib_tex_state_address(b, tex_state);
       nir_def *addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0), nir_channel(b, base_addr, 1), offset);
@@ -804,7 +838,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       UNREACHABLE("");
    }
 
-   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
+   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)(tex->backend_flags & ~APPLE_TEX3D));
 
    if (tex->is_shadow) {
       nir_def *compare_op =
@@ -830,7 +864,91 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
       comparator = nir_bcsel(b, is_unorm, nir_fsat(b, comparator), comparator);
 
-      result = lower_tex_shadow(b, result, comparator, compare_op);
+      if (ctx->apple_usc && !getenv("G4P_NOSHADOWALU")) {
+         result = apple_tex_shadow(b, result, comparator, compare_op);
+         /*
+          * apple-g4p (9.69): linear shadow filtering compares each texel, then filters (PCF); the compare above
+          * filtered first (0 / 1 only). With a linear sampler (meta RSVD0, pvr_arch_sampler.c): four samples at the
+          * texel centres around the coordinate at the sample's level (a linear sample at a centre is that texel),
+          * each compared, blended by the bilinear weights. 2D / 2D arrays (and the cube faces lowered to them).
+          * G4P_NOPCF=1: off.
+          */
+         if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !use_int_coords && !getenv("G4P_NOPCF") &&
+             (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
+             params.coords->bit_size == 32) {
+            nir_def *fmeta = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+                                                   .component = PCO_SAMPLER_META_RSVD0);
+            nir_def *linear = nir_ine_imm(b, nir_iand_imm(b, fmeta, 3), 0);
+            nir_def *level = params.lod_replace
+                                ? nir_f2u32(b, nir_fmax(b, nir_fround_even(b, params.lod_replace), nir_imm_float(b, 0)))
+                                : nir_imm_int(b, 0);
+            nir_def *size = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                                                    nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
+                                                    nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
+                                                    nir_imm_bool(b, false), nir_imm_bool(b, false), level);
+            data->common.uses.usclib = true;
+            nir_def *w = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 0), nir_imm_int(b, 1)));
+            nir_def *h = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 1), nir_imm_int(b, 1)));
+            nir_def *tu = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, params.coords, 0), w), -0.5f);
+            nir_def *tv = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, params.coords, 1), h), -0.5f);
+            nir_def *i0 = nir_ffloor(b, tu), *j0 = nir_ffloor(b, tv);
+            nir_def *fu = nir_fsub(b, tu, i0), *fv = nir_fsub(b, tv, j0);
+            nir_def *t[4];
+            for (unsigned k = 0; k < 4; k++) {
+               pco_smp_params p = params;
+               nir_def *u = nir_fdiv(b, nir_fadd_imm(b, i0, (k & 1) + 0.5f), w);
+               nir_def *v = nir_fdiv(b, nir_fadd_imm(b, j0, (k >> 1) + 0.5f), h);
+               p.coords = nir_vector_insert_imm(b, nir_vector_insert_imm(b, params.coords, u, 0), v, 1);
+               p.lod_bias = NULL;
+               p.lod_ddx = p.lod_ddy = NULL;
+               p.lod_replace = nir_u2f32(b, level);
+               p.sample_components = 1;
+               nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
+               nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~APPLE_TEX3D));
+               t[k] = nir_channel(b, apple_tex_shadow(b, nir_channel(b, &s4->def, 0), comparator, compare_op), 0);
+            }
+            nir_def *top = apple_lerp(b, t[0], t[1], fu), *bot = apple_lerp(b, t[2], t[3], fu);
+            nir_def *pcf = apple_lerp(b, top, bot, fv);
+            nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned u = 0; u < result->num_components; u++)
+               comps[u] = nir_bcsel(b, linear, pcf, nir_channel(b, result, u));
+            result = nir_vec(b, comps, result->num_components);
+         }
+      } else
+         result = lower_tex_shadow(b, result, comparator, compare_op);
+   }
+
+   /*
+    * apple-g4p (9.69): linear filtering between 3D slices (APPLE_TEX3D, pco_nir.c apple_lower_tex_3d): with a linear
+    * sampler (meta RSVD0, pvr_arch_sampler.c), the slices floor(r d - 0.5) and the one after (clamped) sampled through
+    * the address override and blended by the fraction; the nearest slice otherwise (GLES3 texture.filtering.3d)
+    */
+   if ((tex->backend_flags & APPLE_TEX3D) && tex3d_max && !tex->is_shadow && params.addr_lo &&
+       (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
+       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float) {
+      nir_def *fmeta = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+                                             .component = PCO_SAMPLER_META_RSVD0);
+      nir_def *linear = nir_ine_imm(b, nir_iand_imm(b, fmeta, 3), 0);
+      nir_def *rr = nir_fadd_imm(b, float_array_index, -0.5f);
+      nir_def *s0f = nir_ffloor(b, rr), *f = nir_fsub(b, rr, s0f);
+      nir_def *s0 = nir_f2i32(b, s0f);
+      nir_def *base_addr = usclib_tex_state_address(b, tex_state);
+      nir_def *ls = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+      nir_def *r2[2];
+      for (unsigned k = 0; k < 2; k++) {
+         nir_def *sl = nir_iclamp(b, nir_iadd_imm(b, s0, k), nir_imm_int(b, 0), tex3d_max);
+         nir_def *a2 = nir_uadd64_32(b, nir_channel(b, base_addr, 0), nir_channel(b, base_addr, 1), nir_imul(b, sl, ls));
+         pco_smp_params p = params;
+         p.addr_lo = nir_channel(b, a2, 0);
+         p.addr_hi = nir_channel(b, a2, 1);
+         p.sample_components = tex->def.num_components;
+         nir_intrinsic_instr *s2 = pco_emit_nir_smp(b, &p);
+         nir_intrinsic_set_access(s2, (enum gl_access_qualifier)(tex->backend_flags & ~APPLE_TEX3D));
+         r2[k] = &s2->def;
+      }
+      nir_def *blend = apple_lerp(b, r2[0], r2[1], f);
+      result = nir_bcsel(b, linear, blend, result);
+      data->common.uses.usclib = true;
    }
 
    /*

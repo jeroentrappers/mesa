@@ -63,6 +63,12 @@ struct pvr_query_info {
 
       struct {
          VkQueryPool query_pool;
+         uint32_t query;
+         uint32_t value;
+      } apple_xfb_result;
+
+      struct {
+         VkQueryPool query_pool;
          uint32_t first_query;
          uint32_t query_count;
          VkBuffer dst_buffer;
