@@ -1160,6 +1160,62 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * signed 64-bit multiply-add for the sign word, a test, a select) was refused (Vulkan binding_model.shader_access
     * vertex shaders: 111 in the sample, laptop census)
     */
+   /*
+    * 9.69: packUnorm2x16 / packSnorm2x16 (pco: pck with scale, no A8 form): round-to-even of the clamped scaled
+    * value per half, the halves joined with a shift by a constant
+    */
+   /*
+    * 9.69: bit counts, reversal and the highest set bit (pco's cbs / rev / ftb, no A8 form; GLES3.1 builtin integer
+    * functions): from shifts by constants, masks, adds, a multiply and selects
+    */
+   case nir_op_bit_count: {
+      if (getenv("G4P_NOBITOPS"))
+         return false;
+      nir_def *x = nir_isub(b, a, nir_iand_imm(b, nir_ushr_imm(b, a, 1), 0x55555555));
+      x = nir_iadd(b, nir_iand_imm(b, x, 0x33333333), nir_iand_imm(b, nir_ushr_imm(b, x, 2), 0x33333333));
+      x = nir_iand_imm(b, nir_iadd(b, x, nir_ushr_imm(b, x, 4)), 0x0f0f0f0f);
+      r = nir_ushr_imm(b, nir_imul_imm(b, x, 0x01010101), 24);
+      break;
+   }
+   case nir_op_bitfield_reverse: {
+      if (getenv("G4P_NOBITOPS"))
+         return false;
+      static const uint32_t m[4] = { 0x55555555, 0x33333333, 0x0f0f0f0f, 0x00ff00ff };
+      nir_def *x = a;
+      for (unsigned i = 0; i < 4; i++) {
+         const unsigned sh = 1u << i;
+         x = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, x, sh), m[i]), nir_ishl_imm(b, nir_iand_imm(b, x, m[i]), sh));
+      }
+      r = nir_ior(b, nir_ushr_imm(b, x, 16), nir_ishl_imm(b, x, 16));
+      break;
+   }
+   case nir_op_ufind_msb: {
+      if (getenv("G4P_NOBITOPS"))
+         return false;
+      nir_def *t = a, *n = nir_imm_int(b, 0);
+      for (int sh = 16; sh >= 1; sh /= 2) {
+         nir_def *c = nir_uge_imm(b, t, 1ull << sh);
+         t = nir_bcsel(b, c, nir_ushr_imm(b, t, sh), t);
+         n = nir_bcsel(b, c, nir_iadd_imm(b, n, sh), n);
+      }
+      r = nir_bcsel(b, nir_ieq_imm(b, a, 0), nir_imm_int(b, -1), n);
+      break;
+   }
+   case nir_op_pack_unorm_2x16:
+   case nir_op_pack_snorm_2x16: {
+      if (getenv("G4P_NOPACK2X16"))
+         return false;
+      const bool sn = alu->op == nir_op_pack_snorm_2x16;
+      nir_def *h[2];
+      for (unsigned c = 0; c < 2; c++) {
+         nir_def *v = nir_channel(b, a, c);
+         v = sn ? nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f)) : nir_fsat(b, v);
+         nir_def *q = nir_fround_even(b, nir_fmul_imm(b, v, sn ? 32767.0 : 65535.0));
+         h[c] = nir_iand_imm(b, sn ? nir_f2i32(b, q) : nir_f2u32(b, q), 0xffff);
+      }
+      r = nir_ior(b, h[0], nir_ishl_imm(b, h[1], 16));
+      break;
+   }
    case nir_op_isign:
       if (getenv("G4P_NOISIGN"))
          return false;
@@ -1293,8 +1349,9 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, UNUSED void *data)
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_shadow ||
-       nir_tex_instr_has_explicit_tg4_offsets(tex))
+   /* 9.69: shadow gathers too: four depth compares at the texel centres (the comparator kept, result channel 0) */
+   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       (tex->is_shadow && getenv("G4P_NOGATHERSHADOW")) || nir_tex_instr_has_explicit_tg4_offsets(tex))
       return false;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
@@ -1331,6 +1388,8 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, UNUSED void *data)
       t->is_array = tex->is_array;
       t->coord_components = tex->coord_components;
       t->dest_type = tex->dest_type;
+      t->is_shadow = tex->is_shadow;
+      t->is_new_style_shadow = tex->is_new_style_shadow;
       t->texture_index = tex->texture_index;
       t->sampler_index = tex->sampler_index;
       t->backend_flags = tex->backend_flags;
@@ -1344,7 +1403,7 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, UNUSED void *data)
       t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
       nir_def_init(&t->instr, &t->def, 4, tex->def.bit_size);
       nir_builder_instr_insert(b, &t->instr);
-      chans[k] = nir_channel(b, &t->def, tex->component);
+      chans[k] = nir_channel(b, &t->def, tex->is_shadow ? 0 : tex->component);
    }
    nir_def_replace(&tex->def, nir_vec(b, chans, 4));
    return true;
@@ -1467,7 +1526,10 @@ static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void 
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    /* 2D arrays need the override path (default; G4P_NOTAO=1: off); plain 2D takes the explicit-level sample already */
-   if (tex->op != nir_texop_txd || (tex->is_array && getenv("G4P_NOTAO")) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+   /* 9.69: 3D too (textureGrad / textureProjGrad of 3D textures, before the 3D rewrite: its level form) */
+   const bool is3d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array && !getenv("G4P_NOTXD3D");
+   if (tex->op != nir_texop_txd || (tex->is_array && getenv("G4P_NOTAO")) ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !is3d) ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
       return false;
@@ -1475,9 +1537,9 @@ static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void 
    if (xi < 0 || yi < 0 || tex->src[xi].src.ssa->bit_size != 32)
       return false;
    b->cursor = nir_before_instr(instr);
-   const unsigned nc = tex->is_array ? 3 : 2;
+   const unsigned nc = tex->is_array || is3d ? 3 : 2, ng = is3d ? 3 : 2;
    nir_def *size = nir_i2f32(b, nir_imax(b, nir_trim_vector(b, nir_build_texture_query(b, tex, nir_texop_txs, nc,
-                                                                                      nir_type_int32, false, false), 2),
+                                                                                      nir_type_int32, false, false), ng),
                                         nir_imm_int(b, 1)));
    nir_def *dx = nir_fmul(b, tex->src[xi].src.ssa, size), *dy = nir_fmul(b, tex->src[yi].src.ssa, size);
    nir_def *rho = nir_fmax(b, nir_fsqrt(b, nir_fdot(b, dx, dx)), nir_fsqrt(b, nir_fdot(b, dy, dy)));
@@ -1611,8 +1673,9 @@ static bool apple_lower_tex_1d(nir_builder *b, nir_instr *instr, UNUSED void *da
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
+   /* 9.69: textureGrad too, its gradients made 2D with 0 in y (robustness2 1D compute shaders: smp.1d refused) */
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D || tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
-       tex->op == nir_texop_lod || tex->op == nir_texop_texture_samples || tex->op == nir_texop_txd)
+       tex->op == nir_texop_lod || tex->op == nir_texop_texture_samples || (tex->op == nir_texop_txd && getenv("G4P_NOTXD1D")))
       return false;
    b->cursor = nir_before_instr(instr);
    for (unsigned i = 0; i < tex->num_srcs; i++) {
@@ -1623,6 +1686,8 @@ static bool apple_lower_tex_1d(nir_builder *b, nir_instr *instr, UNUSED void *da
          n = tex->is_array ? nir_vec3(b, nir_channel(b, s, 0), y, nir_channel(b, s, 1)) : nir_vec2(b, s, y);
       } else if (tex->src[i].src_type == nir_tex_src_offset) {
          n = nir_vec2(b, nir_channel(b, s, 0), nir_imm_intN_t(b, 0, s->bit_size));
+      } else if (tex->src[i].src_type == nir_tex_src_ddx || tex->src[i].src_type == nir_tex_src_ddy) {
+         n = nir_vec2(b, nir_channel(b, s, 0), nir_imm_floatN_t(b, 0.0, s->bit_size));
       } else {
          continue;
       }
@@ -1853,8 +1918,122 @@ static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, v
    return true;
 }
 
+/*
+ * apple-g4p (9.69): the A8 renders single-sampled, one layer: the per-sample system values are constants (sample 0
+ * at the pixel centre, input mask 1) and the layer 0 (pco reads them from special registers the A8 encoder has no
+ * form for: GLES3.1 multisample_interpolation / sample_variables, "alu source" refused)
+ */
+static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *r;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_sample_id:
+   case nir_intrinsic_load_layer_id:
+      r = nir_imm_intN_t(b, 0, intr->def.bit_size);
+      break;
+   /* the input sample mask: pco's own path (folded to 1 it failed sample_mask.inverse_per_sample on the phone) */
+   case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_sample_pos_or_center:
+   case nir_intrinsic_load_sample_pos_from_id:
+      r = nir_imm_vec2(b, 0.5f, 0.5f);
+      break;
+   /*
+    * interpolateAtOffset: the pixel-centre value moved by its screen derivatives (exact for linear interpolation,
+    * first order with perspective); pco computes it from the coefficients, which the A8 encoder cannot read
+    */
+   case nir_intrinsic_load_interpolated_input: {
+      nir_def *bary = intr->src[0].ssa;
+      if (nir_def_instr_type(bary) != nir_instr_type_intrinsic || getenv("G4P_NOINTERPOFFSET"))
+         return false;
+      nir_intrinsic_instr *bi = nir_instr_as_intrinsic(nir_def_instr(bary));
+      if (bi->intrinsic != nir_intrinsic_load_barycentric_at_offset)
+         return false;
+      nir_def *off = bi->src[0].ssa;
+      nir_def *pix = nir_load_barycentric_pixel(b, bary->bit_size, .interp_mode = nir_intrinsic_interp_mode(bi));
+      nir_intrinsic_instr *ld = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      nir_builder_instr_insert(b, &ld->instr);
+      nir_src_rewrite(&ld->src[0], pix);
+      nir_def *v = &ld->def;
+      r = nir_ffma(b, nir_ddy(b, v), nir_channel(b, off, 1), nir_ffma(b, nir_ddx(b, v), nir_channel(b, off, 0), v));
+      break;
+   }
+   /* interpolation at a sample / the centroid of a single-sampled pixel: at the pixel centre */
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+      r = nir_load_barycentric_pixel(b, intr->def.bit_size, .interp_mode = nir_intrinsic_interp_mode(intr));
+      break;
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, r);
+   return true;
+}
+
+/*
+ * apple-g4p (9.69): uniform texel-buffer fetches bounded in the shader. An out-of-range index faults on the A8 (the
+ * texture unit reads index x 8 from an address we do not program: robustness.oob_access ..._read_off_256, BIF read
+ * fault at VA 0x180 = 48 x 8); Rogue leaves the bound to the hardware. In range: unchanged; out of range: index 0 is
+ * fetched and the result replaced by (0, 0, 0, 1) (robustness texel replacement, the formats without alpha).
+ */
+static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_txf || tex->sampler_dim != GLSL_SAMPLER_DIM_BUF || (tex->instr.pass_flags & 1))
+      return false;
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (ci < 0)
+      return false;
+   tex->instr.pass_flags |= 1;
+   b->cursor = nir_before_instr(instr);
+
+   /* the buffer's element count: a size query on the same texture */
+   unsigned nsrc = 0;
+   for (unsigned i = 0; i < tex->num_srcs; i++)
+      nsrc += tex->src[i].src_type == nir_tex_src_texture_deref || tex->src[i].src_type == nir_tex_src_texture_offset ||
+              tex->src[i].src_type == nir_tex_src_texture_handle;
+   nir_tex_instr *q = nir_tex_instr_create(b->shader, nsrc);
+   q->op = nir_texop_txs;
+   q->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   q->dest_type = nir_type_int32;
+   q->texture_index = tex->texture_index;
+   q->sampler_index = tex->sampler_index;
+   for (unsigned i = 0, k = 0; i < tex->num_srcs; i++)
+      if (tex->src[i].src_type == nir_tex_src_texture_deref || tex->src[i].src_type == nir_tex_src_texture_offset ||
+          tex->src[i].src_type == nir_tex_src_texture_handle) {
+         q->src[k].src_type = tex->src[i].src_type;
+         q->src[k++].src = nir_src_for_ssa(tex->src[i].src.ssa);
+      }
+   nir_def_init(&q->instr, &q->def, 1, 32);
+   nir_builder_instr_insert(b, &q->instr);
+
+   nir_def *idx = tex->src[ci].src.ssa;
+   nir_def *inb = nir_ult(b, idx, &q->def);
+   nir_src_rewrite(&tex->src[ci].src, nir_bcsel(b, inb, idx, nir_imm_int(b, 0)));
+
+   b->cursor = nir_after_instr(instr);
+   const unsigned nc = tex->def.num_components, bs = tex->def.bit_size;
+   nir_def *zero[4];
+   for (unsigned c = 0; c < nc; c++)
+      zero[c] = c == 3 ? (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float ? nir_imm_floatN_t(b, 1.0, bs)
+                                                                                      : nir_imm_intN_t(b, 1, bs))
+                       : nir_imm_intN_t(b, 0, bs);
+   nir_def *r = nir_bcsel(b, inb, &tex->def, nir_vec(b, zero, nc));
+   nir_def_rewrite_uses_after(&tex->def, r);
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
+   if (ctx->apple_usc && !getenv("G4P_NOTXBUFBOUND")) {
+      nir_shader_clear_pass_flags(nir);
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_bound_texel_buffer, nir_metadata_control_flow, NULL);
+   }
+
+
    bool internal = nir->info.internal;
 
    /* internal (driver) shaders too: only ops the A8 has no form for are rewritten */
@@ -2028,8 +2207,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (ctx->apple_usc && !getenv("G4P_NOGATHER"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, NULL);
+   /*
+    * apple-g4p (9.69): projective samples divided up front, for every dimension: the A8's 3D / cube / 1D rewrites
+    * below do not carry a projector (GLES3 textureProj* of 3D textures: smp refused, 20 shaders in the sample)
+    */
+   if (ctx->apple_usc && !getenv("G4P_NOTXP"))
+      NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txp = ~0u });
    if (ctx->apple_usc && !getenv("G4P_NOCUBETEX"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_cube, nir_metadata_control_flow, NULL);
+   if (ctx->apple_usc && !getenv("G4P_NOTXD")) /* 3D gradients to a level first: the 3D rewrite takes levels */
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txd_array, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_NO3DTEX"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_3d, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_1D"))
@@ -2063,6 +2250,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          .discard_ok = true,
       };
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
+      if (ctx->apple_usc && !getenv("G4P_NOSAMPLESYSVALS")) /* single-sampled: sample / centroid at the centre */
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_sysvals, nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
       if (!internal && !ctx->apple_usc)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
@@ -2083,6 +2272,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (!internal)
          NIR_PASS(_, nir, pco_nir_point_size);
 
+      data->vs.apple = ctx->apple_usc;
       NIR_PASS(_, nir, pco_nir_pvi, &data->vs);
       NIR_PASS(_, nir, pco_nir_lower_vs_intrinsics);
    }

@@ -209,11 +209,68 @@ static nir_def *pack_to_format(nir_builder *b,
    return nir_vec(b, packed_comps, format_dwords);
 }
 
+/*
+ * apple-g4p (9.69): normalised / scaled integer channels (10:10:10:2, 16-bit snorm, ...) by bit extraction and
+ * arithmetic: the A8 encoder has no form for pco's unpck of those formats (GLES3 vertex_arrays int2_10_10_10,
+ * normalize.short). Float channels keep the unpck path. NULL when not applicable.
+ */
+static nir_def *apple_unpack_int_channels(nir_builder *b, nir_def *packed_comps[static 4], enum pipe_format format,
+                                          nir_def *out[static 4])
+{
+   const struct util_format_description *desc = util_format_description(format);
+   for (unsigned u = 0; u < desc->nr_channels; ++u)
+      if (desc->channel[u].type != UTIL_FORMAT_TYPE_SIGNED && desc->channel[u].type != UTIL_FORMAT_TYPE_UNSIGNED)
+         return NULL;
+   for (unsigned u = 0; u < desc->nr_channels; ++u) {
+      const unsigned dword = desc->channel[u].shift / 32, offset = desc->channel[u].shift % 32;
+      const unsigned size = desc->channel[u].size;
+      const bool sgn = desc->channel[u].type == UTIL_FORMAT_TYPE_SIGNED;
+      nir_def *x = sgn ? nir_ibitfield_extract_imm(b, packed_comps[dword], offset, size)
+                       : nir_ubitfield_extract_imm(b, packed_comps[dword], offset, size);
+      if (desc->channel[u].pure_integer) {
+         out[u] = x;
+         continue;
+      }
+      nir_def *f = sgn ? nir_i2f32(b, x) : nir_u2f32(b, x);
+      if (desc->channel[u].normalized) {
+         const double maxv = sgn ? (double)((1u << (size - 1)) - 1) : (double)((1ull << size) - 1);
+         f = nir_fmul_imm(b, f, 1.0 / maxv);
+         if (sgn) /* -2^(n-1) maps to -1 too */
+            f = nir_fmax(b, f, nir_imm_float(b, -1.0f));
+      }
+      out[u] = f;
+   }
+   return out[0];
+}
+
+static nir_def *unpack_from_format(nir_builder *b,
+                                   nir_def *packed_comps[static 4],
+                                   nir_alu_type dest_type,
+                                   enum pipe_format format,
+                                   unsigned components_needed);
+
+static nir_def *unpack_from_format_apple(nir_builder *b,
+                                         nir_def *packed_comps[static 4],
+                                         nir_alu_type dest_type,
+                                         enum pipe_format format,
+                                         unsigned components_needed,
+                                         bool apple);
+
 static nir_def *unpack_from_format(nir_builder *b,
                                    nir_def *packed_comps[static 4],
                                    nir_alu_type dest_type,
                                    enum pipe_format format,
                                    unsigned components_needed)
+{
+   return unpack_from_format_apple(b, packed_comps, dest_type, format, components_needed, false);
+}
+
+static nir_def *unpack_from_format_apple(nir_builder *b,
+                                         nir_def *packed_comps[static 4],
+                                         nir_alu_type dest_type,
+                                         enum pipe_format format,
+                                         unsigned components_needed,
+                                         bool apple)
 {
    const struct util_format_description *desc = util_format_description(format);
 
@@ -226,6 +283,11 @@ static nir_def *unpack_from_format(nir_builder *b,
    if (util_format_get_max_channel_size(format) == 32) {
       for (unsigned u = 0; u < desc->nr_channels; ++u)
          unpacked_comps[u] = packed_comps[u];
+   }
+
+   else if (apple && !util_format_is_pure_integer(format) && !getenv("G4P_NOVTXUNPACK") &&
+            apple_unpack_int_channels(b, packed_comps, format, unpacked_comps)) {
+      /* apple-g4p: normalised / scaled integer channels unpacked in arithmetic (above) */
    }
 
    /* Special case: can't be unpacked with op, need bit-unpacking instead. */
@@ -1100,7 +1162,7 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs)
       }
 
       state.attribs[u] =
-         unpack_from_format(&b, packed_comps, base_type, format, 4);
+         unpack_from_format_apple(&b, packed_comps, base_type, format, 4, vs->apple);
    }
 
    nir_shader_intrinsics_pass(shader,

@@ -389,6 +389,17 @@ static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
          scratch = k;
    }
 
+   /* 9.69: the pixel position (the prologue's two registers, e->pos_reg) as an ALU operand too */
+   if (e->fs && e->pos_reg && pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SPEC &&
+       (pco_ref_get_reg_index(ref) == PCO_SR_X_P || pco_ref_get_reg_index(ref) == PCO_SR_Y_P) && !ref_has_mods(ref) &&
+       scratch <= APPLE_MAX_REG) {
+      /* the prologue's registers are bank 1 (the move path's `0198` form): copied into the scratch register */
+      const unsigned pr = e->pos_reg + (pco_ref_get_reg_index(ref) == PCO_SR_Y_P);
+      e->max_temp = MAX2(e->max_temp, scratch + 1);
+      EMIT(e, 0x0198, reg_word(e, scratch), (uint16_t)(0x0100 | pr << 2), 0x0154, 0x0038);
+      return scratch;
+   }
+
    if (pco_ref_is_reg(ref) && (ref.flr || ref.abs || ref.neg))
       return src_mods_to_reg(e, ref, scratch);
 
@@ -1057,7 +1068,10 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned r = hw_reg(e, d);
       if (e->shader->stage != MESA_SHADER_FRAGMENT || !ref_const(instr->src[persp ? 3 : 2], &k) || !k || k > 4 ||
           r + k > 128 ||
-          pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE) != PCO_ITR_MODE_PIXEL ||
+          /* centroid / sample: the pixel centre, as the A8 renders single-sampled only (9.69) */
+          (pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE) != PCO_ITR_MODE_PIXEL &&
+           (getenv("G4P_NOCENTROID") || (pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE) != PCO_ITR_MODE_CENTROID &&
+                                         pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE) != PCO_ITR_MODE_SAMPLE))) ||
           pco_instr_get_mod(instr, PCO_OP_MOD_SAT) || !pco_ref_is_reg(cf) ||
           pco_ref_get_reg_class(cf) != PCO_REG_CLASS_COEFF || !pco_ref_is_reg(w) ||
           pco_ref_get_reg_class(w) != PCO_REG_CLASS_COEFF || pco_ref_get_reg_index(w) != 0 ||
@@ -1082,6 +1096,24 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           */
          if (base + ((k + 1) & ~1u) > APPLE_MAX_REG + 1 && e->shader->data.common.spilled_temps && k <= 2)
             base = e->nvtx; /* temporaries 0, 1 (reload registers) */
+         else if (base + ((k + 1) & ~1u) > APPLE_MAX_REG + 1 && e->shader->data.common.spilled_temps &&
+                  !getenv("G4P_NOFITRCHUNK")) {
+            /*
+             * 9.69: three / four components through the two reload registers, a pair at a time (iterate, wait,
+             * the moves into place): GLES3 transform_feedback.random* fragment shaders (r31..r33, scratch at r35)
+             */
+            const unsigned rb = e->nvtx;
+            e->max_temp = MAX2(e->max_temp, rb + 2);
+            for (unsigned c = 0; c < k; c += 2) {
+               EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * rb), (uint16_t)(c0 + 4 * c));
+               EMIT(e, 0x004d);
+               for (unsigned u = c; u < MIN2(c + 2, k); u++) {
+                  e->max_temp = MAX2(e->max_temp, r + u + 1);
+                  enc_alu2(e, reg_word(e, r + u), rb + (u - c), rb + (u - c), ALU_OR);
+               }
+            }
+            return !e->failed;
+         }
          if (base + ((k + 1) & ~1u) > APPLE_MAX_REG + 1) {
             if (getenv("G4P_WSIDBG"))
                mesa_loge("pco/apple: fitr past r31: no scratch pair (r %u k %u scratch %u)", r, k, base);
@@ -1141,15 +1173,26 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       const bool tao = pco_instr_get_mod(instr, PCO_OP_MOD_TAO);
       /* the explicit-level form (W3 0x09a8, u, v, level, address): not in the captures, works (GLES3 cube mipmap sizes) */
-      if (tao && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX) ||
+      /*
+       * 9.69: compute too (Vulkan binding_model / robustness2 / synchronization array samples): the fragment form at an
+       * explicit level; a bias is the level in compute (no derivatives: the implicit level is the base), same vector
+       * u, v, level, address. Opt-in (G4P_CSTAO=1): on the phone all 11 newly encoded Vulkan compute cases crashed
+       * (binding_model shader_access 1d/2d/cube arrays, robustness2 null-descriptor 2d_array): the compute form is not
+       * this one yet
+       */
+      const bool cs_tao = tao && e->shader->stage == MESA_SHADER_COMPUTE && getenv("G4P_CSTAO");
+      if (tao && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX && !cs_tao) ||
                   dim != PCO_DIM_2D ||
                   (lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE) ||
-                  coords + 5 > APPLE_MAX_REG + 1))
+                  coords + 5 > APPLE_MAX_REG + 1)) {
+         if (getenv("G4P_SMPDBG"))
+            mesa_loge("smp tao refused: stage %d dim %u lod %u coords r%u", e->shader->stage, dim, lod, coords);
          return false;
+      }
       if (tao)
          e->max_temp = MAX2(e->max_temp, coords + 5);
       if (!ref_const(instr->src[5], &k) || !k || k > 4 || tex == ~0U || tex % 4 || tex > 0x7c || smp == ~0U ||
-          smp % 4 || smp > 44 || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
+          smp % 4 || smp > (getenv("G4P_SMP44") ? 44u : 60u) || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
           (!pco_ref_is_null(group_src(igrp, instr->src[4])) && lod != PCO_LOD_MODE_BIAS) ||
           (dim != PCO_DIM_2D && dim != PCO_DIM_3D) ||
           (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE) ||
@@ -1171,7 +1214,8 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * after the coordinate (2D: coordinate vector u, v, level; Zink's 3D-as-2D u, v, layer, level: the level
        * copied next to u, v in scratch registers)
        */
-      const bool vtx = e->shader->stage == MESA_SHADER_VERTEX, xlod = !vtx && lod == PCO_LOD_MODE_REPLACE;
+      const bool vtx = e->shader->stage == MESA_SHADER_VERTEX,
+                 xlod = !vtx && (lod == PCO_LOD_MODE_REPLACE || (cs_tao && lod == PCO_LOD_MODE_BIAS));
       /*
        * 9.69: a vertex address-override sample takes the address right after u, v (the vertex form's level is not in
        * its vector: ISA.md "Sampling"); with the level there it read the level as the address (MMU fault). u, v and
@@ -1211,7 +1255,10 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          e->max_temp = MAX2(e->max_temp, sd + 4);
       }
       /* the sampler field is absolute: shared offset / 4, 0..12 (g4pvk TRI=4, 9.60); pipeline puts them there */
-      /* the sampler's four-dword slot 0..11: W0 bits 15:14 and W2 bits 10:9 (brkosebay's multi-image form) */
+      /*
+       * the sampler's four-dword slot: W0 bits 15:14 and W2 bits 10:9 (brkosebay's multi-image form), four bits: slots
+       * 0..15, shared registers up to 60 (9.69: was 0..11; Vulkan compute layouts put samplers at sh52 / sh56)
+       */
       const unsigned slot = smp / 4;
       /* the address override's bits: W1 bit 15 (.tao) with the bias-level W3 0x0998 (re/A8-GPU-MODEL.md P1) */
       const bool arrbits = tao;
@@ -1629,15 +1676,22 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
    unsigned regx, regy, rega, regb;
    MOVC_TAKE(regx, rx, zx);
    MOVC_TAKE(regy, ry, zy);
+   /* 9.69: an operand copied into a borrowed compute register (r0..r4) is ours too: the compare may write it */
+   const unsigned low0 = e->reload_taken;
    MOVC_TAKE(rega, ra, za);
+   const bool reuse = !getenv("G4P_NOMOVCREUSE");
+   const bool a_low = reuse && e->cs && rega < 5 && (e->reload_taken & ~low0 & (1u << (16 + rega)));
+   const unsigned low1 = e->reload_taken;
    MOVC_TAKE(regb, rb, zb);
+   const bool b_low = reuse && e->cs && regb < 5 && (e->reload_taken & ~low1 & (1u << (16 + regb)));
 #undef MOVC_TAKE
    if (regx > APPLE_MAX_REG || regy > APPLE_MAX_REG || rega > APPLE_MAX_REG || regb > APPLE_MAX_REG)
       return false;
    if (xr) { /* a == b <=> (a ^ b) == 0 */
       /* two scratch registers, not necessarily adjacent (9.69: from r31 the pair did not fit: compute selects) */
-      const unsigned ra2 = nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
-      const unsigned rb2 = nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
+      /* in place over our own copies of a / b when they are borrowed registers (the xor reads b before the zero) */
+      const unsigned ra2 = a_low ? rega : nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
+      const unsigned rb2 = b_low ? regb : nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
       if (ra2 > APPLE_MAX_REG || rb2 > APPLE_MAX_REG)
          return false;
       enc_alu2(e, reg_word(e, ra2), rega, regb, ALU_XOR);
@@ -1649,6 +1703,12 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
    if (rega >= sc + 1 && rega < nxt)
       cmpd = rega;
    else if (regb >= sc + 1 && regb < nxt)
+      cmpd = regb;
+   else if (xr && reuse)
+      cmpd = regb; /* the xor pair's zero: the compare's result is not used */
+   else if (a_low)
+      cmpd = rega;
+   else if (b_low)
       cmpd = regb;
    else if (pair)
       cmpd = 0; /* unused by the pair */
@@ -2909,11 +2969,20 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       bool pos = false;
       pco_foreach_func_in_shader (f, shader)
          pco_foreach_block_in_func (blk, f)
-            pco_foreach_igrp_in_block (g, blk)
+            pco_foreach_igrp_in_block (g, blk) {
                for (unsigned k = 0; k < ARRAY_SIZE(g->srcs.s); k++)
                   pos |= pco_ref_is_reg(g->srcs.s[k]) && pco_ref_get_reg_class(g->srcs.s[k]) == PCO_REG_CLASS_SPEC &&
                          (pco_ref_get_reg_index(g->srcs.s[k]) == PCO_SR_X_P ||
                           pco_ref_get_reg_index(g->srcs.s[k]) == PCO_SR_Y_P);
+               /* 9.69: also as an instruction's own operand (GLES3.1 separate_shader.random: alu source x_p) */
+               for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++) {
+                  if (!g->instrs[p])
+                     continue;
+                  pco_foreach_instr_src (ps, g->instrs[p])
+                     pos |= pco_ref_is_reg(*ps) && pco_ref_get_reg_class(*ps) == PCO_REG_CLASS_SPEC &&
+                            (pco_ref_get_reg_index(*ps) == PCO_SR_X_P || pco_ref_get_reg_index(*ps) == PCO_SR_Y_P);
+               }
+            }
       if (pos) {
          e.pos_reg = e.nscratch;
          e.nscratch += 2;

@@ -52,6 +52,9 @@ typedef struct _pco_vs_data {
 
    nir_xfb_info *xfb_info;
 
+   /* apple-g4p: compiling for the A8 (vertex fetch unpacks without the unpck forms, pco_nir_pvfio.c) */
+   bool apple;
+
    /*
     * apple-g4p: the pipeline's static topology for transform feedback capture: 0 a list (or dynamic), 1 line strip,
     * 2 triangle strip, 3 fan (pco_nir.c apple_lower_xfb_sysvals emits the strip stores for that one only)
