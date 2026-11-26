@@ -287,9 +287,16 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
     * came out black, g4pvk G4PVK_NP=1 202/4096). G4P_NOFORCEW=1: as before.
     */
    if (data->fs.apple && !getenv("G4P_NOFORCEW")) {
-      /* noperspective inputs only: forcing w for flat-only shaders broke 2 / 4-component flat integer varyings */
+      /*
+       * flat inputs too: without w the first flat varying sits in the W slot and the others read v / (that
+       * varying) (g4pvk flat probes: v0 x inf, v1 / 1, v2 / 2). That broke integer flat varyings only while
+       * they went as raw bits; they go as exact float halves now (apple_split_int_flat). G4P_NOFLATW=1: noperspective
+       * inputs only, as before.
+       */
       nir_foreach_shader_in_variable (var, nir) {
-         if (var->data.interpolation == INTERP_MODE_NOPERSPECTIVE)
+         if (var->data.interpolation == INTERP_MODE_NOPERSPECTIVE ||
+             (var->data.interpolation == INTERP_MODE_FLAT && var->data.location >= VARYING_SLOT_VAR0 &&
+              !getenv("G4P_NOFLATW")))
             data->fs.uses.w = true;
       }
    }
@@ -942,6 +949,319 @@ static bool can_remove_var(nir_variable *var, UNUSED void *data)
  * \param[in,out] producer_data Producer shader data.
  * \param[in,out] consumer_data Consumer shader data.
  */
+/*
+ * apple-g4p: the A8 iterates a flat varying through its float datapath (re/A8-GPU-MODEL.md, flat iterates): a
+ * normal float arrives exactly, an integer's bits do not (denormal patterns read 0). A 32-bit integer flat varying
+ * goes as two exact floats, the high and the low 16 bits: the high half in the varying's own slot, the low half in
+ * the lowest VAR slot neither stage uses (same component). The fragment shader rebuilds (hi << 16) | lo.
+ * Float-typed flat varyings too: after the cross-stage optimisations a "float" varying may carry integer bits (a
+ * comparison moved into the vertex shader: a boolean 1 / ~0, GLES3 shaders.linkage.varying.interpolation.flat),
+ * so those whose value the fragment shader uses as bits are split too (apple_flat_needs_bits; G4P_NOFLATFLOAT=1:
+ * integer-typed ones only, G4P_FLATFLOATALL=1: every float). G4P_NOFLATINT=1: as before.
+ */
+static nir_variable *apple_find_io(nir_shader *nir, nir_variable_mode mode, int loc, unsigned frac)
+{
+   nir_foreach_variable_with_modes (v, nir, mode) {
+      if (v->data.location == loc && v->data.location_frac == frac)
+         return v;
+   }
+   return NULL;
+}
+
+static bool apple_int_flat_ok(const nir_variable *v)
+{
+   const struct glsl_type *t = v->type;
+   return v->data.location >= VARYING_SLOT_VAR0 && v->data.location <= VARYING_SLOT_VAR31 &&
+          glsl_type_is_scalar(t) && glsl_type_is_32bit(t) &&
+          (glsl_get_base_type(t) == GLSL_TYPE_UINT || glsl_get_base_type(t) == GLSL_TYPE_INT ||
+           glsl_get_base_type(t) == GLSL_TYPE_FLOAT);
+}
+
+/* every access to var is a whole-variable load_deref / store_deref (anything else: the split would miss it) */
+static bool apple_io_plain(nir_shader *nir, nir_variable *var)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type != nir_deref_type_var && nir_deref_instr_get_variable(d) == var)
+                  return false;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
+            for (unsigned k = 0; k < info->num_srcs; k++) {
+               nir_deref_instr *d = nir_src_as_deref(intr->src[k]);
+               if (!d || nir_deref_instr_get_variable(d) != var)
+                  continue;
+               if (k != 0 || (intr->intrinsic != nir_intrinsic_load_deref && intr->intrinsic != nir_intrinsic_store_deref))
+                  return false;
+               if (intr->intrinsic == nir_intrinsic_store_deref && nir_intrinsic_write_mask(intr) != 1)
+                  return false;
+            }
+         }
+      }
+   }
+   return true;
+}
+
+/*
+ * a float-typed flat input whose loaded value the fragment shader uses as bits (an integer / bitwise ALU op, a
+ * store to an integer output, anything not a float op): it may carry integer bits (a comparison Zink moved into the
+ * vertex shader), split it. Float uses only: kept whole (split float halves of flat colours came out wrong on
+ * strips / fans / wide lines: GLES3 / Vulkan rasterization.flatshading, open).
+ */
+static bool apple_def_used_as_bits(nir_def *def, unsigned depth)
+{
+   nir_foreach_use (src, def) {
+      if (nir_src_is_if(src))
+         return true;
+      nir_instr *u = nir_src_use_instr(src);
+      if (u->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(u);
+         const unsigned i = (nir_alu_src *)container_of(src, nir_alu_src, src) - alu->src;
+         const nir_alu_type t = nir_op_infos[alu->op].input_types[i];
+         if (nir_alu_type_get_base_type(t) == nir_type_float)
+            continue;
+         /* moves / vectors / selects pass the value on: look at their uses */
+         if ((alu->op == nir_op_mov || nir_op_is_vec(alu->op) || (alu->op == nir_op_bcsel && i > 0)) && depth < 4 &&
+             !apple_def_used_as_bits(&alu->def, depth + 1))
+            continue;
+         return true;
+      }
+      if (u->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(u);
+         if (intr->intrinsic == nir_intrinsic_store_deref) {
+            nir_variable *v = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
+            if (v && glsl_get_base_type(glsl_without_array(v->type)) == GLSL_TYPE_FLOAT)
+               continue;
+         }
+      }
+      return true;
+   }
+   return false;
+}
+
+static bool apple_flat_needs_bits(nir_shader *consumer, nir_variable *in)
+{
+   if (glsl_get_base_type(in->type) != GLSL_TYPE_FLOAT)
+      return true;
+   if (getenv("G4P_NOFLATFLOAT"))
+      return false;
+   if (getenv("G4P_FLATFLOATALL"))
+      return true;
+   nir_foreach_function_impl (impl, consumer) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_deref &&
+                nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0])) == in &&
+                apple_def_used_as_bits(&intr->def, 0))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static void apple_split_int_flat(nir_shader *producer, nir_shader *consumer)
+{
+   if (getenv("G4P_NOFLATINT") || consumer->info.stage != MESA_SHADER_FRAGMENT || producer->xfb_info)
+      return;
+
+   /*
+    * component occupancy of the 32 VAR slots in both stages, and the slots holding anything but flat 32-bit
+    * scalars (a low half may join a slot only when all of it is flat: one iterator, one shade model per slot)
+    */
+   uint8_t comps[32] = { 0 };
+   uint32_t nonflat = 0;
+   nir_variable_mode modes[2] = { nir_var_shader_out, nir_var_shader_in };
+   nir_shader *sh[2] = { producer, consumer };
+   for (unsigned k = 0; k < 2; k++) {
+      nir_foreach_variable_with_modes (v, sh[k], modes[k]) {
+         if (v->data.location < VARYING_SLOT_VAR0 || v->data.location > VARYING_SLOT_VAR31)
+            continue;
+         const unsigned l = v->data.location - VARYING_SLOT_VAR0;
+         if (glsl_type_is_scalar(v->type) && glsl_type_is_32bit(v->type)) {
+            comps[l] |= BITFIELD_BIT(v->data.location_frac & 3);
+            if (k == 1 && v->data.interpolation != INTERP_MODE_FLAT)
+               nonflat |= BITFIELD_BIT(l);
+            continue;
+         }
+         const unsigned ns = MAX2(1u, glsl_count_vec4_slots(v->type, false, false));
+         for (unsigned j = l; j < MIN2(32u, l + ns); j++) {
+            comps[j] = 0xf;
+            nonflat |= BITFIELD_BIT(j);
+         }
+      }
+   }
+
+   /* the pairs to split: an integer flat input with its producer output, and where its low half goes */
+   nir_variable *outs[128], *ins[128];
+   int lo_slot[128], lo_frac[128];
+   unsigned n = 0, fresh = 32, fresh_c = 4;
+   nir_foreach_variable_with_modes (in, consumer, nir_var_shader_in) {
+      if (!apple_int_flat_ok(in) || in->data.interpolation != INTERP_MODE_FLAT || n == ARRAY_SIZE(ins))
+         continue;
+      nir_variable *out = apple_find_io(producer, nir_var_shader_out, in->data.location, in->data.location_frac);
+      if (!out || !apple_int_flat_ok(out) || !apple_io_plain(producer, out) || !apple_io_plain(consumer, in) ||
+          !apple_flat_needs_bits(consumer, in))
+         continue;
+      const unsigned l = in->data.location - VARYING_SLOT_VAR0;
+      int ls = -1, lf = -1;
+      if (!(nonflat & BITFIELD_BIT(l)) && comps[l] != 0xf) {
+         ls = l;
+         lf = ffs(~comps[l] & 0xf) - 1;
+      } else {
+         if (fresh_c == 4) { /* a new slot, filled from component 0 */
+            fresh = 32;
+            for (unsigned j = 0; j < 32; j++) {
+               if (!comps[j]) {
+                  fresh = j;
+                  break;
+               }
+            }
+            fresh_c = 0;
+         }
+         if (fresh == 32)
+            continue;
+         ls = fresh;
+         lf = fresh_c++;
+      }
+      comps[ls] |= BITFIELD_BIT(lf);
+      outs[n] = out;
+      lo_slot[n] = ls;
+      lo_frac[n] = lf;
+      ins[n++] = in;
+   }
+   if (!n)
+      return;
+
+   for (unsigned i = 0; i < n; i++) {
+      const int loc = VARYING_SLOT_VAR0 + lo_slot[i];
+      nir_variable *olo = nir_variable_clone(outs[i], producer);
+      nir_variable *ilo = nir_variable_clone(ins[i], consumer);
+      olo->data.location = loc;
+      ilo->data.location = loc;
+      olo->data.location_frac = ilo->data.location_frac = lo_frac[i];
+      olo->name = ralloc_asprintf(producer, "%s_lo", outs[i]->name ? outs[i]->name : "flat");
+      ilo->name = ralloc_asprintf(consumer, "%s_lo", ins[i]->name ? ins[i]->name : "flat");
+      olo->type = ilo->type = outs[i]->type = ins[i]->type = glsl_float_type();
+      olo->data.interpolation = ilo->data.interpolation = INTERP_MODE_FLAT;
+      outs[i]->data.interpolation = INTERP_MODE_FLAT;
+      nir_shader_add_variable(producer, olo);
+      nir_shader_add_variable(consumer, ilo);
+
+      /* producer: stores of u become stores of float(u >> 16) and float(u & 0xffff) */
+      nir_foreach_function_impl (impl, producer) {
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_deref ||
+                   nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0])) != outs[i])
+                  continue;
+               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (d->deref_type != nir_deref_type_var)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_def *u = intr->src[1].ssa;
+               nir_store_var(&b, olo, nir_u2f32(&b, nir_iand_imm(&b, u, 0xffff)), 1);
+               nir_src_rewrite(&intr->src[1], nir_u2f32(&b, nir_ushr_imm(&b, u, 16)));
+               d->type = glsl_float_type();
+            }
+         }
+         nir_progress(true, impl, nir_metadata_control_flow);
+      }
+
+      /* consumer: loads rebuild (uint(hi) << 16) | uint(lo) */
+      nir_foreach_function_impl (impl, consumer) {
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_deref ||
+                   nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0])) != ins[i])
+                  continue;
+               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (d->deref_type != nir_deref_type_var)
+                  continue;
+               d->type = glsl_float_type();
+               b.cursor = nir_after_instr(instr);
+               nir_def *hi = nir_f2u32(&b, &intr->def);
+               nir_def *lo = nir_f2u32(&b, nir_load_var(&b, ilo));
+               nir_def *u = nir_ior(&b, nir_ishl_imm(&b, hi, 16), lo);
+               nir_def_rewrite_uses_after(&intr->def, u);
+            }
+         }
+         nir_progress(true, impl, nir_metadata_control_flow);
+      }
+   }
+}
+
+/*
+ * apple-g4p: every fragment iterate divides by the W slot (coefficient set 0): a flat value read v x w at the
+ * pixel (g4pvk probes, per-vertex w 1 / 2 / 3: 5.0 read 10.52), a noperspective one its varying x w. Without
+ * perspective inputs the W slot only divides: it is sourced from a vertex output fixed at 1.0 (this slot), so those
+ * iterates are exact for any w. G4P_NOONES=1: pos.w, as before.
+ */
+static void apple_link_ones(nir_shader *producer, nir_shader *consumer, pco_data *consumer_data)
+{
+   if (getenv("G4P_NOONES") || consumer->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+
+   bool any = false;
+   uint32_t used = 0;
+   nir_foreach_variable_with_modes (v, consumer, nir_var_shader_in) {
+      if (v->data.location < VARYING_SLOT_VAR0)
+         continue;
+      if (v->data.interpolation != INTERP_MODE_FLAT && v->data.interpolation != INTERP_MODE_NOPERSPECTIVE)
+         return; /* perspective inputs need the real W */
+      any = true;
+   }
+   if (!any)
+      return;
+
+   nir_variable_mode modes[2] = { nir_var_shader_out, nir_var_shader_in };
+   nir_shader *sh[2] = { producer, consumer };
+   for (unsigned k = 0; k < 2; k++) {
+      nir_foreach_variable_with_modes (v, sh[k], modes[k]) {
+         if (v->data.location >= VARYING_SLOT_VAR0 && v->data.location <= VARYING_SLOT_VAR31)
+            used |= BITFIELD_RANGE(v->data.location - VARYING_SLOT_VAR0,
+                                   MIN2(32u - (v->data.location - VARYING_SLOT_VAR0),
+                                        MAX2(1u, glsl_count_vec4_slots(v->type, false, false))));
+      }
+   }
+   if (!~used)
+      return;
+
+   const unsigned loc = VARYING_SLOT_VAR0 + ffs(~used) - 1;
+   nir_variable *ones = nir_variable_create(producer, nir_var_shader_out, glsl_float_type(), "apple_ones");
+   ones->data.location = loc;
+   ones->data.interpolation = INTERP_MODE_FLAT;
+   ones->data.always_active_io = true;
+   nir_function_impl *impl = nir_shader_get_entrypoint(producer);
+   /*
+    * at the end, with the other outputs: stored first, its vout read a register the program reused right after
+    * (GLES3 linkage.varying.interpolation.flat failed with the W slot from it; the probes, whose register stayed,
+    * passed)
+    */
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_store_var(&b, ones, nir_imm_float(&b, 1.0f), 1);
+   nir_progress(true, impl, nir_metadata_control_flow);
+   producer->info.outputs_written |= BITFIELD64_BIT(loc);
+   consumer_data->fs.apple_ones_loc = loc;
+}
+
 void pco_link_nir(pco_ctx *ctx,
                   nir_shader *producer,
                   nir_shader *consumer,
@@ -991,6 +1311,11 @@ void pco_link_nir(pco_ctx *ctx,
 
       pco_nir_opt(ctx, producer, producer_data, true);
       pco_nir_opt(ctx, consumer, consumer_data, true);
+   }
+
+   if (ctx->apple_usc) {
+      apple_split_int_flat(producer, consumer);
+      apple_link_ones(producer, consumer, consumer_data);
    }
 
    NIR_PASS(_, producer, nir_opt_vectorize_io_vars, nir_var_shader_out);

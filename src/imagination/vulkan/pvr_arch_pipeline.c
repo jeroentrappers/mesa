@@ -1424,6 +1424,20 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
          douti_src.f16_offset = douti_src.f32_offset;
          douti_src.shademodel = ROGUE_PDSINST_DOUTI_SHADEMODEL_GOURUAD;
          douti_src.size = ROGUE_PDSINST_DOUTI_SIZE_1D;
+         /*
+          * apple-g4p: no perspective inputs: the W slot from the vertex output fixed at 1.0 (pco_nir.c
+          * apple_link_ones), every iterate divides by it; offsets as the varyings' below (past pos.z / w)
+          */
+         if (fs_data->apple_ones_loc && vs_data->varyings[fs_data->apple_ones_loc].count) {
+            unsigned vo = vs_data->varyings[fs_data->apple_ones_loc].start - 2 - !fs_data->uses.z;
+            douti_src.f32_offset = vo * sizeof(uint16_t);
+            douti_src.f16_offset = douti_src.f32_offset;
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("g4p: W from the 1.0 output (location %u, vs out %u, offset %u)", fs_data->apple_ones_loc,
+                         vs_data->varyings[fs_data->apple_ones_loc].start, vo);
+         } else if (getenv("G4P_WSIDBG")) {
+            mesa_loge("g4p: W from pos.w (ones location %u)", fs_data->apple_ones_loc);
+         }
       }
 
       frag_coeff_program->destination[fpu++] = dest++;

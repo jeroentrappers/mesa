@@ -1140,7 +1140,22 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
              */
             e->max_temp = MAX2(e->max_temp, r + c + 2);
             EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
+         } else if (r + c + 1 <= APPLE_MAX_REG && e->nscratch <= APPLE_MAX_REG && e->nscratch != r + c &&
+                    e->nscratch != r + c + 1 && !getenv("G4P_NOFITRSAVE")) {
+            /*
+             * odd last component with the next register live: keep it in a scratch register across the pair
+             * iterate (the scalar flat halves of apple_split_int_flat made these common)
+             */
+            const unsigned sv = new_scratch(e);
+            enc_alu2(e, reg_word(e, sv), r + c + 1, r + c + 1, ALU_OR);
+            e->max_temp = MAX2(e->max_temp, r + c + 2);
+            EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
+            EMIT(e, 0x004d);
+            enc_alu2(e, reg_word(e, r + c + 1), sv, sv, ALU_OR);
          } else {
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("pco/apple: fitr odd component: r %u c %u k %u kmask %d scratch %u", r, c, k,
+                         r + c + 1 <= 63 ? (int)((e->kmask >> (r + c + 1)) & 1) : -1, e->nscratch);
             return false;
          }
       }
