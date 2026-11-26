@@ -665,7 +665,24 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * apple-g4p (9.69, probe P1, open): the layer alone as the third coordinate, no tall mapping, for experiments
     * with twiddled array states (they read layer 0 so far). G4P_HWARRAY=1 (G4P_HWARRAYF=1: the layer as a float).
     */
-   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && getenv("G4P_HWARRAY")) {
+   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && getenv("G4P_TAO") &&
+       !use_int_coords && tex->op != nir_texop_txd) {
+      /*
+       * apple-g4p (9.69, probe P1): the layer by texture address override, as iOS samples arrays and as Rogue's
+       * path below: address = state base + layer x layer size (bytes; no tall state with G4P_TAO=1). G4P_TAO=1.
+       */
+      nir_def *array_max =
+         usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
+      if (is_cube_array)
+         layer = nir_imul_imm(b, layer, 6);
+      nir_def *offset = nir_imul(b, layer, nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
+      nir_def *base_addr = usclib_tex_state_address(b, tex_state);
+      nir_def *addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0), nir_channel(b, base_addr, 1), offset);
+      params.addr_lo = nir_channel(b, addr, 0);
+      params.addr_hi = nir_channel(b, addr, 1);
+      data->common.uses.usclib = true;
+   } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && getenv("G4P_HWARRAY")) {
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
       nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);

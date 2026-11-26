@@ -1293,6 +1293,44 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    nir_def *half = nir_imm_floatN_t(b, 0.5, x->bit_size);
    nir_def *s = nir_ffma(b, nir_fmul(b, sc, rcp), half, half);
    nir_def *t = nir_ffma(b, nir_fmul(b, tc, rcp), half, half);
+   /*
+    * apple-g4p (9.69): with real mip chains per face (G4P_TAO=1, address overrides) the hardware's implicit level
+    * comes from the face coordinates' derivatives, which jump where a 2x2 quad spans two faces (the face edges read
+    * a far smaller level: GLES3 texture.size.cube.*_mipmap). The level instead from the direction's derivatives
+    * projected on each pixel's own face: ds = (dsc ma - sc dma) / (2 ma^2), lod = log2(max |d(s, t)| x size).
+    * Fragment shaders, implicit level / bias. G4P_NOCUBELOD=1: off.
+    */
+   if ((tex->op == nir_texop_tex || tex->op == nir_texop_txb) && b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+       getenv("G4P_TAO") && !getenv("G4P_NOCUBELOD") && x->bit_size == 32) {
+      nir_def *size = nir_channel(b, nir_build_texture_query(b, tex, nir_texop_txs, tex->is_array ? 3 : 2,
+                                                             nir_type_int32, false, false), 0);
+      nir_def *sizef = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
+      nir_def *rho = NULL;
+      for (unsigned k = 0; k < 2; k++) {
+         nir_def *d = k ? nir_ddy(b, coord) : nir_ddx(b, coord);
+         nir_def *dx = nir_channel(b, d, 0), *dy = nir_channel(b, d, 1), *dz = nir_channel(b, d, 2);
+         nir_def *dsc = nir_bcsel(b, is_x, nir_bcsel(b, xp, nir_fneg(b, dz), dz),
+                                  nir_bcsel(b, is_y, dx, nir_bcsel(b, zp, dx, nir_fneg(b, dx))));
+         nir_def *dtc = nir_bcsel(b, is_y, nir_bcsel(b, yp, dz, nir_fneg(b, dz)), nir_fneg(b, dy));
+         /* d|m| = sign(m) dm */
+         nir_def *dma = nir_bcsel(b, is_x, nir_bcsel(b, xp, dx, nir_fneg(b, dx)),
+                                  nir_bcsel(b, is_y, nir_bcsel(b, yp, dy, nir_fneg(b, dy)),
+                                            nir_bcsel(b, zp, dz, nir_fneg(b, dz))));
+         nir_def *r2 = nir_fmul(b, half, nir_fmul(b, rcp, rcp));
+         nir_def *ds = nir_fmul(b, nir_fsub(b, nir_fmul(b, dsc, ma), nir_fmul(b, sc, dma)), r2);
+         nir_def *dt = nir_fmul(b, nir_fsub(b, nir_fmul(b, dtc, ma), nir_fmul(b, tc, dma)), r2);
+         nir_def *len = nir_fsqrt(b, nir_ffma(b, ds, ds, nir_fmul(b, dt, dt)));
+         rho = rho ? nir_fmax(b, rho, len) : len;
+      }
+      nir_def *lod = nir_flog2(b, nir_fmax(b, nir_fmul(b, rho, sizef), nir_imm_float(b, 1e-20f)));
+      const int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+      if (bi >= 0) {
+         lod = nir_fadd(b, lod, tex->src[bi].src.ssa);
+         nir_tex_instr_remove_src(tex, bi);
+      }
+      nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
+      tex->op = nir_texop_txl;
+   }
    nir_def *layer = face;
    if (tex->is_array) /* cube arrays: the fourth channel is the cube */
       layer = nir_iadd(b, nir_imul_imm(b, nir_f2i32(b, nir_fround_even(b, nir_channel(b, coord, 3))), 6), face);

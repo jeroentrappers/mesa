@@ -519,7 +519,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
                                : info->type == VK_IMAGE_VIEW_TYPE_CUBE ? 6
                                                                        : MAX2(info->array_size, 1);
       const uint64_t pitch = (uint64_t)info->stride * cpp;
-      if (nlayers > 1 && pitch && !(info->layer_size % pitch) && !getenv("G4P_NOTALL")) {
+      if (nlayers > 1 && pitch && !(info->layer_size % pitch) && !getenv("G4P_NOTALL") && !getenv("G4P_TAO")) {
          const uint64_t rows = info->layer_size / pitch;
          const uint64_t h = MAX2(info->extent.height, 1);
          const uint64_t tall = (nlayers - 1) * rows + h;
@@ -537,6 +537,11 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    }
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
    state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format) | apple_int_kind << 24;
+   if (getenv("G4P_TEXDBG")) /* the state words as the iOS captures print them (tools/g4pisa/texcap.py) */
+      mesa_loge("g4p: tex state type %d layout %d: %08x %08x %08x %08x meta %08x %08x", info->type, mem_layout,
+                (uint32_t)state->words[0], (uint32_t)(state->words[0] >> 32), (uint32_t)state->words[1],
+                (uint32_t)(state->words[1] >> 32), state->meta[PCO_IMAGE_META_LAYER_SIZE],
+                state->meta[PCO_IMAGE_META_BUFFER_ELEMS]);
 
    return VK_SUCCESS;
 }
