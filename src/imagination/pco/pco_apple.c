@@ -48,6 +48,8 @@ struct apple_enc {
    uint8_t home_map[128];  /* home index - PCO_APPLE_HOME_BASE -> register above r31 - 32 */
    unsigned nhomes;        /* registers above r31 the map uses */
    unsigned home_skip;     /* experiment: homes start this far above r32 (G4P_HOMESKIP) */
+   unsigned vin_total;     /* vertex: the shader's input registers when some are relocated above r31, else 0 */
+   unsigned vin_home;      /* vertex: where input PCO_APPLE_VIN_KEEP lives once relocated (0: not relocated) */
    unsigned reload_taken;  /* reload registers r0..r2 taken as scratch in it (homes in use, 9.63) */
    unsigned disc_src;
    unsigned idx_val[2]; /* compute: the register holding index register 0 / 1's value, +1 (0: none; 9.69) */
@@ -203,9 +205,11 @@ static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
    case PCO_REG_CLASS_VTXIN:
       if (e->cs) /* vi0: the local invocation index */
          return pco_ref_get_reg_index(ref) == 0 ? CS_LID : ~0U;
+      if (e->vin_home && pco_ref_get_reg_index(ref) >= PCO_APPLE_VIN_KEEP) /* relocated above r31 at program start */
+         return e->vin_home + pco_ref_get_reg_index(ref) - PCO_APPLE_VIN_KEEP;
       return pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_TEMP:
-      if (!e->cs && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) { /* a home above r31 (pco_ra's spills) */
+      if ((!e->cs || getenv("G4P_CSHOMES")) && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) { /* a home above r31 (pco_ra's spills) */
          const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
          return 32 + e->home_skip + (e->home_mapped && h < ARRAY_SIZE(e->home_map) ? e->home_map[h] : h);
       }
@@ -569,6 +573,31 @@ static unsigned int_src(struct apple_enc *e, pco_ref ref)
     * 9.69: an integer source's negate is two's complement, (x ^ ~0) + 1 (src_to_reg's modifiers are the float ones:
     * the f32 move flipped bit 31, so a - b gave a | 0x80000000); an integer abs is not supported
     */
+   /*
+    * 9.69: an integer abs: max(x, -x) with the signed max (`x199 d a|b 21bb 0008`, enc_minmax_group's form); pco
+    * writes iabs as imadd32 |x| * 1 + 0 (GLES3 builtin_functions.common.abs.int*: the shaders were refused)
+    */
+   if (pco_ref_is_reg(ref) && ref.abs && !ref.oneminus && !ref.clamp && !ref.flr && !getenv("G4P_NOIABS")) {
+      pco_ref base = ref;
+      base.abs = false;
+      const bool neg = base.neg;
+      base.neg = false;
+      const unsigned r = int_src(e, base);
+      if (r == ~0U)
+         return ~0U;
+      const unsigned n = new_scratch(e), one = new_scratch(e), t = new_scratch(e);
+      enc_mov_imm(e, reg_word(e, n), 0xffffffffu);
+      enc_alu2(e, reg_word(e, n), r, n, ALU_XOR);
+      enc_mov_imm(e, reg_word(e, one), 1);
+      enc_alu2(e, reg_word(e, n), n, one, ALU_IADD);
+      EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, t), (uint16_t)(r << 2 | (0x01 | n << 2) << 8), 0x21bb, 0x0008);
+      if (neg) { /* -|x| */
+         enc_mov_imm(e, reg_word(e, n), 0xffffffffu);
+         enc_alu2(e, reg_word(e, t), t, n, ALU_XOR);
+         enc_alu2(e, reg_word(e, t), t, one, ALU_IADD);
+      }
+      return e->failed ? ~0U : t;
+   }
    if (pco_ref_is_reg(ref) && (ref.neg || ref.abs)) {
       if (ref.abs || ref.oneminus || ref.clamp || ref.flr)
          return ~0U;
@@ -809,12 +838,16 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const pco_ref addr = group_src(igrp, instr->src[2]);
       const pco_ref dref = group_src(igrp, instr->dest[0]);
       const unsigned d = hw_reg(e, dref);
-      if (!ref_const(instr->src[1], &k) || !k || k > 4 || d == ~0U || d + k > APPLE_MAX_REG + 1 ||
-          ref_has_mods(addr))
-         return false;
       const unsigned lo = hw_reg(e, addr);
-      if (lo == ~0U || lo + 1 > APPLE_MAX_REG)
+      /* 9.69: up to 16 words (UBO matrix arrays load 8; each word is its own load, so no hardware limit at 4) */
+      if (!ref_const(instr->src[1], &k) || !k || k > 16 || d == ~0U || d + k > APPLE_MAX_REG + 1 ||
+          ref_has_mods(addr) || lo == ~0U || lo + 1 > APPLE_MAX_REG) {
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("pco/apple: ld refused: count %u dest r%d (class %d) addr r%d (class %d)", k, (int)d,
+                      pco_ref_is_reg(dref) ? (int)pco_ref_get_reg_class(dref) : -1, (int)lo,
+                      pco_ref_is_reg(addr) ? (int)pco_ref_get_reg_class(addr) : -1);
          return false;
+      }
       e->max_temp = MAX2(e->max_temp, MAX2(lo + 2, d + k));
       /* the address may be among the destinations (ld r0..3 <- [r1:r2]): word i's address comes from a copy */
       unsigned base = lo, t = ~0U, four = ~0U;
@@ -1144,8 +1177,8 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       /* the sampler field is absolute: shared offset / 4, 0..12 (g4pvk TRI=4, 9.60); pipeline puts them there */
       /* the sampler's four-dword slot 0..11: W0 bits 15:14 and W2 bits 10:9 (brkosebay's multi-image form) */
       const unsigned slot = smp / 4;
-      /* G4P_ARRBITS=1: iOS's array bits (they hung with Mesa's twiddled array states: the layer is read anyway) */
-      const bool arrbits = (arr && getenv("G4P_ARRBITS")) || tao;
+      /* the address override's bits: W1 bit 15 (.tao) with the bias-level W3 0x0998 (re/A8-GPU-MODEL.md P1) */
+      const bool arrbits = tao;
       EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
            (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
            (uint16_t)(0x0100 | 2 * cr), vtx ? 0x801c : 0x8000, 0x004d);
@@ -1208,6 +1241,11 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                    pco_ref_get_chans(igrp->srcs.s[2]),
                    pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO), pco_instr_get_mod(instr, PCO_OP_MOD_SCALE),
                    pco_ref_is_reg(ps) ? (int)pco_ref_get_reg_class(ps) : -1, pco_ref_is_reg(ps) ? pco_ref_get_reg_index(ps) : 0);
+      /* 9.69: the ZERO format writes 0 (pco: zeroed components; GLES3.1 program_interface_query / ssbo.layout) */
+      if (fmt == PCO_PCK_FMT_ZERO && dst && igrp->hdr.rpt <= 1) {
+         enc_mov_imm(e, dst, 0);
+         return !e->failed;
+      }
       if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
           igrp->hdr.rpt <= 1 && dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) &&
           e->nscratch + 1 <= APPLE_MAX_REG && !getenv("G4P_NOPCKRN")) {
@@ -2717,6 +2755,12 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       goto stand_in;
    }
    regs_count(shader, &e.nvtx, &e.nscratch);
+   /* vertex inputs past PCO_APPLE_VIN_KEEP move above r31 (the prologue below); the temporaries start after the kept */
+   if (shader->stage == MESA_SHADER_VERTEX && e.nvtx > PCO_APPLE_VIN_KEEP && !getenv("G4P_NOVINRELOC")) {
+      e.vin_total = e.nvtx;
+      e.nscratch = PCO_APPLE_VIN_KEEP + (e.nscratch - e.nvtx);
+      e.nvtx = PCO_APPLE_VIN_KEEP;
+   }
    {
       /* 9.67: the emit covers the output registers written (iOS: 1 for R / RG targets, 2 for RGBA, 4 for RGBA32F) */
       unsigned npo = 0;
@@ -2780,7 +2824,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.emit_word = (uint16_t)(npo << 12 | 0x11c);
    }
    e.home_skip = getenv("G4P_HOMESKIP") ? atoi(getenv("G4P_HOMESKIP")) : 0;
-   if (!e.cs && shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE") && !apple_map_homes(&e, shader))
+   if ((!e.cs || getenv("G4P_CSHOMES")) && shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE") &&
+       !apple_map_homes(&e, shader))
       mesa_loge("pco/apple: home reuse failed: more than %u values live above r31 at once", PCO_APPLE_MAX_HOMES);
    if (e.cs) {
       e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
@@ -2855,13 +2900,24 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
     * + 1) runs into the homes, which start at r32: they then start above the scratch (6 for a group, up to 4 more in the
     * sample / unpck paths)
     */
-   if (!e.cs && shader->data.common.spilled_temps && e.grp_scratch + 10 > 32)
+   if ((!e.cs || getenv("G4P_CSHOMES")) && shader->data.common.spilled_temps && e.grp_scratch + 10 > 32)
       e.home_skip = MAX2(e.home_skip, e.grp_scratch + 10 - 32);
    if (getenv("G4P_REGDBG"))
       mesa_loge("pco/apple: stage %d: nvtx %u, ring %u x %u, group scratch from r%u, RA temps %u, homes from r%u", shader->stage,
                 e.nvtx, e.ring_base, e.ring_blocks, e.nscratch, shader->data.common.temps, 32 + e.home_skip);
    if (!e.cs && 32 + e.home_skip + (e.home_mapped ? e.nhomes : MIN2(shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES)) > 128)
       mesa_loge("pco/apple: homes past r127 (from r%u)", 32 + e.home_skip);
+   if (e.vin_total) { /* the relocated vertex inputs after the homes */
+      e.vin_home = 32 + e.home_skip +
+                   (e.home_mapped ? e.nhomes : MIN2(shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES));
+      if (e.vin_home + e.vin_total - PCO_APPLE_VIN_KEEP > 128) {
+         mesa_loge("pco/apple: relocated vertex inputs past r127");
+         e.failed = true;
+      }
+      e.max_temp = MAX2(e.max_temp, e.vin_home + e.vin_total - PCO_APPLE_VIN_KEEP);
+      if (getenv("G4P_REGDBG"))
+         mesa_loge("pco/apple: vertex inputs %u..%u relocated to r%u..", PCO_APPLE_VIN_KEEP, e.vin_total - 1, e.vin_home);
+   }
 
    util_dynarray_init(&shader->binary, shader);
    if (e.pos_reg) {
@@ -2896,6 +2952,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          mask_at = enc_halfwords(&e) + 1;
          EMIT(&e, 0x01c8, 0, 0x0101, 0x0120, 0x46d1);
       }
+      /* the relocated vertex inputs, first: before any temporary (now in their registers) is written */
+      for (unsigned i = PCO_APPLE_VIN_KEEP; e.vin_home && i < e.vin_total; i++)
+         enc_alu2(&e, reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP), i, i, ALU_OR);
       if (e.cs) {
          EMIT(&e, 0x3199, REG3(CS_LID), 0x0100, ALU_OR); /* r5 = r0 | r0: the local index */
          EMIT(&e, 0x1516, 0x0004, 0x004d);               /* r2..r4 = workgroup ID (8.74), wait */

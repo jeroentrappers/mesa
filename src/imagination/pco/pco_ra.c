@@ -925,7 +925,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    if (!allocated || force_spill) {
       const bool homes = func->parent_shader->ctx->apple_usc &&
                          (func->parent_shader->stage == MESA_SHADER_FRAGMENT ||
-                          (func->parent_shader->stage == MESA_SHADER_VERTEX && !getenv("G4P_NOVSHOMES")));
+                          (func->parent_shader->stage == MESA_SHADER_VERTEX && !getenv("G4P_NOVSHOMES")) ||
+                          (func->parent_shader->stage == MESA_SHADER_COMPUTE && getenv("G4P_CSHOMES")));
       if (homes && ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
          /* apple-g4p: spills into registers above r31; r0..r2 take the values moved back (rotating) */
          ctx->spill_data = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
@@ -1320,7 +1321,11 @@ bool pco_ra(pco_shader *shader)
       }
       const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
                            shader->stage == MESA_SHADER_FRAGMENT ? (getenv("G4P_FSTEMPS") ? atoi(getenv("G4P_FSTEMPS")) : 22) : /* 22 (9.64): at 18 glmark2 terrain's noise came out wrong (19 homes; cause open), exact at 22 / 24; scratch below r32 then comes from the reload temporaries when short */
-                           shader->stage == MESA_SHADER_VERTEX ? MAX2(10, MIN2(24, 25 - MIN2(nvi, 15))) : 24; /* selects need 6 scratch; the rest goes to homes */
+                           shader->stage == MESA_SHADER_VERTEX
+                              ? MAX2(10, MIN2(24, 25 - MIN2(MIN2(nvi, getenv("G4P_NOVINRELOC") ? 15 : PCO_APPLE_VIN_KEEP), 15)))
+                              : (shader->stage == MESA_SHADER_COMPUTE && getenv("G4P_CSHOMES"))
+                                   ? 16 /* r9.. (CS_TEMPS) + the frame mask + 6 scratch below r32; the rest to homes */
+                                   : 24; /* selects need 6 scratch; the rest goes to homes */
       max_temps = MIN2(max_temps, lim);
       opt_temps = MIN2(opt_temps, lim);
    }

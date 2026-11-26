@@ -3367,6 +3367,13 @@ static inline unsigned pco_nir_blend_load_to_mask(nir_intrinsic_op op)
    UNREACHABLE("Unsupported intrinsic.");
 }
 
+/*
+ * apple-g4p: vertex inputs kept in r0..r11 when a vertex shader has more; the rest are copied above r31 at program
+ * start (pco_apple.c), so the temporaries and scratch registers below r32 do not start past them (9.69: 27 input
+ * registers left no scratch register, transform feedback arrays). pco_ra.c budgets with the kept count.
+ */
+#define PCO_APPLE_VIN_KEEP 12u
+
 /* apple-g4p: a 2D-array sample lowered from 3D with an unfloored slice coordinate (tex->backend_flags, above the
  * gl_access_qualifier bits; masked off before it becomes an access qualifier) */
 #define APPLE_TEX3D (1u << 30)

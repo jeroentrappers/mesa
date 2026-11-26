@@ -688,13 +688,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    }
 
    /*
-    * apple-g4p (9.69): the A8's sample has no array form and pco_apple.c ignores the address override: the layers
-    * are one tall 2D image (pvr_arch_tex_state.c) and the layer moves v into its rows (usclib_apple_tall_v; a
-    * state without the tall meta flag keeps v: layer 0, as before). G4P_NOTALL=1: the address override.
-    */
-   /*
-    * apple-g4p (9.69, probe P1, open): the layer alone as the third coordinate, no tall mapping, for experiments
-    * with twiddled array states (they read layer 0 so far). G4P_HWARRAY=1 (G4P_HWARRAYF=1: the layer as a float).
+    * apple-g4p (9.69): array layers (and the cube faces / 3D slices lowered to them) by texture address override, as
+    * iOS samples arrays (re/A8-GPU-MODEL.md P1); with G4P_NOTAO=1 the older tall-image emulation below (the layers
+    * as one tall 2D image, the layer moving v into its rows: usclib_apple_tall_v).
     */
    if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTAO") &&
        !use_int_coords && tex->op != nir_texop_txd) {
@@ -715,12 +711,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0), nir_channel(b, base_addr, 1), offset);
       params.addr_lo = nir_channel(b, addr, 0);
       params.addr_hi = nir_channel(b, addr, 1);
-      data->common.uses.usclib = true;
-   } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && getenv("G4P_HWARRAY")) {
-      nir_def *array_max =
-         usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
-      nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
-      params.array_index = getenv("G4P_HWARRAYF") ? nir_i2f32(b, layer) : layer;
       data->common.uses.usclib = true;
    } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTALL")) {
       nir_def *array_max =
@@ -1762,11 +1752,16 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                     &float_array_index,
                                     &int_array_index);
 
-   /* apple-g4p (9.69): image loads / stores as memory accesses (apple_image_pack()); G4P_NOIMGMEM=1: off */
+   /*
+    * apple-g4p (9.69): image loads / stores as memory accesses (apple_image_pack()); G4P_NOIMGMEM=1: off. 1D images
+    * too: their views are 2D states of height 1 (pvr_arch_tex_state.c), so y = 0 (a 1D sample was refused: Vulkan
+    * synchronization *_read_image_vertex). G4P_NOIMG1D=1: 1D as before.
+    */
    const enum pipe_format apple_fmt = nir_intrinsic_format(intr);
    if (ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !msaa && apple_image_format_ok(apple_fmt) &&
        (intr->intrinsic == nir_intrinsic_image_deref_store || intr->intrinsic == nir_intrinsic_image_deref_load) &&
-       (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D)) {
+       (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D ||
+        (image_dim == GLSL_SAMPLER_DIM_1D && !getenv("G4P_NOIMG1D")))) {
       const unsigned bpp = util_format_get_blocksize(apple_fmt);
       nir_def *tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
                                                 .binding = binding);

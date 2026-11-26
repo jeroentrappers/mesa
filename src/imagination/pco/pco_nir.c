@@ -1062,6 +1062,16 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
    nir_def *a = nir_ssa_for_alu_src(b, alu, 0), *r;
 
    switch (alu->op) {
+   /*
+    * 9.69: integer sign as max(min(x, 1), -1) (signed min / max: enc_minmax_group's verified forms); pco's form (a
+    * signed 64-bit multiply-add for the sign word, a test, a select) was refused (Vulkan binding_model.shader_access
+    * vertex shaders: 111 in the sample, laptop census)
+    */
+   case nir_op_isign:
+      if (getenv("G4P_NOISIGN"))
+         return false;
+      r = nir_imax(b, nir_imin(b, a, nir_imm_int(b, 1)), nir_imm_int(b, -1));
+      break;
    case nir_op_fsin:
    case nir_op_fcos: {
       const float c = alu->op == nir_op_fsin ? 0.5f : 0.75f;
