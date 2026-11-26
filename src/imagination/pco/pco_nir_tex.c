@@ -662,8 +662,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * state without the tall meta flag keeps v: layer 0, as before). G4P_NOTALL=1: the address override.
     */
    /*
-    * apple-g4p (9.69, probe P1): the A8's native array sample (iOS's B-tex-2darray: W1 bit 15, W3 0x0810; the layer
-    * after u, v), for twiddled array states. G4P_HWARRAY=1 (G4P_HWARRAYF=1: the layer as a float).
+    * apple-g4p (9.69, probe P1, open): the layer alone as the third coordinate, no tall mapping, for experiments
+    * with twiddled array states (they read layer 0 so far). G4P_HWARRAY=1 (G4P_HWARRAYF=1: the layer as a float).
     */
    if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && getenv("G4P_HWARRAY")) {
       nir_def *array_max =
@@ -674,9 +674,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTALL") &&
               !getenv("G4P_NOLAYERCOORD")) {
       /*
-       * apple-g4p (9.69): one sample for both layouts, decided at run time: the layer as the third coordinate (a
-       * twiddled 2D-array state reads it natively, re/A8-GPU-MODEL.md P1; a linear stride state ignores it) and v
-       * mapped into the layer's rows only for a tall state (usclib_apple_tall_v keeps v otherwise).
+       * apple-g4p (9.69): the layer as the third coordinate (a linear stride state ignores it; a twiddled 2D-array
+       * state reads layer 0 with it, re/A8-GPU-MODEL.md P1: the native array form is not brought up yet) and v
+       * mapped into the layer's rows for a tall state (usclib_apple_tall_v keeps v otherwise).
        * G4P_NOLAYERCOORD=1: the tall mapping alone.
        */
       nir_def *array_max =

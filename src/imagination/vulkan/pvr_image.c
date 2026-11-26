@@ -384,11 +384,16 @@ void pvr_image_init(struct pvr_device *device,
     * experiment (9.69, G4P_TWIDDLE=1): sample-only optimal 2D / cube images stay in Mesa's twiddled layout (cube and
     * other view types need it), filled by the CPU transfer path's Morton addressing
     */
+   /*
+    * G4P_TWIDDLERT=1 (with G4P_TWIDDLE=1): also array images with colour / input attachment usage (Zink asks it of
+    * every GL texture); the PBE still stores linear, so rendering into them is wrong
+    */
+   const VkImageUsageFlags twiddle_refuse = (getenv("G4P_TWIDDLERT") && pCreateInfo->arrayLayers > 1 ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                                           VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) |
+                                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
    const bool apple_twiddle = getenv("G4P_TWIDDLE") && image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
                               image->vk.image_type == VK_IMAGE_TYPE_2D && image->vk.samples == 1 &&
-                              !(image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
+                              !vk_format_is_depth_or_stencil(image->vk.format) && !(image->vk.usage & twiddle_refuse);
    if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format) && !apple_twiddle)
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
    if (apple_twiddle && getenv("G4P_WSIDBG"))
