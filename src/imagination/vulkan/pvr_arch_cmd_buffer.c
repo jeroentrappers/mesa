@@ -9993,7 +9993,7 @@ static void apple_xfb_sink(struct pvr_cmd_buffer *cmd_buffer)
    struct pvr_suballoc_bo *scratch;
    if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, size, &scratch) != VK_SUCCESS)
       return;
-   uint32_t blk[10] = { 0 };
+   uint32_t blk[12] = { 0 };
    for (unsigned b = 0; b < 4; b++) {
       blk[2 * b] = (uint32_t)scratch->dev_addr.addr;
       blk[2 * b + 1] = (uint32_t)(scratch->dev_addr.addr >> 32);
@@ -10027,12 +10027,38 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
     * stores anyway, so the records go to scratch memory (with a zero block they faulted at address 0)
     */
    const bool active = xs->apple_active;
-   uint32_t blk[10] = { 0 };
+   uint32_t blk[12] = { 0 };
    bool captured = false;
    /* whole primitives only (GL): a draw of 64 triangle-list vertices writes 63 records */
    const VkPrimitiveTopology topo = cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
-   const uint32_t vpp = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1 : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2 : 3;
-   const uint32_t whole = count - count % vpp;
+   /* 9.69: strips and fans captured as separate primitives (pco_nir.c apple_lower_xfb_sysvals; G4P_NOXFBSTRIP=1) */
+   const uint32_t strip_mode = getenv("G4P_NOXFBSTRIP") ? 0
+                               : topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP     ? 1
+                               : topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ? 2
+                               : topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN   ? 3
+                                                                              : 0;
+   const uint32_t vpp = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1
+                        : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || strip_mode == 1 ? 2 : 3;
+   /* records a draw writes per instance: list vertices (whole primitives counted), or strip primitives x vertices */
+   const uint64_t strip_prims = strip_mode ? apple_topo_prims(topo, count) : 0;
+   const uint32_t whole = strip_mode ? (uint32_t)(strip_prims * vpp) : count - count % vpp;
+   const uint32_t written_recs = strip_mode ? whole : count;
+   /*
+    * strips: the primitives that fit every buffer (one instance; Vulkan captures those and drops the rest, the
+    * shader stores primitives below this cap only)
+    */
+   uint64_t strip_cap = strip_prims;
+   if (strip_mode && active && instances <= 1) {
+      for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++) {
+         const struct pvr_xfb_binding *bd = &xs->bindings[b];
+         const uint64_t stride = xi->buffers[b].stride;
+         if (!(xi->buffers_written & (1u << b)) || !stride || !bd->buffer_addr.addr)
+            continue;
+         const uint64_t cap = bd->buffer_limit.addr > bd->buffer_addr.addr ? bd->buffer_limit.addr - bd->buffer_addr.addr : 0;
+         const uint64_t room = cap > xs->apple_written[b] ? cap - xs->apple_written[b] : 0;
+         strip_cap = MIN2(strip_cap, room / (vpp * stride));
+      }
+   }
    const uint64_t n_inst = MAX2(instances, 1);
    for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++) {
       const struct pvr_xfb_binding *bd = &xs->bindings[b];
@@ -10043,7 +10069,9 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
        * the shader writes a record for every vertex (the tail of an incomplete primitive too): room for all of them,
        * the counter advances by the whole primitives (the tail is overwritten by the next draw)
        */
-      const uint64_t need = (uint64_t)count * n_inst * stride, used = (uint64_t)whole * n_inst * stride;
+      const bool partial = strip_mode && active && instances <= 1 && strip_cap < strip_prims;
+      const uint64_t need = partial ? strip_cap * vpp * stride : (uint64_t)MAX2(written_recs, 1) * n_inst * stride;
+      const uint64_t used = partial ? need : (uint64_t)whole * n_inst * stride;
       const uint64_t cap = bd->buffer_limit.addr > bd->buffer_addr.addr ? bd->buffer_limit.addr - bd->buffer_addr.addr : 0;
       const uint64_t room = cap > xs->apple_written[b] ? cap - xs->apple_written[b] : 0;
       uint64_t base = bd->buffer_addr.addr + xs->apple_written[b];
@@ -10058,12 +10086,15 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
          xs->apple_written[b] += used;
          captured = true;
       }
-      base -= (uint64_t)first * stride;
+      if (!strip_mode)
+         base -= (uint64_t)first * stride;
       blk[2 * b] = (uint32_t)base;
       blk[2 * b + 1] = (uint32_t)(base >> 32);
    }
    blk[8] = count;
    blk[9] = count ? first + count - 1 : 0; /* the shader's vertex index limit (pco_nir.c apple_lower_xfb_sysvals) */
+   blk[10] = strip_mode | (uint32_t)MIN2(strip_cap, 0x3fffffffu) << 2;
+   blk[11] = first;
    if (getenv("G4P_XFBDBG"))
       mesa_loge("g4p: xfb draw first %u count %u inst %u: b0 %08x%08x b1 %08x%08x written %llu %llu", first, count,
                 instances, blk[1], blk[0], blk[3], blk[2], (unsigned long long)xs->apple_written[0],
@@ -10071,7 +10102,7 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
    update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_APPLE_XFB_OFFSET,
                          PVR_APPLE_XFB_SIZE, blk);
    if (captured) /* whole primitives of the topology (lists: ES 3.0 captures with the draw's own mode) */
-      xs->apple_prims += (uint64_t)(count / vpp) * MAX2(instances, 1);
+      xs->apple_prims += (strip_mode ? strip_cap : (uint64_t)(count / vpp)) * MAX2(instances, 1);
    if (active)
       xs->apple_needed += apple_topo_prims(topo, count) * MAX2(instances, 1);
 }

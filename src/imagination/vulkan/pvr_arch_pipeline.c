@@ -3293,6 +3293,15 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                nir_pvr_lower_ycbcr_tex,
                lookup_ycbcr_conversion,
                &ycbcr_state);
+      /* apple-g4p (9.69): a static strip / fan topology for transform feedback capture (pco_data apple_xfb_topo) */
+      if (stage == MESA_SHADER_VERTEX && state && state->ia &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) {
+         const VkPrimitiveTopology t = state->ia->primitive_topology;
+         shader_data[stage].vs.apple_xfb_topo = t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP       ? 1
+                                                : t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ? 2
+                                                : t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN   ? 3
+                                                                                            : 0;
+      }
       pco_lower_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
 
       pco_postprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);

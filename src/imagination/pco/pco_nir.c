@@ -1602,7 +1602,7 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
  * device loss in the next GLES3 test), its offset 0. The 64-bit stores as store_global_2x32, the form the A8 encoder
  * takes.
  */
-static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *repl;
@@ -1638,19 +1638,118 @@ static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, U
       nir_def *a2 = NULL;
 #define APPLE_ALU_OF(src) (nir_def_instr_type((src).ssa) == nir_instr_type_alu ? nir_instr_as_alu(nir_def_instr((src).ssa)) : NULL)
       nir_alu_instr *add = APPLE_ALU_OF(intr->src[1]);
+      nir_def *blo = NULL, *bhi = NULL, *off32 = NULL;
+      int buf = -1;
       if (add && add->op == nir_op_iadd) {
          for (unsigned k = 0; k < 2 && !a2; k++) {
             nir_alu_instr *pk = APPLE_ALU_OF(add->src[k].src);
             nir_alu_instr *cv = APPLE_ALU_OF(add->src[1 - k].src);
             if (pk && pk->op == nir_op_pack_64_2x32 && cv && cv->op == nir_op_u2u64) {
                nir_def *v = nir_ssa_for_alu_src(b, pk, 0);
-               a2 = nir_uadd64_32(b, nir_channel(b, v, 0), nir_channel(b, v, 1), nir_ssa_for_alu_src(b, cv, 0));
+               blo = nir_channel(b, v, 0);
+               bhi = nir_channel(b, v, 1);
+               off32 = nir_ssa_for_alu_src(b, cv, 0);
+               a2 = nir_uadd64_32(b, blo, bhi, off32);
+               /* the buffer: the push-constant dword the base came from (load_xfb_address above) */
+               if (nir_def_instr_type(v) == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *ld = nir_instr_as_intrinsic(nir_def_instr(v));
+                  if (ld->intrinsic == nir_intrinsic_load_push_constant && nir_src_is_const(ld->src[0])) {
+                     const int dw = (int)nir_src_as_uint(ld->src[0]) - (int)(PVR_APPLE_XFB_OFFSET / 4);
+                     if (dw >= 0 && dw < 8 && !(dw & 1))
+                        buf = dw / 2;
+                  }
+               }
             }
          }
       }
 #undef APPLE_ALU_OF
-      nir_store_global_2x32(b, intr->src[0].ssa, a2 ? a2 : nir_unpack_64_2x32(b, addr),
-                            .write_mask = nir_intrinsic_write_mask(intr), .align_mul = 4);
+      const unsigned stride = buf >= 0 ? b->shader->info.xfb_stride[buf] * 4 : 0;
+      const unsigned topo = data ? ((const pco_data *)data)->vs.apple_xfb_topo : 0;
+      if (!a2 || !stride || !topo || getenv("G4P_NOXFBSTRIP")) {
+         nir_store_global_2x32(b, intr->src[0].ssa, a2 ? a2 : nir_unpack_64_2x32(b, addr),
+                               .write_mask = nir_intrinsic_write_mask(intr), .align_mul = 4);
+         nir_instr_remove(&intr->instr);
+         return true;
+      }
+      /*
+       * 9.69: strips and fans. Transform feedback captures them as separate primitives (Vulkan provoking-first
+       * order, as src/poly/prim.h: line strip (i, i + 1); triangle strip (i, i + 1, i + 2), odd i (i, i + 2, i + 1);
+       * fan (i + 1, i + 2, 0)): a vertex goes into every record it is in. The block's dword 10 is the mode (0 lists,
+       * 1 line strip, 2 triangle strip, 3 fan), dword 11 the draw's first vertex (strip bases are not offset by it);
+       * the field's offset within its record is the store's offset less the list record's.
+       */
+#define XFB_PC(dwo) nir_load_push_constant(b, 1, 32, nir_imm_int(b, (PVR_APPLE_XFB_OFFSET + (dwo)) / 4), .base = 0, \
+                                           .range = PVR_APPLE_XFB_OFFSET + PVR_APPLE_XFB_SIZE)
+      nir_def *data = intr->src[0].ssa;
+      const unsigned wm = nir_intrinsic_write_mask(intr);
+      /* dword 10: the mode in bits 0..1, the primitives that fit the buffers above (a partial capture) */
+      nir_def *mode_cap = XFB_PC(40), *nv = XFB_PC(32), *first = XFB_PC(44), *lim = XFB_PC(36);
+      /* the pipeline's static strip topology (the selects below fold away); the driver's dword gives the cap */
+      nir_def *mode = nir_imm_int(b, topo), *cap = nir_ushr_imm(b, mode_cap, 2);
+      nir_def *vid = nir_load_vertex_id(b), *inst = nir_load_instance_id(b);
+      nir_def *rec_list = nir_iadd(b, nir_imul(b, inst, nv), nir_umin(b, vid, lim));
+      nir_def *field = nir_isub(b, off32, nir_imul_imm(b, rec_list, stride));
+      {
+         /*
+          * three stores at most (a vertex is in up to three strip primitives), each valid / at a record chosen per
+          * mode, the list's being the first store at its own record: few paths, the vertex shader stays small
+          */
+         nir_def *list = nir_ieq_imm(b, mode, 0), *line = nir_ieq_imm(b, mode, 1);
+         nir_def *tri = nir_ieq_imm(b, mode, 2), *fan = nir_ieq_imm(b, mode, 3);
+         nir_def *k = nir_isub(b, vid, first);
+         nir_def *np_line = nir_bcsel(b, nir_uge_imm(b, nv, 2), nir_iadd_imm(b, nv, -1), nir_imm_int(b, 0));
+         nir_def *np_tri = nir_bcsel(b, nir_uge_imm(b, nv, 3), nir_iadd_imm(b, nv, -2), nir_imm_int(b, 0));
+         nir_def *np_all = nir_bcsel(b, line, np_line, np_tri);
+         nir_def *rpi = nir_imul(b, np_all, nir_bcsel(b, line, nir_imm_int(b, 2), nir_imm_int(b, 3)));
+         nir_def *np = nir_umin(b, np_all, cap);
+         nir_def *ib = nir_imul(b, inst, rpi);
+         for (unsigned d = 0; d < 3; d++) {
+            nir_def *pp = nir_iadd_imm(b, k, -(int)d), *kge = nir_uge_imm(b, k, d), *pin = nir_ult(b, pp, np);
+            /* triangle strip: primitive k - d, slot d (even) / 0, 2, 1 (odd) */
+            const unsigned odd_slot = d == 0 ? 0 : d == 1 ? 2 : 1;
+            nir_def *tslot = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, pp, 1), 0), nir_imm_int(b, d),
+                                       nir_imm_int(b, odd_slot));
+            nir_def *v_tri = nir_iand(b, kge, pin), *r_tri = nir_iadd(b, nir_imul_imm(b, pp, 3), tslot);
+            /* line strip: d 0 -> primitive k - 1 slot 1, d 1 -> primitive k slot 0 */
+            nir_def *v_line = d == 0 ? nir_iand(b, nir_uge_imm(b, k, 1), nir_ult(b, nir_iadd_imm(b, k, -1), np))
+                            : d == 1 ? nir_ult(b, k, np) : nir_imm_false(b);
+            nir_def *r_line = d == 0 ? nir_iadd_imm(b, nir_imul_imm(b, k, 2), -1) : nir_imul_imm(b, k, 2);
+            /* fan (k >= 1): d 0 -> primitive k - 1 slot 0, d 1 -> primitive k - 2 slot 1 */
+            nir_def *v_fan = d == 0 ? nir_iand(b, nir_uge_imm(b, k, 1), nir_ult(b, nir_iadd_imm(b, k, -1), np))
+                           : d == 1 ? nir_iand(b, nir_uge_imm(b, k, 2), nir_ult(b, nir_iadd_imm(b, k, -2), np))
+                                    : nir_imm_false(b);
+            nir_def *r_fan = d == 0 ? nir_imul_imm(b, nir_iadd_imm(b, k, -1), 3)
+                                    : nir_iadd_imm(b, nir_imul_imm(b, nir_iadd_imm(b, k, -2), 3), 1);
+            nir_def *valid = nir_bcsel(b, list, nir_imm_bool(b, d == 0),
+                                       nir_bcsel(b, line, v_line, nir_bcsel(b, tri, v_tri, v_fan)));
+            nir_def *rec = nir_bcsel(b, line, r_line, nir_bcsel(b, tri, r_tri, r_fan));
+            /* the list record keeps its own (first-vertex) base; the strip records are from the instance's base */
+            nir_def *roff = nir_bcsel(b, list, nir_imul_imm(b, rec_list, stride),
+                                      nir_imul_imm(b, nir_iadd(b, ib, rec), stride));
+            nir_push_if(b, valid);
+            nir_store_global_2x32(b, data, nir_uadd64_32(b, blo, bhi, nir_iadd(b, field, roff)), .write_mask = wm,
+                                  .align_mul = 4);
+            nir_pop_if(b, NULL);
+         }
+         /* fan: vertex 0 is slot 2 of every primitive */
+         nir_push_if(b, nir_iand(b, fan, nir_ieq_imm(b, k, 0)));
+         {
+            nir_variable *pv = nir_local_variable_create(b->impl, glsl_uint_type(), "apple_xfb_fan");
+            nir_store_var(b, pv, nir_imm_int(b, 0), 1);
+            nir_push_loop(b);
+            {
+               nir_def *pi = nir_load_var(b, pv);
+               nir_break_if(b, nir_uge(b, pi, np));
+               nir_def *roff = nir_imul_imm(b, nir_iadd(b, ib, nir_iadd_imm(b, nir_imul_imm(b, pi, 3), 2)), stride);
+               nir_store_global_2x32(b, data, nir_uadd64_32(b, blo, bhi, nir_iadd(b, field, roff)),
+                                     .write_mask = wm, .align_mul = 4);
+               nir_store_var(b, pv, nir_iadd_imm(b, pi, 1), 1);
+            }
+            nir_pop_loop(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      }
+#undef XFB_PC
       nir_instr_remove(&intr->instr);
       return true;
    }
@@ -1804,7 +1903,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                                                    .keep_outputs = true };
       NIR_PASS(_, nir, nir_io_add_intrinsic_xfb_info);
       NIR_PASS(_, nir, nir_lower_xfb_to_stores, &xo);
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_xfb_sysvals, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_xfb_sysvals, nir_metadata_none, data);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa); /* the fan loop's counter */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
       if (getenv("G4P_XFBDBG"))
          nir_print_shader(nir, stderr);
    }

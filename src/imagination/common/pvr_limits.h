@@ -46,7 +46,7 @@
  * 64-bit record base addresses, then the draw's vertex count
  */
 #define PVR_APPLE_XFB_OFFSET (PVR_MAX_PUSH_CONSTANTS_SIZE + 16)
-#define PVR_APPLE_XFB_SIZE 40 /* 4 record bases, the vertex count, the vertex index limit (dwords) */
+#define PVR_APPLE_XFB_SIZE 48 /* 4 record bases, vertex count, vertex index limit, strip mode, first vertex (dwords) */
 
 #define PVR_LINE_WIDTH_MIN (1.0f / 16.0f)
 #define PVR_LINE_WIDTH_MAX 16.0f

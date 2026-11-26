@@ -52,6 +52,12 @@ typedef struct _pco_vs_data {
 
    nir_xfb_info *xfb_info;
 
+   /*
+    * apple-g4p: the pipeline's static topology for transform feedback capture: 0 a list (or dynamic), 1 line strip,
+    * 2 triangle strip, 3 fan (pco_nir.c apple_lower_xfb_sysvals emits the strip stores for that one only)
+    */
+   unsigned apple_xfb_topo;
+
    unsigned f32_smooth; /** Number of F32 linear varyings. */
    unsigned f32_flat; /** Number of F32 flat varyings. */
    unsigned f32_npc; /** Number of F32 NPC varyings. */
