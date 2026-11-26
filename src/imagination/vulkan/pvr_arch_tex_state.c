@@ -545,7 +545,16 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       }
    }
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
-   state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format) | apple_int_kind << 24;
+   /*
+    * apple-g4p (9.69): bits 27..30, the lanes that carry the format's data after the view swizzle (the others are
+    * the swizzle's constants 0 / 1, which the UNORM sample returns as 0.0 / 1.0): the shader converts only those
+    */
+   uint32_t apple_data_lanes = 0;
+   for (unsigned l = 0; l < 4; l++)
+      if (info->swizzle[l] <= PIPE_SWIZZLE_W)
+         apple_data_lanes |= 1u << l;
+   state->meta[PCO_IMAGE_META_PCK_INFO] =
+      setup_pck_info(info->format) | apple_int_kind << 24 | (apple_int_kind ? apple_data_lanes << 27 : 0);
    if (getenv("G4P_TEXDBG")) /* the state words as the iOS captures print them (tools/g4pisa/texcap.py) */
       mesa_loge("g4p: tex state type %d layout %d: %08x %08x %08x %08x meta %08x %08x", info->type, mem_layout,
                 (uint32_t)state->words[0], (uint32_t)(state->words[0] >> 32), (uint32_t)state->words[1],

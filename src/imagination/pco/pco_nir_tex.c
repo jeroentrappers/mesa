@@ -956,10 +956,18 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          nir_def *wide = nir_uge_imm(b, kind, 3);
          nir_def *scale = nir_bcsel(b, wide, nir_imm_float(b, 65535.0f), nir_imm_float(b, 255.0f));
          nir_def *u = nir_f2u32(b, nir_ffma(b, v, scale, nir_imm_float(b, 0.5f)));
-         nir_def *sh = nir_bcsel(b, wide, nir_imm_int(b, 16), nir_imm_int(b, 24));
-         nir_def *sx = nir_ishr(b, nir_ishl(b, u, sh), sh);
+         /* sign extension without shifts by a register amount: u - (u >= half ? range : 0) */
+         nir_def *half = nir_bcsel(b, wide, nir_imm_int(b, 0x8000), nir_imm_int(b, 0x80));
+         nir_def *range = nir_bcsel(b, wide, nir_imm_int(b, 0x10000), nir_imm_int(b, 0x100));
+         nir_def *sx = nir_isub(b, u, nir_bcsel(b, nir_uge(b, u, half), range, nir_imm_int(b, 0)));
          nir_def *is_signed = nir_ieq_imm(b, nir_iand_imm(b, kind, 1), 0); /* 2, 4 */
          nir_def *conv = nir_bcsel(b, is_signed, sx, u);
+         /*
+          * 9.69: a lane the view swizzle makes a constant (R8I's alpha: 1.0 from the UNORM sample) is that constant,
+          * 0 or 1, not 255 (sign-extended to -1: GLES3 texture.format.sized.*r8i / rg16i / rgb8i, alpha off by 255)
+          */
+         nir_def *data_lane = nir_ine_imm(b, nir_iand_imm(b, pck, 1u << (27 + c)), 0);
+         conv = nir_bcsel(b, data_lane, conv, nir_f2u32(b, v));
          chans[c] = nir_bcsel(b, nir_ieq_imm(b, kind, 0), v, conv);
       }
       result = nir_vec(b, chans, result->num_components);
