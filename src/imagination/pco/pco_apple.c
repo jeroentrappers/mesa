@@ -1038,7 +1038,10 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       const bool tao = pco_instr_get_mod(instr, PCO_OP_MOD_TAO);
       /* the explicit-level form (W3 0x09a8, u, v, level, address) is not in the captures: G4P_TAOLOD=1 */
-      if (tao && (e->shader->stage != MESA_SHADER_FRAGMENT || dim != PCO_DIM_2D ||
+      /* vertex shaders: G4P_TAOVTX=1 (W3 0x09a8, the fragment explicit-level form) / 2 (W3 0x05a8), probe */
+      const char *taovtx = getenv("G4P_TAOVTX");
+      if (tao && ((e->shader->stage != MESA_SHADER_FRAGMENT && !(e->shader->stage == MESA_SHADER_VERTEX && taovtx)) ||
+                  dim != PCO_DIM_2D ||
                   (lod != PCO_LOD_MODE_BIAS && !(lod == PCO_LOD_MODE_REPLACE && getenv("G4P_TAOLOD"))) ||
                   coords + 5 > APPLE_MAX_REG + 1))
          return false;
@@ -1095,7 +1098,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       /* G4P_ARRBITS=1: iOS's array bits (they hung with Mesa's twiddled array states: the layer is read anyway) */
       const bool arrbits = (arr && getenv("G4P_ARRBITS")) || tao;
       EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
-           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
+           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? (tao && taovtx && taovtx[0] == '1' ? 0x09a8 : 0x05a8) : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
            (uint16_t)(0x0100 | 2 * cr), vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);

@@ -1265,6 +1265,10 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    case nir_texop_txb:
    case nir_texop_txl:
       break;
+   case nir_texop_txd: /* textureGrad: the level from the given direction gradients (G4P_TAO=1) */
+      if (!getenv("G4P_TAO") || getenv("G4P_NOCUBELOD"))
+         return false;
+      break;
    default:
       return false;
    }
@@ -1300,14 +1304,17 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
     * projected on each pixel's own face: ds = (dsc ma - sc dma) / (2 ma^2), lod = log2(max |d(s, t)| x size).
     * Fragment shaders, implicit level / bias. G4P_NOCUBELOD=1: off.
     */
-   if ((tex->op == nir_texop_tex || tex->op == nir_texop_txb) && b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+   const bool grad = tex->op == nir_texop_txd;
+   if ((grad || ((tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
+                 b->shader->info.stage == MESA_SHADER_FRAGMENT)) &&
        getenv("G4P_TAO") && !getenv("G4P_NOCUBELOD") && x->bit_size == 32) {
       nir_def *size = nir_channel(b, nir_build_texture_query(b, tex, nir_texop_txs, tex->is_array ? 3 : 2,
                                                              nir_type_int32, false, false), 0);
       nir_def *sizef = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
       nir_def *rho = NULL;
       for (unsigned k = 0; k < 2; k++) {
-         nir_def *d = k ? nir_ddy(b, coord) : nir_ddx(b, coord);
+         nir_def *d = grad ? tex->src[nir_tex_instr_src_index(tex, k ? nir_tex_src_ddy : nir_tex_src_ddx)].src.ssa
+                      : k ? nir_ddy(b, coord) : nir_ddx(b, coord);
          nir_def *dx = nir_channel(b, d, 0), *dy = nir_channel(b, d, 1), *dz = nir_channel(b, d, 2);
          nir_def *dsc = nir_bcsel(b, is_x, nir_bcsel(b, xp, nir_fneg(b, dz), dz),
                                   nir_bcsel(b, is_y, dx, nir_bcsel(b, zp, dx, nir_fneg(b, dx))));
@@ -1328,6 +1335,10 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
          lod = nir_fadd(b, lod, tex->src[bi].src.ssa);
          nir_tex_instr_remove_src(tex, bi);
       }
+      if (grad) {
+         nir_tex_instr_remove_src(tex, nir_tex_instr_src_index(tex, nir_tex_src_ddx));
+         nir_tex_instr_remove_src(tex, nir_tex_instr_src_index(tex, nir_tex_src_ddy));
+      }
       nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
       tex->op = nir_texop_txl;
    }
@@ -1338,6 +1349,96 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    tex->is_array = true;
    tex->coord_components = 3;
+   return true;
+}
+
+/*
+ * apple-g4p (9.69): textureGrad on 2D textures and 2D arrays (and the cube faces / 3D slices lowered to them) as an
+ * explicit level: the A8 encoder has bias / level forms only (the address override too, G4P_TAO=1). G4P_NOTXD=1: off. lod = log2(max(|ddx| w, |ddy| h)) with the
+ * gradients scaled per axis (isotropic, as Rogue's lower_txd).
+ */
+static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   /* 2D arrays need the override path (G4P_TAO=1); plain 2D takes the explicit-level sample already */
+   if (tex->op != nir_texop_txd || (tex->is_array && !getenv("G4P_TAO")) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       tex->is_shadow ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+      return false;
+   const int xi = nir_tex_instr_src_index(tex, nir_tex_src_ddx), yi = nir_tex_instr_src_index(tex, nir_tex_src_ddy);
+   if (xi < 0 || yi < 0 || tex->src[xi].src.ssa->bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   const unsigned nc = tex->is_array ? 3 : 2;
+   nir_def *size = nir_i2f32(b, nir_imax(b, nir_trim_vector(b, nir_build_texture_query(b, tex, nir_texop_txs, nc,
+                                                                                      nir_type_int32, false, false), 2),
+                                        nir_imm_int(b, 1)));
+   nir_def *dx = nir_fmul(b, tex->src[xi].src.ssa, size), *dy = nir_fmul(b, tex->src[yi].src.ssa, size);
+   nir_def *rho = nir_fmax(b, nir_fsqrt(b, nir_fdot(b, dx, dx)), nir_fsqrt(b, nir_fdot(b, dy, dy)));
+   nir_def *lod = nir_flog2(b, nir_fmax(b, rho, nir_imm_float(b, 1e-20f)));
+   nir_tex_instr_remove_src(tex, nir_tex_instr_src_index(tex, nir_tex_src_ddx));
+   nir_tex_instr_remove_src(tex, nir_tex_instr_src_index(tex, nir_tex_src_ddy));
+   nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
+   tex->op = nir_texop_txl;
+   return true;
+}
+
+/*
+ * apple-g4p (9.69): texel offsets of float samples folded into the coordinates: the A8 encoder has no lookup
+ * (.soo) form, so the offset was dropped (GLES3 texture_functions.*offset*). u' = u + offset / size at the level:
+ * the explicit level rounded (txl), level 0 otherwise (exact for magnification and the base level). 2D / 2D arrays
+ * (cube / 3D already lowered). G4P_NOTEXOFF=1: off.
+ */
+static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
+      return false;
+   const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset), ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (oi < 0 || ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+      return false;
+   nir_def *coord = tex->src[ci].src.ssa;
+   if (coord->bit_size != 32 || nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *size = nir_trim_vector(b, nir_build_texture_query(b, tex, nir_texop_txs, tex->is_array ? 3 : 2,
+                                                             nir_type_int32, false, false), 2);
+   /* implicit level (fragment): the level from the coordinate derivatives, so the offset is the level's texels */
+   /* (bias samples keep the hardware level: with the derived level + bias GLES3 textureoffset.*_bias_* failed) */
+   if (tex->op == nir_texop_tex && b->shader->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOOFFLOD")) {
+      nir_def *sz = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
+      nir_def *uv = nir_trim_vector(b, coord, 2);
+      nir_def *dx = nir_fmul(b, nir_ddx(b, uv), sz), *dy = nir_fmul(b, nir_ddy(b, uv), sz);
+      nir_def *rho = nir_fmax(b, nir_fsqrt(b, nir_fdot(b, dx, dx)), nir_fsqrt(b, nir_fdot(b, dy, dy)));
+      nir_def *lod = nir_flog2(b, nir_fmax(b, rho, nir_imm_float(b, 1e-20f)));
+      const int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+      if (bi >= 0) {
+         lod = nir_fadd(b, lod, tex->src[bi].src.ssa);
+         nir_tex_instr_remove_src(tex, bi);
+      }
+      nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
+      tex->op = nir_texop_txl;
+   }
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   if (li >= 0) {
+      nir_def *level = nir_imax(b, nir_f2i32(b, nir_fround_even(b, tex->src[li].src.ssa)), nir_imm_int(b, 0));
+      size = nir_ushr(b, size, level);
+   }
+   nir_def *sizef = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
+   const int oi2 = nir_tex_instr_src_index(tex, nir_tex_src_offset); /* sources moved with the bias removed */
+   nir_def *off = nir_fdiv(b, nir_i2f32(b, nir_trim_vector(b, tex->src[oi2].src.ssa, 2)), sizef);
+   nir_def *c[4];
+   for (unsigned i = 0; i < tex->coord_components; i++)
+      c[i] = i < 2 ? nir_fadd(b, nir_channel(b, coord, i), nir_channel(b, off, i)) : nir_channel(b, coord, i);
+   nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src, nir_vec(b, c, tex->coord_components));
+   nir_tex_instr_remove_src(tex, oi2);
    return true;
 }
 
@@ -1634,6 +1735,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_3d, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_1D"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_1d, nir_metadata_control_flow, NULL);
+   if (ctx->apple_usc && !getenv("G4P_NOTXD"))
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txd_array, nir_metadata_control_flow, NULL);
+   if (ctx->apple_usc && !getenv("G4P_NOTEXOFF"))
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_offset, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_NOTXF"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txf, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
