@@ -2833,6 +2833,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        !apple_map_homes(&e, shader))
       mesa_loge("pco/apple: home reuse failed: more than %u values live above r31 at once", PCO_APPLE_MAX_HOMES);
    if (e.cs) {
+      if (getenv("G4P_REGDBG"))
+         mesa_loge("pco/apple: compute: nscratch %u nvtx %u temps %u spilled %u", e.nscratch, e.nvtx,
+                   shader->data.common.temps, shader->data.common.spilled_temps);
       e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
       e.nvtx = CS_TEMPS;
       e.max_temp = CS_TEMPS;

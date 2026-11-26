@@ -1053,6 +1053,71 @@ static void g4p_mrt_eot(uint16_t w[33], unsigned n)
    b[64] = 0x00, b[65] = 0x80;
 }
 
+/*
+ * apple-g4p (9.69): the A8's VDM does not follow a stream link with return (bit 28) and its STREAM_RETURN: a draw
+ * in a secondary command buffer, linked that way, hung the TA (Vulkan binding_model.shader_access.secondary_cmd_buf
+ * 58 device losses; g4pvk G4PVK_SEC=1: the same blocks as inline, only behind the call). Before each render the call
+ * becomes a plain link and the callee's return a plain link back (the return is the last dword of its stream
+ * buffer, which keeps a link's space after it). A callee can be called from several streams: its patched returns
+ * are remembered and pointed at the current caller's continuation. G4P_NOFLATLINK=1: as recorded.
+ */
+static struct {
+   uint64_t va[512];
+   unsigned n;
+} g4p_patched_returns;
+
+static bool g4p_is_patched_return(uint64_t va)
+{
+   for (unsigned i = 0; i < g4p_patched_returns.n; i++)
+      if (g4p_patched_returns.va[i] == va)
+         return true;
+   return false;
+}
+
+static void g4p_flatten_vdm_calls(struct g4p_winsys *g, uint64_t va0)
+{
+   uint64_t va = va0, ret[8];
+   unsigned depth = 0;
+   for (unsigned guard = 0; guard < 4096; guard++) {
+      uint32_t *w = g4p_cpu_ptr(g, va);
+      if (!w)
+         return;
+      const uint32_t t = w[0] >> 29;
+      if (depth && (t == 5 || g4p_is_patched_return(va))) {
+         /* the callee's end: a link back to the caller's continuation */
+         const uint64_t back = ret[--depth];
+         if (!g4p_is_patched_return(va) && g4p_patched_returns.n < ARRAY_SIZE(g4p_patched_returns.va))
+            g4p_patched_returns.va[g4p_patched_returns.n++] = va;
+         w[0] = 4U << 29 | (uint32_t)((back >> 32) & 0xff);
+         w[1] = (uint32_t)back & ~3U;
+         va = back;
+         continue;
+      }
+      unsigned k = 1;
+      if (t == 0) k = 2;
+      else if (t == 1) k = 3;
+      else if (t == 2) k = 1 + ((w[0] >> 28) & 1) + ((w[0] >> 27) & 1) + 3 * ((w[0] >> 26) & 1);
+      else if (t == 3) k = 1 + ((w[0] >> 28) & 1) + ((w[0] >> 27) & 1) + ((w[0] >> 26) & 1) + ((w[0] >> 25) & 1) + ((w[0] >> 24) & 1);
+      else if (t == 4) k = 2 + 2 * ((w[0] >> 27) & 1);
+      else if (t == 5 || t == 6 || t == 7)
+         return;
+      if (t == 4) {
+         const uint64_t to = (uint64_t)(w[0] & 0xff) << 32 | (w[1] & ~3U);
+         if ((w[0] >> 28) & 1) {
+            if (depth >= ARRAY_SIZE(ret) || ((w[0] >> 27) & 1))
+               return; /* nested too deep, or a conditional call: left as recorded */
+            ret[depth++] = va + 4 * k;
+            w[0] &= ~(1U << 28);
+         } else if (depth) {
+            /* a plain link inside a callee: a buffer extension, or a call already flattened: follow it */
+         }
+         va = to;
+         continue;
+      }
+      va += 4 * k;
+   }
+}
+
 static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                                   const struct pvr_winsys_render_submit_info *info,
                                   const struct pvr_device_info *dev_info, struct vk_sync *signal_sync_geom,
@@ -1210,6 +1275,51 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(ta, 0x08c, sbase + ST_TA_CODE + 0x10);
    w32(ta, 0x090, sbase + ST_TA_TASK);
    w64(ta, 0x0a0, vdm_stream); /* VDM_CTRL_STREAM_BASE */
+   if (!getenv("G4P_NOFLATLINK"))
+      g4p_flatten_vdm_calls(to_g4p_ws(ws), vdm_stream);
+   if (getenv("G4P_VDMDUMP")) {
+      /* debug (9.69): Mesa's VDM control stream block by block, links (and their returns) followed */
+      uint64_t va = vdm_stream, ret[8];
+      unsigned depth = 0;
+      for (unsigned guard = 0; guard < 400; guard++) {
+         const uint32_t *w = g4p_cpu_ptr(to_g4p_ws(ws), va);
+         if (!w) {
+            mesa_loge("g4p vdm: %#" PRIx64 " not readable", va);
+            break;
+         }
+         const uint32_t t = w[0] >> 29;
+         unsigned k = 1;
+         static const char *const names[8] = { "ppp", "pds", "vdm", "index", "link", "return", "terminate", "?7" };
+         if (t == 0) k = 2;
+         else if (t == 1) k = 3;
+         else if (t == 2) k = 1 + ((w[0] >> 28) & 1) + ((w[0] >> 27) & 1) + 3 * ((w[0] >> 26) & 1);
+         else if (t == 3) k = 1 + ((w[0] >> 28) & 1) + ((w[0] >> 27) & 1) + ((w[0] >> 26) & 1) + ((w[0] >> 25) & 1) + ((w[0] >> 24) & 1);
+         else if (t == 4) k = 2 + 2 * ((w[0] >> 27) & 1);
+         char line[160];
+         int o = snprintf(line, sizeof(line), "g4p vdm: %*s%#" PRIx64 " %-9s", 2 * depth, "", va, names[t]);
+         for (unsigned u = 0; u < k && o < (int)sizeof(line) - 10; u++)
+            o += snprintf(line + o, sizeof(line) - o, " %08x", w[u]);
+         mesa_loge("%s", line);
+         if (t == 6)
+            break;
+         if (t == 4) {
+            const uint64_t to = (uint64_t)(w[0] & 0xff) << 32 | (w[1] & ~3U);
+            if ((w[0] >> 28) & 1) {
+               if (depth < ARRAY_SIZE(ret))
+                  ret[depth++] = va + 4 * k;
+            }
+            va = to;
+            continue;
+         }
+         if (t == 5) {
+            if (!depth)
+               break;
+            va = ret[--depth];
+            continue;
+         }
+         va += 4 * k;
+      }
+   }
    w32(ta, 0x3ac, 0x88);
    w32(ta, 0x3b0, 2);
    w32(ta, 0x3b4, (ALIGN_POT(w, 16) - 1) | (h - 1) << 16);
