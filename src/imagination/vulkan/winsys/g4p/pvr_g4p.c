@@ -81,6 +81,7 @@
 #define ST_TAU2 0x0a80     /* its two-target form (Apple's mrt2, 9.69) */
 #define ST_PBE 0x1000      /* per submission: Apple PBE state block (9.09) */
 #define ST_BGD 0x1200      /*   background DMA table: Mesa's, address without flag bits */
+#define ST_BGZERO 0x1280   /*   16 zero bytes: the background of renders Mesa gives none (9.69) */
 #define ST_BG_USC2 0x1300  /*   background program with the clear colour as immediates (f16 pairs, 9.08) */
 #define ST_LOAD_USC 0x1400 /*   Apple's A8 colour load program (render-pass loads, 9.62) */
 #define ST_LOADC 0x1480    /*   per submission: its 14 common dwords (texture state, sampler, position matrix) */
@@ -1390,10 +1391,26 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       /* Mesa's background data: {address (flags in bits 62..63), DMA control}: the address bits only (iOS's form) */
       uint32_t bg_data = (uint32_t)(pds_bgnd[1] >> 32);
       const uint32_t *mbg = g4p_cpu_ptr(g, G4P_CODE_BASE + bg_data);
+      /*
+       * 9.69: no background data (a render that neither clears nor loads, e.g. Zink's PBO upload into an RGBA8I
+       * texture): it read address 0 (MMU fault, hung GPU, GLES3 teximage2d_pbo.rgba8i). It runs as a clear to zero
+       * from a static zero block, so the target's words are set up as for any clear. G4P_NOZEROBG=1: as before.
+       */
+      uint32_t zero_mbg[4];
+      const bool zero_bg = !mbg && !bg_data && !load_usc && !getenv("G4P_NOZEROBG");
+      if (zero_bg) {
+         const uint64_t zva = G4P_STATIC_VA + ST_BGZERO;
+         memset(m + ST_BGZERO, 0, 64);
+         zero_mbg[0] = (uint32_t)zva;
+         zero_mbg[1] = (uint32_t)(zva >> 32);
+         zero_mbg[2] = 0x90000004;
+         zero_mbg[3] = 0;
+         mbg = zero_mbg;
+      }
       if (mbg) {
          uint32_t *bgd = (uint32_t *)(m + ST_BGD);
          const uint64_t src = ((uint64_t)mbg[1] << 32 | mbg[0]) & 0xffffffffffULL;
-         const uint32_t *col = g4p_cpu_ptr(g, src);
+         const uint32_t *col = zero_bg ? (const uint32_t *)(m + ST_BGZERO) : g4p_cpu_ptr(g, src);
          bgd[0] = (uint32_t)src;
          bgd[1] = (uint32_t)(src >> 32);
          bgd[2] = (mbg[2] & ~0xfffu) | 4; /* iOS loads 4 dwords (T30: 0x90000004) */

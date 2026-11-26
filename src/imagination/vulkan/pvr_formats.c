@@ -393,10 +393,12 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
        * 9.69: 8 / 16-bit integer R / RG / RGBA targets (pack mode with the raw conversion, the shader's packed
        * bytes in one or two registers; g4pvk RTFMT=* TRI=Q exact). RGB10A2UI is not (its store was wrong).
        */
-      const bool int_small = (vk_format == VK_FORMAT_R8_UINT || vk_format == VK_FORMAT_R8_SINT ||
-                              vk_format == VK_FORMAT_R8G8_UINT || vk_format == VK_FORMAT_R8G8_SINT ||
+      /* R8 / RG8 / R16 (one or two bytes a pixel) hung a render in GLES3 teximage2d_pbo.r8ui: G4P_INTRT8=1 */
+      const bool narrow_ok = getenv("G4P_INTRT8") != NULL;
+      const bool int_small = (((vk_format == VK_FORMAT_R8_UINT || vk_format == VK_FORMAT_R8_SINT ||
+                                vk_format == VK_FORMAT_R8G8_UINT || vk_format == VK_FORMAT_R8G8_SINT ||
+                                vk_format == VK_FORMAT_R16_UINT || vk_format == VK_FORMAT_R16_SINT) && narrow_ok) ||
                               vk_format == VK_FORMAT_R8G8B8A8_UINT || vk_format == VK_FORMAT_R8G8B8A8_SINT ||
-                              vk_format == VK_FORMAT_R16_UINT || vk_format == VK_FORMAT_R16_SINT ||
                               vk_format == VK_FORMAT_R16G16_UINT || vk_format == VK_FORMAT_R16G16_SINT ||
                               vk_format == VK_FORMAT_R16G16B16A16_UINT || vk_format == VK_FORMAT_R16G16B16A16_SINT) &&
                              !getenv("G4P_NOINTRT");
