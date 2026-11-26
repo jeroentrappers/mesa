@@ -11,3 +11,13 @@ libpowervr_noop_drm_shim = shared_library(
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
+
+# apple-g4p (the Apple A8 GPU): no-op shim for compiling / encoding without the device (g4p_noop.c)
+libapple_g4p_noop_drm_shim = shared_library(
+  'apple_g4p_noop_drm_shim',
+  'g4p_noop.c',
+  include_directories: [inc_imagination, inc_include, inc_src],
+  dependencies: [dep_drm_shim],
+  gnu_symbol_visibility : 'hidden',
+  install : true,
+)
