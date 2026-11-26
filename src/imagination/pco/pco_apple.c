@@ -1097,8 +1097,10 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned slot = smp / 4;
       /* G4P_ARRBITS=1: iOS's array bits (they hung with Mesa's twiddled array states: the layer is read anyway) */
       const bool arrbits = (arr && getenv("G4P_ARRBITS")) || tao;
-      EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
-           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? (tao && taovtx && taovtx[0] == '1' ? 0x09a8 : 0x05a8) : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
+      /* G4P_TAOVTX=3: a vertex address-override sample in the fragment encoding (391a, W3 0x09a8), probe */
+      const bool vfrag = vtx && tao && taovtx && taovtx[0] == '3';
+      EMIT(e, (uint16_t)((vtx && !vfrag ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
+           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? (tao && taovtx && (taovtx[0] == '1' || taovtx[0] == '3') ? 0x09a8 : 0x05a8) : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
            (uint16_t)(0x0100 | 2 * cr), vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
