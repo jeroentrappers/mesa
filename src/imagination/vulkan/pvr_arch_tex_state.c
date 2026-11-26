@@ -526,6 +526,12 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          if (rows && rows < (1u << 31) && tall <= (1u << 14)) {
             state->words[0] = (state->words[0] & ~(((uint64_t)0x3fff) << 48)) | (tall - 1) << 48;
             state->meta[PCO_IMAGE_META_LAYER_SIZE] = 1u << 31 | (uint32_t)rows;
+            /*
+             * one level: the hardware would walk the tall image's own chain past the allocation (MMU fault, GLES3
+             * texture.filtering cube / 2d_array / 3d with mipmaps); word 1 of the stride form: num_mip_levels in bits
+             * 60..63, mipmaps_present bit 15
+             */
+            state->words[1] &= ~((0xfULL << 60) | (1ULL << 15));
          }
       }
    }
