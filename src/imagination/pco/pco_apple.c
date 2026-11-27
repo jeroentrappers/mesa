@@ -602,6 +602,13 @@ static unsigned new_scratch(struct apple_enc *e)
       if (b <= APPLE_MAX_REG)
          return b;
    }
+   if (r > APPLE_MAX_REG && getenv("G4P_WSIDBG") && cur_igrp) {
+      char ops[160] = "";
+      for (unsigned p = 0; p < ARRAY_SIZE(cur_igrp->instrs); p++)
+         if (cur_igrp->instrs[p] && strlen(ops) + 24 < sizeof(ops))
+            snprintf(ops + strlen(ops), sizeof(ops) - strlen(ops), " %s", pco_op_info[cur_igrp->instrs[p]->op].str);
+      mesa_loge("pco/apple: scratch r%u in group:%s (group scratch from r%u)", r, ops, e->grp_scratch);
+   }
    if (r > APPLE_MAX_REG)
       unsupported(e, "scratch registers", r);
    e->max_temp = MAX2(e->max_temp, r + 1);
@@ -758,6 +765,26 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned ra = int_src(e, a);
       if (ra == ~0U)
          return false;
+      const unsigned rd = hw_reg(e, group_src(igrp, igrp->dests.w[0]));
+      if (!getenv("G4P_IMADDCHAIN") && rd <= APPLE_MAX_REG && rd != ra && rd != c) {
+         /* no scratch: the constant into the destination (a different register from both sources) */
+         enc_mov_imm(e, REG(rd), m);
+         enc_alu2(e, REG(rd), rd, ra, ALU_IMUL);
+         enc_alu2(e, REG(rd), rd, c, ALU_IADD);
+         return !e->failed;
+      }
+      if (!getenv("G4P_IMADDCHAIN")) {
+         /*
+          * the constant into one scratch register and the full 32 x 32 multiply (00a2, A8-GPU-MODEL 11: the low 32
+          * bits), then the add: one scratch register instead of the shift / add chain's two (fragment programs with
+          * few registers left: GLES3.1 separate_shader.random refused for scratch past r31 in imadd32)
+          */
+         const unsigned t = new_scratch(e);
+         enc_mov_imm(e, REG(t), m);
+         enc_alu2(e, REG(t), t, ra, ALU_IMUL);
+         enc_alu2(e, dst, t, c, ALU_IADD);
+         return !e->failed;
+      }
       const unsigned pw = new_scratch(e), acc = new_scratch(e);
       bool have = false;
       enc_alu2(e, REG(pw), ra, ra, ALU_OR);
@@ -1358,6 +1385,17 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          EMIT(e, e->fs ? 0x0199 : 0x1199, dst,
               (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | h << 2) << 8), 0x0120, 0x0460);
          return !e->failed;
+      }
+      if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
+          igrp->hdr.rpt <= 1 && dst && rs > 31 && rs < 128 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) &&
+          !getenv("G4P_NOPCKHOME")) {
+         /* a source above r31 (a relocated vertex input / home: GLES3 shaders.random.all_features.vertex.80): copied */
+         const unsigned lsc = e->nscratch <= APPLE_MAX_REG ? e->nscratch : reload_scratch(e);
+         if (lsc != ~0U) {
+            enc_home_read(e, reg_word(e, lsc), rs);
+            e->max_temp = MAX2(e->max_temp, lsc + 1);
+            rs = lsc;
+         }
       }
       if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
           igrp->hdr.rpt <= 1 && dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {

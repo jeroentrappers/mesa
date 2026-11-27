@@ -6133,9 +6133,19 @@ static VkResult pvr_setup_descriptor_mappings(
             pvr_csb_pack (&point_sampler_words[0],
                           TEXSTATE_SAMPLER_WORD0,
                           sampler) {
-               sampler.addrmode_u = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
-               sampler.addrmode_v = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
-               sampler.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+               /*
+                * apple-g4p: clamp to edge. Clamp to border reads the border-colour table, whose address (host
+                * config +0x188) is never set: every txf through this sampler (uniform texel buffers in compute)
+                * faulted at 0x180 and lost the job (Vulkan robustness.oob_access rba_texel_buffer_uniform_*); the
+                * shader bounds texel buffer indices itself (pco_nir.c apple_bound_texel_buffer). G4P_PTBORDER=1: as before.
+                */
+               const enum ROGUE_TEXSTATE_ADDRMODE am =
+                  cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_PTBORDER")
+                     ? ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE
+                     : ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+               sampler.addrmode_u = am;
+               sampler.addrmode_v = am;
+               sampler.addrmode_w = am;
                sampler.dadjust = ROGUE_TEXSTATE_DADJUST_ZERO_UINT;
                sampler.minfilter = ROGUE_TEXSTATE_FILTER_POINT;
                sampler.magfilter = ROGUE_TEXSTATE_FILTER_POINT;
