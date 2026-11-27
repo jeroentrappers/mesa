@@ -3282,9 +3282,13 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          mask_at = enc_halfwords(&e) + 1;
          EMIT(&e, 0x01c8, 0, 0x0101, 0x0120, 0x46d1);
       }
-      /* the relocated vertex inputs, first: before any temporary (now in their registers) is written */
+      /*
+       * the relocated vertex inputs, first: before any temporary (now in their registers) is written. 9.69: inputs at
+       * r32 and above through the extension-word form (the plain form's 5-bit field read them as r0: found by
+       * tools/g4pisa/a8diff.py, precision.matrixcompmult.lowp_vertex.mat4 with 34 input registers)
+       */
       for (unsigned i = PCO_APPLE_VIN_KEEP; e.vin_home && i < e.vin_total; i++)
-         enc_alu2(&e, reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP), i, i, ALU_OR);
+         enc_alu2_wide(&e, reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP), i, i, ALU_OR);
       if (e.cs) {
          EMIT(&e, 0x3199, REG3(CS_LID), 0x0100, ALU_OR); /* r5 = r0 | r0: the local index */
          EMIT(&e, 0x1516, 0x0004, 0x004d);               /* r2..r4 = workgroup ID (8.74), wait */
