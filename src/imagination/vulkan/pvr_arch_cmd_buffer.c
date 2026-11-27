@@ -8357,7 +8357,8 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
        * arrives exact for any w (g4pvk probes with per-vertex w 1 / 2 / 3, flat-only and mixed shaders; without the
        * bit flat 5.0 read 10.52). G4P_NOFLATPERSP=1: as before.
        */
-      if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_NOFLATPERSP"))
+      if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_NOFLATPERSP") &&
+          !state->gfx_pipeline->fs_data.fs.apple_ones_loc) /* the 1.0 W source: exact without the bit */
          douti_src.perspective = true;
 
       ROGUE_PDSINST_DOUT_FIELDS_DOUTI_SRC_pack(&pds_coeff_program_buffer[off],

@@ -1317,7 +1317,17 @@ static void apple_link_ones(nir_shader *producer, nir_shader *consumer, pco_data
       else if (v->data.interpolation != INTERP_MODE_FLAT)
          any_persp = true;
    }
-   if (!any_np || (any_persp && getenv("G4P_NONPDIV")))
+   /*
+    * no perspective inputs: the 1.0 W source also for flat-only shaders (flat values exact there, no perspective
+    * bit; with pos.w and the bit they come within an ulp, and a split low half near 65535 rounded wrong: GLES3
+    * fragment_out.basic.int.rg32i_highp_*)
+    */
+   bool any_flat = false;
+   nir_foreach_variable_with_modes (v, consumer, nir_var_shader_in) {
+      if (v->data.location >= VARYING_SLOT_VAR0 && v->data.interpolation == INTERP_MODE_FLAT)
+         any_flat = true;
+   }
+   if (any_persp ? (!any_np || getenv("G4P_NONPDIV")) : (!any_np && (!any_flat || getenv("G4P_NOFLATONES"))))
       return;
 
    nir_variable_mode modes[2] = { nir_var_shader_out, nir_var_shader_in };
