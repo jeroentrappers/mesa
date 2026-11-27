@@ -1053,6 +1053,19 @@ static bool apple_flat_needs_bits(nir_shader *consumer, nir_variable *in)
       return false;
    if (getenv("G4P_FLATFLOATALL"))
       return true;
+   /*
+    * with perspective inputs (the real W): every float split (separate_shader.random.11 / 12 / 88 / 124 need it,
+    * and a partial split broke random.65); without them only floats used as bits (whole flat colours stay exact,
+    * their split halves broke rasterization.flatshading strips / fans / wide lines). G4P_FLATFLOATBITS=1: the
+    * bits rule in both.
+    */
+   if (!getenv("G4P_FLATFLOATBITS")) {
+      nir_foreach_variable_with_modes (v, consumer, nir_var_shader_in) {
+         if (v->data.location >= VARYING_SLOT_VAR0 && v->data.interpolation != INTERP_MODE_FLAT &&
+             v->data.interpolation != INTERP_MODE_NOPERSPECTIVE)
+            return true;
+      }
+   }
    nir_foreach_function_impl (impl, consumer) {
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
