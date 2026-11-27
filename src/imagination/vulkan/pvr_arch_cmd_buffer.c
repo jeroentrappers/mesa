@@ -7638,7 +7638,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
       &cmd_buffer->vk.dynamic_graphics_state;
    struct pvr_ppp_state *const ppp_state = &cmd_buffer->state.ppp_state;
    bool skip_fs = fragment_shader_state->is_passthrough &&
-                  !pvr_needs_fs_passthrough(dynamic_state);
+                  !pvr_needs_fs_passthrough(dynamic_state) && !getenv("G4P_NOSKIPFS");
 
    const bool rasterizer_discard = dynamic_state->rs.rasterizer_discard_enable;
    const uint32_t subpass_idx = pass_info->subpass_idx;
@@ -9147,7 +9147,7 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    }
 
    bool skip_fs = fragment_state->is_passthrough &&
-                  !pvr_needs_fs_passthrough(dynamic_state);
+                  !pvr_needs_fs_passthrough(dynamic_state) && !getenv("G4P_NOSKIPFS");
    if (!dynamic_state->rs.rasterizer_discard_enable &&
        state->dirty.fragment_descriptors &&
        state->gfx_pipeline->shader_state.fragment.shader_bo &&
@@ -9562,7 +9562,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    const struct pvr_fragment_shader_state *const fragment_shader_state =
       &gfx_pipeline->shader_state.fragment;
    bool skip_fs = fragment_shader_state->is_passthrough &&
-                  !pvr_needs_fs_passthrough(dynamic_state);
+                  !pvr_needs_fs_passthrough(dynamic_state) && !getenv("G4P_NOSKIPFS");
 
    result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
    if (result != VK_SUCCESS)
