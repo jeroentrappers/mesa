@@ -57,6 +57,8 @@ struct apple_enc {
    unsigned vin_home;      /* vertex: where input PCO_APPLE_VIN_KEEP lives once relocated (0: not relocated) */
    unsigned reload_taken;  /* reload registers r0..r2 taken as scratch in it (homes in use, 9.63) */
    unsigned disc_src;
+   bool disc_const_ok; /* the discard condition is a constant (9.69: discard.basic_always kept its pixels) */
+   uint32_t disc_const;
    unsigned idx_val[2]; /* compute: the register holding index register 0 / 1's value, +1 (0: none; 9.69) */
    bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */
    unsigned pos_reg;    /* fragment: the pixel position x (y in the next), loaded in the prologue; 0 = unused */   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
@@ -1903,6 +1905,14 @@ static bool enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
          return true;
       }
       e->disc_src = hw_reg(e, cr);
+      uint32_t k;
+      e->disc_const_ok = e->disc_src == ~0U && pco_ref_is_reg(cr) && pco_ref_get_reg_class(cr) == PCO_REG_CLASS_CONST &&
+                         pco_const_reg_value(pco_ref_get_reg_index(cr), &k) && !getenv("G4P_NODISCCONST");
+      e->disc_const = e->disc_const_ok ? k : 0;
+      if (e->disc_src == ~0U && !e->disc_const_ok) {
+         unsupported(e, "discard condition register", 0);
+         return true;
+      }
       return true;
    }
    if (!be || be->op != PCO_OP_ALPHAF)
@@ -1917,13 +1927,60 @@ static bool enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
    if (e->disc_src != ~0U) { /* predicated on the preceding tst (the group's condition) */
       enc_mov_imm(e, reg_word(e, sc + 1), 1);
       enc_alu2(e, reg_word(e, 0), e->disc_src == 0 ? sc : e->disc_src, sc + 1, ALU_XOR);
+   } else if (e->disc_const_ok) { /* a constant condition: the same rule, folded */
+      enc_mov_imm(e, reg_word(e, 0), e->disc_const ^ 1);
    } else {
       enc_mov_imm(e, reg_word(e, 0), 1);
    }
    EMIT(e, 0x6004);
    EMIT(e, 0x0198, reg_word(e, 0), (uint16_t)(0x0100 | sc << 2), 0x0154, 0x0038);	/* r0 = t */
    e->disc_src = ~0U;
+   e->disc_const_ok = false;
    return true;
+}
+
+/*
+ * 9.69: a group of two moves (p0: mbyp ft0 = s0; p1: mbyp ft1 = s3; w0, w1 routed from is4 / is5, default ft0 / ft1):
+ * both moves, each into its own destination, both sources read before either write (a swap: the second source
+ * through a scratch register). The generic move path used w0 for both and dropped the second as a move onto itself
+ * (found by tools/g4pisa/a8diff.py: GLES3 shaders.random.basic_expression.combined.42 r2 <-> r3).
+ */
+static bool enc_dual_move_group(struct apple_enc *e, pco_igrp *igrp)
+{
+   const pco_instr *m0 = igrp->instrs[PCO_OP_PHASE_0], *m1 = igrp->instrs[PCO_OP_PHASE_1];
+   if (!m0 || !m1 || m0->op != PCO_OP_MBYP || m1->op != PCO_OP_MBYP || igrp->hdr.end || igrp->hdr.rpt > 1 ||
+       getenv("G4P_NODUALMOVE"))
+      return false;
+   for (unsigned p = PCO_OP_PHASE_1 + 1; p < _PCO_OP_PHASE_COUNT; p++)
+      if (igrp->instrs[p])
+         return false;
+   pco_ref src[2];
+   for (unsigned w = 0; w < 2; w++) {
+      if (pco_ref_is_null(igrp->dests.w[w]))
+         return false;
+      pco_ref sel = igrp->iss.is[4 + w];
+      const enum pco_io ft = pco_ref_is_io(sel) ? pco_ref_get_io(sel) : (w ? PCO_IO_FT1 : PCO_IO_FT0);
+      if (ft == PCO_IO_FT0)
+         src[w] = group_src(igrp, m0->src[0]);
+      else if (ft == PCO_IO_FT1)
+         src[w] = group_src(igrp, m1->src[0]);
+      else
+         return false;
+   }
+   const uint16_t d0 = dst_word(e, igrp->dests.w[0]), d1 = dst_word(e, igrp->dests.w[1]);
+   if (!d0 || !d1)
+      return false;
+   /* the second source is overwritten by the first move: read it first */
+   if (pco_ref_is_reg(src[1]) && pco_ref_is_reg(igrp->dests.w[0]) &&
+       pco_ref_get_reg_class(src[1]) == pco_ref_get_reg_class(igrp->dests.w[0]) &&
+       hw_reg(e, src[1]) != ~0U && hw_reg(e, src[1]) == hw_reg(e, igrp->dests.w[0])) {
+      const unsigned t = new_scratch(e);
+      if (e->failed || !enc_move(e, reg_word(e, t), src[1]) || !enc_move(e, d0, src[0]))
+         return false;
+      enc_alu2(e, d1, t, t, ALU_OR); /* d1 = the saved second source */
+      return !e->failed;
+   }
+   return enc_move(e, d0, src[0]) && enc_move(e, d1, src[1]);
 }
 
 static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
@@ -1932,7 +1989,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
    e->nscratch = e->cs ? e->cs_scratch : e->grp_scratch;
    e->cur_igrp = igrp;
    e->reload_taken = 0;
-   if (enc_discard_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp))
+   if (enc_discard_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp) || enc_dual_move_group(e, igrp))
       return;
    if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && getenv("G4P_WSIDBG"))
       mesa_loge("pco/apple: select not encoded: fs %d fs_mask %u nscratch %u grp_scratch %u dst %04x", e->fs,
@@ -2438,6 +2495,13 @@ static bool enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
 {
    unsigned n_itr = 0, n_pck = 0, n_po = 0, n_other = 0, po_mask = 0;
    bool end_on_po = false;
+   /*
+    * 9.69: the identity shape only (found by tools/g4pisa/a8diff.py: a swizzled pass-through, po0 = pack(v.y, v.z),
+    * was emitted as the plain iterate): the iterate's base register, each pack's source and result, each output's
+    * source; checked below
+    */
+   unsigned itr_base = ~0u, pck_src[2] = { ~0u, ~0u }, pck_dst[2] = { ~0u, ~0u }, po_src[2] = { ~0u, ~0u };
+   bool mods = false;
 
    pco_foreach_func_in_shader (func, shader) {
       if (func->type != PCO_FUNC_TYPE_ENTRYPOINT)
@@ -2454,16 +2518,31 @@ static bool enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
                       pco_ref_get_reg_class(igrp->srcs.s[0]) != PCO_REG_CLASS_COEFF ||
                       pco_ref_get_reg_index(igrp->srcs.s[0]) != 4)
                      return false;
+                  if (pco_ref_is_reg(igrp->srcs.s[3]))
+                     itr_base = pco_ref_get_reg_index(igrp->srcs.s[3]);
                   n_itr++;
                   break;
                case PCO_OP_WDF:
                   break;
                case PCO_OP_PCK:
+                  if (n_pck < 2) {
+                     const pco_ref ps = igrp->srcs.s[2], pd = igrp->dests.w[0];
+                     mods |= ref_has_mods(ps) || igrp->hdr.rpt != 2;
+                     pck_src[n_pck] = pco_ref_is_reg(ps) && pco_ref_get_reg_class(ps) == PCO_REG_CLASS_TEMP
+                                         ? pco_ref_get_reg_index(ps) : ~0u;
+                     pck_dst[n_pck] = pco_ref_is_reg(pd) && pco_ref_get_reg_class(pd) == PCO_REG_CLASS_TEMP
+                                         ? pco_ref_get_reg_index(pd) : ~0u;
+                  }
                   n_pck++;
                   break;
                case PCO_OP_MBYP: {
                   const pco_ref d = igrp->dests.w[0];
                   if (pco_ref_is_reg(d) && pco_ref_get_reg_class(d) == PCO_REG_CLASS_PIXOUT) {
+                     const pco_ref ms = igrp->srcs.s[0];
+                     mods |= ref_has_mods(ms);
+                     if (pco_ref_get_reg_index(d) < 2)
+                        po_src[pco_ref_get_reg_index(d)] =
+                           pco_ref_is_reg(ms) && pco_ref_get_reg_class(ms) == PCO_REG_CLASS_TEMP ? pco_ref_get_reg_index(ms) : ~0u;
                      po_mask |= 1u << pco_ref_get_reg_index(d);
                      n_po++;
                      end_on_po = igrp->hdr.end;
@@ -2478,8 +2557,17 @@ static bool enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
          }
       }
    }
-   if (n_itr != 1 || n_pck != 2 || n_po != 2 || po_mask != 3 || !end_on_po || n_other)
+   if (n_itr != 1 || n_pck != 2 || n_po != 2 || po_mask != 3 || !end_on_po || n_other || mods)
       return false;
+   /* po0 = pack(v.x, v.y), po1 = pack(v.z, v.w): whichever pack comes first */
+   for (unsigned k = 0; k < 2; k++) {
+      unsigned j = 2;
+      for (unsigned i = 0; i < 2; i++)
+         if (pck_dst[i] != ~0u && pck_dst[i] == po_src[k])
+            j = i;
+      if (j == 2 || itr_base == ~0u || pck_src[j] != itr_base + 2 * k)
+         return false;
+   }
 
    EMIT(e, 0x0118, 0xa100, 0x0104, 0x0004); /* iterate the vec4 varying into the output registers (f16) */
    EMIT(e, 0x004d);                         /* wait for the iteration */
