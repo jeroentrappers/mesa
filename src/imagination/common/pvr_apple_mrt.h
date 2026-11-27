@@ -17,7 +17,7 @@
 static inline unsigned pvr_apple_mrt_regs_pipe(enum pipe_format f)
 {
    const struct util_format_description *d = util_format_description(f);
-   if (!d || f == PIPE_FORMAT_NONE || d->colorspace != UTIL_FORMAT_COLORSPACE_RGB && d->colorspace != UTIL_FORMAT_COLORSPACE_SRGB)
+   if (!d || f == PIPE_FORMAT_NONE || (d->colorspace != UTIL_FORMAT_COLORSPACE_RGB && d->colorspace != UTIL_FORMAT_COLORSPACE_SRGB))
       return 0;
    const unsigned nc = d->nr_channels, bs = d->block.bits / 8;
    const bool all32 = d->channel[0].size == 32 && (nc < 2 || d->channel[1].size == 32);
