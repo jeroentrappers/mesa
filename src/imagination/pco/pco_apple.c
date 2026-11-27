@@ -953,7 +953,14 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             enc_alu2(e, REG(t), base, four, ALU_IADD);
             a = t;
          }
-         EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * (d + i)), (uint16_t)(0x0100 | 2 * a), 0x0020);
+         /*
+          * 9.69 (iOS capture 2026-11-27, xtra-fs-cbuf-dyn: `8110 0100 0100 0020`, a 16-byte fragment load): fragment
+          * programs take the bank-1 form, bit 10 clear in W0 and in the destination word (`2110 (0100 | 2 d) ...`);
+          * with the vertex / compute bank-3 bits the fragment load returned nothing (BRINGUP 9.60). G4P_FSLD=1 (test).
+          */
+         const bool fsld = e->fs && getenv("G4P_FSLD");
+         EMIT(e, fsld ? 0x2110 : 0x2510, (uint16_t)((fsld ? 0x0100 : 0x0500) | 2 * (d + i)), (uint16_t)(0x0100 | 2 * a),
+              0x0020);
          if (d + i < 64)
             e->kmask &= ~(1ull << (d + i));
       }
@@ -1287,6 +1294,15 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                         (!pco_instr_get_mod(instr, PCO_OP_MOD_NNCOORDS) || tao)),
                  xlod = !vtx && (lod == PCO_LOD_MODE_REPLACE || (cs_tao && lod == PCO_LOD_MODE_BIAS));
       /*
+       * 9.69 (iOS capture 2026-11-27, re/A8-GPU-MODEL.md section 3): the vertex / compute sample at a per-lane level,
+       * W3 0x0da8 (the constant-level 05a8 + bit 11) with the tail 0x8000 (the constant form's 801c names the shared
+       * dword holding the level), the level in the register after u, v: pco's own vector (u, v, level, address for
+       * the override), so nothing is copied. A bias in compute is the level (no derivatives). G4P_NOVLOD=1: the
+       * constant-level form, as before.
+       */
+      const bool vlod = vtx && !getenv("G4P_NOVLOD") &&
+                        (lod == PCO_LOD_MODE_REPLACE || (e->shader->stage == MESA_SHADER_COMPUTE && lod == PCO_LOD_MODE_BIAS));
+      /*
        * 9.69: a vertex address-override sample takes the address right after u, v (the vertex form's level is not in
        * its vector: ISA.md "Sampling"); with the level there it read the level as the address (MMU fault). u, v and
        * the address are copied together into scratch registers (GLES3 texture_functions.texture.*2darray*_vertex,
@@ -1304,7 +1320,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           */
          enc_alu2(e, reg_word(e, coords + 2), coords + 3, coords + 3, ALU_OR);
          enc_alu2(e, reg_word(e, coords + 3), coords + 4, coords + 4, ALU_OR);
-      } else if (vtx && tao) {
+      } else if (vtx && tao && !vlod) {
          const unsigned sc = e->nscratch;
          if (sc + 4 > APPLE_MAX_REG + 1)
             return false;
@@ -1315,7 +1331,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          e->max_temp = MAX2(e->max_temp, sc + 4);
          cr = sc;
       }
-      if (xlod && dim == PCO_DIM_3D) {
+      if ((xlod || vlod) && dim == PCO_DIM_3D) {
          const unsigned sc = e->nscratch;
          if (sc + 3 > APPLE_MAX_REG + 1)
             return false;
@@ -1345,8 +1361,9 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       /* the address override's bits: W1 bit 15 (.tao) with the bias-level W3 0x0998 (re/A8-GPU-MODEL.md P1) */
       const bool arrbits = tao;
       EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
-           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex), vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
-           (uint16_t)(0x0100 | 2 * cr), vtx ? 0x801c : 0x8000, 0x004d);
+           (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex),
+           vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
+           (uint16_t)(0x0100 | 2 * cr), vlod ? 0x8000 : vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
       return true;
