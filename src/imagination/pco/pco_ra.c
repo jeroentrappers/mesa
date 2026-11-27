@@ -61,6 +61,7 @@ typedef struct _pco_ra_ctx {
 
    unsigned temp_alloc_offset;
    unsigned spilled_temps;
+   unsigned spill_rounds; /* apple-g4p: allocation rounds that spilled (the batch size grows with them) */
 
    pco_ref spill_inst_addr_comps[2];
    pco_ref spill_addr_comps[2];
@@ -396,7 +397,7 @@ static unsigned apple_reload_busy(pco_instr *instr)
 }
 
 /* apple-g4p: a spill into a home above r31 (pco_ra's spilling state with homes) */
-static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
+static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bool reindex)
 {
    const unsigned n = ctx->spilled_temps++;
    const pco_ref home = pco_ref_hwreg(PCO_APPLE_HOME_BASE + n, PCO_REG_CLASS_TEMP);
@@ -452,13 +453,14 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
-   pco_index(func->parent_shader, false);
+   if (reindex)
+      pco_index(func->parent_shader, false);
 }
 
 static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 {
    if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3) {
-      spill_home(spill_index, func, ctx);
+      spill_home(spill_index, func, ctx, true);
       return;
    }
    unsigned spill_offset = ctx->spilled_temps++;
@@ -1011,7 +1013,34 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          abort();
       }
 
-      spill(spill_index, func, ctx);
+      /*
+       * apple-g4p (9.69): several homes a round once a shader keeps spilling: each round re-ran allocation and live
+       * ranges over the whole program, so a large unrolled shader (Vulkan robustness2 unroll ... null_descriptor,
+       * hundreds of spills) took more than 10 minutes to compile. One a round for 8 rounds (small shaders as
+       * before), then twice as many every 8 rounds, up to 32. The SSA indices stay valid until one re-index at the
+       * end. G4P_SPILL1=1: one a round.
+       */
+      const bool batch = func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !getenv("G4P_SPILL1");
+      unsigned nbatch = batch ? MIN2(1u << MIN2(ctx->spill_rounds / 8, 5u), 32u) : 1;
+      ctx->spill_rounds++;
+      if (nbatch > 1) {
+         unsigned picks[32];
+         unsigned np = 0;
+         picks[np++] = spill_index;
+         ra_set_node_spill_cost(ra_graph, spill_index, 0.0f);
+         while (np < nbatch) {
+            const unsigned next = ra_get_best_spill_node(ra_graph);
+            if (next == ~0u)
+               break;
+            picks[np++] = next;
+            ra_set_node_spill_cost(ra_graph, next, 0.0f);
+         }
+         for (unsigned i = 0; i < np; i++)
+            spill_home(picks[i], func, ctx, false);
+         pco_index(func->parent_shader, false);
+      } else {
+         spill(spill_index, func, ctx);
+      }
 
       ralloc_free(ra_regs);
       return false;
