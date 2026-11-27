@@ -162,10 +162,53 @@ static bool apple_ubo_scan(nir_builder *b, nir_intrinsic_instr *intr, void *cb_d
    return false;
 }
 
+/*
+ * apple-g4p (9.69): a fragment uniform-buffer load at a dynamic offset (uniform arrays indexed in a loop or by a
+ * uniform: GLES3 shaders.indexing.uniform_array.*_dynamic_*_fragment, ubo.random) reads nothing on the A8 (fragment
+ * programs cannot load from memory). When its range allows few offsets (range / align_mul <= 32), it becomes a
+ * select over the constant-offset loads of every offset it can take, which then come from the shareds.
+ * G4P_NODYNUBO=1: left as a load.
+ */
+static bool apple_ubo_dyn_select(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo || nir_src_is_const(intr->src[1]))
+      return false;
+   unsigned off = 0;
+   if (apple_const_offset(&intr->src[1], &off))
+      return false;
+   nir_scalar desc = nir_scalar_resolved(intr->src[0].ssa, 0), elem = nir_scalar_resolved(intr->src[0].ssa, 1);
+   if (!nir_scalar_is_const(desc) || !nir_scalar_is_const(elem))
+      return false;
+   const unsigned base = nir_intrinsic_range_base(intr), range = nir_intrinsic_range(intr);
+   const unsigned am = nir_intrinsic_align_mul(intr), ao = nir_intrinsic_align_offset(intr) % MAX2(am, 1);
+   const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
+   if (range == ~0u || !range || am < 4 || range < bytes || intr->def.bit_size != 32)
+      return false;
+   unsigned first = base - base % am + ao;
+   if (first < base)
+      first += am;
+   const unsigned last = base + range - bytes;
+   if (first > last || (last - first) / am + 1 > 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *o = intr->src[1].ssa, *res = NULL;
+   for (unsigned c = first; c <= last; c += am) {
+      nir_def *v = nir_load_ubo(b, intr->def.num_components, intr->def.bit_size, intr->src[0].ssa, nir_imm_int(b, c),
+                                .access = nir_intrinsic_access(intr), .align_mul = am, .align_offset = c % am,
+                                .range_base = c, .range = bytes);
+      res = res ? nir_bcsel(b, nir_ieq_imm(b, o, c), v, res) : v;
+   }
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data)
 {
    pco_common_data *common = &data->common;
    bool progress = false;
+
+   if (common->apple_fs_ubo && shader->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NODYNUBO"))
+      progress |= nir_shader_intrinsics_pass(shader, apple_ubo_dyn_select, nir_metadata_control_flow, NULL);
 
    if (common->apple_fs_ubo) {
       nir_shader_intrinsics_pass(shader, apple_ubo_scan, nir_metadata_all, common);
