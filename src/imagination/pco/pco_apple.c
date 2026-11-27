@@ -61,6 +61,7 @@ struct apple_enc {
    uint32_t disc_const;
    unsigned idx_val[2]; /* compute: the register holding index register 0 / 1's value, +1 (0: none; 9.69) */
    bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */
+   bool fs_noout;       /* fragment: the program writes no colour output (all writes masked, depth only) */
    unsigned pos_reg;    /* fragment: the pixel position x (y in the next), loaded in the prologue; 0 = unused */   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
@@ -2419,9 +2420,20 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       }
       case PCO_OP_WDF:
       case PCO_OP_NOP:
-         /* a fragment program without colour writes (depth-only passes): emit, end (9.60) */
-         if (igrp->hdr.end && e->fs)
+         /*
+          * a fragment program without colour writes (depth-only passes): emit, end (9.60). 9.69: the tile's colour
+          * loaded into the output registers first, so the emit stores what was there: the emit of the unwritten
+          * registers stored garbage under a zero colour write mask, and those draws lost depth writes in part of
+          * their area (GLES3 fragment_ops.depth_stencil, g4pvk TRI=7 G4PVK_ZMASK0=1). G4P_NOEMPTYTILE=1: as before.
+          */
+         if (igrp->hdr.end && e->fs) {
+            if (e->fs_noout && !e->tile_loaded && !getenv("G4P_NOEMPTYTILE")) {
+               EMIT(e, !getenv("G4P_TILELD2") ? (uint16_t)((e->emit_word & 0xf000) | 0x11c) : 0x211c, 0x2900, 0x0200,
+                    0x004d);
+               e->tile_loaded = true;
+            }
             EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000);
+         }
          else if (igrp->hdr.end && !e->cs)
             unsupported(e, "end on a nop", instr->op);
          break;
@@ -3089,6 +3101,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
             }
          }
       }
+      e.fs_noout = !npo;
       npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : 4;
       /*
        * 9.69: one colour target only (no multiple-render-target end of tile on the A8 yet; a render with several
