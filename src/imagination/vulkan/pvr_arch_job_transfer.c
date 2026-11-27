@@ -6040,6 +6040,8 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
       return (uint64_t)y * surf->stride + x;
    const uint32_t w = util_next_power_of_two(MAX2(surf->width, 1)), h = util_next_power_of_two(MAX2(surf->height, 1));
    const unsigned lw = util_logbase2(w), lh = util_logbase2(h), lm = MIN2(lw, lh);
+   /* the larger dimension's bits above the square part (from the unswapped coordinates: a tall image took x's) */
+   const uint64_t extra = (uint64_t)(lw > lh ? x >> lm : y >> lm) << (2 * lm);
    /* the A8's order (9.69, g4pvk TRI=5: exact only so): y in the even bits; G4P_TWXY=1 the other way */
    if (!getenv("G4P_TWXY")) {
       const uint32_t t = x;
@@ -6049,8 +6051,7 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
    uint64_t o = 0;
    for (unsigned b = 0; b < lm; b++)
       o |= (uint64_t)((x >> b) & 1) << (2 * b) | (uint64_t)((y >> b) & 1) << (2 * b + 1);
-   o |= (uint64_t)(lw > lh ? x >> lm : y >> lm) << (2 * lm);
-   return o;
+   return o | extra;
 }
 
 static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf, uint32_t *bpp)
