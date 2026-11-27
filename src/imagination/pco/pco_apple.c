@@ -1278,7 +1278,19 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * the address are copied together into scratch registers (GLES3 texture_functions.texture.*2darray*_vertex,
        * isamplercube_vertex pass)
        */
-      if (vtx && tao) {
+      /*
+       * opt-in (G4P_TAOINPLACE=1): the cases it encoded (robustness2 null-descriptor 2d_array.comp) then sampled a
+       * null descriptor and lost the job, where refused they failed
+       */
+      if (vtx && tao && e->nscratch + 4 > APPLE_MAX_REG + 1 && e->shader->stage == MESA_SHADER_COMPUTE &&
+          getenv("G4P_TAOINPLACE")) {
+         /*
+          * no four scratch registers (compute programs short of registers: Vulkan robustness2 2d_array.comp): the
+          * address moved down over the level in the coordinate vector itself (built for the sample, dead after)
+          */
+         enc_alu2(e, reg_word(e, coords + 2), coords + 3, coords + 3, ALU_OR);
+         enc_alu2(e, reg_word(e, coords + 3), coords + 4, coords + 4, ALU_OR);
+      } else if (vtx && tao) {
          const unsigned sc = e->nscratch;
          if (sc + 4 > APPLE_MAX_REG + 1)
             return false;

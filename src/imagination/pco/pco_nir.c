@@ -935,6 +935,141 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 }
 
+/*
+ * apple-g4p: a fragment shader's descriptor loaded at a dynamic array index (sh<n>[idx0]) has no A8 form (indexed
+ * shared reads unknown; fragment programs get nothing back from memory loads): the descriptor of every element is
+ * loaded at a constant index and the one wanted selected (arrays of up to 16; Vulkan
+ * binding_model.descriptorset_random *.dynindexed.*.frag refused in imadd32 to idx0). G4P_NODYNDESC=1: as before.
+ */
+static unsigned apple_desc_array_len(nir_shader *nir, unsigned set, unsigned binding)
+{
+   nir_foreach_variable_with_modes (v, nir, nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_uniform | nir_var_image) {
+      if (v->data.descriptor_set == set && v->data.binding == binding)
+         return glsl_type_is_array(v->type) ? glsl_get_aoa_size(v->type) : 1;
+   }
+   return 0;
+}
+
+static bool apple_lower_dyn_desc(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vulkan_descriptor)
+      return false;
+   nir_instr *ri_instr = nir_def_instr(intr->src[0].ssa);
+   if (ri_instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *ri = nir_instr_as_intrinsic(ri_instr);
+   if (ri->intrinsic != nir_intrinsic_vulkan_resource_index || nir_src_is_const(ri->src[0]))
+      return false;
+   /* storage buffers only: a uniform buffer's descriptor must stay constant for its lowering (pco_nir_io.c) */
+   if (nir_intrinsic_desc_type(ri) != 7 /* VK_DESCRIPTOR_TYPE_STORAGE_BUFFER */ &&
+       nir_intrinsic_desc_type(ri) != 9 /* VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC */)
+      return false;
+   const unsigned n = apple_desc_array_len(b->shader, nir_intrinsic_desc_set(ri), nir_intrinsic_binding(ri));
+   if (n < 2 || n > 16)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *idx = ri->src[0].ssa, *res = NULL;
+   for (unsigned k = 0; k < n; k++) {
+      nir_def *kk = nir_imm_intN_t(b, k, idx->bit_size); /* before the clone that uses it */
+      nir_intrinsic_instr *ri_k = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &ri->instr));
+      nir_builder_instr_insert(b, &ri_k->instr);
+      nir_src_rewrite(&ri_k->src[0], kk);
+      nir_intrinsic_instr *ld_k = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      nir_builder_instr_insert(b, &ld_k->instr);
+      nir_src_rewrite(&ld_k->src[0], &ri_k->def);
+      res = res ? nir_bcsel(b, nir_ieq_imm(b, idx, k), &ld_k->def, res) : &ld_k->def;
+   }
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
+/* the element k clone of instr, its deref (an array deref of a variable) at the constant index k */
+static nir_def *apple_dyn_clone(nir_builder *b, nir_instr *instr, nir_src *dsrc, nir_deref_instr *arr, unsigned k)
+{
+   nir_deref_instr *nd = nir_build_deref_array_imm(b, nir_deref_instr_parent(arr), k);
+   nir_instr *c = nir_instr_clone(b->shader, instr);
+   nir_builder_instr_insert(b, c);
+   /* the clone's source at the same position as dsrc in the original */
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *o = nir_instr_as_intrinsic(instr), *ci = nir_instr_as_intrinsic(c);
+      for (unsigned i = 0; i < nir_intrinsic_infos[o->intrinsic].num_srcs; i++)
+         if (&o->src[i] == dsrc)
+            nir_src_rewrite(&ci->src[i], &nd->def);
+      return nir_intrinsic_infos[o->intrinsic].has_dest ? &ci->def : NULL;
+   }
+   nir_tex_instr *o = nir_instr_as_tex(instr), *ct = nir_instr_as_tex(c);
+   for (unsigned i = 0; i < o->num_srcs; i++)
+      if (&o->src[i].src == dsrc ||
+          (nir_src_as_deref(o->src[i].src) == arr && (o->src[i].src_type == nir_tex_src_texture_deref ||
+                                                     o->src[i].src_type == nir_tex_src_sampler_deref)))
+         nir_src_rewrite(&ct->src[i].src, &nd->def);
+   return &ct->def;
+}
+
+static nir_def *apple_dyn_ladder(nir_builder *b, nir_instr *instr, nir_src *dsrc, nir_deref_instr *arr, nir_def *idx,
+                                 unsigned k, unsigned n)
+{
+   if (k == n - 1)
+      return apple_dyn_clone(b, instr, dsrc, arr, k);
+   nir_push_if(b, nir_ieq_imm(b, idx, k));
+   nir_def *a = apple_dyn_clone(b, instr, dsrc, arr, k);
+   nir_push_else(b, NULL);
+   nir_def *c = apple_dyn_ladder(b, instr, dsrc, arr, idx, k + 1, n);
+   nir_pop_if(b, NULL);
+   return a ? nir_if_phi(b, a, c) : NULL;
+}
+
+/*
+ * apple-g4p: image / texture ops on a descriptor array at a dynamic index: an if-ladder over the elements, each at a
+ * constant index (Vulkan binding_model.descriptorset_random *.unifindexed.*.frag refused in imadd32 to idx0)
+ */
+static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   nir_src *dsrc = NULL;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      const char *nm = nir_intrinsic_infos[intr->intrinsic].name;
+      if (strncmp(nm, "image_deref_", 12))
+         return false;
+      dsrc = &intr->src[0];
+   } else if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      for (unsigned i = 0; i < tex->num_srcs && !dsrc; i++)
+         if (tex->src[i].src_type == nir_tex_src_texture_deref)
+            dsrc = &tex->src[i].src;
+      if (!dsrc)
+         return false;
+   } else {
+      return false;
+   }
+   nir_deref_instr *arr = nir_src_as_deref(*dsrc);
+   if (!arr || arr->deref_type != nir_deref_type_array || nir_src_is_const(arr->arr.index))
+      return false;
+   nir_deref_instr *parent = nir_deref_instr_parent(arr);
+   if (!parent || parent->deref_type != nir_deref_type_var || !glsl_type_is_array(parent->type))
+      return false;
+   const unsigned n = glsl_get_length(parent->type);
+   if (n == 1) { /* the only valid index */
+      b->cursor = nir_before_instr(&arr->instr);
+      nir_src_rewrite(&arr->arr.index, nir_imm_intN_t(b, 0, arr->arr.index.ssa->bit_size));
+      return true;
+   }
+   if (n < 2 || n > 16)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *res = apple_dyn_ladder(b, instr, dsrc, arr, arr->arr.index.ssa, 0, n);
+   nir_def *odef = instr->type == nir_instr_type_intrinsic
+                      ? (nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].has_dest
+                            ? &nir_instr_as_intrinsic(instr)->def
+                            : NULL)
+                      : &nir_instr_as_tex(instr)->def;
+   if (odef && res)
+      nir_def_rewrite_uses(odef, res);
+   nir_instr_remove(instr);
+   return true;
+}
+
 static bool can_remove_var(nir_variable *var, UNUSED void *data)
 {
    return !var->data.always_active_io;
@@ -2136,9 +2271,16 @@ static bool apple_lower_tex_1d(nir_builder *b, nir_instr *instr, UNUSED void *da
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   /* 9.69: textureGrad too, its gradients made 2D with 0 in y (robustness2 1D compute shaders: smp.1d refused) */
+   /*
+    * 9.69: textureGrad too, its gradients made 2D with 0 in y (robustness2 1D compute shaders: smp.1d refused); the LOD
+    * query too (a constant y: the same level; robustness2 1d.frag smp.1d.coeffs refused)
+    */
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D || tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
-       tex->op == nir_texop_lod || tex->op == nir_texop_texture_samples || (tex->op == nir_texop_txd && getenv("G4P_NOTXD1D")))
+       (tex->op == nir_texop_lod && getenv("G4P_NOLOD1D")) || tex->op == nir_texop_texture_samples ||
+       (tex->op == nir_texop_txd && getenv("G4P_NOTXD1D")))
+      return false;
+   /* a LOD query pco already lowered (backend sources): left as it is */
+   if (tex->op == nir_texop_lod && (nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0 || tex->backend_flags))
       return false;
    b->cursor = nir_before_instr(instr);
    for (unsigned i = 0; i < tex->num_srcs; i++) {
@@ -2614,6 +2756,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                (pco_nir_lower_null_descriptor_options)nd_opts);
    }
 
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NODYNDESC")) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_desc, nir_metadata_control_flow, NULL);
+      /* image / texture ops on descriptor arrays at a dynamic index: an if-ladder over the elements */
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_dyn_deref, nir_metadata_none, NULL);
+   }
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
    NIR_PASS(_, nir, pco_nir_lower_io, data);
 

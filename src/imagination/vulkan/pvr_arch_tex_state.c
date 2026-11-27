@@ -245,10 +245,16 @@ static VkFormat pvr_apple_int_as_unorm(VkFormat f, uint32_t *kind)
    case VK_FORMAT_R8G8B8A8_SINT: *kind = 2; return VK_FORMAT_R8G8B8A8_UNORM;
    case VK_FORMAT_R16_UINT: *kind = 3; return VK_FORMAT_R16_UNORM;
    case VK_FORMAT_R16_SINT: *kind = 4; return VK_FORMAT_R16_UNORM;
-   case VK_FORMAT_R16G16_UINT: *kind = 3; return VK_FORMAT_R16G16_UNORM;
-   case VK_FORMAT_R16G16_SINT: *kind = 4; return VK_FORMAT_R16G16_UNORM;
    case VK_FORMAT_R16G16B16A16_UINT: *kind = 3; return VK_FORMAT_R16G16B16A16_UNORM;
    case VK_FORMAT_R16G16B16A16_SINT: *kind = 4; return VK_FORMAT_R16G16B16A16_UNORM;
+   /*
+    * raw 32-bit words, unpacked by the shader (kinds 5..7): the 16-bit UNORM rebuild lost low bits (GLES3.1
+    * copy_image into rg16ui / rg16i: 61 of 66 failed) and RGB10A2UI has no rebuild (36 of 36 failed); R32UI reads
+    * exact. 5 RG16UI, 6 RG16I, 7 RGB10A2UI. G4P_NORAW32INT=1: as before
+    */
+   case VK_FORMAT_R16G16_UINT: if (!getenv("G4P_NORAW32INT")) { *kind = 5; return VK_FORMAT_R32_UINT; } *kind = 3; return VK_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_R16G16_SINT: if (!getenv("G4P_NORAW32INT")) { *kind = 6; return VK_FORMAT_R32_UINT; } *kind = 4; return VK_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32: if (!getenv("G4P_NORAW32INT")) { *kind = 7; return VK_FORMAT_R32_UINT; } *kind = 0; return f;
    default: *kind = 0; return f;
    }
 }
@@ -258,10 +264,18 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
                                  struct pvr_image_descriptor *state)
 {
    uint32_t apple_int_kind = 0;
-   const VkFormat apple_tex_format =
+   VkFormat apple_tex_format =
       device->ws->features.apple_usc && info->tex_state_type == PVR_TEXTURE_STATE_SAMPLE && !getenv("G4P_NOINTUNORM")
          ? pvr_apple_int_as_unorm(info->format, &apple_int_kind)
          : info->format;
+   /* the raw kinds unpack the format's own channel order: a view swizzle other than the format's keeps the format */
+   if (apple_int_kind >= 5) {
+      const uint8_t *fsw = vk_format_description(info->format)->swizzle;
+      if (memcmp(fsw, info->swizzle, 4)) {
+         apple_int_kind = 0;
+         apple_tex_format = info->format;
+      }
+   }
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    const struct vk_format_ycbcr_info *ycbcr =
       vk_format_get_ycbcr_info(info->format);

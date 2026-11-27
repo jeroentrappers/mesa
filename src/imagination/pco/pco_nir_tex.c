@@ -970,7 +970,29 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          conv = nir_bcsel(b, data_lane, conv, nir_f2u32(b, v));
          chans[c] = nir_bcsel(b, nir_ieq_imm(b, kind, 0), v, conv);
       }
-      result = nir_vec(b, chans, result->num_components);
+      nir_def *unorm_result = nir_vec(b, chans, result->num_components);
+
+      /*
+       * kinds 5..7: the state is R32UI and channel 0 the texel's raw word (pvr_arch_tex_state.c): 5 RG16UI, 6 RG16I
+       * (low, high, 0, 1), 7 RGB10A2UI (10, 10, 10, 2 bits)
+       */
+      nir_def *w = nir_channel(b, result, 0); /* the raw word: before the UNORM rebuild above */
+      nir_def *raw0 = nir_iand_imm(b, w, 0xffff), *raw1 = nir_ushr_imm(b, w, 16);
+      nir_def *sraw0 = nir_isub(b, raw0, nir_bcsel(b, nir_uge_imm(b, raw0, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
+      nir_def *sraw1 = nir_isub(b, raw1, nir_bcsel(b, nir_uge_imm(b, raw1, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
+      nir_def *rg[4] = { raw0, raw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
+      nir_def *srg[4] = { sraw0, sraw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
+      nir_def *a10[4] = { nir_iand_imm(b, w, 0x3ff), nir_iand_imm(b, nir_ushr_imm(b, w, 10), 0x3ff),
+                          nir_iand_imm(b, nir_ushr_imm(b, w, 20), 0x3ff), nir_ushr_imm(b, w, 30) };
+      nir_def *rk[4];
+      for (unsigned c = 0; c < result->num_components; c++) {
+         nir_def *v = nir_channel(b, unorm_result, c);
+         v = nir_bcsel(b, nir_ieq_imm(b, kind, 5), rg[c], v);
+         v = nir_bcsel(b, nir_ieq_imm(b, kind, 6), srg[c], v);
+         v = nir_bcsel(b, nir_ieq_imm(b, kind, 7), a10[c], v);
+         rk[c] = v;
+      }
+      result = getenv("G4P_NORAW32INT") ? unorm_result : nir_vec(b, rk, result->num_components);
    }
    nir_def_rewrite_uses(&tex->def, result);
    return true;

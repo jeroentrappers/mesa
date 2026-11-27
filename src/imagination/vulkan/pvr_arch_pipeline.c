@@ -2700,7 +2700,13 @@ static void pvr_postprocess_shader_data(pco_data *data,
    data->common.apple_smp_count = 0;
    data->common.apple_img_count = 0;
    /* 9.63: vertex shaders too (terrain's height map: a vertex texture) */
-   if ((nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX) && data->common.apple_fs_ubo &&
+   /*
+    * compute too (G4P_NOCSSMPLOW=1: not): its descriptor sets put sampler states past sh60, beyond the sample's
+    * sampler field (Vulkan binding_model / robustness2 compute samples refused: sampler at sh64 / sh72)
+    */
+   const bool cs_low = nir->info.stage == MESA_SHADER_COMPUTE && pvr_apple_f16_outputs && !getenv("G4P_NOCSSMPLOW");
+   if ((((nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX) && data->common.apple_fs_ubo) ||
+        cs_low) &&
        !getenv("G4P_NOSMPLOW")) {
       bool ok = true;
       nir_foreach_function_impl (impl, nir) {
@@ -2787,6 +2793,9 @@ static void pvr_postprocess_shader_data(pco_data *data,
             }
          }
       }
+      if (getenv("G4P_WSIDBG") && cs_low)
+         mesa_loge("apple-g4p: compute samplers low: ok %d, %u shareds before, %u samplers, %u images", ok,
+                   data->common.shareds, data->common.apple_smp_count, data->common.apple_img_count);
       if ((!ok || data->common.shareds) && data->common.apple_smp_count && getenv("G4P_WSIDBG"))
          mesa_loge("apple-g4p: stage %d samplers not moved low (%s, %u shareds before)", nir->info.stage,
                    ok ? "ok" : "more than four or dynamic", data->common.shareds);
