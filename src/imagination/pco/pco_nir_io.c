@@ -119,7 +119,8 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  * apple-g4p (9.60): the uniform buffers of an A8 fragment (and vertex) shader that are read at constant offsets of
  * constant elements (and fit), their size in dwords recorded for a PDS DMA into the shareds. 9.69: fragment
  * programs up to 256 dwords (GLES3 ubo.*_fragment blocks of 1152 bytes: their loads would read 0), vertex programs
- * 128 (they can load; at 273 shareds their moves are not encodable). G4P_FSUBOMAX / G4P_VSUBOMAX=n: the limits.
+ * 128 (they can load). The hardware bound is 256 shareds per program in all (measured, pco_apple.c
+ * enc_shared_move()): a program whose buffers end past sh255 is refused there. G4P_FSUBOMAX / G4P_VSUBOMAX=n.
  */
 #define APPLE_FS_UBO_MAX_DW apple_ubo_max_dw(b->shader->info.stage)
 static unsigned apple_ubo_max_dw(mesa_shader_stage stage)

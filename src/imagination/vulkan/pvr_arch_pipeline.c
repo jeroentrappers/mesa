@@ -2485,6 +2485,9 @@ static void pvr_setup_descriptors(pco_data *data,
    }
 
    /* apple-g4p (9.60): uniform buffer contents for the fragment shader's constant-offset loads */
+   /* limit probe (re/A8-GPU-MODEL.md shared registers): the buffers n shareds further up */
+   if (data->common.apple_fs_ubo && getenv("G4P_UBOSHPAD"))
+      data->common.shareds += atoi(getenv("G4P_UBOSHPAD"));
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
       pco_descriptor_set_data *desc_set_data = &data->common.desc_sets[desc_set];
       for (unsigned binding = 0; binding < desc_set_data->binding_count; ++binding) {

@@ -285,7 +285,12 @@ static unsigned src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scrat
  */
 static bool enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
 {
-   if (n >= 256)
+   /*
+    * 256 shareds per program (9.69, measured: tools/vk shared-limit sweep, re/A8-GPU-MODEL.md): a uniform buffer
+    * DMA'd anywhere past sh255 reads the register file's power-on pattern, every placement, no fault. G4P_SH512=1:
+    * the probe's n up to 511 (n >> 5 in bits 4:1), for re-measuring only.
+    */
+   if (n >= (getenv("G4P_SH512") ? 512u : 256u))
       return false;
    EMIT(e, 0x0198, dst, (uint16_t)(0x0181 | (n & 31) << 2), (uint16_t)(0x4100 | (n >> 5) << 1), 0x0154, 0x0038);
    return true;
@@ -2780,7 +2785,39 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
       case PCO_CF_NODE_TYPE_BLOCK: {
          pco_block *block = pco_cf_node_as_block(node);
          e->kmask = 0; /* known constants hold within a block only */
+         /*
+          * G4P_SH512 (limit probe only: shareds past 255 hold nothing, enc_shared_move()): pco reaches them
+          * through an index register loaded with a constant (bbyp0bm_imm32 idx0 = k; sh<o>[idx0]); the source
+          * becomes sh<o + k>, the index load nothing
+          */
+         uint32_t idxk[2] = { 0, 0 };
+         bool idxv[2] = { false, false };
          pco_foreach_igrp_in_block (igrp, block) {
+            if (getenv("G4P_SH512")) {
+               const pco_instr *p0 = igrp->instrs[PCO_OP_PHASE_0];
+               const pco_ref w0 = igrp->dests.w[0];
+               if (p0 && p0->op == PCO_OP_BBYP0BM_IMM32 && !igrp->instrs[PCO_OP_PHASE_2] &&
+                   (pco_ref_is_reg(w0) || pco_ref_is_idx_reg(w0)) && w0.reg_class == PCO_REG_CLASS_INDEX) {
+                  const unsigned n = pco_ref_is_idx_reg(w0) ? w0.idx_reg.num : pco_ref_get_reg_index(w0);
+                  uint32_t k;
+                  if (n < 2 && ref_const(p0->src[1], &k)) {
+                     idxk[n] = k;
+                     idxv[n] = true;
+                     continue;
+                  }
+               }
+               for (unsigned i = 0; i < ARRAY_SIZE(igrp->srcs.s); i++) {
+                  pco_ref r = igrp->srcs.s[i];
+                  if (pco_ref_is_idx_reg(r) && r.reg_class == PCO_REG_CLASS_SHARED && r.idx_reg.num < 2 &&
+                      idxv[r.idx_reg.num]) {
+                     pco_ref d = pco_ref_hwreg(r.idx_reg.offset + idxk[r.idx_reg.num], PCO_REG_CLASS_SHARED);
+                     d.chans = r.chans;
+                     d.flr = r.flr, d.abs = r.abs, d.neg = r.neg, d.oneminus = r.oneminus, d.clamp = r.clamp;
+                     d.elem = r.elem;
+                     igrp->srcs.s[i] = d;
+                  }
+               }
+            }
             enc_igrp(e, igrp, scratch);
             if (e->failed)
                return;
