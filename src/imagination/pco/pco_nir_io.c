@@ -116,14 +116,17 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  * \return True if the pass made progress.
  */
 /*
- * apple-g4p (9.60): the uniform buffers of an A8 fragment shader that are read at constant offsets of element 0 only
- * (and fit), their size in dwords recorded for a PDS DMA into the shareds
+ * apple-g4p (9.60): the uniform buffers of an A8 fragment (and vertex) shader that are read at constant offsets of
+ * constant elements (and fit), their size in dwords recorded for a PDS DMA into the shareds. 9.69: fragment
+ * programs up to 256 dwords (GLES3 ubo.*_fragment blocks of 1152 bytes: their loads would read 0), vertex programs
+ * 128 (they can load; at 273 shareds their moves are not encodable). G4P_FSUBOMAX / G4P_VSUBOMAX=n: the limits.
  */
-#define APPLE_FS_UBO_MAX_DW apple_fs_ubo_max_dw()
-static unsigned apple_fs_ubo_max_dw(void)
+#define APPLE_FS_UBO_MAX_DW apple_ubo_max_dw(b->shader->info.stage)
+static unsigned apple_ubo_max_dw(mesa_shader_stage stage)
 {
-   const char *e = getenv("G4P_FSUBOMAX"); /* G4P_FSUBOMAX=n: the limit in dwords (128) */
-   return e ? (unsigned)atoi(e) : 128;
+   const bool fs = stage == MESA_SHADER_FRAGMENT;
+   const char *e = getenv(fs ? "G4P_FSUBOMAX" : "G4P_VSUBOMAX");
+   return e ? (unsigned)atoi(e) : fs ? 256 : 128;
 }
 static bool apple_ubo_scan(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
