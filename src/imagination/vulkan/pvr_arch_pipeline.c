@@ -588,17 +588,22 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       for (unsigned binding = 0; binding < dsd->binding_count; ++binding) {
          if (!dsd->bindings[binding].apple_ubo.count)
             continue;
-         if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
-            mesa_loge("apple-g4p: PDS buffer list full: uniform buffer %u/%u not loaded", desc_set, binding);
-            break;
+         /* one DMA per element read (9.69: block arrays), element e's descriptor (data bits 8..15) */
+         const unsigned edw = dsd->bindings[binding].apple_ubo_dw;
+         for (unsigned e = 0; e < MAX2(dsd->bindings[binding].apple_ubo_elems, 1); e++) {
+            if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
+               mesa_loge("apple-g4p: PDS buffer list full: uniform buffer %u/%u not loaded", desc_set, binding);
+               break;
+            }
+            program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+               .type = PVR_BUFFER_TYPE_APPLE_UBO,
+               .size_in_dwords = edw,
+               .destination = dsd->bindings[binding].apple_ubo.start + e * edw,
+               .desc_set = desc_set,
+               .binding = binding,
+               .source_offset = e,
+            };
          }
-         program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
-            .type = PVR_BUFFER_TYPE_APPLE_UBO,
-            .size_in_dwords = dsd->bindings[binding].apple_ubo.count,
-            .destination = dsd->bindings[binding].apple_ubo.start,
-            .desc_set = desc_set,
-            .binding = binding,
-         };
       }
    }
 
@@ -2488,9 +2493,9 @@ static void pvr_setup_descriptors(pco_data *data,
             continue;
          binding_data->apple_ubo = (pco_range){
             .start = data->common.shareds,
-            .count = binding_data->apple_ubo_dw,
+            .count = binding_data->apple_ubo_dw * MAX2(binding_data->apple_ubo_elems, 1),
          };
-         data->common.shareds += binding_data->apple_ubo_dw;
+         data->common.shareds += binding_data->apple_ubo.count;
       }
    }
 

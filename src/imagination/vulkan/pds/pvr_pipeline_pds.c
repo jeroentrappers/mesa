@@ -1637,7 +1637,9 @@ void pvr_pds_generate_descriptor_upload_program(
             break;
 
          case PVR_BUFFER_TYPE_APPLE_UBO:
-            special_buffer_entry->data = buffer->desc_set | (uint32_t)buffer->binding << 16;
+            /* set (bits 0..7), the array element (8..15), the binding (16..31) */
+            special_buffer_entry->data = buffer->desc_set | (buffer->source_offset & 0xff) << 8 |
+                                         (uint32_t)buffer->binding << 16;
             break;
 
          case PVR_BUFFER_TYPE_APPLE_SMP:

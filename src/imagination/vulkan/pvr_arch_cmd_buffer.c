@@ -6051,17 +6051,18 @@ static VkResult pvr_setup_descriptor_mappings(
 
          case PVR_BUFFER_TYPE_APPLE_UBO: {
             /* apple-g4p (9.60): the bound uniform buffer's address (+ its dynamic offset); its contents are DMA'd */
-            const unsigned ds = special_buff_entry->data & 0xffff, bn = special_buff_entry->data >> 16;
+            const unsigned ds = special_buff_entry->data & 0xff, el = (special_buff_entry->data >> 8) & 0xff,
+                           bn = special_buff_entry->data >> 16;
             const struct pvr_descriptor_set *set = desc_state->sets[ds];
             uint64_t addr = 0;
-            if (set && bn < set->layout->binding_count) {
+            if (set && bn < set->layout->binding_count && el < MAX2(set->layout->bindings[bn].descriptor_count, 1)) {
                const struct pvr_descriptor_set_layout_binding *lb = &set->layout->bindings[bn];
                if (lb->dynamic_buffer_idx != ~0) {
-                  const struct pvr_buffer_descriptor *bd = &set->dynamic_buffers[lb->dynamic_buffer_idx];
+                  const struct pvr_buffer_descriptor *bd = &set->dynamic_buffers[lb->dynamic_buffer_idx + el];
                   addr = bd->addr ? bd->addr + bd->offset : 0;
                } else if (lb->offset != ~0 && set->mapping) {
                   struct pvr_buffer_descriptor bd;
-                  memcpy(&bd, (const uint8_t *)set->mapping + lb->offset, sizeof(bd));
+                  memcpy(&bd, (const uint8_t *)set->mapping + lb->offset + el * lb->stride, sizeof(bd));
                   addr = bd.addr;
                }
             }

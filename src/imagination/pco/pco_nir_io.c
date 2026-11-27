@@ -119,7 +119,12 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  * apple-g4p (9.60): the uniform buffers of an A8 fragment shader that are read at constant offsets of element 0 only
  * (and fit), their size in dwords recorded for a PDS DMA into the shareds
  */
-#define APPLE_FS_UBO_MAX_DW 128
+#define APPLE_FS_UBO_MAX_DW apple_fs_ubo_max_dw()
+static unsigned apple_fs_ubo_max_dw(void)
+{
+   const char *e = getenv("G4P_FSUBOMAX"); /* G4P_FSUBOMAX=n: the limit in dwords (128) */
+   return e ? (unsigned)atoi(e) : 128;
+}
 static bool apple_ubo_scan(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
    pco_common_data *common = cb_data;
@@ -139,12 +144,17 @@ static bool apple_ubo_scan(nir_builder *b, nir_intrinsic_instr *intr, void *cb_d
    if (bd->apple_ubo_dw == ~0u)
       return false;
    unsigned off = 0;
-   if (!nir_scalar_is_const(elem) || nir_scalar_as_uint(elem) || !apple_const_offset(&intr->src[1], &off) ||
+   /* 9.69: constant elements of an arrayed binding too (a block array: GLES3 ubo.instance_array_*), each its own DMA */
+   const unsigned e = nir_scalar_is_const(elem) ? nir_scalar_as_uint(elem) : ~0u;
+   if (e >= (getenv("G4P_NOUBOELEM") ? 1u : 8u) || !apple_const_offset(&intr->src[1], &off) ||
        intr->def.bit_size != 32 || (off & 3) || off + bytes > 4 * APPLE_FS_UBO_MAX_DW) {
       bd->apple_ubo_dw = ~0u;
       return false;
    }
    bd->apple_ubo_dw = MAX2(bd->apple_ubo_dw, (off + bytes) / 4);
+   bd->apple_ubo_elems = MAX2(bd->apple_ubo_elems, e + 1);
+   if (bd->apple_ubo_dw * bd->apple_ubo_elems > APPLE_FS_UBO_MAX_DW)
+      bd->apple_ubo_dw = ~0u;
    return false;
 }
 
@@ -159,6 +169,8 @@ bool pco_nir_lower_io(nir_shader *shader, pco_data *data)
          for (unsigned k = 0; k < common->desc_sets[s].binding_count; k++)
             if (common->desc_sets[s].bindings[k].apple_ubo_dw == ~0u)
                common->desc_sets[s].bindings[k].apple_ubo_dw = 0;
+            else if (!common->desc_sets[s].bindings[k].apple_ubo_elems)
+               common->desc_sets[s].bindings[k].apple_ubo_elems = 1;
    }
 
    progress |= nir_shader_intrinsics_pass(shader,

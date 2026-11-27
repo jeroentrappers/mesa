@@ -195,6 +195,8 @@ typedef struct _pco_binding_data {
     * apple_ubo_dw ~0: not promotable.
     */
    unsigned apple_ubo_dw;
+   /* elements of an arrayed binding read (constant indices), each apple_ubo_dw dwords at apple_ubo.start + e dw */
+   unsigned apple_ubo_elems;
    pco_range apple_ubo;
 } pco_binding_data;
 

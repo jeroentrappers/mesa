@@ -1313,14 +1313,14 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
       elem = nir_src_comp_as_uint(intr->src[0], 1);
    }
 
-   if (intr->intrinsic == nir_intrinsic_load_ubo && common->apple_fs_ubo && !is_dynidx && !elem) {
+   if (intr->intrinsic == nir_intrinsic_load_ubo && common->apple_fs_ubo && !is_dynidx) {
       /* apple-g4p: the buffer's contents are in the shareds (9.60) */
       unsigned ds, bn;
       pco_unpack_desc(packed_desc, &ds, &bn);
       const pco_binding_data *bd = &common->desc_sets[ds].bindings[bn];
-      if (bd->apple_ubo.count && nir_src_is_const(intr->src[1])) {
-         /* byte offsets (the vectoriser runs after pco_nir_lower_io) */
-         const unsigned dw = nir_src_as_uint(intr->src[1]) / 4;
+      if (bd->apple_ubo.count && nir_src_is_const(intr->src[1]) && elem < bd->apple_ubo_elems) {
+         /* byte offsets (the vectoriser runs after pco_nir_lower_io); element elem's copy follows elem - 1's */
+         const unsigned dw = nir_src_as_uint(intr->src[1]) / 4 + elem * bd->apple_ubo_dw;
          assert(dw + chans <= bd->apple_ubo.count);
          if (chans <= 4)
             return pco_mbyp(&tctx->b, dest, pco_ref_hwreg_vec(bd->apple_ubo.start + dw, PCO_REG_CLASS_SHARED, chans),
