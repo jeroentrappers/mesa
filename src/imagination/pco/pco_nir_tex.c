@@ -451,6 +451,26 @@ static nir_def *lower_tex_shadow(nir_builder *b,
  * result = Dref op texel ? 1.0 : 0.0 (0 never, 1 <, 2 ==, 3 <=, 4 >, 5 !=, 6 >=, 7 always).
  */
 /* a + (b - a) f: flrp is lowered before this pass runs (pco_trans_nir has no flrp) */
+/*
+ * apple-g4p (9.69): a 3D texture's slice index wrapped by the sampler's R address mode (sampler meta RSVD0 bits 2..3:
+ * 0 clamp, 1 repeat, 2 mirrored repeat; NULL: clamp), slices 0..max (GLES3 texture.filtering.3d with repeat / mirror
+ * on R read the edge slice)
+ */
+static nir_def *apple_wrap_slice(nir_builder *b, nir_def *s, nir_def *max, nir_def *mode)
+{
+   nir_def *clamped = nir_iclamp(b, s, nir_imm_int(b, 0), max);
+   if (!mode)
+      return clamped;
+   /* float floor-modulo (an integer modulo by a run-time value lowers to a long division: 3D mipmap shaders spilled) */
+   nir_def *n = nir_iadd_imm(b, max, 1);
+   nir_def *sf = nir_i2f32(b, s), *nf = nir_i2f32(b, n), *n2 = nir_fmul_imm(b, nf, 2.0f);
+   nir_def *rep = nir_f2i32(b, nir_fsub(b, sf, nir_fmul(b, nf, nir_ffloor(b, nir_fdiv(b, nir_fadd_imm(b, sf, 0.5f), nf)))));
+   nir_def *p = nir_f2i32(b, nir_fsub(b, sf, nir_fmul(b, n2, nir_ffloor(b, nir_fdiv(b, nir_fadd_imm(b, sf, 0.5f), n2)))));
+   nir_def *mir = nir_bcsel(b, nir_ilt(b, p, n), p, nir_isub(b, nir_iadd(b, n, max), p)); /* 2n - 1 - p */
+   return nir_bcsel(b, nir_ieq_imm(b, mode, 1), nir_iclamp(b, rep, nir_imm_int(b, 0), max),
+                    nir_bcsel(b, nir_ieq_imm(b, mode, 2), nir_iclamp(b, mir, nir_imm_int(b, 0), max), clamped));
+}
+
 static nir_def *apple_lerp(nir_builder *b, nir_def *x, nir_def *y, nir_def *f)
 {
    return nir_ffma(b, nir_fsub(b, y, x), f, x);
@@ -648,6 +668,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    nir_def *float_array_index;
    nir_def *int_array_index;
    nir_def *tex3d_max = NULL; /* APPLE_TEX3D: the last slice (the override path) */
+   nir_def *tex3d_wrap = NULL; /* APPLE_TEX3D: the R address mode (apple_wrap_slice()) */
    process_coords(b,
                   tex->is_array && tex->op != nir_texop_lod,
                   tex_src_is_float(tex, nir_tex_src_coord),
@@ -700,9 +721,13 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        */
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
-      /* a 3D sample (APPLE_TEX3D): the slice coordinate is unfloored, the nearest slice is floor(r x depth) */
+      /* a 3D sample (APPLE_TEX3D): the slice coordinate is unfloored, the nearest slice is floor(r x depth), wrapped */
       nir_def *li = (tex->backend_flags & APPLE_TEX3D) ? nir_f2i32(b, nir_ffloor(b, float_array_index)) : int_array_index;
-      nir_def *layer = nir_iclamp(b, li, nir_imm_int(b, 0), array_max);
+      if ((tex->backend_flags & APPLE_TEX3D) && smp_desc_set != ~0u && !getenv("G4P_NO3DWRAP"))
+         tex3d_wrap = nir_ubitfield_extract_imm(b, nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
+                                                                         .binding = smp_binding,
+                                                                         .component = PCO_SAMPLER_META_RSVD0), 2, 2);
+      nir_def *layer = apple_wrap_slice(b, li, array_max, tex3d_wrap);
       if (is_cube_array)
          layer = nir_imul_imm(b, layer, 6);
       tex3d_max = array_max;
@@ -926,7 +951,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *ls = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
       nir_def *r2[2];
       for (unsigned k = 0; k < 2; k++) {
-         nir_def *sl = nir_iclamp(b, nir_iadd_imm(b, s0, k), nir_imm_int(b, 0), tex3d_max);
+         nir_def *sl = apple_wrap_slice(b, nir_iadd_imm(b, s0, k), tex3d_max, tex3d_wrap);
          nir_def *a2 = nir_uadd64_32(b, nir_channel(b, base_addr, 0), nir_channel(b, base_addr, 1), nir_imul(b, sl, ls));
          pco_smp_params p = params;
          p.addr_lo = nir_channel(b, a2, 0);
@@ -1146,10 +1171,9 @@ static nir_def *apple_image_pack(nir_builder *b, enum pipe_format f, nir_def *v,
    }
    if (flt) {
       nir_def *h[4];
+      /* pack_half_2x16 (pco has no split form: GLES3.1 image_load_store rgba16f crashed in translation) */
       for (unsigned i = 0; i < n; i++)
-         h[i] = nir_unpack_32_2x16_split_x(b, nir_pack_half_2x16_split(b, nir_channel(b, v, i), nir_imm_float(b, 0)));
-      for (unsigned i = 0; i < n; i++)
-         h[i] = nir_u2u32(b, h[i]);
+         h[i] = nir_iand_imm(b, nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, v, i), nir_imm_float(b, 0))), 0xffff);
       c = nir_vec(b, h, n);
    } else if (norm) {
       c = sgn ? nir_format_float_to_snorm(b, c, bits) : nir_format_float_to_unorm(b, c, bits);
