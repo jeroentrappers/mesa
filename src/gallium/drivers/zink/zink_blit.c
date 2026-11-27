@@ -365,7 +365,30 @@ try_copy_region(struct pipe_context *pctx, const struct pipe_blit_info *info)
        !ctx->render_condition_active)
       new_info.render_condition_enable = false;
 
-   return util_try_blit_via_copy_region(pctx, &new_info, ctx->render_condition_active);
+   if (util_try_blit_via_copy_region(pctx, &new_info, ctx->render_condition_active))
+      return true;
+
+   /*
+    * A raw copy between resources of different formats viewed as one format (the state tracker's
+    * CopyImageSubData: RG16F -> RG16I as R16G16_UINT): the loose check above refuses because the
+    * resource formats differ, and a real blit cannot convert float <-> integer, so nothing was copied.
+    * vkCmdCopyImage takes any two size-compatible formats: copy when the views match, the block sizes
+    * match and the blit is otherwise a plain copy (the tight check: no scaling, filter, mask, swizzle).
+    */
+   if (new_info.src.format == new_info.dst.format &&
+       util_format_get_blocksize(new_info.src.resource->format) ==
+          util_format_get_blocksize(new_info.dst.resource->format) &&
+       !util_format_is_compressed(new_info.src.resource->format) &&
+       !util_format_is_compressed(new_info.dst.resource->format) &&
+       new_info.src.resource->nr_samples <= 1 && new_info.dst.resource->nr_samples <= 1 &&
+       util_can_blit_via_copy_region(&new_info, true, ctx->render_condition_active) &&
+       !getenv("ZINK_NORAWCOPY")) {
+      pctx->resource_copy_region(pctx, new_info.dst.resource, new_info.dst.level, new_info.dst.box.x,
+                                 new_info.dst.box.y, new_info.dst.box.z, new_info.src.resource,
+                                 new_info.src.level, &new_info.src.box);
+      return true;
+   }
+   return false;
 }
 
 void
