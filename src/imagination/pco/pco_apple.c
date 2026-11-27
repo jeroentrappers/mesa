@@ -1133,18 +1133,21 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          if (c + 1 < k) {
             e->max_temp = MAX2(e->max_temp, r + c + 2);
             EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
-         } else if (r + c + 1 <= APPLE_MAX_REG && !(e->kmask & (1ull << (r + c + 1))) && e->nscratch > r + c + 1) {
+         } else if (r + c + 1 <= APPLE_MAX_REG && r + c + 1 >= e->nscratch && !(e->kmask & (1ull << (r + c + 1)))) {
             /*
              * odd last component: a pair iterate into (r + c, r + c + 1): the register after the varying is written
-             * too (iterates come first; through a far scratch pair the component came out wrong, 9.59)
+             * too; safe when that one is a scratch register (iterates come first; through a far scratch pair the
+             * component came out wrong, 9.59)
              */
             e->max_temp = MAX2(e->max_temp, r + c + 2);
             EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
          } else if (r + c + 1 <= APPLE_MAX_REG && e->nscratch <= APPLE_MAX_REG && e->nscratch != r + c &&
                     e->nscratch != r + c + 1 && !getenv("G4P_NOFITRSAVE")) {
             /*
-             * odd last component with the next register live: keep it in a scratch register across the pair
-             * iterate (the scalar flat halves of apple_split_int_flat made these common)
+             * odd last component with a temporary in the next register: kept in a scratch register across the pair
+             * iterate. kmask (known constants) is no liveness: a pair iterate of one component clobbered the
+             * component iterated just before into that register (GLES3.1 separate_shader.random.11: r5 / r6), the
+             * layout-dependent failures of the flat splits
              */
             const unsigned sv = new_scratch(e);
             enc_alu2(e, reg_word(e, sv), r + c + 1, r + c + 1, ALU_OR);

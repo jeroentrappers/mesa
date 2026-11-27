@@ -8352,6 +8352,13 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
          douti_src.shademodel = ROGUE_PDSINST_DOUTI_SHADEMODEL_FLAT_VERTEX1;
       else
          douti_src.shademodel = ROGUE_PDSINST_DOUTI_SHADEMODEL_FLAT_VERTEX0;
+      /*
+       * apple-g4p: every A8 iterate divides by the W slot (1 / w from pos.w); a flat one with the perspective bit
+       * arrives exact for any w (g4pvk probes with per-vertex w 1 / 2 / 3, flat-only and mixed shaders; without the
+       * bit flat 5.0 read 10.52). G4P_NOFLATPERSP=1: as before.
+       */
+      if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_NOFLATPERSP"))
+         douti_src.perspective = true;
 
       ROGUE_PDSINST_DOUT_FIELDS_DOUTI_SRC_pack(&pds_coeff_program_buffer[off],
                                                &douti_src);

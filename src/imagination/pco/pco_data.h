@@ -84,8 +84,9 @@ typedef struct _pco_fs_data {
    bool apple;
 
    /*
-    * apple-g4p: a VAR slot the vertex shader writes 1.0 to, the W iterator's source when the fragment shader has
-    * no perspective inputs (every iterate divides by the W slot: flat / noperspective values exact); 0: pos.w
+    * apple-g4p: a VAR slot the vertex shader writes 1.0 to, the W iterator's source for a fragment shader with
+    * noperspective but no perspective inputs (every iterate divides by the W slot; from pos.w a noperspective one
+    * reads v x w); 0: pos.w
     */
    unsigned apple_ones_loc;
 

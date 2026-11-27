@@ -1011,8 +1011,8 @@ static bool apple_io_plain(nir_shader *nir, nir_variable *var)
 /*
  * a float-typed flat input whose loaded value the fragment shader uses as bits (an integer / bitwise ALU op, a
  * store to an integer output, anything not a float op): it may carry integer bits (a comparison Zink moved into the
- * vertex shader), split it. Float uses only: kept whole (split float halves of flat colours came out wrong on
- * strips / fans / wide lines: GLES3 / Vulkan rasterization.flatshading, open).
+ * vertex shader), split it. Float uses only: kept whole, within an ulp under the real W (fewer coefficients).
+ * G4P_FLATFLOATALL=1: every float split.
  */
 static bool apple_def_used_as_bits(nir_def *def, unsigned depth)
 {
@@ -1053,19 +1053,6 @@ static bool apple_flat_needs_bits(nir_shader *consumer, nir_variable *in)
       return false;
    if (getenv("G4P_FLATFLOATALL"))
       return true;
-   /*
-    * with perspective inputs (the real W): every float split (separate_shader.random.11 / 12 / 88 / 124 need it,
-    * and a partial split broke random.65); without them only floats used as bits (whole flat colours stay exact,
-    * their split halves broke rasterization.flatshading strips / fans / wide lines). G4P_FLATFLOATBITS=1: the
-    * bits rule in both.
-    */
-   if (!getenv("G4P_FLATFLOATBITS")) {
-      nir_foreach_variable_with_modes (v, consumer, nir_var_shader_in) {
-         if (v->data.location >= VARYING_SLOT_VAR0 && v->data.interpolation != INTERP_MODE_FLAT &&
-             v->data.interpolation != INTERP_MODE_NOPERSPECTIVE)
-            return true;
-      }
-   }
    nir_foreach_function_impl (impl, consumer) {
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
@@ -1210,8 +1197,12 @@ static void apple_split_int_flat(nir_shader *producer, nir_shader *consumer)
                   continue;
                d->type = glsl_float_type();
                b.cursor = nir_after_instr(instr);
-               nir_def *hi = nir_f2u32(&b, &intr->def);
-               nir_def *lo = nir_f2u32(&b, nir_load_var(&b, ilo));
+               /*
+                * rounded: with the real W (pos.w) and the flat perspective bit the halves arrive within an ulp, not
+                * exact (g4pvk per-vertex w: 16608 read as 16607.99)
+                */
+               nir_def *hi = nir_f2u32(&b, nir_fround_even(&b, &intr->def));
+               nir_def *lo = nir_f2u32(&b, nir_fround_even(&b, nir_load_var(&b, ilo)));
                nir_def *u = nir_ior(&b, nir_ishl_imm(&b, hi, 16), lo);
                nir_def_rewrite_uses_after(&intr->def, u);
             }
@@ -1222,26 +1213,111 @@ static void apple_split_int_flat(nir_shader *producer, nir_shader *consumer)
 }
 
 /*
- * apple-g4p: every fragment iterate divides by the W slot (coefficient set 0): a flat value read v x w at the
- * pixel (g4pvk probes, per-vertex w 1 / 2 / 3: 5.0 read 10.52), a noperspective one its varying x w. Without
- * perspective inputs the W slot only divides: it is sourced from a vertex output fixed at 1.0 (this slot), so those
- * iterates are exact for any w. G4P_NOONES=1: pos.w, as before.
+ * apple-g4p: struct varyings (Vulkan keeps them whole through linking) split into one variable per member at
+ * consecutive locations, so the flat transport below sees their scalars (Vulkan glsl.linkage.varying.struct.*).
+ * Only when every access is through a member deref of the variable. G4P_NOSTRUCTIO=1: as before.
+ */
+static void apple_split_io_structs(nir_shader *nir, nir_variable_mode mode)
+{
+   nir_variable *vars[64];
+   unsigned n = 0;
+   nir_foreach_variable_with_modes (v, nir, mode) {
+      if (glsl_type_is_struct(v->type) && v->data.location >= VARYING_SLOT_VAR0 && n < ARRAY_SIZE(vars))
+         vars[n++] = v;
+   }
+   for (unsigned i = 0; i < n; i++) {
+      nir_variable *v = vars[i];
+      bool ok = true;
+      nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_deref)
+                  continue;
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type != nir_deref_type_var || d->var != v)
+                  continue;
+               nir_foreach_use_including_if (src, &d->def) {
+                  if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_deref ||
+                      nir_instr_as_deref(nir_src_use_instr(src))->deref_type != nir_deref_type_struct)
+                     ok = false;
+               }
+            }
+         }
+      }
+      if (!ok)
+         continue;
+
+      const unsigned nm = glsl_get_length(v->type);
+      nir_variable *mv[32];
+      if (nm > ARRAY_SIZE(mv))
+         continue;
+      unsigned loc = v->data.location;
+      for (unsigned m = 0; m < nm; m++) {
+         const struct glsl_struct_field *f = glsl_get_struct_field_data(v->type, m);
+         mv[m] = nir_variable_clone(v, nir);
+         mv[m]->type = f->type;
+         mv[m]->name = ralloc_asprintf(nir, "%s_%u", v->name ? v->name : "io", m);
+         mv[m]->data.location = f->location >= VARYING_SLOT_VAR0 ? (int)f->location : (int)loc;
+         mv[m]->data.location_frac = 0;
+         if (f->interpolation != INTERP_MODE_NONE || mv[m]->data.interpolation == INTERP_MODE_NONE)
+            mv[m]->data.interpolation = f->interpolation ? f->interpolation : v->data.interpolation;
+         if (glsl_base_type_is_integer(glsl_get_base_type(glsl_without_array_or_matrix(f->type))) && mode == nir_var_shader_in)
+            mv[m]->data.interpolation = INTERP_MODE_FLAT;
+         loc = mv[m]->data.location + glsl_count_vec4_slots(f->type, false, false);
+         nir_shader_add_variable(nir, mv[m]);
+      }
+
+      nir_foreach_function_impl (impl, nir) {
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+               if (instr->type != nir_instr_type_deref)
+                  continue;
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type != nir_deref_type_struct)
+                  continue;
+               nir_deref_instr *p = nir_deref_instr_parent(d);
+               if (!p || p->deref_type != nir_deref_type_var || p->var != v)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_deref_instr *nd = nir_build_deref_var(&b, mv[d->strct.index]);
+               nir_def_replace(&d->def, &nd->def);
+            }
+         }
+         nir_progress(true, impl, nir_metadata_control_flow);
+      }
+      exec_node_remove(&v->node);
+   }
+}
+
+/*
+ * apple-g4p: every fragment iterate divides by the W slot. From pos.w (1 / w) a noperspective value reads v x w
+ * (Vulkan draw.renderpass.linear_interpolation); a fragment shader with noperspective but no perspective inputs gets
+ * its W from a vertex output fixed at 1.0 (this slot). Shaders with perspective inputs keep pos.w (their
+ * noperspective values are right only where w = 1). Flat iterates carry the perspective bit and are right with
+ * either source. G4P_NOONES=1: pos.w always.
  */
 static void apple_link_ones(nir_shader *producer, nir_shader *consumer, pco_data *consumer_data)
 {
    if (getenv("G4P_NOONES") || consumer->info.stage != MESA_SHADER_FRAGMENT)
       return;
 
-   bool any = false;
+   /*
+    * with perspective inputs too: W stays pos.w, and a noperspective varying fixed at 1.0 iterates to the factor
+    * every noperspective value carries (w): the noperspective values are divided by it (to within an ulp;
+    * Vulkan draw.renderpass.multiple_interpolation compares the two kinds of pipeline). G4P_NONPDIV=1: not.
+    */
+   bool any_np = false, any_persp = false;
    uint32_t used = 0;
    nir_foreach_variable_with_modes (v, consumer, nir_var_shader_in) {
       if (v->data.location < VARYING_SLOT_VAR0)
          continue;
-      if (v->data.interpolation != INTERP_MODE_FLAT && v->data.interpolation != INTERP_MODE_NOPERSPECTIVE)
-         return; /* perspective inputs need the real W */
-      any = true;
+      if (v->data.interpolation == INTERP_MODE_NOPERSPECTIVE)
+         any_np = true;
+      else if (v->data.interpolation != INTERP_MODE_FLAT)
+         any_persp = true;
    }
-   if (!any)
+   if (!any_np || (any_persp && getenv("G4P_NONPDIV")))
       return;
 
    nir_variable_mode modes[2] = { nir_var_shader_out, nir_var_shader_in };
@@ -1263,16 +1339,48 @@ static void apple_link_ones(nir_shader *producer, nir_shader *consumer, pco_data
    ones->data.interpolation = INTERP_MODE_FLAT;
    ones->data.always_active_io = true;
    nir_function_impl *impl = nir_shader_get_entrypoint(producer);
-   /*
-    * at the end, with the other outputs: stored first, its vout read a register the program reused right after
-    * (GLES3 linkage.varying.interpolation.flat failed with the W slot from it; the probes, whose register stayed,
-    * passed)
-    */
    nir_builder b = nir_builder_at(nir_after_impl(impl));
    nir_store_var(&b, ones, nir_imm_float(&b, 1.0f), 1);
    nir_progress(true, impl, nir_metadata_control_flow);
    producer->info.outputs_written |= BITFIELD64_BIT(loc);
-   consumer_data->fs.apple_ones_loc = loc;
+   if (!any_persp) {
+      consumer_data->fs.apple_ones_loc = loc;
+      return;
+   }
+
+   nir_variable *np[128];
+   unsigned nn = 0;
+   nir_foreach_variable_with_modes (v, consumer, nir_var_shader_in) {
+      if (v->data.location >= VARYING_SLOT_VAR0 && v->data.interpolation == INTERP_MODE_NOPERSPECTIVE &&
+          nn < ARRAY_SIZE(np))
+         np[nn++] = v;
+   }
+   ones->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+   nir_variable *in = nir_variable_create(consumer, nir_var_shader_in, glsl_float_type(), "apple_np_ones");
+   in->data.location = loc;
+   in->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+   nir_function_impl *ci = nir_shader_get_entrypoint(consumer);
+   nir_builder cb = nir_builder_at(nir_before_impl(ci));
+   nir_def *rf = nir_frcp(&cb, nir_load_var(&cb, in));
+   nir_foreach_block (block, ci) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_deref || intr->def.bit_size != 32)
+            continue;
+         nir_variable *v = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
+         bool hit = false;
+         for (unsigned i = 0; i < nn && !hit; i++)
+            hit = np[i] == v;
+         if (!hit)
+            continue;
+         cb.cursor = nir_after_instr(instr);
+         nir_def *c = nir_fmul(&cb, &intr->def, rf);
+         nir_def_rewrite_uses_after(&intr->def, c);
+      }
+   }
+   nir_progress(true, ci, nir_metadata_control_flow);
 }
 
 void pco_link_nir(pco_ctx *ctx,
@@ -1287,6 +1395,13 @@ void pco_link_nir(pco_ctx *ctx,
    nir_lower_io_array_vars_to_elements(producer, consumer);
    nir_validate_shader(producer, "after nir_lower_io_array_vars_to_elements");
    nir_validate_shader(consumer, "after nir_lower_io_array_vars_to_elements");
+
+   if (ctx->apple_usc && consumer->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOSTRUCTIO")) {
+      apple_split_io_structs(producer, nir_var_shader_out);
+      apple_split_io_structs(consumer, nir_var_shader_in);
+      NIR_PASS(_, producer, nir_opt_dce);
+      NIR_PASS(_, consumer, nir_opt_dce);
+   }
 
    NIR_PASS(_, producer, nir_lower_io_vars_to_scalar, nir_var_shader_out);
    NIR_PASS(_, consumer, nir_lower_io_vars_to_scalar, nir_var_shader_in);
