@@ -443,8 +443,9 @@ static uint16_t dst_word(struct apple_enc *e, pco_ref ref)
       e->max_temp = MAX2(e->max_temp, r + 1);
       return reg_word(e, r);
    }
+   /* G4P_POOFF=n (limit probe P4): pixel outputs n registers further up (the end of tile reads them via G4P_PB20) */
    if (pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_PIXOUT && pco_ref_get_reg_index(ref) < 64)
-      return 0x0100 | 2 * pco_ref_get_reg_index(ref);
+      return 0x0100 | 2 * (pco_ref_get_reg_index(ref) + (getenv("G4P_POOFF") ? atoi(getenv("G4P_POOFF")) : 0));
    return 0;
 }
 
