@@ -942,7 +942,9 @@ struct pvr_pds_buffer {
    };
 };
 
-#define PVR_PDS_MAX_BUFFERS (24)
+/* apple-g4p (9.69): 64, was 24: the A8 path DMAs every sampler and image state on its own (GLES3 texture.units.all_units:
+ * 16 units = 32 states; past the list the pipeline was corrupt and crashed) */
+#define PVR_PDS_MAX_BUFFERS (64)
 
 /* Maximum memory allocation needed for const map entries in
  * pvr_pds_generate_descriptor_upload_program().
