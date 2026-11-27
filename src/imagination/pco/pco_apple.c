@@ -3268,6 +3268,10 @@ stand_in:
          fprintf(f, "\"}\n");
          fclose(f);
       }
+      /* G4P_CODEDUMP_MARK=1: a marker per program on stderr, so a log interleaving the test's case names maps each
+       * dump line to its case (tools/g4pisa/casemap.py) */
+      if (getenv("G4P_CODEDUMP_MARK"))
+         fprintf(stderr, "g4p codedump\n");
    }
 
    if (pco_should_print_binary(shader))
