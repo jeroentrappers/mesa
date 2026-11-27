@@ -16,6 +16,7 @@
  * would; submits complete at once with status 0.
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -59,6 +60,9 @@ static int g4p_ioctl_get_param(UNUSED int fd, UNUSED unsigned long request, void
 static int g4p_ioctl_bo_create(int fd, UNUSED unsigned long request, void *arg)
 {
    struct drm_apple_g4p_bo_create *a = arg;
+   /* G4P_SHIM_MAXBO=bytes: larger buffers fail as the phone's kernel does when memory runs short (EINVAL) */
+   if (getenv("G4P_SHIM_MAXBO") && a->size > strtoull(getenv("G4P_SHIM_MAXBO"), NULL, 0))
+      return -EINVAL;
    struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
    struct shim_bo *bo = calloc(1, sizeof(*bo));
    const uint64_t size = ALIGN_POT(a->size, 4096);
