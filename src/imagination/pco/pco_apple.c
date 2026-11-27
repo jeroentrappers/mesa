@@ -15,8 +15,12 @@
 #include "pco_internal.h"
 #include "common/pvr_apple_mrt.h"
 #include "util/log.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+#include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -3259,19 +3263,31 @@ stand_in:
     */
    const char *dump = getenv("G4P_CODEDUMP");
    if (dump) {
-      FILE *f = fopen(dump, "a");
-      if (f) {
-         fprintf(f, "{\"name\": \"%s\", \"stage\": %d, \"usc\": \"", shader->name ? shader->name : "?", shader->stage);
+      /* one write() per line on an O_APPEND file: Zink compiles on several threads, stdio lines interleaved */
+      const char *nm = shader->name ? shader->name : "?";
+      const size_t cap = strlen(nm) + 64 + 2 * shader->binary.size;
+      char *line = malloc(cap);
+      if (line) {
+         static uint32_t dump_seq;
+         const uint32_t seq = p_atomic_inc_return(&dump_seq);
+         size_t n = (size_t)snprintf(line, cap, "{\"name\": \"%s\", \"stage\": %d, \"seq\": \"%d.%u\", \"usc\": \"",
+                                     nm, shader->stage, (int)getpid(), seq);
          const uint8_t *b8 = shader->binary.data;
-         for (unsigned i = 0; i < shader->binary.size; i++)
-            fprintf(f, "%02x", b8[i]);
-         fprintf(f, "\"}\n");
-         fclose(f);
+         for (unsigned i = 0; i < shader->binary.size && n + 3 < cap; i++)
+            n += (size_t)snprintf(line + n, cap - n, "%02x", b8[i]);
+         n += (size_t)snprintf(line + n, cap - n, "\"}\n");
+         const int fd = open(dump, O_WRONLY | O_APPEND | O_CREAT, 0644);
+         if (fd >= 0) {
+            if (write(fd, line, n) < 0)
+               mesa_loge("pco/apple: G4P_CODEDUMP write failed");
+            close(fd);
+         }
+         /* G4P_CODEDUMP_MARK=1: the program's sequence number on stderr, so a log interleaving the test's case names
+          * maps each dump line to its case (tools/g4pisa/casemap.py) */
+         if (getenv("G4P_CODEDUMP_MARK"))
+            fprintf(stderr, "g4p codedump %d.%u\n", (int)getpid(), seq);
+         free(line);
       }
-      /* G4P_CODEDUMP_MARK=1: a marker per program on stderr, so a log interleaving the test's case names maps each
-       * dump line to its case (tools/g4pisa/casemap.py) */
-      if (getenv("G4P_CODEDUMP_MARK"))
-         fprintf(stderr, "g4p codedump\n");
    }
 
    if (pco_should_print_binary(shader))
