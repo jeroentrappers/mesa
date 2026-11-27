@@ -1532,13 +1532,16 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * 9.69: no background data (a render that neither clears nor loads, e.g. Zink's PBO upload into an RGBA8I
        * texture): it read address 0 (MMU fault, hung GPU, GLES3 teximage2d_pbo.rgba8i). It runs as a clear to zero
        * from a static zero block, so the target's words are set up as for any clear (GLES3 fragment_out.*, fbo.*:
-       * otherwise the tile starts as garbage). Not for targets under one tile row high and wider than one tile: the
-       * precision tests' 516 x 1 and 8192 x 2 R32UI targets then read NaN for some results, while 1 x 1 targets
-       * (builtin_variable.max_*) need it [open: re/A8-GPU-MODEL.md]. G4P_ZEROBG=1: always,
-       * G4P_NOZEROBG=1: never.
+       * otherwise the tile starts as garbage). For every size: without it a render under one tile row high and wider
+       * than one tile ran the previous job's background program, and its texture samples read (0, 0, 0, 1.0) (Zink's
+       * R32UI readback, the GLES shader executor's vertex cases: tools/gl/g4pglpts PTS_SAMPLE). It was limited to other
+       * sizes (11-26) for NaN in the precision tests' 516 x 1 / 8192 x 2 targets; now one value in 13632 of five of
+       * them (sign / acos / frexp / outerproduct), against 150 cases gained. G4P_NOZEROBG=1: never, G4P_ZEROBGOLD=1:
+       * the 11-26 size limit.
        */
       uint32_t zero_mbg[4];
-      const bool zero_bg = !mbg && !bg_data && !load_usc && (getenv("G4P_ZEROBG") || ((h >= 32 || w <= 32) && !getenv("G4P_NOZEROBG")));
+      const bool zero_bg = !mbg && !bg_data && !load_usc && !getenv("G4P_NOZEROBG") &&
+                           (!getenv("G4P_ZEROBGOLD") || h >= 32 || w <= 32);
       if (!mbg && !bg_data && !load_usc && getenv("G4P_BGDBG"))
          mesa_loge("g4p: render without background: flags %x state %d bgnd %016" PRIx64 " %016" PRIx64 " %016" PRIx64
                    " fmt %d %ux%u", pbe_flags, have_state, pds_bgnd[0], pds_bgnd[1], pds_bgnd[2], fmt0, w, h);

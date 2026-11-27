@@ -302,6 +302,12 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       mem_layout = info->mem_layout;
    }
 
+   if (getenv("G4P_TEXDBG"))
+      mesa_loge("g4p: tex state: type %u format %u (as %u, kind %u) %ux%ux%u layout %u stride %u levels %u "
+                "base %u type %u swz %u%u%u%u", info->tex_state_type, info->format, apple_tex_format, apple_int_kind,
+                info->extent.width, info->extent.height, info->extent.depth, info->mem_layout, info->stride,
+                info->mip_levels, info->base_level, info->type, info->swizzle[0], info->swizzle[1], info->swizzle[2],
+                info->swizzle[3]);
    if (info->is_cube && info->tex_state_type != PVR_TEXTURE_STATE_SAMPLE)
       iview_type = VK_IMAGE_VIEW_TYPE_2D;
    else
