@@ -1221,11 +1221,11 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       /*
        * 9.69: compute too (Vulkan binding_model / robustness2 / synchronization array samples): the fragment form at an
        * explicit level; a bias is the level in compute (no derivatives: the implicit level is the base), same vector
-       * u, v, level, address. Opt-in (G4P_CSTAO=1): on the phone all 11 newly encoded Vulkan compute cases crashed
+       * u, v, level, address. On by default since compute samples take the vertex form (G4P_NOCSTAO=1: off); with the fragment form all 11 newly encoded Vulkan compute cases crashed
        * (binding_model shader_access 1d/2d/cube arrays, robustness2 null-descriptor 2d_array): the compute form is not
        * this one yet
        */
-      const bool cs_tao = tao && e->shader->stage == MESA_SHADER_COMPUTE && getenv("G4P_CSTAO");
+      const bool cs_tao = tao && e->shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSTAO");
       if (tao && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX && !cs_tao) ||
                   dim != PCO_DIM_2D ||
                   (lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE) ||
@@ -1259,7 +1259,18 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * after the coordinate (2D: coordinate vector u, v, level; Zink's 3D-as-2D u, v, layer, level: the level
        * copied next to u, v in scratch registers)
        */
-      const bool vtx = e->shader->stage == MESA_SHADER_VERTEX,
+      /*
+       * compute samples take the vertex form too: with the fragment one they wrote nothing (the result read back as
+       * the coordinates: Vulkan binding_model.shader_access *.compute.*), like vertex programs they keep their
+       * temporaries in bank 3. G4P_NOCSVTXSMP=1: the fragment form, as before
+       */
+      /*
+       * ... except plain texel fetches (nncoords without an address override: texel buffers lost the job in that
+       * form); array fetches (robustness2 2d_array) need it
+       */
+      const bool vtx = e->shader->stage == MESA_SHADER_VERTEX ||
+                       (e->shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSVTXSMP") &&
+                        (!pco_instr_get_mod(instr, PCO_OP_MOD_NNCOORDS) || tao)),
                  xlod = !vtx && (lod == PCO_LOD_MODE_REPLACE || (cs_tao && lod == PCO_LOD_MODE_BIAS));
       /*
        * 9.69: a vertex address-override sample takes the address right after u, v (the vertex form's level is not in
