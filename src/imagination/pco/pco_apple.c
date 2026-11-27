@@ -956,9 +956,9 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          /*
           * 9.69 (iOS capture 2026-11-27, xtra-fs-cbuf-dyn: `8110 0100 0100 0020`, a 16-byte fragment load): fragment
           * programs take the bank-1 form, bit 10 clear in W0 and in the destination word (`2110 (0100 | 2 d) ...`);
-          * with the vertex / compute bank-3 bits the fragment load returned nothing (BRINGUP 9.60). G4P_FSLD=1 (test).
+          * with the vertex / compute bank-3 bits the fragment load returned nothing (BRINGUP 9.60). G4P_NOFSLD=1: the old form.
           */
-         const bool fsld = e->fs && getenv("G4P_FSLD");
+         const bool fsld = e->fs && !getenv("G4P_NOFSLD");
          EMIT(e, fsld ? 0x2110 : 0x2510, (uint16_t)((fsld ? 0x0100 : 0x0500) | 2 * (d + i)), (uint16_t)(0x0100 | 2 * a),
               0x0020);
          if (d + i < 64)
