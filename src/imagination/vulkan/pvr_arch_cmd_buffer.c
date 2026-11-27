@@ -11464,7 +11464,14 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
          assert(current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
          /* Flush all fragment work up to this point. */
-         pvr_insert_transparent_obj(cmd_buffer, &current_sub_cmd->gfx);
+         /*
+          * apple-g4p: not on the A8: the transparent flush object hung every render with a fragment -> fragment
+          * barrier inside the pass (Vulkan renderpasses *.self_dep_*: 23 device losses); the A8 orders a pixel's
+          * fragments and its input-attachment reads come from the tile (14 of them pass without it).
+          * G4P_TRANSPOBJ=1: as before.
+          */
+         if (!cmd_buffer->device->ws->features.apple_usc || getenv("G4P_TRANSPOBJ"))
+            pvr_insert_transparent_obj(cmd_buffer, &current_sub_cmd->gfx);
          break;
 
       case PVR_PIPELINE_STAGE_COMPUTE_BIT:
