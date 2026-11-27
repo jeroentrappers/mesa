@@ -6102,7 +6102,8 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
 
    /* depth / stencil merges: fills of a combined depth-stencil format only (one aspect of it, below) */
    const bool merge = cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE;
-   if (!dst || dbpp > 16 || (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL)) ||
+   /* 9.69: single-source merges (one aspect into the combined format) are the aspect copies below */
+   if (!dst || dbpp > 16 || (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) && cmd->source_count != 1) ||
        ((cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD) && !merge))
       return false;
    const int32_t x0 = MAX2(cmd->scissor.offset.x, 0), y0 = MAX2(cmd->scissor.offset.y, 0);
@@ -6169,6 +6170,57 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
    const bool same = spf == dpf;
    const bool depth = util_format_is_depth_or_stencil(spf) || util_format_is_depth_or_stencil(dpf);
    const bool integer = util_format_is_pure_integer(spf) || util_format_is_pure_integer(dpf);
+   /*
+    * 9.69: one aspect into / out of the A8's combined depth / stencil format (D24S8 and D32FS8 are both
+    * Z32_FLOAT_S8X24: float depth in bytes 0..3, stencil in byte 4): Zink uploads and reads back depth and stencil
+    * separately (GLES3 texture.shadow / format.sized d24_unorm_s8_uint, d32f_s8: 'transfer not done on the CPU').
+    * Texel for texel, no scaling (aspect copies are 1:1); the other aspect is kept.
+    */
+   const bool zs_dst = dpf == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && dbpp == 8, zs_src = spf == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && sbpp == 8;
+   int zs_off = -1, zs_len = 0, zs_soff = 0;
+   if (getenv("G4P_ZSDBG"))
+      mesa_loge("g4p zs: %s -> %s, bpp %u -> %u, flags %#x", util_format_name(spf), util_format_name(dpf), sbpp, dbpp,
+                cmd->flags);
+   if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) && zs_dst && !getenv("G4P_NOZSAPPLE")) {
+      /* a merge: PICKD takes the depth from the source, otherwise the stencil; the source plain or combined */
+      const bool pd = cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD;
+      zs_off = pd ? 0 : 4, zs_len = pd ? 4 : 1;
+      zs_soff = zs_src ? zs_off : 0;
+      if ((!zs_src && sbpp != (unsigned)zs_len) || (zs_src && sbpp != 8))
+         return false;
+   } else if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL)) {
+      return false;
+   } else if (depth && !same && !getenv("G4P_NOZSAPPLE")) {
+      if (zs_dst && spf == PIPE_FORMAT_Z32_FLOAT && sbpp == 4)
+         zs_off = 0, zs_len = 4, zs_soff = 0;
+      else if (zs_dst && spf == PIPE_FORMAT_S8_UINT && sbpp == 1)
+         zs_off = 4, zs_len = 1, zs_soff = 0;
+      else if (zs_src && dpf == PIPE_FORMAT_Z32_FLOAT && dbpp == 4)
+         zs_off = 0, zs_len = 4, zs_soff = 0;
+      else if (zs_src && dpf == PIPE_FORMAT_S8_UINT && dbpp == 1)
+         zs_off = 0, zs_len = 1, zs_soff = 4;
+   }
+   if (zs_off >= 0) {
+      const int32_t sw0 = src->surface.width, sh0 = src->surface.height;
+      for (uint32_t m = 0; m < src->mapping_count; m++) {
+         const VkRect2D *sr = &src->mappings[m].src_rect, *dr = &src->mappings[m].dst_rect;
+         if (sr->extent.width != dr->extent.width || sr->extent.height != dr->extent.height || src->mappings[m].flip_x ||
+             src->mappings[m].flip_y)
+            return false;
+         for (int32_t y = MAX2(dr->offset.y, y0); y < MIN2(dr->offset.y + (int32_t)dr->extent.height, y1); y++)
+            for (int32_t x = MAX2(dr->offset.x, x0); x < MIN2(dr->offset.x + (int32_t)dr->extent.width, x1); x++) {
+               const int32_t sx = CLAMP(sr->offset.x + x - dr->offset.x, 0, sw0 - 1);
+               const int32_t sy = CLAMP(sr->offset.y + y - dr->offset.y, 0, sh0 - 1);
+               const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sbpp;
+               uint8_t *dp = dst + apple_texel(&cmd->dst, x, y) * dbpp;
+               if (zs_dst)
+                  memcpy(dp + zs_off, t + zs_soff, zs_len); /* into the combined texel, the other aspect kept */
+               else
+                  memcpy(dp, t + zs_soff, zs_len);
+            }
+      }
+      return true;
+   }
    if (depth && !same)
       return false;
    const bool linear = src->filter == PVR_FILTER_LINEAR && !depth && !integer;
