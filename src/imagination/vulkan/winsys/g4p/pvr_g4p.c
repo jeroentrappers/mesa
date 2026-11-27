@@ -994,8 +994,14 @@ static struct g4p_target_fmt g4p_target_format(VkFormat f)
    case VK_FORMAT_R16G16_SINT: t = (struct g4p_target_fmt){ 0x25 << 16 | 8, 1, .raw32 = true, .slot = G4P_SLOT_RG01 }; break;
    case VK_FORMAT_R16G16B16A16_UINT:
    case VK_FORMAT_R16G16B16A16_SINT: t = (struct g4p_target_fmt){ 0x08 << 16 | 8, 2, .raw32 = true }; break;
-   /* stores the wrong bits (g4pvk RTFMT=rgb10a2ui TRI=Q); not offered as a render target (pvr_formats.c) */
-   case VK_FORMAT_A2B10G10R10_UINT_PACK32: t = (struct g4p_target_fmt){ 0x0e << 16 | 8, 1, .raw32 = true }; break;
+   /*
+    * 9.69: the shader packs the 10 / 10 / 10 / 2 word itself (0x92c32064 for (100, 200, 300, 2)): stored as R32 raw;
+    * the A2R10B10G10 pack mode (0x0e) converted it again (0x3ff00009). G4P_RGB10A2UI0E=1: that word.
+    */
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+      t = getenv("G4P_RGB10A2UI0E") ? (struct g4p_target_fmt){ 0x0e << 16 | 8, 1, .raw32 = true }
+                                    : (struct g4p_target_fmt){ 54 << 16 | 8, 1, .raw32 = true, .slot = G4P_SLOT_R001 };
+      break;
    default:
       /* 565 / 5551 / 4444: packed by the shader into one register, stored raw (U16 | 8) */
       if (f && vk_format_is_color(f) && vk_format_get_blocksize(f) == 2 && vk_format_get_nr_components(f) >= 3 &&
@@ -1025,7 +1031,7 @@ static bool g4p_mrt_format(struct g4p_mrt_target *t)
    t->regs = f.regs;
    t->slot = f.slot;
    /* every format of the single-target table (the compiler's rule: common/pvr_apple_mrt.h); G4P_NOMRTWIDE=1: the proven two */
-   return f.mrt || (!getenv("G4P_NOMRTWIDE") && f.regs && t->fmt != VK_FORMAT_A2B10G10R10_UINT_PACK32);
+   return f.mrt || (!getenv("G4P_NOMRTWIDE") && f.regs);
 }
 
 /*

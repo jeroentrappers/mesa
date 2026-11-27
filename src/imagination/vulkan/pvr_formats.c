@@ -391,7 +391,7 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       /* 32-bit integer R / RGBA: the format words of pvr_g4p.c (9.69, being brought up; G4P_NOINT32RT=1 removes) */
       /*
        * 9.69: 8 / 16-bit integer R / RG / RGBA targets (pack mode with the raw conversion, the shader's packed
-       * bytes in one or two registers; g4pvk RTFMT=* TRI=Q exact). RGB10A2UI is not (its store was wrong).
+       * bytes in one or two registers; g4pvk RTFMT=* TRI=Q exact). RGB10A2UI: its A2R10B10G10 store word converted the bits; the R32 raw word stores the shader's packed word exactly.
        */
       /*
        * R8 / RG8 / R16 (one or two bytes a pixel): withheld after a hang in GLES3 teximage2d_pbo.r8ui (11-26); on
@@ -405,7 +405,9 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                                 vk_format == VK_FORMAT_R16_UINT || vk_format == VK_FORMAT_R16_SINT) && narrow_ok) ||
                               vk_format == VK_FORMAT_R8G8B8A8_UINT || vk_format == VK_FORMAT_R8G8B8A8_SINT ||
                               vk_format == VK_FORMAT_R16G16_UINT || vk_format == VK_FORMAT_R16G16_SINT ||
-                              vk_format == VK_FORMAT_R16G16B16A16_UINT || vk_format == VK_FORMAT_R16G16B16A16_SINT) &&
+                              vk_format == VK_FORMAT_R16G16B16A16_UINT || vk_format == VK_FORMAT_R16G16B16A16_SINT ||
+                              /* 9.69: the shader's packed word stored as R32 raw (winsys g4p_target_format) */
+                              (vk_format == VK_FORMAT_A2B10G10R10_UINT_PACK32 && !getenv("G4P_NORGB10A2UIRT"))) &&
                              !getenv("G4P_NOINTRT");
       const bool int32 = int_small || (vk_format == VK_FORMAT_R32_UINT || vk_format == VK_FORMAT_R32_SINT ||
                           vk_format == VK_FORMAT_R32G32_UINT || vk_format == VK_FORMAT_R32G32_SINT ||
