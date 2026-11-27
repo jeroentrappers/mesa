@@ -233,7 +233,7 @@ typedef struct _pco_common_data {
    struct {
       uint8_t set, binding;
       uint16_t elem, src_dw, start;
-   } apple_smp[12];
+   } apple_smp[16]; /* 16 four-dword slots: the sample's 4-bit slot field (pco_apple.c), sh0..sh60 */
    unsigned apple_smp_count;
 
    /**

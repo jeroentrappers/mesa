@@ -388,7 +388,8 @@ void pvr_image_init(struct pvr_device *device,
     * G4P_TWIDDLERT=1 (with G4P_TWIDDLE=1): also array images with colour / input attachment usage (Zink asks it of
     * every GL texture); the PBE still stores linear, so rendering into them is wrong
     */
-   const VkImageUsageFlags twiddle_refuse = (getenv("G4P_TWIDDLERT") && pCreateInfo->arrayLayers > 1 ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+   /* G4P_TWIDDLEALL=1 (probe, 2026-11-28): colour targets twiddled too (the winsys's end of tile has the twiddled form) */
+   const VkImageUsageFlags twiddle_refuse = ((getenv("G4P_TWIDDLERT") && pCreateInfo->arrayLayers > 1) || getenv("G4P_TWIDDLEALL") ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                                                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) |
                                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
    const bool apple_twiddle = getenv("G4P_TWIDDLE") && image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&

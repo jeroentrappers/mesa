@@ -223,8 +223,20 @@ static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
       }
       return e->nvtx + pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_COEFF:
-      if (e->cs && pco_ref_get_reg_index(ref) < 3) /* cf0..2: the workgroup ID */
-         return CS_WGID + pco_ref_get_reg_index(ref);
+      if (e->cs) {
+         /*
+          * the workgroup ID, where pco placed it (sys_vals; cf0..2 when unset). Shared memory in the coefficient
+          * registers is not the workgroup ID even at cf0..2 (the emulator sweep 2026-11-27: shared_var.basic_type.*
+          * read the group id): refused here, encoded by the mbyp path.
+          */
+         const pco_range *w = &e->shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID];
+         const pco_range *m = &e->shader->data.cs.shmem;
+         const unsigned i = pco_ref_get_reg_index(ref), w0 = w->count ? w->start : 0, wn = w->count ? MIN2(w->count, 3) : 3;
+         if (m->count && i >= m->start && i < m->start + m->count)
+            return ~0U;
+         if (i >= w0 && i < w0 + wn)
+            return CS_WGID + i - w0;
+      }
       return ~0U;
    default:
       return ~0U;
@@ -1230,8 +1242,11 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * 0998 0100 8000`), the layer after u, v in the coordinate vector; implicit level, fragment only (captured form)
        */
       const bool arr = pco_instr_get_mod(instr, PCO_OP_MOD_ARRAY);
-      if (arr && (e->shader->stage != MESA_SHADER_FRAGMENT || dim != PCO_DIM_2D || lod != PCO_LOD_MODE_NORMAL))
+      if (arr && (e->shader->stage != MESA_SHADER_FRAGMENT || dim != PCO_DIM_2D || lod != PCO_LOD_MODE_NORMAL)) {
+         if (getenv("G4P_SMPDBG"))
+            mesa_loge("smp arr refused: stage %d dim %u lod %u", e->shader->stage, dim, lod);
          return false;
+      }
       /*
        * 9.69 (probe P1): texture address override, iOS's B-tex-2darray form: W1 bit 15 with the bias-level form W3
        * 0x0998; coordinate vector u, v, bias, address low, address high (iOS: r2 = 0, the address = the state's
@@ -1345,12 +1360,25 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * fewer than four channels (9.63): the sample writes four registers; into scratch registers, then the channels
        * wanted are moved (the registers after the destination may be live)
        */
-      unsigned sd = r;
+      unsigned sd = r, save = 0;
       if (k < 4) {
          sd = cr == e->nscratch ? e->nscratch + 3 : e->nscratch;
-         if (sd + 4 > APPLE_MAX_REG + 1)
-            return false;
-         e->max_temp = MAX2(e->max_temp, sd + 4);
+         if (sd + 4 > APPLE_MAX_REG + 1) {
+            /*
+             * no four scratch registers below r32 (vertex programs with the scratch at r29, GLES3 texturegrad /
+             * textureprojlod vertex cases): the registers after the destination are saved above the homes, the
+             * sample writes r..r+3, then they are restored. G4P_NOSMPSAVE=1: refused as before.
+             */
+            if (getenv("G4P_NOSMPSAVE") || r + 4 > APPLE_MAX_REG + 1)
+               return false;
+            save = high_scratch(e);
+            e->max_temp = MAX2(e->max_temp, save + 4 - k);
+            for (unsigned c = k; c < 4; c++)
+               enc_alu2(e, reg_word(e, save + c - k), r + c, r + c, ALU_OR);
+            sd = r;
+         } else {
+            e->max_temp = MAX2(e->max_temp, sd + 4);
+         }
       }
       /* the sampler field is absolute: shared offset / 4, 0..12 (g4pvk TRI=4, 9.60); pipeline puts them there */
       /*
@@ -1366,6 +1394,8 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
            (uint16_t)(0x0100 | 2 * cr), vlod ? 0x8000 : vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
+      for (unsigned c = k; save && c < 4; c++)
+         enc_home_read(e, reg_word(e, r + c), save + c - k);
       return true;
    }
    case PCO_OP_UNPCK: {
@@ -1800,8 +1830,18 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
    if (xr) { /* a == b <=> (a ^ b) == 0 */
       /* two scratch registers, not necessarily adjacent (9.69: from r31 the pair did not fit: compute selects) */
       /* in place over our own copies of a / b when they are borrowed registers (the xor reads b before the zero) */
-      const unsigned ra2 = a_low ? rega : nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
-      const unsigned rb2 = b_low ? regb : nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
+      unsigned ra2 = a_low ? rega : nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
+      unsigned rb2 = b_low ? regb : nxt <= APPLE_MAX_REG ? nxt++ : reload_scratch(e);
+      /*
+       * out of scratch (vertex programs from r26, GLES3 textureprojlod shadow vertex cases): the destination register,
+       * written only at the end, when the select's values are not in it
+       */
+      const bool dfree = !getenv("G4P_NOSELDST") && dhw <= APPLE_MAX_REG && dhw != regx && dhw != regy &&
+                         dhw != rega && dhw != regb;
+      if (ra2 > APPLE_MAX_REG && dfree)
+         ra2 = dhw;
+      else if (rb2 > APPLE_MAX_REG && dfree)
+         rb2 = dhw;
       if (ra2 > APPLE_MAX_REG || rb2 > APPLE_MAX_REG)
          return false;
       enc_alu2(e, reg_word(e, ra2), rega, regb, ALU_XOR);
@@ -2043,16 +2083,20 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_MBYP: {
          /* the group's single main-phase move: s0 -> w0 */
          /*
-          * opt-in (G4P_SHM=1): on the GPU the address is ignored so far (every lane hits one word: the corpus
+          * on by default (G4P_NOSHM=1: off); before the 2026-11-27 capture the address was ignored (every lane hit one word: the corpus
           * kernel's `0d16 8106 000e` after its store, or an addressing bit, is still missing)
           */
-         if (e->cs && getenv("G4P_SHM") && p == PCO_OP_PHASE_0 && igrp->hdr.rpt <= 1 && !igrp->hdr.end) {
+         if (e->cs && !getenv("G4P_NOSHM") && (p == PCO_OP_PHASE_0 || p == PCO_OP_PHASE_1) && igrp->hdr.rpt <= 1 &&
+             !igrp->hdr.end) {
             const pco_ref sr = group_src(igrp, instr->src[0]), dr = igrp->dests.w[0];
             const unsigned sh0 = e->shader->data.cs.shmem.start, shn = e->shader->data.cs.shmem.count;
             /*
              * 9.69: shared memory. pco keeps it in coefficient registers (cf<start>.. , indexed as cf<n>[idx0]);
              * the A8 has threadgroup memory (iOS corpus tgmem): store `1514 (0x0500 | 2 d) (0x8001 | 2 a)`, load
              * `1515 (0x0500 | 2 d) (2 a) 024d`, a = the byte offset. An index register's value is remembered.
+             * The address operand is a 16-bit register, bit 0 the high half (iOS capture 2026-11-27, xtra-cs-tgaddr:
+             * the store offset in r5.hi as 0x800b, the load offset in r5 as 0x000a): ours is the low half of a
+             * 32-bit offset, 0x8000 | 2 a (0x8001 named the high half, 0 for every lane: "one word")
              */
             const bool to_idx = (pco_ref_is_reg(dr) || pco_ref_is_idx_reg(dr)) && dr.reg_class == PCO_REG_CLASS_INDEX;
             const unsigned idx_n = pco_ref_is_idx_reg(dr) ? dr.idx_reg.num : to_idx ? pco_ref_get_reg_index(dr) : 0;
@@ -2071,7 +2115,9 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             const bool st = pco_ref_get_reg_class(dr) == PCO_REG_CLASS_COEFF &&
                             (pco_ref_is_idx_reg(dr) || pco_ref_is_reg(dr));
             const bool ld = pco_ref_get_reg_class(sr) == PCO_REG_CLASS_COEFF &&
-                            (pco_ref_is_idx_reg(sr) || (pco_ref_is_reg(sr) && pco_ref_get_reg_index(sr) >= 3));
+                            (pco_ref_is_idx_reg(sr) ||
+                             (pco_ref_is_reg(sr) && pco_ref_get_reg_index(sr) >= sh0 &&
+                              pco_ref_get_reg_index(sr) < sh0 + shn));
             if ((st || ld) && shn) {
                const pco_ref m = st ? dr : sr;
                const bool ix = pco_ref_is_idx_reg(m);
@@ -2101,7 +2147,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                      return;
                   }
                   EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * dv),
-                       (uint16_t)(getenv("G4P_SHMFMTS") ? (0x8001 | aw << 2) : (0x8001 | 2 * aw)), 0x004d);
+                       (uint16_t)(0x8000 | 2 * aw | (getenv("G4P_SHMHI") ? 1 : 0)), 0x004d);
                } else {
                   const unsigned d = hw_reg(e, dr);
                   if (d == ~0U || d > APPLE_MAX_REG) {
@@ -2649,6 +2695,36 @@ static unsigned if_cond_reg(struct apple_enc *e, pco_if *pif)
    return c;
 }
 
+static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch);
+
+/*
+ * The prologue's work (the emulator sweep 2026-11-27: 15 compute programs lost it): pco_ra puts the home reload of
+ * the condition there (`mbyp w0 = r<home>`). Everything but the condition test (if_cond_reg) and the branch
+ * bookkeeping (cndst / cndef / cndend / br / nop) is encoded, before the compare that reads it.
+ */
+static void enc_if_prologue(struct apple_enc *e, pco_if *pif, unsigned scratch)
+{
+   list_for_each_entry (pco_cf_node, node, &pif->prologue, link) {
+      if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+         continue;
+      pco_foreach_igrp_in_block (igrp, pco_cf_node_as_block(node)) {
+         bool work = false;
+         if (igrp->instrs[PCO_OP_PHASE_2_TST])
+            continue;
+         for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++) {
+            const pco_instr *in = igrp->instrs[ph];
+            if (in && in->op != PCO_OP_CNDST && in->op != PCO_OP_CNDEF && in->op != PCO_OP_CNDEND &&
+                in->op != PCO_OP_BR && in->op != PCO_OP_NOP)
+               work = true;
+         }
+         if (work && !getenv("G4P_NOIFPRO"))
+            enc_igrp(e, igrp, scratch);
+         if (e->failed)
+            return;
+      }
+   }
+}
+
 /* whether an if is a loop break: its then-body only masks the lanes off (cndsm), no else */
 static bool if_is_break(pco_if *pif)
 {
@@ -2676,7 +2752,7 @@ static bool if_is_break(pco_if *pif)
 
 static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned scratch, unsigned depth);
 static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth);
-static void enc_break(struct apple_enc *e, pco_if *pif);
+static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch);
 static unsigned fs_cmp_scratch(struct apple_enc *e);
 
 /*
@@ -2725,6 +2801,9 @@ static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsign
 {
    const unsigned c = if_cond_reg(e, pif);
 
+   enc_if_prologue(e, pif, scratch);
+   if (e->failed)
+      return;
    if (!e->fs_mask || depth > 7 || c > APPLE_MAX_REG) {
       unsupported(e, "fragment if", depth);
       return;
@@ -2761,6 +2840,9 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
 
    const unsigned c2 = if_cond_reg(e, pif);
    c = c2;
+   enc_if_prologue(e, pif, scratch);
+   if (e->failed)
+      return;
    if (!e->cs || !e->cs_frame || depth > 7 || c > APPLE_MAX_REG) {
       unsupported(e, "if", depth);
       return;
@@ -2794,10 +2876,13 @@ static unsigned fs_cmp_scratch(struct apple_enc *e)
    return sc;
 }
 
-static void enc_break(struct apple_enc *e, pco_if *pif)
+static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
 {
    const unsigned m = e->cs_scratch - 1, c = if_cond_reg(e, pif);
 
+   enc_if_prologue(e, pif, scratch);
+   if (e->failed)
+      return;
    if (!e->cs) { /* fragment and vertex programs: the mask on a half register (9.47, 9.50) */
       const unsigned sc = fs_cmp_scratch(e);
       if (c > APPLE_MAX_REG || sc == ~0U) {
@@ -2950,7 +3035,7 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
       case PCO_CF_NODE_TYPE_IF: {
          pco_if *pif = pco_cf_node_as_if(node);
          if (e->in_loop && if_is_break(pif))
-            enc_break(e, pif);
+            enc_break(e, pif, scratch);
          else
             enc_if(e, pif, scratch, depth);
          break;
@@ -3387,7 +3472,7 @@ stand_in:
    if (dump) {
       /* one write() per line on an O_APPEND file: Zink compiles on several threads, stdio lines interleaved */
       const char *nm = shader->name ? shader->name : "?";
-      const size_t cap = strlen(nm) + 64 + 2 * shader->binary.size;
+      const size_t cap = strlen(nm) + 128 + 2 * shader->binary.size;
       char *line = malloc(cap);
       if (line) {
          static uint32_t dump_seq;
@@ -3397,7 +3482,13 @@ stand_in:
          const uint8_t *b8 = shader->binary.data;
          for (unsigned i = 0; i < shader->binary.size && n + 3 < cap; i++)
             n += (size_t)snprintf(line + n, cap - n, "%02x", b8[i]);
-         n += (size_t)snprintf(line + n, cap - n, "\"}\n");
+         n += (size_t)snprintf(line + n, cap - n, "\"");
+         if (shader->stage == MESA_SHADER_COMPUTE) /* the coefficient-register layout (the emulator: a8diff.py) */
+            n += (size_t)snprintf(line + n, cap - n, ", \"shmem\": [%u, %u], \"wgid\": [%u, %u]",
+                                  shader->data.cs.shmem.start, shader->data.cs.shmem.count,
+                                  shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start,
+                                  shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count);
+         n += (size_t)snprintf(line + n, cap - n, "}\n");
          const int fd = open(dump, O_WRONLY | O_APPEND | O_CREAT, 0644);
          if (fd >= 0) {
             if (write(fd, line, n) < 0)

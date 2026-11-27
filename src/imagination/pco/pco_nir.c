@@ -1745,6 +1745,17 @@ nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
  * apple-g4p (re/GPU-BRINGUP.md 9.53): no transcendental encodings yet: sin / cos as NIR's polynomial
  * (nir_opt_algebraic lowered_sincos); floor stays pco's source modifier.
  */
+/* apple-g4p: the low 16 bits of x spread to the even bits (Morton order; apple_lower_alu's interleave) */
+static nir_def *apple_spread16(nir_builder *b, nir_def *x)
+{
+   x = nir_iand_imm(b, x, 0xffff);
+   x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 8)), 0x00ff00ff);
+   x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 4)), 0x0f0f0f0f);
+   x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 2)), 0x33333333);
+   x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 1)), 0x55555555);
+   return x;
+}
+
 static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
    if (alu->def.bit_size != 32)
@@ -1766,6 +1777,18 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * 9.69: bit counts, reversal and the highest set bit (pco's cbs / rev / ftb, no A8 form; GLES3.1 builtin integer
     * functions): from shifts by constants, masks, adds, a multiply and selects
     */
+   /*
+    * 2026-11-27: nir_op_interleave (Morton order: usclib tex.cl's twiddled image addresses; pco's shuffle has no A8
+    * form: GLES3.1 image_load_store atomics / stores, "shuffle (52) not encodable") as shifts and masks, src0 in the
+    * even bits; bitfield_insert (pco's bfi = msk_lsl, no A8 form: bitfieldInsert, the same image addresses) as masks
+    * below. G4P_NOBITOPS=1: off.
+    */
+   case nir_op_interleave: {
+      if (getenv("G4P_NOBITOPS"))
+         return false;
+      r = nir_ior(b, apple_spread16(b, a), nir_ishl_imm(b, apple_spread16(b, nir_ssa_for_alu_src(b, alu, 1)), 1));
+      break;
+   }
    case nir_op_bit_count: {
       if (getenv("G4P_NOBITOPS"))
          return false;
@@ -1850,13 +1873,23 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
    case nir_op_bitfield_insert: {
       nir_def *ins = nir_ssa_for_alu_src(b, alu, 1), *off = nir_ssa_for_alu_src(b, alu, 2),
               *bits = nir_ssa_for_alu_src(b, alu, 3);
-      if (!nir_src_is_const(alu->src[2].src))
-         return false; /* a variable offset needs a variable left shift */
-      const unsigned o = nir_src_comp_as_uint(alu->src[2].src, alu->src[2].swizzle[0]) & 31;
-      nir_def *mask = nir_ishl_imm(b, nir_ushr(b, nir_imm_int(b, ~0), nir_isub(b, nir_imm_int(b, 32), bits)), o);
-      nir_def *v = nir_ior(b, nir_iand(b, a, nir_ixor(b, mask, nir_imm_int(b, ~0))),
-                           nir_iand(b, nir_ishl_imm(b, ins, o), mask));
-      (void)off;
+      nir_def *mask, *shifted;
+      if (nir_src_is_const(alu->src[2].src)) {
+         const unsigned o = nir_src_comp_as_uint(alu->src[2].src, alu->src[2].swizzle[0]) & 31;
+         mask = nir_ishl_imm(b, nir_ushr(b, nir_imm_int(b, ~0), nir_iadd_imm(b, nir_inot(b, bits), 33)), o);
+         shifted = nir_ishl_imm(b, ins, o);
+      } else {
+         /*
+          * 2026-11-27: a variable offset (usclib tex.cl's twiddled image addresses, GLES3.1 image atomics) without a
+          * variable left shift: x << n as x * 2^n, 2^n = 0x80000000 >> (31 - n)
+          */
+         if (getenv("G4P_NOBFIVAR"))
+            return false;
+         nir_def *p2 = nir_ushr(b, nir_imm_int(b, (int)0x80000000), nir_ixor(b, nir_iand_imm(b, off, 31), nir_imm_int(b, 31)));
+         mask = nir_imul(b, nir_ushr(b, nir_imm_int(b, ~0), nir_iadd_imm(b, nir_inot(b, bits), 33)), p2);
+         shifted = nir_imul(b, ins, p2);
+      }
+      nir_def *v = nir_ior(b, nir_iand(b, a, nir_ixor(b, mask, nir_imm_int(b, ~0))), nir_iand(b, shifted, mask));
       r = nir_bcsel(b, nir_ieq_imm(b, bits, 0), a, v);
       break;
    }
@@ -2630,6 +2663,8 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
    nir_def_rewrite_uses_after(&tex->def, r);
    return true;
 }
+
+
 
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {

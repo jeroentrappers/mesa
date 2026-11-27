@@ -963,6 +963,25 @@ static VkResult pvr_compute_pipeline_compile(
 
    pco_process_ir(pco_ctx, cs);
    pco_encode_ir(pco_ctx, cs);
+   /* apple-g4p: compiled again with fewer temporaries when the A8 encoder refused it (as for graphics stages) */
+   for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub && cut <= 8 &&
+                          !getenv("G4P_NORETRY");
+        cut += 4) {
+      pco_apple_temp_cut = cut;
+      ralloc_free(cs);
+      cs = pco_trans_nir(pco_ctx, nir, &shader_data, shader_mem_ctx);
+      if (cs) {
+         pco_process_ir(pco_ctx, cs);
+         pco_encode_ir(pco_ctx, cs);
+      }
+      pco_apple_temp_cut = 0;
+      if (!cs) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         goto err_free_build_context;
+      }
+      mesa_loge("g4p: compute compiled again with %u fewer temporaries: %s", cut,
+                pco_shader_data(cs)->common.apple_stub ? "still refused" : "encoded");
+   }
    if (pvr_apple_stub_refused(device, cs)) {
       result = VK_ERROR_INITIALIZATION_FAILED;
       goto err_free_build_context;
@@ -2488,12 +2507,28 @@ static void pvr_setup_descriptors(pco_data *data,
    /* limit probe (re/A8-GPU-MODEL.md shared registers): the buffers n shareds further up */
    if (data->common.apple_fs_ubo && getenv("G4P_UBOSHPAD"))
       data->common.shareds += atoi(getenv("G4P_UBOSHPAD"));
+   /*
+    * 2026-11-27: a buffer that would take the shareds past 256 (the sampler / image copies are already counted: they
+    * come first) less a reserve for what is allocated after it stays in memory (fragment loads work since
+    * 2026-11-27, vertex ones always did). GLES3 texture.units 8_units: 192 uniform dwords + 64 for the samplers
+    * reached sh377 through an index register ("bbyp0bm_imm32 (60) not encodable"). G4P_NOUBOBUDGET=1: off.
+    */
+   const unsigned ubo_reserve = 16; /* allocated after the buffers: dynamic descriptors, preamble, system values */
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
       pco_descriptor_set_data *desc_set_data = &data->common.desc_sets[desc_set];
       for (unsigned binding = 0; binding < desc_set_data->binding_count; ++binding) {
          pco_binding_data *binding_data = &desc_set_data->bindings[binding];
          if (!data->common.apple_fs_ubo || !binding_data->apple_ubo_dw)
             continue;
+         if (!getenv("G4P_NOUBOBUDGET") &&
+             data->common.shareds + binding_data->apple_ubo_dw * MAX2(binding_data->apple_ubo_elems, 1) + ubo_reserve >
+                256) {
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("apple-g4p: uniform buffer %u.%u (%u dwords) left in memory: %u shareds + %u reserved",
+                         desc_set, binding, binding_data->apple_ubo_dw, data->common.shareds, ubo_reserve);
+            binding_data->apple_ubo_dw = 0;
+            continue;
+         }
          binding_data->apple_ubo = (pco_range){
             .start = data->common.shareds,
             .count = binding_data->apple_ubo_dw * MAX2(binding_data->apple_ubo_elems, 1),
@@ -2776,10 +2811,10 @@ static void pvr_postprocess_shader_data(pco_data *data,
                }
                if (data->common.apple_smp_count == ARRAY_SIZE(data->common.apple_smp)) {
                   /*
-                   * 9.63: the sample addresses twelve four-dword sampler slots (brkosebay's multi-image form: W0
-                   * bits 15:14 and W2 bits 10:9); a thirteenth or later shares the last [M]
+                   * 9.63: the sample addresses sixteen four-dword sampler slots (brkosebay's multi-image form: W0
+                   * bits 15:14 and W2 bits 10:9; 12 until 2026-11-27); a seventeenth or later shares the last
                    */
-                  mesa_logw_once("apple-g4p: more than twelve sampler states in a shader: the extra ones share the "
+                  mesa_logw_once("apple-g4p: more than sixteen sampler states in a shader: the extra ones share the "
                                  "last");
                   continue;
                }
@@ -3360,6 +3395,28 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
       pco_process_ir(pco_ctx, *pco);
       pco_encode_ir(pco_ctx, *pco);
+      /*
+       * apple-g4p: a shader the A8 encoder refused (mostly short of scratch registers below r32) is compiled again with
+       * fewer temporaries for the allocator: more homes, more scratch. G4P_NORETRY=1: off.
+       */
+      for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+                             cut <= 12 && !getenv("G4P_NORETRY");
+           cut += 4) {
+         pco_apple_temp_cut = cut;
+         ralloc_free(*pco);
+         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
+         if (*pco) {
+            pco_process_ir(pco_ctx, *pco);
+            pco_encode_ir(pco_ctx, *pco);
+         }
+         pco_apple_temp_cut = 0;
+         if (!*pco) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto err_free_build_context;
+         }
+         mesa_loge("g4p: stage %d compiled again with %u fewer temporaries: %s", stage, cut,
+                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+      }
       if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub) {
          gfx_pipeline->apple_stub = true;
          if (getenv("G4P_WSIDBG"))
