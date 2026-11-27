@@ -13,6 +13,7 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "common/pvr_apple_mrt.h"
 #include "util/log.h"
 #include "util/u_dynarray.h"
 
@@ -3015,10 +3016,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       unsigned mrt_reg = 0;
       for (unsigned i = FRAG_RESULT_DATA0; mrt2 && i < FRAG_RESULT_DATA0 + ntargets; i++) {
          const enum pipe_format f = shader->data.fs.output_formats[i];
-         const unsigned regs = f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_B8G8R8A8_UNORM ? 2
-                               : f == PIPE_FORMAT_R32_FLOAT || f == PIPE_FORMAT_R32_UINT || f == PIPE_FORMAT_R32_SINT
-                                  ? 1
-                                  : 0;
+         const unsigned regs = pvr_apple_mrt_regs_pipe(f);
          if (!regs || !shader->data.fs.outputs[i].count || shader->data.fs.outputs[i].start != mrt_reg)
             mrt2 = false;
          mrt_reg += regs;

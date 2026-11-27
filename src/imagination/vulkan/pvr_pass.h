@@ -19,6 +19,8 @@
 #include "vk_object.h"
 
 #include "pvr_common.h"
+#include "vk_format.h"
+#include "common/pvr_apple_mrt.h"
 
 struct pvr_device;
 
@@ -142,17 +144,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,
  */
 static inline unsigned pvr_apple_mrt_regs(VkFormat f)
 {
-   switch (f) {
-   case VK_FORMAT_R8G8B8A8_UNORM:
-   case VK_FORMAT_B8G8R8A8_UNORM:
-      return 2;
-   case VK_FORMAT_R32_SFLOAT:
-   case VK_FORMAT_R32_UINT:
-   case VK_FORMAT_R32_SINT:
-      return 1;
-   default:
-      return 0;
-   }
+   return pvr_apple_mrt_regs_pipe(vk_format_to_pipe_format(f));
 }
 
 static inline bool pvr_apple_mrt_ok(const VkFormat *f, unsigned n, bool load)

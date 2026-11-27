@@ -1024,7 +1024,8 @@ static bool g4p_mrt_format(struct g4p_mrt_target *t)
    t->word = f.word;
    t->regs = f.regs;
    t->slot = f.slot;
-   return f.mrt;
+   /* every format of the single-target table (the compiler's rule: common/pvr_apple_mrt.h); G4P_NOMRTWIDE=1: the proven two */
+   return f.mrt || (!getenv("G4P_NOMRTWIDE") && f.regs && t->fmt != VK_FORMAT_A2B10G10R10_UINT_PACK32);
 }
 
 /*
