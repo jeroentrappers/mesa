@@ -1876,12 +1876,13 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
    /*
     * 2026-11-28: ceil as -floor(-x), trunc as x < 0 ? ceil : floor (pco's fceil: a select between floor + 0 and
     * floor + 1, refused in compute groups: GLES3.1 builtin_functions.common.modf *_compute "alu form").
-    * G4P_CEIL=1 only: on the phone modf then encoded but still failed, and trunc.vec4 / round.float_lowp compute
-    * went Pass -> Fail / Crash with every form tried (select, sign bit, integer abs / neg; emulator-identical).
+    * Default since the compute r0 fix (pco_apple.c reload_scratch; the earlier Pass -> Fail of trunc.vec4 /
+    * round.float_lowp compute was that): keeps -0 (pco's fceil gave +0 for ceil(-0.25)); g4pcsprobe 14 / 14.
+    * G4P_NOCEIL=1: pco's forms.
     */
    case nir_op_fceil:
    case nir_op_ftrunc: {
-      if (!getenv("G4P_CEIL"))
+      if (getenv("G4P_NOCEIL"))
          return false;
       /* trunc without a select (compute selects: GLES3.1 trunc.vec4_*_compute failed / lost the job with one): floor(|x|)
        * with x's sign bit */
@@ -2433,6 +2434,31 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
+   /*
+    * 2026-11-28: buffer fetches too (G4P_NOBUFTXF=1: not): a buffer view is a stride state PVR_BUFFER_VIEW_WIDTH
+    * (8192) texels wide (pvr_arch_image.c), element i at (i % 8192, i / 8192); pco's integer coordinates read the
+    * wrong texels (Vulkan shader_access uniform_texel_buffer RGBA8: every read 1.0). Rows from the element count.
+    */
+   if (tex->op == nir_texop_txf && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF && !getenv("G4P_NOBUFTXF")) {
+      const int bi = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      if (bi < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+         return false;
+      b->cursor = nir_before_instr(instr);
+      nir_def *x = nir_channel(b, tex->src[bi].src.ssa, 0);
+      nir_def *elems = nir_build_texture_query(b, tex, nir_texop_txs, 1, nir_type_int32, false, false);
+      nir_def *rows = nir_imax(b, nir_ushr_imm(b, nir_iadd_imm(b, elems, 8191), 13), nir_imm_int(b, 1));
+      nir_def *u = nir_fmul_imm(b, nir_fadd_imm(b, nir_u2f32(b, nir_iand_imm(b, x, 8191)), 0.5f), 1.0f / 8192.0f);
+      nir_def *v = nir_fdiv(b, nir_fadd_imm(b, nir_u2f32(b, nir_ushr_imm(b, x, 13)), 0.5f), nir_u2f32(b, rows));
+      nir_src_rewrite(&tex->src[bi].src, nir_vec2(b, u, v));
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+      if (li >= 0)
+         nir_tex_instr_remove_src(tex, li);
+      nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      tex->op = nir_texop_txl;
+      return true;
+   }
    if (tex->op != nir_texop_txf ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
         tex->sampler_dim != GLSL_SAMPLER_DIM_RECT))

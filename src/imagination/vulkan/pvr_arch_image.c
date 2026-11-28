@@ -384,7 +384,8 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
    info.type = VK_IMAGE_VIEW_TYPE_2D;
    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
    info.format = bview->vk.format;
-   info.flags = PVR_TEXFLAGS_INDEX_LOOKUP;
+   /* apple-g4p: buffer fetches are normalised samples at texel centres (pco_nir.c apple_lower_txf) */
+   info.flags = device->ws->features.apple_usc && !getenv("G4P_NOBUFTXF") ? 0 : PVR_TEXFLAGS_INDEX_LOOKUP;
    info.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
    info.buffer_elems = bview->vk.elements;
 
