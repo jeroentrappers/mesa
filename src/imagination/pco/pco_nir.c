@@ -1035,9 +1035,23 @@ static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void 
       dsrc = &intr->src[0];
    } else if (instr->type == nir_instr_type_tex) {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
-      for (unsigned i = 0; i < tex->num_srcs && !dsrc; i++)
-         if (tex->src[i].src_type == nir_tex_src_texture_deref)
-            dsrc = &tex->src[i].src;
+      /*
+       * the texture's index first; 2026-11-28: then a separate sampler's (binding_model descriptorset_random
+       * dynindexed: sampler arrays at a dynamic index could not move to the low slots, refused past sh60).
+       * G4P_NODYNSMP=1: textures only.
+       */
+      for (unsigned pass = 0; pass < 2 && !dsrc; pass++) {
+         const nir_tex_src_type want = pass ? nir_tex_src_sampler_deref : nir_tex_src_texture_deref;
+         if (pass && getenv("G4P_NODYNSMP"))
+            break;
+         for (unsigned i = 0; i < tex->num_srcs && !dsrc; i++) {
+            if (tex->src[i].src_type != want)
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(tex->src[i].src);
+            if (d && d->deref_type == nir_deref_type_array && !nir_src_is_const(d->arr.index))
+               dsrc = &tex->src[i].src;
+         }
+      }
       if (!dsrc)
          return false;
    } else {
@@ -1783,6 +1797,21 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * even bits; bitfield_insert (pco's bfi = msk_lsl, no A8 form: bitfieldInsert, the same image addresses) as masks
     * below. G4P_NOBITOPS=1: off.
     */
+   /*
+    * 2026-11-28: uaddCarry / usubBorrow (pco: a 64-bit add group with a test and a two-destination select, no A8
+    * form: GLES3 builtin_functions.integer.uaddcarry, 100 vertex refusals in the census) as a 32-bit add / subtract
+    * and an unsigned compare. G4P_NOCARRY=1: off.
+    */
+   case nir_op_uadd_with_carry_out:
+   case nir_op_usub_with_borrow_out: {
+      if (getenv("G4P_NOCARRY"))
+         return false;
+      nir_def *c = nir_ssa_for_alu_src(b, alu, 1);
+      const bool add = alu->op == nir_op_uadd_with_carry_out;
+      nir_def *res = add ? nir_iadd(b, a, c) : nir_iadd(b, a, nir_iadd_imm(b, nir_inot(b, c), 1)); /* no isub (trans_alu) */
+      r = nir_vec2(b, res, nir_b2i32(b, add ? nir_ult(b, res, a) : nir_ult(b, a, c)));
+      break;
+   }
    case nir_op_interleave: {
       if (getenv("G4P_NOBITOPS"))
          return false;
@@ -2830,6 +2859,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        !getenv("G4P_NODYNDESC")) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_desc, nir_metadata_control_flow, NULL);
       /* image / texture ops on descriptor arrays at a dynamic index: an if-ladder over the elements */
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_dyn_deref, nir_metadata_none, NULL);
+      /* a texture and a sampler both at dynamic indices: the second pass ladders the sampler in each clone */
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_dyn_deref, nir_metadata_none, NULL);
    }
    NIR_PASS(_, nir, pco_nir_lower_vk, data);

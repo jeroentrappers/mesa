@@ -2644,7 +2644,7 @@ static void pvr_setup_descriptors(pco_data *data,
       data->common.shareds += count - data->common.apple_pc_skip;
    }
 
-   if (data->common.uses.point_sampler) {
+   if (data->common.uses.point_sampler && !data->common.point_sampler.count) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
       data->common.point_sampler = (pco_range){
          .start = data->common.shareds,
@@ -2654,7 +2654,7 @@ static void pvr_setup_descriptors(pco_data *data,
       data->common.shareds += ROGUE_NUM_TEXSTATE_DWORDS;
    }
 
-   if (data->common.uses.ia_sampler) {
+   if (data->common.uses.ia_sampler && !data->common.ia_sampler.count) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
       data->common.ia_sampler = (pco_range){
          .start = data->common.shareds,
@@ -2784,9 +2784,16 @@ static void pvr_postprocess_shader_data(pco_data *data,
                   continue;
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                if (intr->intrinsic == nir_intrinsic_load_tex_state_pco) {
-                  /* 9.63: an image state, copied after the sampler slots */
+                  /*
+                   * 9.63: an image state, copied after the sampler slots. 2026-11-28: an image that cannot be
+                   * copied (dynamic index, a seventeenth) stays where its set puts it (pco_trans_nir.c looks the
+                   * copies up by constant index) instead of cancelling the sampler move too (binding_model
+                   * descriptorset_random: 16+ images, samplers past sh60 refused). G4P_IMGSTRICT=1: as before.
+                   */
+                  const bool strict = getenv("G4P_IMGSTRICT");
                   if (!nir_src_is_const(intr->src[0])) {
-                     ok = false;
+                     if (strict)
+                        ok = false;
                      continue;
                   }
                   const unsigned set = nir_intrinsic_desc_set(intr), binding = nir_intrinsic_binding(intr);
@@ -2799,7 +2806,8 @@ static void pvr_postprocess_shader_data(pco_data *data,
                      continue;
                   if (data->common.apple_img_count == ARRAY_SIZE(data->common.apple_img) ||
                       set >= layout->set_count) {
-                     ok = false;
+                     if (strict || set >= layout->set_count)
+                        ok = false;
                      continue;
                   }
                   const struct pvr_descriptor_set_layout *sl =
@@ -2819,6 +2827,10 @@ static void pvr_postprocess_shader_data(pco_data *data,
                if (intr->intrinsic != nir_intrinsic_load_smp_state_pco)
                   continue;
                if (nir_intrinsic_flags(intr) || !nir_src_is_const(intr->src[0])) {
+                  if (getenv("G4P_WSIDBG"))
+                     mesa_loge("apple-g4p: stage %d sampler state %u/%u not low: flags %#x, index %s", nir->info.stage,
+                               nir_intrinsic_desc_set(intr), nir_intrinsic_binding(intr), nir_intrinsic_flags(intr),
+                               nir_src_is_const(intr->src[0]) ? "constant" : "dynamic");
                   ok = false;
                   continue;
                }
@@ -2829,6 +2841,12 @@ static void pvr_postprocess_shader_data(pco_data *data,
                   seen |= data->common.apple_smp[u].set == set && data->common.apple_smp[u].binding == binding &&
                           data->common.apple_smp[u].elem == elem;
                if (seen)
+                  continue;
+               /*
+                * 2026-11-28: pco's own point / input-attachment samplers (set PCO_POINT_SAMPLER / PCO_IA_SAMPLER,
+                * pco_trans_nir.c places them) are not moved, and no longer cancel moving the others
+                */
+               if ((set == PCO_POINT_SAMPLER || set == PCO_IA_SAMPLER) && !getenv("G4P_IMGSTRICT"))
                   continue;
                if (set >= layout->set_count) {
                   ok = false;
@@ -2861,6 +2879,12 @@ static void pvr_postprocess_shader_data(pco_data *data,
             }
          }
       }
+      if (getenv("G4P_WSIDBG") && !cs_low)
+         mesa_loge("apple-g4p: stage %d samplers low: ok %d, %u shareds before, %u samplers, %u images", nir->info.stage,
+                   ok, data->common.shareds, data->common.apple_smp_count, data->common.apple_img_count);
+      for (unsigned u = 0; getenv("G4P_WSIDBG") && u < data->common.apple_smp_count; u++)
+         mesa_loge("apple-g4p:   low sampler %u: %u/%u[%u] from dword %u", u, data->common.apple_smp[u].set,
+                   data->common.apple_smp[u].binding, data->common.apple_smp[u].elem, data->common.apple_smp[u].src_dw);
       if (getenv("G4P_WSIDBG") && cs_low)
          mesa_loge("apple-g4p: compute samplers low: ok %d, %u shareds before, %u samplers, %u images", ok,
                    data->common.shareds, data->common.apple_smp_count, data->common.apple_img_count);
@@ -2873,9 +2897,22 @@ static void pvr_postprocess_shader_data(pco_data *data,
          data->common.apple_img_count = 0;
       for (unsigned u = 0; u < data->common.apple_smp_count; u++)
          data->common.apple_smp[u].start = 4 * u;
+      /*
+       * 2026-11-28: pco's point / input-attachment samplers (image loads, texelFetch, subpass loads) in the next
+       * sampler slots, so the sample reaches them: allocated last (pvr_setup_descriptors) they landed past sh255 in
+       * descriptor-heavy shaders (binding_model descriptorset_random: index-register accesses, refused).
+       * G4P_NOPTSMPLOW=1: as before.
+       */
+      unsigned slot = data->common.apple_smp_count;
+      if (ok && !data->common.shareds && !getenv("G4P_NOPTSMPLOW")) {
+         if (data->common.uses.point_sampler && slot < 16)
+            data->common.point_sampler = (pco_range){ .start = 4 * slot++, .count = ROGUE_NUM_TEXSTATE_DWORDS };
+         if (data->common.uses.ia_sampler && slot < 16)
+            data->common.ia_sampler = (pco_range){ .start = 4 * slot++, .count = ROGUE_NUM_TEXSTATE_DWORDS };
+      }
       for (unsigned u = 0; u < data->common.apple_img_count; u++)
-         data->common.apple_img[u].start = 4 * (data->common.apple_smp_count + u);
-      data->common.shareds += 4 * (data->common.apple_smp_count + data->common.apple_img_count);
+         data->common.apple_img[u].start = 4 * (slot + u);
+      data->common.shareds += 4 * (slot + data->common.apple_img_count);
    }
 
    if (data->common.uses.preamble) {

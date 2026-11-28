@@ -2093,6 +2093,11 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
             return pco_ref_hwreg_vec(common->apple_smp[u].start + start_comp, PCO_REG_CLASS_SHARED, chans);
          }
       }
+      if (common->apple_smp_count && getenv("G4P_WSIDBG")) {
+         mesa_loge("pco/apple: sampler state %u/%u[%u] not among the %u low ones (first %u/%u[%u])", desc_set, binding,
+                   elem, common->apple_smp_count, common->apple_smp[0].set, common->apple_smp[0].binding,
+                   common->apple_smp[0].elem);
+      }
       /* 9.63: a thirteenth or later sampler state shares the last slot (pvr_postprocess_shader_data) */
       if (common->apple_smp_count == ARRAY_SIZE(common->apple_smp))
          return pco_ref_hwreg_vec(common->apple_smp[ARRAY_SIZE(common->apple_smp) - 1].start + start_comp,

@@ -232,7 +232,8 @@ typedef struct _pco_common_data {
     * offset / 4, 9.60), DMA'd from descriptor set `set` at dword src_dw.
     */
    struct {
-      uint8_t set, binding;
+      uint8_t set;
+      uint16_t binding; /* 2026-11-28: was 8 bits: bindings 32766 / 65534 matched 254 (binding_model arbitrary) */
       uint16_t elem, src_dw, start;
    } apple_smp[16]; /* 16 four-dword slots: the sample's 4-bit slot field (pco_apple.c), sh0..sh60 */
    unsigned apple_smp_count;
@@ -242,7 +243,8 @@ typedef struct _pco_common_data {
     * sample's image field reaches dword 124 (brkosebay's A8 layout puts the images low too).
     */
    struct {
-      uint8_t set, binding;
+      uint8_t set;
+      uint16_t binding; /* 2026-11-28: was 8 bits: bindings 32766 / 65534 matched 254 (binding_model arbitrary) */
       uint16_t elem, src_dw, start;
    } apple_img[16];
    unsigned apple_img_count;
