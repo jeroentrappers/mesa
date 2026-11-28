@@ -57,8 +57,9 @@ struct apple_enc {
    unsigned vin_home;      /* vertex: where input PCO_APPLE_VIN_KEEP lives once relocated (0: not relocated) */
    unsigned reload_taken;  /* reload registers r0..r2 taken as scratch in it (homes in use, 9.63) */
    /* 2026-11-28: registers borrowed as scratch for one group (saved above the homes, restored after it) */
-   unsigned borrow_n, borrow_reg[4], borrow_home[4];
+   unsigned borrow_n, borrow_reg[4], borrow_home[4]; /* 8 gave a8diff mismatches in compute (2026-11-28) */
    unsigned disc_src;
+   bool in_sel; /* encoding a select group (enc_movc_group) */
    bool disc_const_ok; /* the discard condition is a constant (9.69: discard.basic_always kept its pixels) */
    uint32_t disc_const;
    unsigned idx_val[2]; /* compute: the register holding index register 0 / 1's value, +1 (0: none; 9.69) */
@@ -394,8 +395,8 @@ static unsigned high_scratch(struct apple_enc *e);
 static unsigned borrow_scratch(struct apple_enc *e)
 {
    /*
-    * 2026-11-28: compute only with G4P_CSBORROW=1: it removed the GLES3.1 ssbo.layout matrix refusals, but
-    * a8diff found synchronization.in_invocation.ssbo_write_read computing a select wrong (cause open)
+    * 2026-11-28: compute only with G4P_CSBORROW=1 (GLES3.1 quick sample with it and low scratch off: 5 ssbo.layout
+    * Pass -> Fail)
     */
    if ((e->cs && !getenv("G4P_CSBORROW")) || !e->cur_igrp || e->borrow_n >= ARRAY_SIZE(e->borrow_reg) ||
        getenv("G4P_NOBORROW"))
@@ -458,17 +459,35 @@ static unsigned scratch_pair(struct apple_enc *e)
    return ~0U;
 }
 
+static bool cs_group_owns_low(const pco_igrp *g);
+
 static unsigned reload_scratch(struct apple_enc *e)
 {
    /*
     * 9.69: compute: r0..r4 are the encoder's (the store's address / data, the prologue's group ID loads; pco's
     * temporaries start at CS_TEMPS): free within any group that is not a store, so a select out of scratch below r32
     * takes them (GLES3.1 ssbo.layout / program_interface_query: "select not encoded", scratch from r31).
-    * reload_taken bits 16..20. G4P_NOCSLOWSC=1: off.
+    * reload_taken bits 16..20.
+    * G4P_NOCSLOWSC=1: off. 2026-11-28: never in a group that owns r0..r2 (its store / atomic) and never r0 (below):
+    * the probe's kernels hung or wrote garbage with r0 as scratch, likely also the a8diff-identical compute failures
+    * (G4P_CSBORROW's select, trunc.vec4 with G4P_CEIL).
     */
    if (e->cs && e->cur_igrp && !getenv("G4P_NOCSLOWSC")) {
+      /* 2026-11-28: not in a group whose store / atomic uses r0..r2 itself (pack / select scratch called this
+       * directly, without new_scratch's check: they clobbered the store's address / data) */
+      if (cs_group_owns_low(e->cur_igrp) && !getenv("G4P_CSLOWSCALL"))
+         return ~0U;
+      /*
+       * 2026-11-28: not r0 (r1..r4 only). tools/gl/g4pcsprobe on the phone: with r0 among the scratch, fract hung
+       * the GPU and the sign-bit kernels wrote garbage; without r0 every kernel computes right, and the in-select
+       * exclusion (G4P_CSLOWNOSEL=1) does not help. r0 is the invocation index at entry (copied to r5 by the
+       * prologue); a write to it later is not safe (cause unknown). G4P_CSLOWMASK=m: the registers of m's bits.
+       */
+      if (e->in_sel && getenv("G4P_CSLOWNOSEL"))
+         return ~0U;
+      const unsigned lowmask = getenv("G4P_CSLOWMASK") ? strtoul(getenv("G4P_CSLOWMASK"), NULL, 0) : 0x1e;
       for (unsigned r = 0; r < 5; r++)
-         if (!((e->reload_taken >> (16 + r)) & 1)) {
+         if (((lowmask >> r) & 1) && !((e->reload_taken >> (16 + r)) & 1)) {
             e->reload_taken |= 1u << (16 + r);
             return r;
          }
@@ -1962,7 +1981,9 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
       movc_ft_ref[ph] = pco_ref_hwreg(t - e->nvtx, PCO_REG_CLASS_TEMP);
       e->nscratch = t + 1;
    }
+   e->in_sel = true;
    const bool ok = enc_movc_group_inner(e, igrp);
+   e->in_sel = false;
    movc_ft_set[0] = movc_ft_set[1] = false;
    e->nscratch = saved;
    return ok;
