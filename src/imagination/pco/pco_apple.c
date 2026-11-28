@@ -2203,6 +2203,11 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
          enc_alu2(e, dst, tt, tt, ALU_OR);
       return true;
    }
+   /*
+    * 2026-11-28: the fragment pair's compare-write with the vertex / compute header (199a ... 60xx, then 21f8) was
+    * tried (G4P_CSPAIR): a8emu agreed, the phone did not (g4pcsprobe 14 / 14 kernels wrong, GLES3.1 trunc / round /
+    * ceil / ssbo compute Pass -> Fail): that word is not a compare-write in these stages. Removed.
+    */
    /* t = first; compare (into a scratch register); t = second if the compare was false; d = t */
    enc_alu2(e, reg_word(e, tt), first, first, ALU_OR);
    EMIT(e, 0x3199, reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
@@ -3564,9 +3569,10 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       if (ntargets > 1 && !mrt2 && !shader->is_internal && !getenv("G4P_MRT")) {
          for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
             if (shader->data.fs.outputs[i].count)
-               mesa_loge("pco/apple: output %u: start %u count %u format %d", i - FRAG_RESULT_DATA0,
+               mesa_loge("pco/apple: output %u: start %u count %u format %s (%u regs)", i - FRAG_RESULT_DATA0,
                          shader->data.fs.outputs[i].start, shader->data.fs.outputs[i].count,
-                         shader->data.fs.output_formats[i]);
+                         util_format_short_name(shader->data.fs.output_formats[i]),
+                         pvr_apple_mrt_regs_pipe(shader->data.fs.output_formats[i]));
          mesa_loge("pco/apple: %u colour targets: not encodable yet (one only)", ntargets);
          e.failed = true;
       }
@@ -3720,8 +3726,18 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        * r32 and above through the extension-word form (the plain form's 5-bit field read them as r0: found by
        * tools/g4pisa/a8diff.py, precision.matrixcompmult.lowp_vertex.mat4 with 34 input registers)
        */
-      for (unsigned i = PCO_APPLE_VIN_KEEP; e.vin_home && i < e.vin_total; i++)
-         enc_alu2_wide(&e, reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP), i, i, ALU_OR);
+      /*
+       * 2026-11-28: from the top down (a memmove: the homes are above the inputs and overlap those at r32+): upwards,
+       * input 12 went to vin_home = r32 before input 32 was read there, so inputs 32.. read inputs 12.. (a8diff:
+       * GLES3 transform_feedback.* with 33+ input registers, o30 = vi12 instead of vi32). G4P_VINUP=1: upwards.
+       */
+      if (getenv("G4P_VINUP")) {
+         for (unsigned i = PCO_APPLE_VIN_KEEP; e.vin_home && i < e.vin_total; i++)
+            enc_alu2_wide(&e, reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP), i, i, ALU_OR);
+      } else {
+         for (unsigned i = e.vin_total; e.vin_home && i-- > PCO_APPLE_VIN_KEEP;)
+            enc_alu2_wide(&e, reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP), i, i, ALU_OR);
+      }
       if (e.cs) {
          EMIT(&e, 0x3199, REG3(CS_LID), 0x0100, ALU_OR); /* r5 = r0 | r0: the local index */
          EMIT(&e, 0x1516, 0x0004, 0x004d);               /* r2..r4 = workgroup ID (8.74), wait */
