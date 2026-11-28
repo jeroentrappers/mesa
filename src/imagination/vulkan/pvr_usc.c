@@ -1262,7 +1262,13 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          const bool apple_norm = pvr_apple_f16_outputs && !msaa && !addr_override &&
                                  !(load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(rt_idx));
          nir_def *smp_coords = coords;
-         if (apple_norm)
+         /*
+          * 2026-11-28: measured (tools/gl/g4pdemo, a reload after a two-target pass): the normalised sample read the
+          * corner texel everywhere; Apple's own load program samples pixel coordinates with sampler word 1 bit 17
+          * (unnormalised). G4P_LOADUNNORM=1: that form here too (debugging; it did not change the result, the
+          * reload's background task is replaced: re/HANDOFF-GPU.md 2026-11-28 g4pdemo)
+          */
+         if (apple_norm && !getenv("G4P_LOADUNNORM"))
             smp_coords = nir_fmul(&b, coords,
                                   nir_vec2(&b, nir_channel(&b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
                                            nir_channel(&b, tex_meta, PCO_IMAGE_META_PCK_INFO)));

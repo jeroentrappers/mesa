@@ -635,7 +635,10 @@ static bool pvr_physical_device_get_properties(
 
    const uint32_t max_render_size = rogue_get_render_size_max(dev_info);
 
-   const uint32_t max_sample_bits = ((max_multisample << 1) - 1);
+   /* apple-g4p (G4P_MSAA=1): 1 and 4 samples, as the formats (pvr_formats.c; 2x is not measured) */
+   const uint32_t max_sample_bits = pdevice->ws->features.apple_usc && max_multisample > 1
+                                       ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
+                                       : ((max_multisample << 1) - 1);
 
    UNUSED const uint32_t max_user_vertex_components =
       pvr_get_max_user_vertex_output_components(dev_info);

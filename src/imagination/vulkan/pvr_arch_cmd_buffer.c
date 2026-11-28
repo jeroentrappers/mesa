@@ -775,10 +775,14 @@ static VkResult pvr_setup_texture_state_words(
        * program's normalised sample at the pixel position (iOS samples normalised), 1 / width and 1 / height in the
        * meta words a 2D colour load does not use
        */
-      descriptor->sampler.words[0] = (uint64_t)(0x02000000u | 2u << 12 | 2u << 9) << 32 | 0xfff;
+      /* bit 17 of word 1: unnormalised coordinates (Apple's load program's sampler, 00000fff 02022400) */
+      descriptor->sampler.words[0] =
+         (uint64_t)(0x02000000u | 2u << 12 | 2u << 9 | (getenv("G4P_LOADUNNORM") ? 1u << 17 : 0)) << 32 | 0xfff;
       descriptor->sampler.words[1] = 0;
       descriptor->image.meta[PCO_IMAGE_META_BUFFER_ELEMS] = fui(1.0f / MAX2(image_view->vk.extent.width, 1));
       descriptor->image.meta[PCO_IMAGE_META_PCK_INFO] = fui(1.0f / MAX2(image_view->vk.extent.height, 1));
+      if (getenv("G4P_SMPMETA")) /* debugging (2026-11-28): the sampler words also at shared 4..7 */
+         memcpy(descriptor->image.meta, descriptor->sampler.words, 16);
    }
 
    return VK_SUCCESS;

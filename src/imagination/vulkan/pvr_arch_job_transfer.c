@@ -6076,8 +6076,12 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
 {
    if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_3DSLICES"))
       return apple_texel3(surf, x, y, (uint32_t)surf->z_position);
+   /*
+    * 2026-11-28: a multisampled (linear) surface keeps each pixel's samples next to each other in sample order,
+    * measured (g4pvk G4PVK_MSAA=2: pixel (x, y) sample s at (y x stride + x) x 4 + s); this is sample 0
+    */
    if (surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED && surf->mem_layout != PVR_MEMLAYOUT_3DTWIDDLED)
-      return (uint64_t)y * surf->stride + x;
+      return ((uint64_t)y * surf->stride + x) * MAX2(surf->sample_count, 1);
    const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED;
    const uint32_t w = util_next_power_of_two(MAX2(surf->width, t3 ? 4 : 1)),
                   h = util_next_power_of_two(MAX2(surf->height, t3 ? 4 : 1));
@@ -6100,7 +6104,8 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
 {
    const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_NONATIVE3D");
    if ((surf->mem_layout != PVR_MEMLAYOUT_LINEAR && surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED && !t3) ||
-       (surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED && surf->depth > 1) || surf->sample_count > 1 ||
+       (surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED && surf->depth > 1) ||
+       (surf->sample_count > 1 && (surf->mem_layout != PVR_MEMLAYOUT_LINEAR || getenv("G4P_NOMSXFER"))) ||
        vk_format_is_compressed(surf->vk_format) || !surf->stride)
       return NULL;
    uint64_t avail = 0;
@@ -6119,7 +6124,7 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
                               ? (uint64_t)util_next_power_of_two(MAX2(surf->width, 1)) *
                                    util_next_power_of_two(MAX2(surf->height, 1)) * *bpp
                               : ((uint64_t)(MAX2(surf->height, 1) - 1) * surf->stride + surf->width) * *bpp *
-                                   (surf->depth > 1 ? 1 : 1);
+                                   MAX2(surf->sample_count, 1);
    const uint64_t slice = t3m ? 0
                           : t3 ? (uint64_t)(uint32_t)surf->z_position * apple_slice_texels(surf) * *bpp
                           : surf->depth > 1 ? (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * *bpp : 0;
@@ -6293,7 +6298,8 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
    }
    if (depth && !same)
       return false;
-   const bool linear = src->filter == PVR_FILTER_LINEAR && !depth && !integer;
+   const unsigned ss = MAX2(src->surface.sample_count, 1), ds = MAX2(cmd->dst.sample_count, 1);
+   const bool linear = src->filter == PVR_FILTER_LINEAR && !depth && !integer && ss == 1;
    const int32_t sw = src->surface.width, sh = src->surface.height;
 
    for (uint32_t m = 0; m < src->mapping_count; m++) {
@@ -6317,6 +6323,30 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
             if (!linear) {
                const int32_t sx = CLAMP((int32_t)floorf(fx), 0, sw - 1), sy = CLAMP((int32_t)floorf(fy), 0, sh - 1);
                const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sbpp;
+               if (ss > 1 || ds > 1) {
+                  /* multisampled ends: a resolve averages the samples (integers: sample 0), else sample for sample */
+                  if (ss > 1 && ds == 1 && !integer && !depth) {
+                     float acc[4] = { 0, 0, 0, 0 }, c[4];
+                     for (unsigned k = 0; k < ss; k++) {
+                        util_format_unpack_rgba(spf, c, t + k * sbpp, 1);
+                        for (unsigned i = 0; i < 4; i++)
+                           acc[i] += c[i] / ss;
+                     }
+                     util_format_pack_rgba(dpf, dp, acc, 1);
+                  } else {
+                     for (unsigned k = 0; k < ds; k++) {
+                        const uint8_t *tk = t + (ss == ds ? k : 0) * sbpp;
+                        if (same) {
+                           memcpy(dp + k * dbpp, tk, dbpp);
+                        } else {
+                           uint32_t c[4];
+                           util_format_unpack_rgba(spf, c, tk, 1);
+                           util_format_pack_rgba(dpf, dp + k * dbpp, c, 1);
+                        }
+                     }
+                  }
+                  continue;
+               }
                if (same) {
                   memcpy(dp, t, dbpp);
                } else {
