@@ -56,6 +56,8 @@ struct apple_enc {
    unsigned vin_total;     /* vertex: the shader's input registers when some are relocated above r31, else 0 */
    unsigned vin_home;      /* vertex: where input PCO_APPLE_VIN_KEEP lives once relocated (0: not relocated) */
    unsigned reload_taken;  /* reload registers r0..r2 taken as scratch in it (homes in use, 9.63) */
+   /* 2026-11-28: registers borrowed as scratch for one group (saved above the homes, restored after it) */
+   unsigned borrow_n, borrow_reg[4], borrow_home[4];
    unsigned disc_src;
    bool disc_const_ok; /* the discard condition is a constant (9.69: discard.basic_always kept its pixels) */
    uint32_t disc_const;
@@ -349,6 +351,93 @@ static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
  * no scratch register below r32 left (9.63: glmark2 terrain): with homes in use r0..r2 are the RA's reload registers
  * (pco_ra.c); one that no source of this group reads is free for its duration
  */
+/*
+ * 2026-11-28: no scratch below r32 left (vertex / fragment): a register the current group neither reads nor writes
+ * (nor the pixel position or the mask half), saved above the homes and restored after the group (enc_igrp).
+ * GLES3 shader executor fragment selects with the tile-buffer stores: "tst (22) not encodable". G4P_NOBORROW=1: off.
+ */
+static bool group_uses_reg(struct apple_enc *e, const pco_igrp *g, unsigned r)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); i++)
+      if (pco_ref_is_reg(g->srcs.s[i]) && hw_reg(e, g->srcs.s[i]) == r)
+         return true;
+   for (unsigned i = 0; i < ARRAY_SIZE(g->iss.is); i++)
+      if (pco_ref_is_reg(g->iss.is[i]) && hw_reg(e, g->iss.is[i]) == r)
+         return true;
+   for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w); i++)
+      if (pco_ref_is_reg(g->dests.w[i]) && hw_reg(e, g->dests.w[i]) == r)
+         return true;
+   for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++) {
+      if (!g->instrs[p])
+         continue;
+      pco_foreach_instr_dest (pd, g->instrs[p])
+         if (pco_ref_is_reg(*pd) && hw_reg(e, *pd) == r)
+            return true;
+      pco_foreach_instr_src (ps, g->instrs[p])
+         if (pco_ref_is_reg(*ps) && hw_reg(e, *ps) == r)
+            return true;
+   }
+   return false;
+}
+
+static unsigned high_scratch(struct apple_enc *e);
+
+static unsigned borrow_scratch(struct apple_enc *e)
+{
+   if (e->cs || !e->cur_igrp || e->borrow_n >= ARRAY_SIZE(e->borrow_reg) || getenv("G4P_NOBORROW"))
+      return ~0U;
+   for (unsigned r = APPLE_MAX_REG + 1; r-- > 0;) {
+      bool skip = group_uses_reg(e, e->cur_igrp, r) || (e->pos_reg && (r == e->pos_reg || r == e->pos_reg + 1)) ||
+                  (e->fs_mask && r == e->fs_mask);
+      for (unsigned b = 0; b < e->borrow_n && !skip; b++)
+         skip = e->borrow_reg[b] == r;
+      if (skip)
+         continue;
+      const unsigned h = high_scratch(e) + 1 + e->borrow_n;
+      e->max_temp = MAX2(e->max_temp, h + 1);
+      enc_alu2(e, reg_word(e, h), r, r, ALU_OR);
+      e->borrow_reg[e->borrow_n] = r;
+      e->borrow_home[e->borrow_n++] = h;
+      return r;
+   }
+   return ~0U;
+}
+
+static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r);
+
+/* two adjacent registers below r32: scratch if two are left, else borrowed (both saved and restored) */
+static unsigned scratch_pair(struct apple_enc *e)
+{
+   if (e->nscratch + 1 <= APPLE_MAX_REG) {
+      const unsigned p = e->nscratch;
+      e->nscratch += 2;
+      e->max_temp = MAX2(e->max_temp, p + 2);
+      return p;
+   }
+   if (e->cs || !e->cur_igrp || e->borrow_n + 2 > ARRAY_SIZE(e->borrow_reg) || getenv("G4P_NOBORROW"))
+      return ~0U;
+   for (unsigned r = APPLE_MAX_REG; r-- > 0;) {
+      bool skip = false;
+      for (unsigned q = r; q <= r + 1 && !skip; q++) {
+         skip = group_uses_reg(e, e->cur_igrp, q) || (e->pos_reg && (q == e->pos_reg || q == e->pos_reg + 1)) ||
+                (e->fs_mask && q == e->fs_mask);
+         for (unsigned b = 0; b < e->borrow_n && !skip; b++)
+            skip = e->borrow_reg[b] == q;
+      }
+      if (skip)
+         continue;
+      for (unsigned q = r; q <= r + 1; q++) {
+         const unsigned h = high_scratch(e) + 1 + e->borrow_n;
+         e->max_temp = MAX2(e->max_temp, h + 1);
+         enc_alu2(e, reg_word(e, h), q, q, ALU_OR);
+         e->borrow_reg[e->borrow_n] = q;
+         e->borrow_home[e->borrow_n++] = h;
+      }
+      return r;
+   }
+   return ~0U;
+}
+
 static unsigned reload_scratch(struct apple_enc *e)
 {
    /*
@@ -366,7 +455,7 @@ static unsigned reload_scratch(struct apple_enc *e)
       return ~0U;
    }
    if (!e->shader->data.common.spilled_temps || !e->cur_igrp || getenv("G4P_NORELOADSC"))
-      return ~0U;
+      return borrow_scratch(e);
    if (getenv("G4P_RELOADDBG"))
       mesa_loge("pco/apple: reload scratch in a group of op %u (taken %x)", e->cur_igrp->instrs[0] ?
                 e->cur_igrp->instrs[0]->op : 999, e->reload_taken);
@@ -400,7 +489,7 @@ static unsigned reload_scratch(struct apple_enc *e)
          return hk;
       }
    }
-   return ~0U;
+   return borrow_scratch(e);
 }
 
 static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
@@ -628,6 +717,14 @@ static unsigned new_scratch(struct apple_enc *e)
       if (b <= APPLE_MAX_REG)
          return b;
    }
+   /* 2026-11-28: vertex / fragment, past r31: a borrowed register (saved and restored around the group) */
+   if (r > APPLE_MAX_REG && !e->cs && e->cur_igrp) {
+      const unsigned b = borrow_scratch(e);
+      if (b <= APPLE_MAX_REG) {
+         e->nscratch--;
+         return b;
+      }
+   }
    if (r > APPLE_MAX_REG && getenv("G4P_WSIDBG") && cur_igrp) {
       char ops[160] = "";
       for (unsigned p = 0; p < ARRAY_SIZE(cur_igrp->instrs); p++)
@@ -791,6 +888,11 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned ra = int_src(e, a);
       if (ra == ~0U)
          return false;
+      /* 2026-11-28: a * 1 + c is an add, no scratch (pco's tile-buffer component offsets) */
+      if (m == 1) {
+         enc_alu2(e, dst, ra, c, ALU_IADD);
+         return !e->failed;
+      }
       const unsigned rd = hw_reg(e, group_src(igrp, igrp->dests.w[0]));
       if (!getenv("G4P_IMADDCHAIN") && rd <= APPLE_MAX_REG && rd != ra && rd != c) {
          /* no scratch: the constant into the destination (a different register from both sources) */
@@ -838,6 +940,16 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                       pco_ref_is_reg(group_src(igrp, instr->src[2])) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[2])) : -1,
                       pco_ref_is_reg(group_src(igrp, instr->src[2])) ? pco_ref_get_reg_index(group_src(igrp, instr->src[2])) : 0);
          return false;
+      }
+      /*
+       * 2026-11-28: no scratch needed when the low destination is not the high source: the low word first (the high
+       * destination may then overwrite lo / x, both consumed)
+       */
+      const unsigned d0r = hw_reg(e, igrp->dests.w[0]);
+      if (d0r != hi && d0r <= APPLE_MAX_REG && !getenv("G4P_ADD64SC")) {
+         enc_alu2(e, d0, lo, x, ALU_IADD);
+         enc_alu2(e, d1, hi, hi, ALU_OR);
+         return !e->failed;
       }
       const unsigned t = new_scratch(e);
       enc_alu2(e, REG(t), lo, x, ALU_IADD);
@@ -1043,6 +1155,39 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       }
       const unsigned lo = hw_reg(e, addr);
       const pco_ref dref = group_src(igrp, instr->src[0]);
+      /*
+       * 2026-11-28: vertex / fragment, the address pair at or past r31 (fragment tile-buffer stores in large
+       * programs): copied into a pair below r32 (scratch or borrowed), stepped by 4 a word
+       */
+      if (!e->cs && lo != ~0U && lo + 1 > APPLE_MAX_REG && lo + 1 < 128 && !ref_has_mods(addr) &&
+          !getenv("G4P_NOSTPAIR")) {
+         const unsigned p = scratch_pair(e);
+         if (p == ~0U)
+            return false;
+         for (unsigned h = 0; h < 2; h++) {
+            if (lo + h <= APPLE_MAX_REG)
+               enc_alu2(e, REG(p + h), lo + h, lo + h, ALU_OR);
+            else
+               enc_home_read(e, REG(p + h), lo + h);
+         }
+         unsigned four = ~0U;
+         if (count > 1) {
+            four = new_scratch(e);
+            if (four > APPLE_MAX_REG)
+               return false;
+            enc_mov_imm(e, REG(four), 4);
+         }
+         for (unsigned c = 0; c < count; c++) {
+            const unsigned data =
+               int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
+            if (data == ~0U || data == p || data == p + 1)
+               return false;
+            if (c)
+               enc_alu2(e, REG(p), p, four, ALU_IADD);
+            EMIT(e, e->fs && getenv("G4P_FSST1") ? 0x2110 : 0x2510, (uint16_t)((e->fs && getenv("G4P_FSST1") ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
+         }
+         return !e->failed;
+      }
       if (lo == ~0U || lo + 1 > APPLE_MAX_REG || ref_has_mods(addr)) {
          if (getenv("G4P_WSIDBG"))
             mesa_loge("pco/apple: st refused: address class %d index %u",
@@ -1080,7 +1225,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                enc_alu2(e, REG(t), base, four, ALU_IADD);
                a = t;
             }
-            EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
+            EMIT(e, e->fs && getenv("G4P_FSST1") ? 0x2110 : 0x2510, (uint16_t)((e->fs && getenv("G4P_FSST1") ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
          }
          return !e->failed;
       }
@@ -1235,6 +1380,14 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
             EMIT(e, 0x004d);
             enc_alu2(e, reg_word(e, r + c + 1), sv, sv, ALU_OR);
+         } else if (r + c + 1 <= APPLE_MAX_REG && !getenv("G4P_NOFITRSAVE")) {
+            /* the same with no scratch below r32 (2026-11-28): kept above the homes (wide forms) */
+            const unsigned hv = high_scratch(e);
+            enc_alu2(e, reg_word(e, hv), r + c + 1, r + c + 1, ALU_OR);
+            e->max_temp = MAX2(e->max_temp, r + c + 2);
+            EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
+            EMIT(e, 0x004d);
+            enc_home_read(e, reg_word(e, r + c + 1), hv);
          } else {
             if (getenv("G4P_WSIDBG"))
                mesa_loge("pco/apple: fitr odd component: r %u c %u k %u kmask %d scratch %u", r, c, k,
@@ -1496,6 +1649,11 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          enc_mov_imm(e, dst, 0);
          return !e->failed;
       }
+      /* 2026-11-28: ONE writes 1.0 (the shader executor's padded outputs, GLES3 precision.transpose) */
+      if (fmt == PCO_PCK_FMT_ONE && dst && igrp->hdr.rpt <= 1) {
+         enc_mov_imm(e, dst, 0x3f800000);
+         return !e->failed;
+      }
       if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
           igrp->hdr.rpt <= 1 && dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) &&
           e->nscratch + 1 <= APPLE_MAX_REG && !getenv("G4P_NOPCKRN")) {
@@ -1555,7 +1713,12 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
    uint32_t k;
 
    cur_igrp = igrp;
+   e->borrow_n = 0;
    enc_igrp_ops(e, igrp, scratch);
+   /* the registers borrowed as scratch (borrow_scratch) back */
+   for (unsigned b = 0; b < e->borrow_n; b++)
+      enc_home_read(e, reg_word(e, e->borrow_reg[b]), e->borrow_home[b]);
+   e->borrow_n = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
       const unsigned r = hw_reg(e, igrp->dests.w[i]);
       if (r < 64)

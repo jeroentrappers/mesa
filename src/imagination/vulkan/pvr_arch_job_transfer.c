@@ -6439,11 +6439,31 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
  * path's addressing (linear rows or the A8's twiddle). Formats of 32-bit channels only (the tile buffer holds the
  * output registers' raw words); others are left as they are, with a warning.
  */
+static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_render_job *job, bool in);
+
 void pvr_apple_tilebuf_copyout(struct pvr_device *device, const struct pvr_render_job *job)
+{
+   apple_tilebuf_copy(device, job, false);
+}
+
+/*
+ * before the render: the targets' current contents into their tile buffers, so pixels the render does not write
+ * come out as they were (a render that does not cover the target, load-op LOAD; the buffer held an earlier render's
+ * outputs: GLES3 shader executor cases failed in a batch, passed alone)
+ */
+void pvr_apple_tilebuf_copyin(struct pvr_device *device, const struct pvr_render_job *job)
+{
+   apple_tilebuf_copy(device, job, true);
+}
+
+static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_render_job *job, bool in)
 {
    struct pvr_winsys *ws = device->ws;
    for (uint32_t i = 0; i < job->apple_tbcopy_count; i++) {
       const struct pvr_apple_tbcopy *c = &job->apple_tbcopy[i];
+      if (getenv("G4P_TBDBG"))
+         mesa_loge("g4p tb %s: tile buffer %u offset %u -> %#" PRIx64 " %ux%u format %d clear %d", in ? "in" : "out",
+                   c->tile_buffer, c->offset_dw, c->addr, c->width, c->height, c->format, c->clear);
       const uint32_t bpp = vk_format_get_blocksize(c->format);
       const struct util_format_description *d = vk_format_description(c->format);
       if (!d || d->block.bits / MAX2(d->nr_channels, 1) != 32 || bpp % 4 || bpp > 16 ||
@@ -6461,11 +6481,22 @@ void pvr_apple_tilebuf_copyout(struct pvr_device *device, const struct pvr_rende
          .width = c->width, .height = c->height, .depth = 1, .stride = c->stride, .vk_format = c->format,
          .mem_layout = c->layout, .sample_count = 1,
       };
+      if (getenv("G4P_TBDBG") && !in) {
+         const uint32_t *w = (const uint32_t *)src, *t = (const uint32_t *)dst;
+         mesa_loge("g4p tb out %u: buffer words %08x %08x %08x %08x | %08x %08x; target %08x %08x %08x %08x", i, w[0],
+                   w[1], w[2], w[3], w[8], w[9], t[0], t[1], t[2], t[3]);
+      }
       for (uint32_t y = 0; y < c->height; y++)
          for (uint32_t x = 0; x < c->width; x++) {
             const uint64_t so = (((uint64_t)y << 9 | x) * 8 + c->offset_dw) * 4, dofs = apple_texel(&surf, x, y) * bpp;
-            if (so + bpp <= savail && dofs + bpp <= davail)
-               memcpy(dst + dofs, src + so, bpp);
+            if (so + bpp <= savail && dofs + bpp <= davail) {
+               if (in && c->clear)
+                  memcpy((uint8_t *)src + so, c->clear_raw, bpp);
+               else if (in)
+                  memcpy((uint8_t *)src + so, dst + dofs, bpp);
+               else
+                  memcpy(dst + dofs, src + so, bpp);
+            }
          }
    }
 }

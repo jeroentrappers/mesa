@@ -753,6 +753,9 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
     * them into their targets after the render (pvr_arch_queue.c)
     */
    const bool apple_tb = tctx->pco_ctx->apple_usc && getenv("G4P_TILEBUF");
+   if (apple_tb && getenv("G4P_TBDBG"))
+      mesa_loge("g4p tb store: location %u tile buffer %u component %u (offset %u) chans %u", location,
+                tile_buffer_id, component, range->offset, pco_ref_get_chans(src));
    if (apple_tb) {
       pco_ref px = pco_ref_new_ssa32(tctx->func), py = pco_ref_new_ssa32(tctx->func);
       pco_pck(&tctx->b, px, pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC), .pck_fmt = PCO_PCK_FMT_U32,

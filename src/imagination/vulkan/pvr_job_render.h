@@ -156,6 +156,8 @@ struct pvr_render_job {
       uint32_t width, height, stride;
       VkFormat format;
       enum pvr_memlayout layout;
+      bool clear;            /* load op CLEAR: the copy-in writes clear_raw instead of the target */
+      uint32_t clear_raw[4]; /* the clear colour's raw channels (32-bit formats) */
    } apple_tbcopy[PVR_MAX_COLOR_ATTACHMENTS];
    uint32_t apple_tbcopy_count;
    uint32_t pbe_cs_wordsn[3][ROGUE_NUM_PBESTATE_STATE_WORDS];
@@ -228,5 +230,6 @@ VkResult PVR_PER_ARCH(render_job_submit)(struct pvr_render_ctx *ctx,
 
 /* apple-g4p: copy the tile-buffer targets of a finished render into their images (pvr_arch_job_transfer.c) */
 void pvr_apple_tilebuf_copyout(struct pvr_device *device, const struct pvr_render_job *job);
+void pvr_apple_tilebuf_copyin(struct pvr_device *device, const struct pvr_render_job *job);
 
 #endif /* PVR_JOB_RENDER_H */

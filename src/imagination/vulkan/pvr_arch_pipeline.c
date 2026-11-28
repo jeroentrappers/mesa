@@ -609,6 +609,16 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
 
    if (getenv("G4P_SHDBG")) /* apple-g4p: the stage's shared-register count (what the hardware allocates) */
       mesa_loge("g4p sh: stage %d shareds %u", stage, data->common.shareds);
+   if (getenv("G4P_SHDBG"))
+      for (unsigned ds = 0; ds < PVR_MAX_DESCRIPTOR_SETS; ds++) {
+         const pco_descriptor_set_data *d = &data->common.desc_sets[ds];
+         if (d->range.count)
+            mesa_loge("g4p sh: stage %d set %u range sh%u+%u", stage, ds, d->range.start, d->range.count);
+         for (unsigned b = 0; b < d->binding_count; b++)
+            if (d->bindings[b].range.count)
+               mesa_loge("g4p sh:   binding %u sh%u+%u (stride %u)", b, d->bindings[b].range.start,
+                         d->bindings[b].range.count, d->bindings[b].range.stride);
+      }
    if (getenv("G4P_SHDBG")) { /* apple-g4p: the stage's shared-register DMA plan */
       for (unsigned i = 0; i < program.descriptor_set_count; i++)
          mesa_loge("g4p sh: stage %d set %u -> sh%u..%u", stage, program.descriptor_sets[i].descriptor_set,
@@ -623,8 +633,9 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
    if (data->common.push_consts.range.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_PUSH_CONSTS,
-         .size_in_dwords = data->common.push_consts.range.count,
-         .destination = data->common.push_consts.range.start,
+         .size_in_dwords = data->common.push_consts.range.count - data->common.apple_pc_skip,
+         .destination = data->common.push_consts.range.start + data->common.apple_pc_skip,
+         .source_offset = data->common.apple_pc_skip,
       };
    }
 
@@ -2604,19 +2615,33 @@ static void pvr_setup_descriptors(pco_data *data,
          assert(!(count % 4));
          count = count / 4;
          /* apple-g4p: the workgroup count after the API's push constants (9.69) */
-         if (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs)
+         if (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs) {
+            /*
+             * 2026-11-28: no API push constants: only the count's three dwords are DMA'd and allocated, the range
+             * starting where the skipped ones would be (GLES3.1 opaque_type_indexing compute: 274 shareds, 242)
+             */
             count = PVR_APPLE_NUM_WGS_OFFSET / 4 + 3;
+         }
+      }
+      if (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs && count == PVR_APPLE_NUM_WGS_OFFSET / 4 + 3 &&
+          data->common.shareds >= PVR_APPLE_NUM_WGS_OFFSET / 4 && getenv("G4P_PCSKIP")) {
+         unsigned api = 0;
+         for (unsigned u = 0; u < layout->push_range_count; ++u)
+            if (mesa_to_vk_shader_stage(stage) & layout->push_ranges[u].stageFlags)
+               api = MAX2(api, layout->push_ranges[u].offset + layout->push_ranges[u].size);
+         if (!api)
+            data->common.apple_pc_skip = PVR_APPLE_NUM_WGS_OFFSET / 4;
       }
 
       data->common.push_consts.range = (pco_range){
-         .start = data->common.shareds,
+         .start = data->common.shareds - data->common.apple_pc_skip,
          .count = count,
       };
       if (getenv("G4P_XFBDBG"))
          mesa_loge("g4p: stage %d push constants: used %u -> shareds %u + %u", stage, data->common.push_consts.used,
                    data->common.push_consts.range.start, count);
 
-      data->common.shareds += count;
+      data->common.shareds += count - data->common.apple_pc_skip;
    }
 
    if (data->common.uses.point_sampler) {

@@ -1516,6 +1516,8 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
    }
 #endif
 
+   if (job->apple_tbcopy_count)
+      pvr_apple_tilebuf_copyin(device, job);
    result = device->ws->ops->render_submit(ctx->ws_ctx,
                                            &submit_info,
                                            &device->pdevice->dev_info,

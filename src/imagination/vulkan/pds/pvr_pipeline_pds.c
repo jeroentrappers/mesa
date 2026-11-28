@@ -1646,6 +1646,11 @@ void pvr_pds_generate_descriptor_upload_program(
             special_buffer_entry->data = buffer->desc_set | buffer->source_offset << 8;
             break;
 
+         case PVR_BUFFER_TYPE_PUSH_CONSTS:
+            /* apple-g4p: dwords skipped at the buffer's start (the A8's compute workgroup count alone) */
+            special_buffer_entry->data = buffer->source_offset;
+            break;
+
          default:
             break;
          }

@@ -1717,6 +1717,17 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                   .format = iview->vk.format,
                   .layout = img->memlayout,
                };
+               /* the attachment's load op and clear colour (render passes and dynamic rendering) */
+               const struct pvr_render_pass_attachment *pa =
+                  render_pass_info->pass ? &render_pass_info->pass->attachments[surface->attachment_idx]
+                  : render_pass_info->dr_info ? &render_pass_info->dr_info->attachments[surface->attachment_idx]
+                                              : NULL;
+               struct pvr_apple_tbcopy *tc = &emit_state->apple_tbcopy[emit_state->apple_tbcopy_count - 1];
+               if (pa && pa->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR && render_pass_info->clear_values) {
+                  tc->clear = true;
+                  memcpy(tc->clear_raw, render_pass_info->clear_values[surface->attachment_idx].color.uint32,
+                         sizeof(tc->clear_raw));
+               }
             }
          }
          emit_state->formatn[emit_state->emit_count] = iview->vk.format;
@@ -6113,8 +6124,9 @@ static VkResult pvr_setup_descriptor_mappings(
             if (getenv("G4P_XFBDBG"))
                mesa_loge("g4p: stage %d descriptor program: push constants from %#" PRIx64, stage,
                          state->push_consts[stage].dev_addr.addr);
+            /* apple-g4p: past the dwords the pipeline skips (pvr_arch_pipeline.c apple_pc_skip) */
             PVR_WRITE(qword_buffer,
-                      state->push_consts[stage].dev_addr.addr,
+                      (uint64_t)(state->push_consts[stage].dev_addr.addr + 4ull * special_buff_entry->data),
                       special_buff_entry->const_offset,
                       pds_info->data_size_in_dwords);
             break;
