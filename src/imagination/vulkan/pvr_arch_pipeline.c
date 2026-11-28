@@ -2624,7 +2624,7 @@ static void pvr_setup_descriptors(pco_data *data,
          }
       }
       if (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs && count == PVR_APPLE_NUM_WGS_OFFSET / 4 + 3 &&
-          data->common.shareds >= PVR_APPLE_NUM_WGS_OFFSET / 4 && getenv("G4P_PCSKIP")) {
+          data->common.shareds >= PVR_APPLE_NUM_WGS_OFFSET / 4 && !getenv("G4P_NOPCSKIP")) {
          unsigned api = 0;
          for (unsigned u = 0; u < layout->push_range_count; ++u)
             if (mesa_to_vk_shader_stage(stage) & layout->push_ranges[u].stageFlags)

@@ -1185,6 +1185,8 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             if (c)
                enc_alu2(e, REG(p), p, four, ALU_IADD);
             EMIT(e, e->fs && getenv("G4P_FSST1") ? 0x2110 : 0x2510, (uint16_t)((e->fs && getenv("G4P_FSST1") ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
+            if (e->fs && getenv("G4P_FSST1") && !getenv("G4P_FSSTNOWAIT"))
+               EMIT(e, 0x004d); /* the store done before anything else (a 3D job hung without, 2026-11-28) */
          }
          return !e->failed;
       }
@@ -1226,6 +1228,8 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                a = t;
             }
             EMIT(e, e->fs && getenv("G4P_FSST1") ? 0x2110 : 0x2510, (uint16_t)((e->fs && getenv("G4P_FSST1") ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
+            if (e->fs && getenv("G4P_FSST1") && !getenv("G4P_FSSTNOWAIT"))
+               EMIT(e, 0x004d);
          }
          return !e->failed;
       }
