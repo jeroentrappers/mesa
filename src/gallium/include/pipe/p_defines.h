@@ -1113,6 +1113,8 @@ struct pipe_caps {
 
    unsigned max_dual_source_render_targets;
    unsigned max_render_targets;
+   /* the colour attachments' bits per pixel together, at most (0: no limit; tile-memory GPUs) */
+   unsigned max_color_target_bits;
    unsigned max_texture_2d_size;
    unsigned max_texture_3d_levels;
    unsigned max_texture_cube_levels;

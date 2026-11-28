@@ -1078,6 +1078,11 @@ static bool pvr_physical_device_get_properties(
                dev_info->ident.public_name);
    }
 
+   /* apple-g4p: marked, so Zink can apply the A8's limits (zink_screen.c: 128 colour bits a pixel) */
+   if (pdevice->ws->features.apple_usc)
+      strncat(properties->driverInfo, " apple-g4p",
+              sizeof(properties->driverInfo) - strlen(properties->driverInfo) - 1);
+
    return true;
 }
 

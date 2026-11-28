@@ -904,6 +904,13 @@ zink_init_screen_caps(struct zink_screen *screen)
       screen->info.props.limits.maxFragmentDualSrcAttachments : 0;
 
    caps->max_render_targets = screen->info.props.limits.maxColorAttachments;
+   /*
+    * the Apple A8 (pvr, apple-g4p): its end of tile stores 4 registers a pixel, 128 bits over all colour targets (as
+    * Metal on that GPU family): a GL framebuffer over it is unsupported (fbobject.c) rather than misrendered
+    */
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
+       strstr(screen->info.driver_props.driverInfo, "apple-g4p") && !getenv("G4P_NOFBBITS"))
+      caps->max_color_target_bits = 128;
 
    caps->occlusion_query = screen->info.feats.features.occlusionQueryPrecise;
 

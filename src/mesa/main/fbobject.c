@@ -1231,6 +1231,7 @@ do_validate_framebuffer(struct gl_context *ctx, struct gl_framebuffer *fb)
    const struct gl_renderbuffer_attachment *stencil =
          &fb->Attachment[BUFFER_STENCIL];
    GLuint i;
+   unsigned color_bits = 0;
    enum pipe_format first_format = PIPE_FORMAT_NONE;
    bool mixed_formats =
          screen->caps.mixed_colorbuffer_formats != 0;
@@ -1274,6 +1275,15 @@ do_validate_framebuffer(struct gl_context *ctx, struct gl_framebuffer *fb)
          fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED_EXT;
          fbo_invalid("Invalid color attachment");
          return;
+      }
+
+      if (screen->caps.max_color_target_bits && att->Type != GL_NONE) {
+         color_bits += util_format_get_blocksizebits(_mesa_renderbuffer_get_format(ctx, att->Renderbuffer));
+         if (color_bits > screen->caps.max_color_target_bits) {
+            fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED_EXT;
+            fbo_invalid("Colour attachments over the bits a pixel the GPU stores");
+            return;
+         }
       }
 
       if (!mixed_formats) {
