@@ -359,8 +359,17 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
     * apple-g4p: blits are rect ops on 32-bit words (no transfer jobs yet, 9.59): other texel sizes not offered, so
     * Zink draws them (glGenerateMipmap of RGB565 crashed in the transfer path, 9.60)
     */
-   if (pdevice->ws->features.apple_usc && vk_format_get_blocksize(vk_format) != 4)
+   /*
+    * 2026-11-28: blits run on the CPU per texel through util_format (pvr_arch_job_transfer.c apple_cpu_transfer),
+    * any texel size: every uncompressed format keeps them (G4P_BLIT4ONLY=1: 32-bit texels only, as before)
+    */
+   if (pdevice->ws->features.apple_usc && vk_format_get_blocksize(vk_format) != 4 &&
+       (getenv("G4P_BLIT4ONLY") || vk_format_is_compressed(vk_format)))
       flags &= ~(VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
+   /* ... and as destinations in every format they read (not only render targets): the CPU packs the texels */
+   if (pdevice->ws->features.apple_usc && !getenv("G4P_BLIT4ONLY") && (flags & VK_FORMAT_FEATURE_2_BLIT_SRC_BIT) &&
+       !vk_format_is_compressed(vk_format))
+      flags |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
    /*
     * apple-g4p: packed 16-bit targets (565 / 5551 / 4444) are packed by the fragment program and stored raw (9.67);
     * the state tracker now tries RGBA8 before 565 for GL_RGB (glmark2 terrain had taken RGB565 for its maps).
