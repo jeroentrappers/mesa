@@ -73,6 +73,7 @@
 #define ST_BG_USC 0x0680  /*   shared register 0 -> output 0 (32-bit), emit one register */
 #define ST_BG_CODE 0x0700 /*   one DOUTD (with end) from Mesa's background data segment */
 #define ST_EOT_TASK 0x0780
+#define ST_EOT_TASK_MS 0x0b00 /* the same at sample rate FULL (word 1 0x14): 4x renders (re/MSAA-A8.md) */
 #define ST_EOT_USC 0x0800  /* the emit alone (9.08) */
 #define ST_EOT_CODE 0x0880 /* three DOUTDs of the PBE state block from T0 */
 #define ST_PBK 0x0900      /* target program (3D +0x3bc / +0x674 / +0x688) */
@@ -1201,7 +1202,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    pixel_output_ctrl = rd32(&c);
    bgobjdepth = rd32(&c);
    bgobjvals = rd32(&c);
-   rd32(&c); /* ISP_AA */
+   const uint32_t isp_aa = rd32(&c); /* ISP_AA: mode = log2(samples) */
    rd32(&c); /* ISP_CTL */
    eot_info = rd32(&c);
    if (PVR_HAS_FEATURE(dev_info, cluster_grouping))
@@ -1261,13 +1262,21 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       return VK_SUCCESS;
    }
 
+   /*
+    * 2026-11-28: 4x MSAA (G4P_MSAA=1 advertises it; re/MSAA-A8.md, every captured 4x pass generated word for word by
+    * g4prender.py): TE_AA, the sample positions, ISP_AA, the macrotile y doubled, region sizes x 4, ISP_CTL, the
+    * firmware flags, the end of tile at sample rate, the PBE's box-filter resolve (slot sets 1 and 2), no cover draw
+    */
+   const bool ms4 = (isp_aa & 3) == 2;
    /* TA command body (9.03, 9.10; the kernel fills the firmware words) */
    w32(ta, 0x004, 2);
    w32(ta, 0x028, 0x1e3ce508);
    w32(ta, 0x02c, 0x1e3ce508);
    w64(ta, 0x030, scr + SCR_TB);
    w64(ta, 0x038, scr + SCR_38);
-   w32(ta, 0x048, 0x88);
+   w32(ta, 0x048, ms4 ? 0xeaa26e26 : 0x88);
+   if (ms4)
+      w32(ta, 0x040, 5); /* TE_AA: 4x (2 x 2 with the A8's two samples per pixel) */
    w64(ta, 0x050, scr + SCR_50 + 0x3200);
    w64(ta, 0x058, scr + SCR_50 + 0x3010);
    w32(ta, 0x060, 0x22000802);
@@ -1348,10 +1357,17 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x004, 2);
    w32(td, 0x010, 0x140);
    w64(td, 0x020, scr + SCR_TB);
-   w32(td, 0x028, 0x88);
-   w32(td, 0x034, (mx / 4) << 16 | my / 4);
-   w32(td, 0x038, 5 * mx * my / 16);
-   w32(td, 0x060, 0x88);
+   w32(td, 0x028, ms4 ? 0xeaa26e26 : 0x88);
+   w32(td, 0x034, (mx / 4) << 16 | (my / 4) * (ms4 ? 2 : 1));
+   w32(td, 0x038, 5 * mx * my / 16 * (ms4 ? 4 : 1));
+   w32(td, 0x060, ms4 ? 0xeaa26e26 : 0x88);
+   if (ms4) {
+      w32(td, 0x030, 2); /* ISP_AA */
+      w32(td, 0x0d0, 2);
+      w32(td, 0x854, 1);
+      w32(td, 0x85c, 1);
+      w32(td, 0x868, 1);
+   }
    w64(td, 0x068, scissor); /* ISP_SCISSOR_BASE (Rogue order before OCLQRY, 9.27) */
    w64(td, 0x070, dbias);   /* ISP_DBIAS_BASE */
    w64(td, 0x078, oclqry); /* ISP_OCLQRY_BASE */
@@ -1366,7 +1382,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w64(td, 0x0a0, sload);
    w64(td, 0x648, sload);
    w64(td, 0x650, sload);
-   w32(td, 0x0a8, 5 * mx * my / 64);
+   w32(td, 0x0a8, 5 * mx * my / 64 * (ms4 ? 4 : 1));
    /* bring-up switches (9.23): G4P_DEBUG=nobg drops the background object, noeot the end-of-tile program */
    const char *dbg = getenv("G4P_DEBUG");
    if (dbg && strstr(dbg, "nobg"))
@@ -1413,7 +1429,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       static const unsigned slots[3] = { 0x118, 0x4c0, 0x540 };
       for (unsigned s = 0; s < 3; s++) {
          if (pbe[i][0] || pbe[i][1]) {
-            w64(td, slots[s] + 0x10 * i, pbe[i][0]);
+            /* 4x: slot set 3 without the resolve's downscale (PBE_WORD0 bit 56, Apple's B-msaa4) */
+            w64(td, slots[s] + 0x10 * i, s == 2 && ms4 ? pbe[i][0] & ~(1ull << 56) : pbe[i][0]);
             w64(td, slots[s] + 0x10 * i + 8, pbe[i][1]);
          } else {
             w32(td, slots[s] + 0x10 * i, 0x40);
@@ -1421,14 +1438,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          }
       }
    }
-   w32(td, 0x3a8, (mx / 4) << 16 | my / 4); /* ISP_MTILE_SIZE */
+   w32(td, 0x3a8, (mx / 4) << 16 | (my / 4) * (ms4 ? 2 : 1)); /* ISP_MTILE_SIZE */
    w32(td, 0x3ac, bgobjdepth);
    w32(td, 0x698, bgobjdepth);
    w32(td, 0x3b0, bgobjvals);
    w32(td, 0x69c, bgobjvals);
    w32(td, 0x3b8, 0x1f);
    w32(td, 0x3c4, 0x202);
-   w32(td, 0x3c8, 0x1700f);
+   w32(td, 0x3c8, ms4 ? 0x35007 : 0x1700f);
    w32(td, 0x3cc, 0x1fc);
    w32(td, 0x678, 0x202);
    w32(td, 0x68c, 0x202);
@@ -1808,7 +1825,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       w32(td, 0x5d0, bg_data);
       w64(td, 0x5d8, bgsize);
       }
-      w32(td, 0x5f0, sbase + ST_EOT_TASK);
+      w32(td, 0x5f0, sbase + (ms4 ? ST_EOT_TASK_MS : ST_EOT_TASK));
       w32(td, 0x5f4, sbase + ST_EOT_CODE);
       w32(td, 0x600, sbase + ST_T0);
       w32(td, 0x608, 0x1800000);
@@ -1859,7 +1876,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       w32(td, 0x60c, 0x800000);
    }
    /* 9.24: the TA starts with the cover draw (region clip / viewport for this size), then links to Mesa's stream */
-   if (!(dbg && strstr(dbg, "nocover"))) {
+   if (!(dbg && strstr(dbg, "nocover")) && !ms4) {
       struct g4p_winsys *g = to_g4p_ws(ws);
       uint8_t *m = g->static_map;
       uint32_t *st = (uint32_t *)(m + ST_CV_STREAM);
@@ -2536,10 +2553,10 @@ static VkResult g4p_static_setup(struct g4p_winsys *g)
       memcpy(m + ST_CV_VSD, vsd, sizeof(vsd));
       memcpy(m + ST_CV_VB, cover, sizeof(cover));
    }
-   for (unsigned k = 0; k < 2; k++) {
-      uint32_t *t = (uint32_t *)(m + (k ? ST_EOT_TASK : ST_BG_TASK));
+   for (unsigned k = 0; k < 3; k++) {
+      uint32_t *t = (uint32_t *)(m + (k == 2 ? ST_EOT_TASK_MS : k ? ST_EOT_TASK : ST_BG_TASK));
       t[0] = sb + (k ? ST_EOT_USC : ST_BG_USC);
-      t[1] = 0x10;
+      t[1] = k == 2 ? 0x14 : 0x10;
       t[8] = 0xf4000002;
       t[16] = 0xc0;
    }
@@ -2617,6 +2634,12 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
       result = vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
       goto err_free;
    }
+   /*
+    * 2026-11-28 (G4P_TILEBUF=1): four output registers per pixel (re/A8-GPU-MODEL.md section 12: the PBE source
+    * field is 2 bits, 128 bits stored per pixel): targets past them go to tile buffers (copied out after the render)
+    */
+   if (getenv("G4P_TILEBUF"))
+      g->dev_info.features.has_eight_output_registers = false;
 
    result = g4p_heap_init(g, &g->pds_heap, G4P_CODE_BASE, G4P_STATIC_VA + G4P_STATIC_SIZE, G4P_PDS_END);
    if (result == VK_SUCCESS)

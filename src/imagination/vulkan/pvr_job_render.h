@@ -146,6 +146,18 @@ struct pvr_render_job {
    /* apple-g4p (9.69): emits 1..3 (several colour targets), the stream's tail records "G4P" | 4 + (k - 1) */
    uint32_t pbe_emit_count;
    bool apple_unstorable; /* apple-g4p: a target the A8's PBE cannot store (flags bit 3) */
+   /*
+    * apple-g4p (2026-11-28, G4P_TILEBUF): targets in tile buffers (past the A8's four output registers), copied from
+    * the tile buffer (8 dwords per pixel, 512 pixels a row) into their image after the render
+    */
+   struct pvr_apple_tbcopy {
+      uint32_t tile_buffer, offset_dw;
+      uint64_t addr;
+      uint32_t width, height, stride;
+      VkFormat format;
+      enum pvr_memlayout layout;
+   } apple_tbcopy[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t apple_tbcopy_count;
    uint32_t pbe_cs_wordsn[3][ROGUE_NUM_PBESTATE_STATE_WORDS];
    bool pbe_swap_rbn[3];
    VkFormat pbe_formatn[3];
@@ -213,5 +225,8 @@ VkResult PVR_PER_ARCH(render_job_submit)(struct pvr_render_ctx *ctx,
 #   define pvr_arch_render_job_submit PVR_PER_ARCH(render_job_submit)
 
 #endif
+
+/* apple-g4p: copy the tile-buffer targets of a finished render into their images (pvr_arch_job_transfer.c) */
+void pvr_apple_tilebuf_copyout(struct pvr_device *device, const struct pvr_render_job *job);
 
 #endif /* PVR_JOB_RENDER_H */

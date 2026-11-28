@@ -1610,6 +1610,9 @@ struct pvr_emit_state {
 
    unsigned long layer_size[PVR_MAX_COLOR_ATTACHMENTS];
 
+   struct pvr_apple_tbcopy apple_tbcopy[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t apple_tbcopy_count;
+
    uint32_t emit_count;
 };
 
@@ -1702,6 +1705,19 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                                                             iview->vk.base_array_layer);
             if (img->memlayout == PVR_MEMLAYOUT_LINEAR && (ml->pitch % 16 || a % 64))
                emit_state->apple_unstorable = true;
+            if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY && getenv("G4P_TILEBUF") &&
+                emit_state->apple_tbcopy_count < PVR_MAX_COLOR_ATTACHMENTS) {
+               emit_state->apple_tbcopy[emit_state->apple_tbcopy_count++] = (struct pvr_apple_tbcopy){
+                  .tile_buffer = mrt_resource->mem.tile_buffer,
+                  .offset_dw = mrt_resource->mem.offset_dw,
+                  .addr = a,
+                  .width = MIN2(iview->vk.extent.width, 512),
+                  .height = MIN2(iview->vk.extent.height, 512),
+                  .stride = pvr_stride_from_pitch(ml->pitch, iview->vk.format),
+                  .format = iview->vk.format,
+                  .layout = img->memlayout,
+               };
+            }
          }
          emit_state->formatn[emit_state->emit_count] = iview->vk.format;
 
@@ -1846,6 +1862,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                 sizeof(job->pbe_cs_words0));
       job->pbe_emit_count = emit_state.emit_count;
       job->apple_unstorable = emit_state.apple_unstorable;
+      job->apple_tbcopy_count = emit_state.apple_tbcopy_count;
+      memcpy(job->apple_tbcopy, emit_state.apple_tbcopy, sizeof(job->apple_tbcopy));
       for (unsigned k = 1; k < MIN2(emit_state.emit_count, 4); k++) {
          job->pbe_swap_rbn[k - 1] = emit_state.swap_rbn[k];
          job->pbe_formatn[k - 1] = emit_state.formatn[k];
@@ -8281,8 +8299,9 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
       &pds_fragment_program_buffer[program->doutu_offset],
       &doutu_src);
 
-   doutu_src.sample_rate = dynamic_state->ms.rasterization_samples >
-                                 VK_SAMPLE_COUNT_1_BIT
+   /* apple-g4p (re/MSAA-A8.md): the A8 runs MSAA fragment tasks at INSTANCE rate (Apple's B-msaa4) */
+   doutu_src.sample_rate = dynamic_state->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT &&
+                                 !cmd_buffer->device->ws->features.apple_usc
                               ? ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL
                               : ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE;
 

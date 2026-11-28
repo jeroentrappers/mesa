@@ -3283,15 +3283,18 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        */
       unsigned ntargets = 0;
       /* the four colour attachments' slots only (later slots carry other data, with formats in GLES3 cases) */
+      /* G4P_TILEBUF: targets in tile buffers are stores (pco_trans_nir.c), not the end of tile's */
+      const bool tilebuf = getenv("G4P_TILEBUF") != NULL;
       for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++)
-         ntargets += shader->data.fs.outputs[i].count > 0 && shader->data.fs.output_formats[i] != PIPE_FORMAT_NONE;
+         ntargets += shader->data.fs.outputs[i].count > 0 && shader->data.fs.output_formats[i] != PIPE_FORMAT_NONE &&
+                     !(tilebuf && (shader->data.fs.output_tile_buffers & BITFIELD_BIT(i - FRAG_RESULT_DATA0)));
       /*
        * several targets (9.69): up to four, RGBA8 / BGRA8 UNORM (two output registers each, f16 pairs) and R32 float /
        * integer (one), at most four registers, each target's outputs right after the previous target's: the winsys's
        * multi-target end of tile (formats checked at render pass / rendering creation, pvr_apple_mrt_ok()).
        * G4P_NOMRT=1: refused.
        */
-      bool mrt2 = ntargets > 1 && !getenv("G4P_NOMRT") && !shader->data.fs.output_tile_buffers;
+      bool mrt2 = ntargets > 1 && !getenv("G4P_NOMRT") && (tilebuf || !shader->data.fs.output_tile_buffers);
       unsigned mrt_reg = 0;
       for (unsigned i = FRAG_RESULT_DATA0; mrt2 && i < FRAG_RESULT_DATA0 + ntargets; i++) {
          const enum pipe_format f = shader->data.fs.output_formats[i];

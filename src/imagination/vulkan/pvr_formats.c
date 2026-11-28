@@ -819,7 +819,12 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
          pdevice->ws->features.apple_usc && !getenv("G4P_MSAA") ? 1
                                                                : PVR_GET_FEATURE_VALUE(&pdevice->dev_info, max_multisample, 4);
 
-      const uint32_t max_sample_bits = ((max_multisample << 1) - 1);
+      /* apple-g4p (G4P_MSAA=1): 1 and 4 samples (the captured 4x; 2x unmeasured), no 4x for 128-bit texels (Metal) */
+      const uint32_t max_sample_bits =
+         pdevice->ws->features.apple_usc && max_multisample > 1
+            ? (vk_format_get_blocksizebits(info->format) > 64 ? VK_SAMPLE_COUNT_1_BIT
+                                                        : VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
+            : ((max_multisample << 1) - 1);
 
       const uint32_t max_array_layers =
          rogue_get_render_size_max_z(&pdevice->dev_info);

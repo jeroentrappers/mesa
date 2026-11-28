@@ -746,6 +746,31 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
    unsigned sr_index = component < 4 ? component + PCO_SR_TILED_ST_COMP0
                                      : component + PCO_SR_TILED_ST_COMP4 - 4;
    pco_ref tiled_offset = pco_ref_hwreg(sr_index, PCO_REG_CLASS_SPEC);
+   /*
+    * apple-g4p (2026-11-28, G4P_TILEBUF=1): the A8 has no tiled store (its pixel stores 128 bits, the PBE source
+    * field 2 bits): outputs past the four output registers go to the tile buffer as a plain image of 8 dwords per
+    * pixel, 512 pixels a row, offset ((y << 9 | x) << 5) + 4 component from the pixel position; the driver copies
+    * them into their targets after the render (pvr_arch_queue.c)
+    */
+   const bool apple_tb = tctx->pco_ctx->apple_usc && getenv("G4P_TILEBUF");
+   if (apple_tb) {
+      pco_ref px = pco_ref_new_ssa32(tctx->func), py = pco_ref_new_ssa32(tctx->func);
+      pco_pck(&tctx->b, px, pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC), .pck_fmt = PCO_PCK_FMT_U32,
+              .roundzero = true);
+      pco_pck(&tctx->b, py, pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC), .pck_fmt = PCO_PCK_FMT_U32,
+              .roundzero = true);
+      pco_ref ys = pco_ref_new_ssa32(tctx->func), pix = pco_ref_new_ssa32(tctx->func);
+      pco_ref nine = pco_ref_new_ssa32(tctx->func), five = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, nine, pco_ref_imm32(9));
+      pco_movi32(&tctx->b, five, pco_ref_imm32(5));
+      pco_shift(&tctx->b, ys, py, nine, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+      pco_logical(&tctx->b, pix, pco_ref_null(), ys, pco_ref_null(), px, .logiop = PCO_LOGIOP_OR);
+      pco_ref bytes = pco_ref_new_ssa32(tctx->func), cofs = pco_ref_new_ssa32(tctx->func);
+      pco_shift(&tctx->b, bytes, pix, five, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+      pco_movi32(&tctx->b, cofs, pco_ref_imm32(4 * component));
+      tiled_offset = pco_ref_new_ssa32(tctx->func);
+      pco_iadd32(&tctx->b, tiled_offset, bytes, cofs, pco_ref_null());
+   }
 
    pco_add64_32(&tctx->b,
                 addr_data_comps[0],
@@ -764,6 +789,10 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
    pco_ref data_comp =
       pco_ref_new_ssa(tctx->func, pco_ref_get_bits(src), chans);
    pco_comp(&tctx->b, data_comp, addr_data, pco_ref_val16(2));
+
+   if (apple_tb)
+      return pco_st32(&tctx->b, data_comp, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(chans), addr_data, pco_ref_null(),
+                      .olchk = tctx->olchk);
 
    pco_ref cov_mask_ss = pco_ref_new_ssa32(tctx->func);
    pco_savmsk(&tctx->b,

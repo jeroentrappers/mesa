@@ -394,7 +394,8 @@ void pvr_image_init(struct pvr_device *device,
    /* 2026-11-28: depth / stencil images twiddled too (G4P_NOTWIDDLEDS=1: not) (Mesa's ZLSCTL twiddled load / store) */
    const bool apple_twiddle = !getenv("G4P_NOTWIDDLE") &&
                               ((image->memlayout == PVR_MEMLAYOUT_TWIDDLED && image->vk.image_type == VK_IMAGE_TYPE_2D) ||
-                               (getenv("G4P_NATIVE3D") && image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)) &&
+                               (getenv("G4P_NATIVE3D") && !getenv("G4P_NO3DTWIDDLE") &&
+                                image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)) &&
                               image->vk.samples == 1 &&
                               (!vk_format_is_depth_or_stencil(image->vk.format) || !getenv("G4P_NOTWIDDLEDS")) &&
                               !(image->vk.usage & twiddle_refuse);

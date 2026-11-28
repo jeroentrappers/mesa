@@ -1523,6 +1523,9 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                            signal_sync_frag);
    if (result != VK_SUCCESS)
       return result;
+   /* apple-g4p: the winsys runs renders synchronously, so the tile buffers hold this render's outputs now */
+   if (job->apple_tbcopy_count)
+      pvr_apple_tilebuf_copyout(device, job);
 
    if (job->run_frag) {
       /* Move to the next render target data now that a fragment job has been

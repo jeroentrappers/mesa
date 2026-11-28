@@ -241,8 +241,9 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
       .lod_mode = PCO_LOD_MODE_NORMAL,
       .integer = params->int_mode,
       /* apple-g4p (2026-11-28, G4P_NATIVECUBE=1 / G4P_NATIVE3D=1): a cube / 3D sample left as one (pco_nir.c) */
-      .apple_cube = (params->sampler_dim == GLSL_SAMPLER_DIM_CUBE && !getenv("G4P_NONATIVECUBE")) ||
-                    (params->sampler_dim == GLSL_SAMPLER_DIM_3D && getenv("G4P_NATIVE3D") && !params->addr_lo),
+      /* not the driver's own shaders (blits / copies sample 3D dimensions directly, never lowered: GLES3 readbacks broke) */
+      /* exactly the samples pco_nir.c left native (APPLE_NATIVE), not others of those dimensions */
+      .apple_cube = params->apple_native && !params->addr_lo,
    };
 
    /* Emit coords (excluding array component if present). */
@@ -535,6 +536,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    pco_smp_params params = {
       .dest_type = tex->dest_type,
       .sampler_dim = tex->sampler_dim,
+      .apple_native = (tex->backend_flags & APPLE_NATIVE) != 0,
    };
 
    for (unsigned s = 0; s < nir_num_tex_src_types; ++s)

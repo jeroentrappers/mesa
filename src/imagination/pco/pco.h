@@ -76,6 +76,7 @@ typedef struct _pco_smp_params {
    enum glsl_sampler_dim sampler_dim;
 
    bool nncoords;
+   bool apple_native; /* apple-g4p: a cube / 3D sample the A8 does natively (tex backend_flags APPLE_NATIVE) */
    nir_def *coords;
    nir_def *array_index;
 

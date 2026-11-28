@@ -2064,8 +2064,10 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
     */
    if (!getenv("G4P_NONATIVECUBE") && !tex->is_shadow && !tex->is_array &&
        ((b->shader->info.stage == MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex) ||
-        (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl))))
+        (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
+      tex->backend_flags |= APPLE_NATIVE;
       return false;
+   }
    switch (tex->op) {
    case nir_texop_tex:
    case nir_texop_txb:
@@ -2150,8 +2152,10 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       tex->op = nir_texop_txl;
       /* native cubes: a vertex textureGrad stays a cube sample at that level (the native cube state) */
       if (grad && !getenv("G4P_NONATIVECUBE") && b->shader->info.stage == MESA_SHADER_VERTEX && !tex->is_shadow &&
-          !tex->is_array)
+          !tex->is_array) {
+         tex->backend_flags |= APPLE_NATIVE;
          return true;
+      }
    }
    nir_def *layer = face;
    if (tex->is_array) /* cube arrays: the fourth channel is the cube */
@@ -2274,8 +2278,10 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
     */
    if (getenv("G4P_NATIVE3D") &&
        ((b->shader->info.stage == MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex) ||
-        (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl))))
+        (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
+      tex->backend_flags |= APPLE_NATIVE;
       return false;
+   }
    switch (tex->op) {
    case nir_texop_tex:
    case nir_texop_txb:
