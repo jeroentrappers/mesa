@@ -1851,19 +1851,45 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
       r = nir_bcsel(b, nir_ieq_imm(b, a, 0), nir_imm_int(b, -1), n);
       break;
    }
+   /* 2026-11-28: packUnorm4x8 / packSnorm4x8 too (GLES3.1 pack_unpack.packunorm4x8 / packsnorm4x8: pck refused) */
    case nir_op_pack_unorm_2x16:
-   case nir_op_pack_snorm_2x16: {
+   case nir_op_pack_snorm_2x16:
+   case nir_op_pack_unorm_4x8:
+   case nir_op_pack_snorm_4x8: {
       if (getenv("G4P_NOPACK2X16"))
          return false;
-      const bool sn = alu->op == nir_op_pack_snorm_2x16;
-      nir_def *h[2];
-      for (unsigned c = 0; c < 2; c++) {
+      const bool sn = alu->op == nir_op_pack_snorm_2x16 || alu->op == nir_op_pack_snorm_4x8;
+      const bool b8 = alu->op == nir_op_pack_unorm_4x8 || alu->op == nir_op_pack_snorm_4x8;
+      const unsigned n = b8 ? 4 : 2, w = b8 ? 8 : 16;
+      const double sc = sn ? (b8 ? 127.0 : 32767.0) : (b8 ? 255.0 : 65535.0);
+      r = NULL;
+      for (unsigned c = 0; c < n; c++) {
          nir_def *v = nir_channel(b, a, c);
          v = sn ? nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f)) : nir_fsat(b, v);
-         nir_def *q = nir_fround_even(b, nir_fmul_imm(b, v, sn ? 32767.0 : 65535.0));
-         h[c] = nir_iand_imm(b, sn ? nir_f2i32(b, q) : nir_f2u32(b, q), 0xffff);
+         nir_def *q = nir_fround_even(b, nir_fmul_imm(b, v, sc));
+         nir_def *h = nir_iand_imm(b, sn ? nir_f2i32(b, q) : nir_f2u32(b, q), (1u << w) - 1);
+         h = c ? nir_ishl_imm(b, h, c * w) : h;
+         r = r ? nir_ior(b, r, h) : h;
       }
-      r = nir_ior(b, h[0], nir_ishl_imm(b, h[1], 16));
+      break;
+   }
+   /*
+    * 2026-11-28: ceil as -floor(-x), trunc as x < 0 ? ceil : floor (pco's fceil: a select between floor + 0 and
+    * floor + 1, refused in compute groups: GLES3.1 builtin_functions.common.modf *_compute "alu form").
+    * G4P_CEIL=1 only: on the phone modf then encoded but still failed, and trunc.vec4 / round.float_lowp compute
+    * went Pass -> Fail / Crash with every form tried (select, sign bit, integer abs / neg; emulator-identical).
+    */
+   case nir_op_fceil:
+   case nir_op_ftrunc: {
+      if (!getenv("G4P_CEIL"))
+         return false;
+      /* trunc without a select (compute selects: GLES3.1 trunc.vec4_*_compute failed / lost the job with one): floor(|x|)
+       * with x's sign bit */
+      /* the negation / absolute value as integer bit operations: floor with pco's source modifiers folded in came
+       * out wrong on the A8 (trunc.vec4 compute, emulator-identical) */
+      r = alu->op == nir_op_fceil
+             ? nir_ixor(b, nir_ffloor(b, nir_ixor(b, a, nir_imm_int(b, 0x80000000))), nir_imm_int(b, 0x80000000))
+             : nir_ior(b, nir_ffloor(b, nir_iand_imm(b, a, 0x7fffffff)), nir_iand_imm(b, a, 0x80000000));
       break;
    }
    case nir_op_isign:

@@ -1197,11 +1197,15 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * 2026-11-28: vertex / fragment, the address pair at or past r31 (fragment tile-buffer stores in large
        * programs): copied into a pair below r32 (scratch or borrowed), stepped by 4 a word
        */
-      if (!e->cs && lo != ~0U && lo + 1 > APPLE_MAX_REG && lo + 1 < 128 && !ref_has_mods(addr) &&
-          !getenv("G4P_NOSTPAIR")) {
+      /* 2026-11-28: compute too, from free scratch (no borrowing there): GLES3.1 modf vec4 compute. G4P_NOCSSTPAIR=1: not */
+      if ((!e->cs || !getenv("G4P_NOCSSTPAIR")) && lo != ~0U && lo + 1 > APPLE_MAX_REG && lo + 1 < 128 &&
+          !ref_has_mods(addr) && !getenv("G4P_NOSTPAIR")) {
          const unsigned p = scratch_pair(e);
-         if (p == ~0U)
+         if (p == ~0U) {
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("pco/apple: st pair: no scratch pair (address r%u, nscratch %u)", lo, e->nscratch);
             return false;
+         }
          for (unsigned h = 0; h < 2; h++) {
             if (lo + h <= APPLE_MAX_REG)
                enc_alu2(e, REG(p + h), lo + h, lo + h, ALU_OR);
@@ -1218,8 +1222,11 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          for (unsigned c = 0; c < count; c++) {
             const unsigned data =
                int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
-            if (data == ~0U || data == p || data == p + 1)
+            if (data == ~0U || data == p || data == p + 1) {
+               if (getenv("G4P_WSIDBG"))
+                  mesa_loge("pco/apple: st pair: data word %u r%d (pair r%u)", c, (int)data, p);
                return false;
+            }
             if (c)
                enc_alu2(e, REG(p), p, four, ALU_IADD);
             EMIT(e, e->fs && getenv("G4P_FSST1") ? 0x2110 : 0x2510, (uint16_t)((e->fs && getenv("G4P_FSST1") ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
