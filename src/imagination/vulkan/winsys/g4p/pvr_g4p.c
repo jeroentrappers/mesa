@@ -1672,10 +1672,18 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
              * out right with 1..7 and 0x17 / 0x47, wrong with 0x08 / 0x10 / 0x1c / 0x20 / 0x30 (9.62); taken as
              * temporaries / 4 in its low bits [M], at most 7 (28 temporaries) until the field is understood
              */
-            if (load_temps > 28)
-               mesa_logw_once("apple-g4p: load program with %u temporaries (more than 28 not known to work)", load_temps);
+            /*
+             * 2026-11-28 (tools/gl/g4pdemo, swept on the A8 with Mesa's 25-temporary load program): bit 4 makes the
+             * task run at all (Apple's 0x10; with 1..7 alone the background never ran: the reload came back as the
+             * clear colour), and the bits from 6 up give it temporaries (0x10 alone: registers above about r7 read
+             * zero; 0x50 / 0x90 right, 0x110 right alone but hung the GPU after an MRT + compute sequence, 0x810 not):
+             * one unit (0x40) covers 25 temporaries, taken as 32 per unit: 0x10 | ceil(temps / 32) << 6, at most 2.
+             * G4P_BGT1=value: forced.
+             */
             t[1] = getenv("G4P_BGT1") ? strtoul(getenv("G4P_BGT1"), NULL, 0)
-                                      : MIN2(DIV_ROUND_UP(MAX2(load_temps, 16u), 4), 7u);
+                                      : 0x10 | MIN2(DIV_ROUND_UP(MAX2(load_temps, 1u), 32), 2u) << 6;
+            if (load_temps > 64)
+               mesa_logw_once("apple-g4p: load program with %u temporaries (more than 64 not measured)", load_temps);
             if (dbg && strstr(dbg, "loadr9")) {
                /* debugging (2026-11-28): Mesa's load program with its r24 constant moved to r9 */
                const uint16_t *src16 = g4p_cpu_ptr(g, load_usc);
@@ -2091,6 +2099,25 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x858, 1);
    w32(td, 0x87c, 0x10);
    w32(td, 0x8a0, 0x22b);
+
+   /* debugging (2026-11-28): G4P_TDDUMP=FILE appends each render's 3D / TA command words and the static area */
+   if (getenv("G4P_TDDUMP")) {
+      FILE *f = fopen(getenv("G4P_TDDUMP"), "a");
+      if (f) {
+         const uint32_t *sm = (const uint32_t *)to_g4p_ws(ws)->static_map;
+         fprintf(f, "render\n");
+         for (unsigned i = 0; i < ARRAY_SIZE(td); i++)
+            if (td[i])
+               fprintf(f, "td %03x %08x\n", 4 * i, td[i]);
+         for (unsigned i = 0; i < ARRAY_SIZE(ta); i++)
+            if (ta[i])
+               fprintf(f, "ta %03x %08x\n", 4 * i, ta[i]);
+         for (unsigned i = 0x600 / 4; i < 0x1600 / 4; i++)
+            if (sm[i])
+               fprintf(f, "st %04x %08x\n", 4 * i, sm[i]);
+         fclose(f);
+      }
+   }
 
    if (dbg && strstr(dbg, "dumpcmd")) {
       {
