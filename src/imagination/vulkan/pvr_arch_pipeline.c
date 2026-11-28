@@ -2982,6 +2982,17 @@ static void pvr_early_init_shader_data(pco_data *data,
       device->vk.enabled_features.robustBufferAccess;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
+   /*
+    * apple-g4p (2026-11-28): null texture / image descriptors guarded in the shader for Vulkan applications
+    * (robustness2: 7 crashes gone, +4 passes) but not for Zink, which enables nullDescriptor for GL and whose shaders
+    * lost cases to the guards' registers (GLES3 / GLES3.1 quick -2 each). G4P_NULLGUARD=1: for Zink too;
+    * G4P_NONULLTEXGUARD=1: for nobody.
+    */
+   {
+      const char *eng = device->vk.physical->instance->app_info.engine_name;
+      data->common.apple_null_tex_guard = !getenv("G4P_NONULLTEXGUARD") &&
+                                          (getenv("G4P_NULLGUARD") || !eng || strcmp(eng, "mesa zink"));
+   }
 
    data->common.image_2d_view_of_3d =
       device->vk.enabled_features.image2DViewOf3D;

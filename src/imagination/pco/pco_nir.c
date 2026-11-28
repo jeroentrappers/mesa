@@ -2896,7 +2896,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * nullDescriptor) nor for the fragment shader's uniform buffers (PDS-loaded from a valid address when null)
        */
       unsigned nd_opts = pco_nir_lower_null_descriptor_all;
-      if (ctx->apple_usc && !nir->info.internal && !getenv("G4P_NULLGUARD")) {
+      if (ctx->apple_usc && !nir->info.internal && !data->common.apple_null_tex_guard) {
          nd_opts &= ~pco_nir_lower_null_descriptor_texture;
          if (nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX)
             nd_opts &= ~pco_nir_lower_null_descriptor_ubo;
