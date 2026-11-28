@@ -2273,10 +2273,10 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_3D || tex->is_array)
       return false;
    /*
-    * 2026-11-28 (G4P_NATIVE3D=1, with 3D-twiddled images): fragment 3D samples at the implicit level stay 3D, the A8's
+    * 2026-11-28 (default; G4P_NONATIVE3D=1: off; with 3D-twiddled images): fragment 3D samples at the implicit level stay 3D, the A8's
     * own three-coordinate sample on a 3D state (iOS capture 2026-11-27, re/IOS-TEXSTATE-3D-CUBE.md)
     */
-   if (getenv("G4P_NATIVE3D") &&
+   if (!getenv("G4P_NONATIVE3D") &&
        ((b->shader->info.stage == MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex) ||
         (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
       tex->backend_flags |= APPLE_NATIVE;
@@ -2822,7 +2822,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                (pco_nir_lower_null_descriptor_options)nd_opts);
    }
 
-   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NODYNDESC")) {
+   /*
+    * every stage (2026-11-28: vertex / compute descriptor arrays at a dynamic index were refused too, imadd32 to idx0:
+    * GLES3.1 opaque_type_indexing.sampler.{uniform,dynamically_uniform}.{vertex,compute}; G4P_DYNDESCFS=1: fragment only)
+    */
+   if (ctx->apple_usc && (nir->info.stage == MESA_SHADER_FRAGMENT || !getenv("G4P_DYNDESCFS")) &&
+       !getenv("G4P_NODYNDESC")) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_desc, nir_metadata_control_flow, NULL);
       /* image / texture ops on descriptor arrays at a dynamic index: an if-ladder over the elements */
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_dyn_deref, nir_metadata_none, NULL);

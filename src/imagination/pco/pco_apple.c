@@ -1423,7 +1423,12 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const bool arrbits = tao;
       EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
            (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex),
-           (uint16_t)((vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188) | (cube ? 0x0040 : 0)),
+           /*
+            * 2026-11-28: a multisample fetch (pco .sno: the lookup word after u, v holds the sample << 16, as Rogue's):
+            * W3 bit 0 (iOS's 4x end of tile: 0188 -> 0189 with r2 = sample << 16, re/MSAA-A8.md section 3)
+            */
+           (uint16_t)((vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188) | (cube ? 0x0040 : 0) |
+                      (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx ? 0x0001 : 0)),
            (uint16_t)(0x0100 | 2 * cr), vlod ? 0x8000 : vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
@@ -3061,7 +3066,12 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
          uint32_t idxk[2] = { 0, 0 };
          bool idxv[2] = { false, false };
          pco_foreach_igrp_in_block (igrp, block) {
-            if (getenv("G4P_SH512")) {
+            /*
+             * 2026-11-28: on by default (G4P_NOIDXFOLD=1: off): the descriptor-array ladders (pco_nir.c
+             * apple_lower_dyn_deref) leave constant indices in index registers; shared and coefficient registers
+             * (compute shared memory) both, sources and the destination
+             */
+            if (getenv("G4P_SH512") || !getenv("G4P_NOIDXFOLD")) {
                const pco_instr *p0 = igrp->instrs[PCO_OP_PHASE_0];
                const pco_ref w0 = igrp->dests.w[0];
                if (p0 && p0->op == PCO_OP_BBYP0BM_IMM32 && !igrp->instrs[PCO_OP_PHASE_2] &&
@@ -3074,11 +3084,22 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
                      continue;
                   }
                }
+               for (unsigned w = 0; w < ARRAY_SIZE(igrp->dests.w); w++) {
+                  pco_ref r = igrp->dests.w[w];
+                  if (pco_ref_is_idx_reg(r) && r.reg_class == PCO_REG_CLASS_COEFF && r.idx_reg.num < 2 &&
+                      idxv[r.idx_reg.num] && r.idx_reg.offset + idxk[r.idx_reg.num] < 256) {
+                     pco_ref d = pco_ref_hwreg(r.idx_reg.offset + idxk[r.idx_reg.num], PCO_REG_CLASS_COEFF);
+                     d.chans = r.chans;
+                     igrp->dests.w[w] = d;
+                  }
+               }
                for (unsigned i = 0; i < ARRAY_SIZE(igrp->srcs.s); i++) {
                   pco_ref r = igrp->srcs.s[i];
-                  if (pco_ref_is_idx_reg(r) && r.reg_class == PCO_REG_CLASS_SHARED && r.idx_reg.num < 2 &&
-                      idxv[r.idx_reg.num]) {
-                     pco_ref d = pco_ref_hwreg(r.idx_reg.offset + idxk[r.idx_reg.num], PCO_REG_CLASS_SHARED);
+                  if (pco_ref_is_idx_reg(r) &&
+                      (r.reg_class == PCO_REG_CLASS_SHARED || r.reg_class == PCO_REG_CLASS_COEFF) &&
+                      r.idx_reg.num < 2 && idxv[r.idx_reg.num] &&
+                      (getenv("G4P_SH512") || r.idx_reg.offset + idxk[r.idx_reg.num] < 256)) {
+                     pco_ref d = pco_ref_hwreg(r.idx_reg.offset + idxk[r.idx_reg.num], r.reg_class);
                      d.chans = r.chans;
                      d.flr = r.flr, d.abs = r.abs, d.neg = r.neg, d.oneminus = r.oneminus, d.clamp = r.clamp;
                      d.elem = r.elem;

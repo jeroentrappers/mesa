@@ -6098,7 +6098,7 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
 
 static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf, uint32_t *bpp)
 {
-   const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && getenv("G4P_NATIVE3D");
+   const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_NONATIVE3D");
    if ((surf->mem_layout != PVR_MEMLAYOUT_LINEAR && surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED && !t3) ||
        (surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED && surf->depth > 1) || surf->sample_count > 1 ||
        vk_format_is_compressed(surf->vk_format) || !surf->stride)
