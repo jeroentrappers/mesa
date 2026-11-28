@@ -240,6 +240,9 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
       .nncoords = params->nncoords,
       .lod_mode = PCO_LOD_MODE_NORMAL,
       .integer = params->int_mode,
+      /* apple-g4p (2026-11-28, G4P_NATIVECUBE=1 / G4P_NATIVE3D=1): a cube / 3D sample left as one (pco_nir.c) */
+      .apple_cube = (params->sampler_dim == GLSL_SAMPLER_DIM_CUBE && !getenv("G4P_NONATIVECUBE")) ||
+                    (params->sampler_dim == GLSL_SAMPLER_DIM_3D && getenv("G4P_NATIVE3D") && !params->addr_lo),
    };
 
    /* Emit coords (excluding array component if present). */

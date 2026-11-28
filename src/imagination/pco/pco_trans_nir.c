@@ -2326,6 +2326,8 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    pco_instr_set_tao(smp, smp_flags.tao);
    pco_instr_set_soo(smp, smp_flags.soo);
    pco_instr_set_sno(smp, smp_flags.sno);
+   if (smp_flags.apple_cube && tctx->pco_ctx->apple_usc)
+      pco_instr_set_schedswap(smp, true); /* apple-g4p: the native cube sample (pco_apple.c) */
    pco_instr_set_sb_mode(smp, sb_mode);
    pco_instr_set_array(smp, smp_flags.array);
    pco_instr_set_integer(smp, smp_flags.integer);

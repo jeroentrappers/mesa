@@ -2053,6 +2053,19 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
       return false;
+   /*
+    * 2026-11-28 (G4P_NATIVECUBE=1, with twiddled cube images: G4P_TWIDDLE=1 G4P_TWIDDLEALL=1): fragment cube samples
+    * at the implicit level stay cube samples, the A8's own (iOS capture 2026-11-27: `591a .. 01c8 .. 8000`, the raw
+    * direction; the hardware picks the face and filters across the edges; re/IOS-TEXSTATE-3D-CUBE.md)
+    */
+   /*
+    * vertex too (the cube state is native for every stage): implicit / explicit level (pco_apple.c: 05e8 inferred as
+    * 05a8 + bit 6, the per-lane level 0de8 measured for 3D)
+    */
+   if (!getenv("G4P_NONATIVECUBE") && !tex->is_shadow && !tex->is_array &&
+       ((b->shader->info.stage == MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex) ||
+        (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl))))
+      return false;
    switch (tex->op) {
    case nir_texop_tex:
    case nir_texop_txb:
@@ -2135,6 +2148,10 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       }
       nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
       tex->op = nir_texop_txl;
+      /* native cubes: a vertex textureGrad stays a cube sample at that level (the native cube state) */
+      if (grad && !getenv("G4P_NONATIVECUBE") && b->shader->info.stage == MESA_SHADER_VERTEX && !tex->is_shadow &&
+          !tex->is_array)
+         return true;
    }
    nir_def *layer = face;
    if (tex->is_array) /* cube arrays: the fourth channel is the cube */
@@ -2250,6 +2267,14 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_3D || tex->is_array)
+      return false;
+   /*
+    * 2026-11-28 (G4P_NATIVE3D=1, with 3D-twiddled images): fragment 3D samples at the implicit level stay 3D, the A8's
+    * own three-coordinate sample on a 3D state (iOS capture 2026-11-27, re/IOS-TEXSTATE-3D-CUBE.md)
+    */
+   if (getenv("G4P_NATIVE3D") &&
+       ((b->shader->info.stage == MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex) ||
+        (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl))))
       return false;
    switch (tex->op) {
    case nir_texop_tex:

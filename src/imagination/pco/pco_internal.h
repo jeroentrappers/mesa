@@ -1799,7 +1799,8 @@ typedef union PACKED _pco_smp_flags {
       bool array : 1;
       bool integer : 1;
       bool wrt : 1;
-      unsigned pad : 2;
+      bool apple_cube : 1; /* apple-g4p: a native cube sample (pco_apple.c: the 01c8 form; carried as .schedswap) */
+      unsigned pad : 1;
    };
 
    uint16_t _;

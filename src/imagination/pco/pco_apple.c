@@ -989,6 +989,26 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned aop = pco_instr_get_mod(instr, PCO_OP_MOD_ATOM_OP);
       const pco_ref ad = group_src(igrp, instr->src[1]);
       const unsigned d = hw_reg(e, group_src(igrp, instr->dest[0])), lo = hw_reg(e, ad);
+      /*
+       * 2026-11-28 (G4P_FSATOM=1, probe): fragment programs, whose r0..r2 are live: the address / value in three
+       * scratch registers named by the address field (0x6000 | 2 a), the fragment bank-1 words (W0 bit 10 and the
+       * destination's bit 10 clear: as the fragment load, iOS 8110)
+       */
+      if (e->fs && getenv("G4P_FSATOM") && aop != PCO_ATOM_OP_CMPXCHG && aop <= PCO_ATOM_OP_XOR && d <= APPLE_MAX_REG &&
+          lo + 2 <= APPLE_MAX_REG && !ref_has_mods(ad)) {
+         const unsigned a3 = e->nscratch;
+         if (a3 + 3 > APPLE_MAX_REG + 1)
+            return false;
+         e->max_temp = MAX2(e->max_temp, MAX2(a3 + 3, d + 1));
+         for (unsigned c = 0; c < 3; c++)
+            enc_alu2(e, reg_word(e, a3 + c), lo + c, lo + c, ALU_OR);
+         if (aop)
+            EMIT(e, 0x2110, (uint16_t)(0x0100 | 2 * d), (uint16_t)(0x6100 | 2 * a3), (uint16_t)(aop << 9));
+         else
+            EMIT(e, 0x2110, (uint16_t)(0x0100 | 2 * d), (uint16_t)(0x6000 | 2 * a3));
+         EMIT(e, 0x004d);
+         return true;
+      }
       if (!e->cs || getenv("G4P_NOATOMIC") || aop == PCO_ATOM_OP_CMPXCHG || aop > PCO_ATOM_OP_XOR || d == ~0U ||
           d > APPLE_MAX_REG || lo == ~0U || lo + 2 > APPLE_MAX_REG || ref_has_mods(ad))
          return false;
@@ -1262,6 +1282,19 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * this one yet
        */
       const bool cs_tao = tao && e->shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSTAO");
+      /*
+       * 2026-11-28: the native cube sample (pco_nir_tex.c apple_cube, carried as .schedswap): iOS's `591a 4100 0100
+       * 01c8 0100 8000`, W3 bit 6 over the 2D 0188: three coordinates, the raw direction (x, y, z), implicit level;
+       * fragment only (the captured form), on a twiddled CUBE state (pvr_arch_tex_state.c)
+       */
+      const bool cube = pco_instr_get_mod(instr, PCO_OP_MOD_SCHEDSWAP);
+      if (cube && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX) ||
+                   (e->shader->stage == MESA_SHADER_FRAGMENT && lod != PCO_LOD_MODE_NORMAL) ||
+                   (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_REPLACE) || tao || arr || dim != PCO_DIM_3D)) {
+         if (getenv("G4P_SMPDBG"))
+            mesa_loge("smp cube refused: stage %d dim %u lod %u tao %d arr %d", e->shader->stage, dim, lod, tao, arr);
+         return false;
+      }
       if (tao && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX && !cs_tao) ||
                   dim != PCO_DIM_2D ||
                   (lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE) ||
@@ -1346,7 +1379,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          e->max_temp = MAX2(e->max_temp, sc + 4);
          cr = sc;
       }
-      if ((xlod || vlod) && dim == PCO_DIM_3D) {
+      if ((xlod || vlod) && dim == PCO_DIM_3D && !cube) {
          const unsigned sc = e->nscratch;
          if (sc + 3 > APPLE_MAX_REG + 1)
             return false;
@@ -1390,7 +1423,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const bool arrbits = tao;
       EMIT(e, (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14), (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
            (uint16_t)(0x0100 | (slot >> 2) << 9 | 2 * tex),
-           vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188,
+           (uint16_t)((vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188) | (cube ? 0x0040 : 0)),
            (uint16_t)(0x0100 | 2 * cr), vlod ? 0x8000 : vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
@@ -2909,6 +2942,33 @@ static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0xa6d7);
 }
 
+/* every active lane leaves the loop: the break with a true predicate (p = 0 < 1) */
+static void enc_break_all(struct apple_enc *e)
+{
+   if (!e->cs) {
+      const unsigned sc = fs_cmp_scratch(e);
+      if (sc == ~0U) {
+         unsupported(e, "fragment break", 0);
+         return;
+      }
+      enc_mov_imm(e, reg_word(e, sc), 0);
+      enc_mov_imm(e, reg_word(e, sc + 1), 1);
+      EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8), 0x61b6,
+           0x0008);
+      fs_mask_op(e, 0xa6d7, false, false);
+      return;
+   }
+   const unsigned m = e->cs_scratch - 1;
+   e->nscratch = e->cs_scratch;
+   const unsigned zero = new_scratch(e), t = new_scratch(e);
+   if (e->failed)
+      return;
+   enc_mov_imm(e, REG(zero), 0);
+   enc_mov_imm(e, REG(t), 1);
+   EMIT(e, 0x3199, REG(t), (uint16_t)(zero << 2 | (0x01 | t << 2) << 8), 0x61b6, 0x0008);
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0xa6d7);
+}
+
 /*
  * A loop (iOS mem.while, 9.44): `21c8 m m 86d0`; the body (breaks: enc_break); a jump back to the body while any
  * lane is active: `0101 W1 W2`, byte offset from the jump, W1 = off[7:1] | off[8] | 0x100 | off[15:9], W2 =
@@ -3025,6 +3085,18 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
                      igrp->srcs.s[i] = d;
                   }
                }
+            }
+            /*
+             * 2026-11-28: an unconditional break in a loop body (cndsm.if(1): a switch's last break, GLES3
+             * shaders.switch.*_fall_through_*): every active lane leaves the loop (G4P_NOBRKALL=1: refused)
+             */
+            const pco_instr *ci = igrp->instrs[PCO_OP_PHASE_CTRL];
+            if (e->in_loop && ci && ci->op == PCO_OP_CNDSM && pco_instr_get_mod(ci, PCO_OP_MOD_CND) == PCO_CND_ALWAYS &&
+                !getenv("G4P_NOBRKALL")) {
+               enc_break_all(e);
+               if (e->failed)
+                  return;
+               continue;
             }
             enc_igrp(e, igrp, scratch);
             if (e->failed)

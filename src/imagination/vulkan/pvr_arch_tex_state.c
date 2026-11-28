@@ -328,8 +328,11 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * (pco_nir.c apple_lower_tex_cube, pco_nir_tex.c), and that 2D sample on a CUBE-type state hung the GPU (GLES3.1
     * copy_image.compressed.*eac*.cubemap_to_cubemap); as a 2D-array state of the faces it reads its face
     */
+   /* 2026-11-28 (default; G4P_NONATIVECUBE=1: off): a plain cube view stays CUBE (the shaders' cube samples are native, pco_apple.c) */
+   const bool apple_native_cube = device->ws->features.apple_usc && !getenv("G4P_NONATIVECUBE") &&
+                                  mem_layout == PVR_MEMLAYOUT_TWIDDLED && iview_type == VK_IMAGE_VIEW_TYPE_CUBE;
    if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_TWIDDLED && !getenv("G4P_NOTAO") &&
-       !(info->flags & PVR_TEXFLAGS_BUFFER) &&
+       !(info->flags & PVR_TEXFLAGS_BUFFER) && !apple_native_cube &&
        (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY))
       iview_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 
@@ -487,7 +490,8 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          } else {
             uint32_t array_layers = info->array_size;
 
-            if (iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+            /* the A8 counts cubes for a cube view too (iOS: depth 0 for one cube, re/IOS-TEXSTATE-3D-CUBE.md) */
+            if (iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || (apple_native_cube && iview_type == VK_IMAGE_VIEW_TYPE_CUBE))
                array_layers /= 6;
 
             if (array_layers > 0)
@@ -509,7 +513,11 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          if (info->flags & PVR_TEXFLAGS_BORDER)
             word1.border = true;
 
-         if (vk_format_is_alpha_on_msb(info->format))
+         /* iOS clears it for rgba8 (as the stride branch): the native cube states */
+         if (vk_format_is_alpha_on_msb(info->format) &&
+             !((apple_native_cube || (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)) &&
+               !vk_format_is_srgb(info->format) && vk_format_get_blocksize(info->format) == 4 &&
+               vk_format_get_nr_components(info->format) == 4))
             word1.alpha_msb = true;
 
          if (PVR_HAS_FEATURE(dev_info, tpu_image_state_v2) &&

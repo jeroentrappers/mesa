@@ -6034,11 +6034,23 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
  * a texel's index in a surface: linear rows, or Mesa's twiddled layout (Morton order over power-of-two extents, y in
  * the even bits on the A8; the larger dimension's extra bits above; G4P_TWXY=1 swaps x / y) for the G4P_TWIDDLE experiment
  */
+/*
+ * 2026-11-28 (G4P_NATIVE3D): 3D-twiddled levels as their slices one after another, each a 2D-twiddled image of the
+ * level's extent padded to 4 x 4 and powers of two (iOS capture 2026-11-27: slice z of a 4x4x4-padded level at
+ * z x 16 texels, a 2x2 slice at the start of its 4x4 slot); apple_slice_texels() is the slice size
+ */
+static uint64_t apple_slice_texels(const struct pvr_transfer_cmd_surface *surf)
+{
+   return (uint64_t)util_next_power_of_two(MAX2(surf->width, 4)) * util_next_power_of_two(MAX2(surf->height, 4));
+}
+
 static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_t x, uint32_t y)
 {
-   if (surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED)
+   if (surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED && surf->mem_layout != PVR_MEMLAYOUT_3DTWIDDLED)
       return (uint64_t)y * surf->stride + x;
-   const uint32_t w = util_next_power_of_two(MAX2(surf->width, 1)), h = util_next_power_of_two(MAX2(surf->height, 1));
+   const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED;
+   const uint32_t w = util_next_power_of_two(MAX2(surf->width, t3 ? 4 : 1)),
+                  h = util_next_power_of_two(MAX2(surf->height, t3 ? 4 : 1));
    const unsigned lw = util_logbase2(w), lh = util_logbase2(h), lm = MIN2(lw, lh);
    /* the larger dimension's bits above the square part (from the unswapped coordinates: a tall image took x's) */
    const uint64_t extra = (uint64_t)(lw > lh ? x >> lm : y >> lm) << (2 * lm);
@@ -6056,7 +6068,8 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
 
 static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf, uint32_t *bpp)
 {
-   if ((surf->mem_layout != PVR_MEMLAYOUT_LINEAR && surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED) ||
+   const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && getenv("G4P_NATIVE3D");
+   if ((surf->mem_layout != PVR_MEMLAYOUT_LINEAR && surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED && !t3) ||
        (surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED && surf->depth > 1) || surf->sample_count > 1 ||
        vk_format_is_compressed(surf->vk_format) || !surf->stride)
       return NULL;
@@ -6069,12 +6082,14 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
     * the whole surface must lie in the mapping (9.69: a surface larger than its buffer overwrote the heap next to a
     * mapping and zeroed the device's allocator under Zink)
     */
-   const uint64_t extent = surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED
+   const uint64_t extent = t3 ? apple_slice_texels(surf) * *bpp
+                           : surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED
                               ? (uint64_t)util_next_power_of_two(MAX2(surf->width, 1)) *
                                    util_next_power_of_two(MAX2(surf->height, 1)) * *bpp
                               : ((uint64_t)(MAX2(surf->height, 1) - 1) * surf->stride + surf->width) * *bpp *
                                    (surf->depth > 1 ? 1 : 1);
-   const uint64_t slice = surf->depth > 1 ? (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * *bpp : 0;
+   const uint64_t slice = t3 ? (uint64_t)(uint32_t)surf->z_position * apple_slice_texels(surf) * *bpp
+                          : surf->depth > 1 ? (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * *bpp : 0;
    if (getenv("G4P_SYNCDBG"))
       mesa_loge("g4p xfer: va %" PRIx64 " ptr %p avail %" PRIu64 " extent %" PRIu64 " %ux%u stride %u bpp %u layout %d",
                 surf->dev_addr.addr, (void *)p, avail, extent, surf->width, surf->height, surf->stride, *bpp,
@@ -6084,9 +6099,25 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
                 " bytes): not done", surf->width, surf->height, surf->stride, *bpp, avail);
       return NULL;
    }
-   if (surf->depth > 1) /* a slice of a 3D surface: linear slices one after another */
-      p += (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * *bpp;
+   if (surf->depth > 1) /* a slice of a 3D surface: slices one after another (linear, or apple_slice_texels()) */
+      p += slice;
    return p;
+}
+
+/*
+ * G4P_TEX3DPROBE=1 (tools/gl/g4pgl3d.c): a 3D-twiddled destination slice gets each texel's own memory index
+ * (z x apple_slice_texels() + i) as its 32-bit value instead of the data, so sampling texel (x, y, z) returns the index
+ * the hardware read: the A8's 3D texel order, measured
+ */
+static void apple_tex3d_probe(const struct pvr_transfer_cmd_surface *surf, uint8_t *dst, uint32_t bpp)
+{
+   if (!getenv("G4P_TEX3DPROBE") || surf->mem_layout != PVR_MEMLAYOUT_3DTWIDDLED || bpp != 4 || !dst)
+      return;
+   const uint64_t n = apple_slice_texels(surf);
+   for (uint64_t i = 0; i < n; i++) {
+      const uint32_t v = (uint32_t)((uint64_t)(uint32_t)surf->z_position * n + i);
+      memcpy(dst + i * 4, &v, 4);
+   }
 }
 
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
@@ -6134,6 +6165,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
                   if (ws8)
                      t[4] = s8;
                }
+            apple_tex3d_probe(&cmd->dst, dst, dbpp);
             return true;
          }
          if (merge)
@@ -6158,6 +6190,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
       for (int32_t y = y0; y < y1; y++)
          for (int32_t x = x0; x < x1; x++)
             memcpy(dst + apple_texel(&cmd->dst, x, y) * dbpp, texel, dbpp);
+      apple_tex3d_probe(&cmd->dst, dst, dbpp);
       return true;
    }
 
@@ -6220,6 +6253,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
                   memcpy(dp, t + zs_soff, zs_len);
             }
       }
+      apple_tex3d_probe(&cmd->dst, dst, dbpp);
       return true;
    }
    if (depth && !same)
@@ -6273,6 +6307,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
          }
       }
    }
+   apple_tex3d_probe(&cmd->dst, dst, dbpp);
    return true;
 }
 

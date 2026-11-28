@@ -381,20 +381,23 @@ void pvr_image_init(struct pvr_device *device,
     * the twiddle order of Mesa's TWIDDLED layout is not checked against the A8's yet), so uploads are row copies
     */
    /*
-    * experiment (9.69, G4P_TWIDDLE=1): sample-only optimal 2D / cube images stay in Mesa's twiddled layout (cube and
-    * other view types need it), filled by the CPU transfer path's Morton addressing
+    * 2026-11-28 (default; G4P_NOTWIDDLE=1: linear as before): optimal 2D / cube images, render targets and depth /
+    * stencil images included, stay in Mesa's twiddled layout, filled by the CPU transfer path's Morton addressing; the
+    * A8's PBE / ISP store twiddled (GLES3 quick sample +4, render-to-texture and depth sets unchanged), and cube views
+    * need it (the native cube state, pvr_arch_tex_state.c). Storage images stay linear.
     */
-   /*
-    * G4P_TWIDDLERT=1 (with G4P_TWIDDLE=1): also array images with colour / input attachment usage (Zink asks it of
-    * every GL texture); the PBE still stores linear, so rendering into them is wrong
-    */
-   /* G4P_TWIDDLEALL=1 (probe, 2026-11-28): colour targets twiddled too (the winsys's end of tile has the twiddled form) */
-   const VkImageUsageFlags twiddle_refuse = ((getenv("G4P_TWIDDLERT") && pCreateInfo->arrayLayers > 1) || getenv("G4P_TWIDDLEALL") ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+   /* 2026-11-28: colour targets twiddled too (the winsys's end of tile has the twiddled form; G4P_NOTWIDDLEALL=1: not) */
+   const VkImageUsageFlags twiddle_refuse = ((getenv("G4P_TWIDDLERT") && pCreateInfo->arrayLayers > 1) || !getenv("G4P_NOTWIDDLEALL") ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                                                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) |
-                                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-   const bool apple_twiddle = getenv("G4P_TWIDDLE") && image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
-                              image->vk.image_type == VK_IMAGE_TYPE_2D && image->vk.samples == 1 &&
-                              !vk_format_is_depth_or_stencil(image->vk.format) && !(image->vk.usage & twiddle_refuse);
+                                            (!getenv("G4P_NOTWIDDLEDS") ? 0 : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) |
+                                            VK_IMAGE_USAGE_STORAGE_BIT;
+   /* 2026-11-28: depth / stencil images twiddled too (G4P_NOTWIDDLEDS=1: not) (Mesa's ZLSCTL twiddled load / store) */
+   const bool apple_twiddle = !getenv("G4P_NOTWIDDLE") &&
+                              ((image->memlayout == PVR_MEMLAYOUT_TWIDDLED && image->vk.image_type == VK_IMAGE_TYPE_2D) ||
+                               (getenv("G4P_NATIVE3D") && image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)) &&
+                              image->vk.samples == 1 &&
+                              (!vk_format_is_depth_or_stencil(image->vk.format) || !getenv("G4P_NOTWIDDLEDS")) &&
+                              !(image->vk.usage & twiddle_refuse);
    if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format) && !apple_twiddle)
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
    if (apple_twiddle && getenv("G4P_WSIDBG"))
