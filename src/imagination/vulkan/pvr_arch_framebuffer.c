@@ -241,9 +241,15 @@ PVR_PER_ARCH(CreateFramebuffer)(VkDevice _device,
 
    /*
     * apple-g4p (9.69): no layered rendering on the A8 yet (renders into multi-layer framebuffers hung the GPU under
-    * the CTS). G4P_LAYERS=1 creates them anyway.
+    * the CTS; refused until 2026-11-28).
     */
-   if (device->ws->features.apple_usc && pCreateInfo->layers > 1 && !getenv("G4P_LAYERS")) {
+   /*
+    * 2026-11-28: on by default. The A8 renders layer 0 only (no gs_rta_support); clears of the other layers are the
+    * deferred transfer clears (pvr_add_deferred_rta_clear, CPU fills): Vulkan layer cases 24 Fail -> Pass, no GPU
+    * recovery; 9 in-pass clear_color_attachment cases end in a render that does not finish (open). G4P_NOLAYERS=1:
+    * refused, as before.
+    */
+   if (device->ws->features.apple_usc && pCreateInfo->layers > 1 && getenv("G4P_NOLAYERS")) {
       mesa_loge("apple-g4p: framebuffer with %u layers not created (no layered rendering yet)", pCreateInfo->layers);
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
    }

@@ -1510,7 +1510,8 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       const bool cube = pco_instr_get_mod(instr, PCO_OP_MOD_SCHEDSWAP);
       if (cube && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX) ||
-                   (e->shader->stage == MESA_SHADER_FRAGMENT && lod != PCO_LOD_MODE_NORMAL) ||
+                   (e->shader->stage == MESA_SHADER_FRAGMENT && lod != PCO_LOD_MODE_NORMAL &&
+                    !(lod == PCO_LOD_MODE_REPLACE && !getenv("G4P_NOFSCUBELOD"))) ||
                    (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_REPLACE) || tao || arr || dim != PCO_DIM_3D)) {
          if (getenv("G4P_SMPDBG"))
             mesa_loge("smp cube refused: stage %d dim %u lod %u tao %d arr %d", e->shader->stage, dim, lod, tao, arr);

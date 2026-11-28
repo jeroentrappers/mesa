@@ -2119,7 +2119,8 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
     * 05a8 + bit 6, the per-lane level 0de8 measured for 3D)
     */
    if (!getenv("G4P_NONATIVECUBE") && !tex->is_shadow && !tex->is_array &&
-       ((b->shader->info.stage == MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex) ||
+       ((b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+         (tex->op == nir_texop_tex || (tex->op == nir_texop_txl && !getenv("G4P_NOFSCUBELOD")))) ||
         (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
       tex->backend_flags |= APPLE_NATIVE;
       return false;
@@ -2207,7 +2208,10 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
       tex->op = nir_texop_txl;
       /* native cubes: a vertex textureGrad stays a cube sample at that level (the native cube state) */
-      if (grad && !getenv("G4P_NONATIVECUBE") && b->shader->info.stage == MESA_SHADER_VERTEX && !tex->is_shadow &&
+      /* 2026-11-28 (G4P_NOFSCUBELOD=1: not): fragment too, the explicit-level form with the cube bit (09e8, inferred; GLES3 cube set +1, no regressions) */
+      if (grad && !getenv("G4P_NONATIVECUBE") &&
+          (b->shader->info.stage == MESA_SHADER_VERTEX ||
+           (b->shader->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOFSCUBELOD"))) && !tex->is_shadow &&
           !tex->is_array) {
          tex->backend_flags |= APPLE_NATIVE;
          return true;
