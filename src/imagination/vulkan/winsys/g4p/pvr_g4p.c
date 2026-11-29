@@ -2570,16 +2570,40 @@ static void *g4p_apple_cpu_ptr(struct pvr_winsys *ws, uint64_t va, uint64_t *ava
    return (uint8_t *)base + off;
 }
 
+/*
+ * 2026-11-29: the application's semaphores with their timeline points: the kernel's timeline syncobjs
+ * (DRIVER_SYNCOBJ_TIMELINE; Mesa's emulated timelines could not be exported: the CTS's external timeline semaphore
+ * cases were not supported). Point 0 is a binary syncobj's fence. Without the kernel capability: binary, as before.
+ */
 static VkResult g4p_null_job_submit(struct pvr_winsys *ws, struct vk_sync_wait *waits, uint32_t wait_count,
                                     struct vk_sync_signal *signal_sync)
 {
+   const bool timeline = ws->syncobj_type.features & VK_SYNC_FEATURE_TIMELINE;
    for (uint32_t i = 0; i < wait_count; i++) {
-      VkResult result = g4p_wait_syncs(ws, &waits[i].sync, 1);
-      if (result != VK_SUCCESS)
-         return result;
+      if (!timeline || !waits[i].sync) {
+         VkResult result = g4p_wait_syncs(ws, &waits[i].sync, 1);
+         if (result != VK_SUCCESS)
+            return result;
+         continue;
+      }
+      uint32_t h = vk_sync_as_drm_syncobj(waits[i].sync)->syncobj;
+      uint64_t point = waits[i].wait_value;
+      if (drmSyncobjTimelineWait(ws->render_fd, &h, &point, 1, INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                                 NULL)) {
+         mesa_loge("apple-g4p: timeline wait failed: %s", strerror(errno));
+         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+      }
    }
-   if (signal_sync)
-      g4p_signal_syncs(ws, &signal_sync->sync, 1);
+   if (signal_sync && signal_sync->sync) {
+      if (timeline) {
+         uint32_t h = vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj;
+         uint64_t point = signal_sync->signal_value;
+         if (drmSyncobjTimelineSignal(ws->render_fd, &h, &point, 1))
+            mesa_loge("apple-g4p: timeline signal failed: %s", strerror(errno));
+      } else {
+         g4p_signal_syncs(ws, &signal_sync->sync, 1);
+      }
+   }
    return VK_SUCCESS;
 }
 
@@ -2746,6 +2770,9 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    g->base.page_size = getpagesize();
    g->base.log2_page_size = util_logbase2(g->base.page_size);
    g->base.syncobj_type = vk_drm_syncobj_get_type(render_fd);
+   /* G4P_NOTIMELINE=1: Mesa's emulated timelines even when the kernel has timeline syncobjs */
+   if (getenv("G4P_NOTIMELINE"))
+      g->base.syncobj_type.features &= ~(VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_WAIT_PENDING);
    g->base.sync_types[0] = &g->base.syncobj_type;
    g->base.sync_types[1] = NULL;
    if (!(g->base.syncobj_type.features & VK_SYNC_FEATURE_TIMELINE)) {
