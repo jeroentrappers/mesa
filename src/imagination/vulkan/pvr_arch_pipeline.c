@@ -924,6 +924,17 @@ pvr_compute_state_save(struct pvr_compute_pipeline *compute_pipeline,
 }
 
 /* Compiles and uploads shaders and PDS programs. */
+/*
+ * apple-g4p: a refused shader whose allocation already spilled for this many rounds is not compiled again with fewer
+ * temporaries (that spills more: opaque_type_indexing compute, 450 homes in 62 rounds, three compiles past the
+ * phone's 120 s timeout). G4P_RETRYROUNDS=n: the limit (default 40).
+ */
+static unsigned pvr_apple_retry_rounds(void)
+{
+   const char *s = getenv("G4P_RETRYROUNDS");
+   return s ? (unsigned)atoi(s) : 40u;
+}
+
 static VkResult pvr_compute_pipeline_compile(
    struct pvr_device *const device,
    struct vk_pipeline_cache *cache,
@@ -984,7 +995,9 @@ static VkResult pvr_compute_pipeline_compile(
    pco_process_ir(pco_ctx, cs);
    pco_encode_ir(pco_ctx, cs);
    /* apple-g4p: compiled again with fewer temporaries when the A8 encoder refused it (as for graphics stages) */
-   for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub && cut <= 8 &&
+   for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
+                          !pco_shader_data(cs)->common.apple_form_refusal &&
+                          pco_shader_data(cs)->common.apple_spill_rounds <= pvr_apple_retry_rounds() && cut <= 8 &&
                           !getenv("G4P_NORETRY");
         cut += 4) {
       pco_apple_temp_cut = cut;
@@ -3576,8 +3589,11 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
        * apple-g4p: a shader the A8 encoder refused (mostly short of scratch registers below r32) is compiled again with
        * fewer temporaries for the allocator: more homes, more scratch. G4P_NORETRY=1: off.
        */
+      /* the third retry (12 fewer) fixed none of 545 shaders in the census: G4P_RETRY12=1 keeps it */
       for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
-                             cut <= 12 && !getenv("G4P_NORETRY");
+                             !pco_shader_data(*pco)->common.apple_form_refusal &&
+                             pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() &&
+                             cut <= (getenv("G4P_RETRY12") ? 12u : 8u) && !getenv("G4P_NORETRY");
            cut += 4) {
          pco_apple_temp_cut = cut;
          ralloc_free(*pco);

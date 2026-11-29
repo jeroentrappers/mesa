@@ -1075,6 +1075,20 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ralloc_free(ra_regs);
          return false;
       }
+      /*
+       * apple-g4p (2026-11-29): G4P_SPILLROUNDS=n: a shader that keeps spilling past n rounds gets the stand-in.
+       * Off by default: opaque_type_indexing compute spills ~1500 values in 670-900 rounds (the A8 reload registers
+       * keep the batches at 1-2 values), 60-80 s on the phone, and then encodes and passes.
+       */
+      if (func->parent_shader->ctx->apple_usc && getenv("G4P_SPILLROUNDS") &&
+          ctx->spill_rounds >= (unsigned)atoi(getenv("G4P_SPILLROUNDS"))) {
+         mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
+                   ctx->spilled_temps);
+         func->parent_shader->data.common.apple_stub = true;
+         ctx->state = PCO_RA_CTX_STATE_DONE;
+         ralloc_free(ra_regs);
+         return false;
+      }
       if (spill_index == ~0) {
          fprintf(stderr, "FATAL: Failed to get best spill node.\n");
          abort();
@@ -1556,6 +1570,7 @@ bool pco_ra(pco_shader *shader)
    }
 
    shader->data.common.spilled_temps = ctx.spilled_temps;
+   shader->data.common.apple_spill_rounds = ctx.spill_rounds;
    if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES)
       mesa_loge("pco/apple: %u temps spilled (stage %d): more than %u registers above r31", ctx.spilled_temps,
                 shader->stage, PCO_APPLE_MAX_HOMES);

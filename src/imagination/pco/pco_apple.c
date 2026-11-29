@@ -133,6 +133,12 @@ static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
    }
    else if (!e->failed)
       mesa_logd("pco/apple: internal shader: %s (%u) not encodable yet", what, arg);
+   /*
+    * G4P_FORMGATE=1: no recompile with fewer temporaries after a form refusal other than tst / ld. Off: a retry
+    * also fixes smp refusals (opaque_type_indexing uniform.compute.sampler2dshadow: smp, then encoded at 8 fewer).
+    */
+   if (!e->failed && strcmp(what, "tst") && strcmp(what, "ld") && getenv("G4P_FORMGATE"))
+      e->shader->data.common.apple_form_refusal = true;
    e->failed = true;
 }
 
