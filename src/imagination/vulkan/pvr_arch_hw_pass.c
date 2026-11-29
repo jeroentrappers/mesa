@@ -21,6 +21,7 @@
  * SOFTWARE.
  */
 
+#include "common/pvr_apple_mrt.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -200,6 +201,10 @@ struct pvr_renderpass_subpass {
 };
 
 struct pvr_renderpass_context {
+   /* apple-g4p (2026-11-28): the current subpass packs its RGBA8 / BGRA8 targets into one register each
+    * (common/pvr_apple_mrt.h pvr_apple_mrt_pack8) */
+   bool apple_pack8;
+
    /* Internal information about each input attachment. */
    struct pvr_render_int_attachment *int_attach;
 
@@ -284,6 +289,14 @@ static uint32_t pvr_get_accum_format_bitsize(VkFormat vk_format)
    }
 
    return 0;
+}
+
+/* the attachment's output registers in this render (the packed RGBA8 / BGRA8 of a pack8 subpass: one) */
+static uint32_t pvr_ctx_pixel_size(const struct pvr_renderpass_context *ctx, VkFormat vk_format)
+{
+   if (ctx->apple_pack8 && pvr_apple_mrt_pack8_fmt(vk_format_to_pipe_format(vk_format)))
+      return 1;
+   return DIV_ROUND_UP(pvr_get_accum_format_bitsize(vk_format), 32U);
 }
 
 /** Copy information about allocated color storage. */
@@ -411,8 +424,7 @@ pvr_surface_setup_render_init(struct pvr_renderpass_context *ctx,
                               VkAttachmentLoadOp load_op,
                               bool *use_render_init)
 {
-   const uint32_t pixel_size =
-      DIV_ROUND_UP(pvr_get_accum_format_bitsize(attachment->vk_format), 32U);
+   const uint32_t pixel_size = pvr_ctx_pixel_size(ctx, attachment->vk_format);
    struct pvr_renderpass_hwsetup_render *hw_render = ctx->hw_render;
    struct pvr_renderpass_storage_firstuse_buffer *buffer;
    uint32_t start;
@@ -609,8 +621,7 @@ pvr_mark_storage_allocated(struct pvr_renderpass_context *ctx,
                            struct pvr_renderpass_resource *resource)
 {
    /* Number of dwords to allocate for the attachment. */
-   const uint32_t pixel_size =
-      DIV_ROUND_UP(pvr_get_accum_format_bitsize(attachment->vk_format), 32U);
+   const uint32_t pixel_size = pvr_ctx_pixel_size(ctx, attachment->vk_format);
 
    if (resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG) {
       /* Update the locations used in the pixel output registers. */
@@ -659,8 +670,7 @@ pvr_surface_alloc_color_storage(const struct pvr_device_info *dev_info,
                                 struct pvr_renderpass_resource *resource)
 {
    /* Number of dwords to allocate for the attachment. */
-   const uint32_t pixel_size =
-      DIV_ROUND_UP(pvr_get_accum_format_bitsize(attachment->vk_format), 32U);
+   const uint32_t pixel_size = pvr_ctx_pixel_size(ctx, attachment->vk_format);
 
    /* Try allocating pixel output registers. */
    const int32_t output_reg =
@@ -1745,6 +1755,20 @@ pvr_is_subpass_space_available(const struct pvr_device_info *dev_info,
 
    sp_dsts->existing_zrep.type = USC_MRT_RESOURCE_TYPE_INVALID;
    sp_dsts->incoming_zrep.type = USC_MRT_RESOURCE_TYPE_INVALID;
+
+   if (pvr_apple_f16_outputs) {
+      enum pipe_format fl[4];
+      unsigned nf = 0;
+      bool ok = subpass->color_count <= 4;
+      for (uint32_t i = 0U; ok && i < subpass->color_count; i++) {
+         if (subpass->color_attachments[i] == VK_ATTACHMENT_UNUSED) {
+            ok = false;
+            break;
+         }
+         fl[nf++] = vk_format_to_pipe_format(ctx->int_attach[subpass->color_attachments[i]].attachment->vk_format);
+      }
+      ctx->apple_pack8 = ok && pvr_apple_mrt_pack8(fl, nf);
+   }
 
    for (uint32_t i = 0U; i < subpass->color_count; i++) {
       const uint32_t attach_idx = subpass->color_attachments[i];

@@ -3628,9 +3628,14 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        */
       bool mrt2 = ntargets > 1 && !getenv("G4P_NOMRT") && (tilebuf || !shader->data.fs.output_tile_buffers);
       unsigned mrt_reg = 0;
+      /* 2026-11-28: RGBA8 / BGRA8 targets packed into one register each when the f16 pairs do not fit (pco_nir_pvfio.c) */
+      enum pipe_format mrt_fl[4];
+      for (unsigned i = 0; i < ntargets && i < 4; i++)
+         mrt_fl[i] = shader->data.fs.output_formats[FRAG_RESULT_DATA0 + i];
+      const bool mrt_pack8 = ntargets <= 4 && pvr_apple_mrt_pack8(mrt_fl, ntargets);
       for (unsigned i = FRAG_RESULT_DATA0; mrt2 && i < FRAG_RESULT_DATA0 + ntargets; i++) {
          const enum pipe_format f = shader->data.fs.output_formats[i];
-         const unsigned regs = pvr_apple_mrt_regs_pipe(f);
+         const unsigned regs = mrt_pack8 && pvr_apple_mrt_pack8_fmt(f) ? 1 : pvr_apple_mrt_regs_pipe(f);
          if (!regs || !shader->data.fs.outputs[i].count || shader->data.fs.outputs[i].start != mrt_reg)
             mrt2 = false;
          mrt_reg += regs;

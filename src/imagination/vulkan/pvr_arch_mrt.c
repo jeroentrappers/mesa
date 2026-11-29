@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "common/pvr_apple_mrt.h"
 #include "pvr_mrt.h"
 
 #include "vk_log.h"
@@ -125,12 +126,16 @@ static VkResult pvr_alloc_mrt(const struct pvr_device_info *dev_info,
                               struct pvr_mrt_alloc_ctx *alloc,
                               struct usc_mrt_setup *setup,
                               unsigned rt,
-                              VkFormat format)
+                              VkFormat format,
+                              bool apple_pack8)
 {
    struct usc_mrt_resource *resource = &setup->mrt_resources[rt];
 
+   /* apple-g4p (2026-11-28): a packed RGBA8 / BGRA8 target of an over-full multi-target render: one register */
    const uint32_t pixel_size =
-      DIV_ROUND_UP(pvr_get_accum_format_bitsize(format), 32U);
+      apple_pack8 && pvr_apple_mrt_pack8_fmt(vk_format_to_pipe_format(format))
+         ? 1
+         : DIV_ROUND_UP(pvr_get_accum_format_bitsize(format), 32U);
 
    const int32_t output_reg =
       pvr_mrt_alloc_from_buffer(dev_info, &alloc->output_reg, pixel_size);
@@ -259,11 +264,19 @@ pvr_arch_init_usc_mrt_setup(struct pvr_device *device,
    if (!setup->mrt_resources)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   bool apple_pack8 = false;
+   if (pvr_apple_f16_outputs && attachment_count <= 4) {
+      enum pipe_format fl[4];
+      for (unsigned i = 0; i < attachment_count; i++)
+         fl[i] = vk_format_to_pipe_format(attachment_formats[i]);
+      apple_pack8 = pvr_apple_mrt_pack8(fl, attachment_count);
+   }
+
    for (unsigned i = 0; i < attachment_count; i++) {
       VkFormat att_format = attachment_formats[i];
       assert(att_format != VK_FORMAT_UNDEFINED);
 
-      result = pvr_alloc_mrt(dev_info, &alloc, setup, i, att_format);
+      result = pvr_alloc_mrt(dev_info, &alloc, setup, i, att_format, apple_pack8);
       if (result != VK_SUCCESS) {
          result = vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto fail;

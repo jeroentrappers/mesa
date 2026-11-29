@@ -37,4 +37,31 @@ static inline unsigned pvr_apple_mrt_regs_pipe(enum pipe_format f)
    return nc <= 2 ? 1 : 2;
 }
 
+/*
+ * 2026-11-28: several 8-bit RGBA / BGRA UNORM targets over the 4 registers as f16 pairs (3 x RGBA8: 6): each packed by
+ * the shader into one raw 32-bit register instead (stored as RGBA8UI's word, the bytes in the format's memory order),
+ * when that fits. Only then (blending reads the f16-pair tile; such renders were refused before). G4P_NOMRTPACK8=1: off.
+ */
+static inline bool pvr_apple_mrt_pack8_fmt(enum pipe_format f)
+{
+   /* every 32-bit normalised / packed-float target the shader can pack itself (sRGB: the shader encodes on the A8) */
+   return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_R8G8B8A8_SRGB ||
+          f == PIPE_FORMAT_B8G8R8A8_SRGB || f == PIPE_FORMAT_R10G10B10A2_UNORM; /* not R11G11B10F: its pack has ops pco lacks */
+}
+
+static inline bool pvr_apple_mrt_pack8(const enum pipe_format *f, unsigned n)
+{
+   if (n < 2 || getenv("G4P_NOMRTPACK8"))
+      return false;
+   unsigned wide = 0, packed = 0;
+   for (unsigned i = 0; i < n; i++) {
+      const unsigned r = pvr_apple_mrt_regs_pipe(f[i]);
+      if (!r)
+         return false;
+      wide += r;
+      packed += pvr_apple_mrt_pack8_fmt(f[i]) ? 1 : r;
+   }
+   return wide > 4 && packed <= 4;
+}
+
 #endif

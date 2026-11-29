@@ -1535,6 +1535,26 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          mt[k].reg = mt_regs;
          mt_regs += mt[k].regs;
       }
+      /* 2026-11-28: RGBA8 / BGRA8 targets as the shader's packed raw word when the f16 pairs do not fit
+       * (common/pvr_apple_mrt.h, the same decision as the compiler's): RGBA8UI's word, one register */
+      if (mrtn && mt_regs > 4) {
+         enum pipe_format fl[4];
+         for (unsigned k = 0; k < nt; k++)
+            fl[k] = vk_format_to_pipe_format(mt[k].fmt);
+         if (pvr_apple_mrt_pack8(fl, nt)) {
+            mt_regs = 0;
+            for (unsigned k = 0; k < nt; k++) {
+               if (pvr_apple_mrt_pack8_fmt(fl[k])) {
+                  mt[k].word = 0 << 16 | 8;
+                  mt[k].regs = 1;
+                  mt[k].slot = 0;
+                  mt[k].swap = false;
+               }
+               mt[k].reg = mt_regs;
+               mt_regs += mt[k].regs;
+            }
+         }
+      }
       mrtn = mrtn && mt_regs <= 4;
       if (nextra && getenv("G4P_WSIDBG"))
          mesa_loge("g4p: %u colour targets, %u output registers%s", nt, mt_regs, mrtn ? " (multi-target end of tile)" : " (first only)");

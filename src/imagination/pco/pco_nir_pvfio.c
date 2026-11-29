@@ -10,6 +10,7 @@
  * \brief PCO NIR per-vertex/fragment input/output passes.
  */
 
+#include "common/pvr_apple_mrt.h"
 #include "compiler/glsl_types.h"
 #include "compiler/shader_enums.h"
 #include "nir.h"
@@ -436,6 +437,40 @@ static bool lower_pfo_store(nir_builder *b,
          shift += bits[i];
       }
       output = nir_f2u32(b, acc);
+   } else if (state->fs->apple && location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + 4 &&
+              pvr_apple_mrt_pack8_fmt(apple_orig) && ({
+                 enum pipe_format fl[4];
+                 unsigned nf = 0;
+                 for (unsigned i = 0; i < 4 && state->fs->output_formats[FRAG_RESULT_DATA0 + i] != PIPE_FORMAT_NONE; i++)
+                    fl[nf++] = state->fs->output_formats[FRAG_RESULT_DATA0 + i];
+                 pvr_apple_mrt_pack8(fl, nf);
+              })) {
+      /*
+       * 2026-11-28 (common/pvr_apple_mrt.h): a multi-target render over 4 registers: this RGBA8 / BGRA8 target packed
+       * into one raw register, the bytes in memory order: round(saturate(c) * 255) << 8 i, by integer multiplies and
+       * adds (no masked shifts in fragment programs)
+       */
+      nir_def *acc = nir_imm_int(b, 0);
+      if (apple_orig == PIPE_FORMAT_R11G11B10_FLOAT) {
+         acc = nir_format_pack_11f11f10f(b, nir_trim_vector(b, input, 3));
+      } else {
+         unsigned shift = 0;
+         for (unsigned i = 0; i < pdesc->nr_channels; ++i) {
+            unsigned u = 0;
+            while (u < 4 && pdesc->swizzle[u] != i)
+               u++;
+            nir_def *ch = u < 4 ? nir_channel(b, input, u) : nir_imm_float(b, 1.0f);
+            /* sRGB targets: the colour channels encoded here (the A8's PBE stores them unconverted, 9.67) */
+            if (util_format_is_srgb(apple_orig) && u < 3)
+               ch = nir_format_linear_to_srgb(b, ch);
+            const unsigned bits = pdesc->channel[i].size;
+            const float max = (float)((1u << bits) - 1);
+            nir_def *q = nir_f2u32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, ch), max), 0.5f)));
+            acc = nir_iadd(b, acc, shift ? nir_imul_imm(b, q, 1u << shift) : q);
+            shift += bits;
+         }
+      }
+      output = acc;
    } else if (state->fs->apple && !util_format_is_pure_integer(format) &&
        util_format_get_max_channel_size(format) <= 16) {
       /*
