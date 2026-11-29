@@ -800,8 +800,28 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    ASSERTED unsigned max_large_offset = 0;
 
    /* Check dests. */
+   /*
+    * apple-g4p (2026-11-29): pco_ra's homes (spills above r31, PCO_APPLE_HOME_BASE + n) stay as they are past r255:
+    * the encoder packs them by lifetime onto r32..r127 (pco_apple.c apple_map_homes); the A8 has no index-register
+    * temporaries (census: 'mbyp form' on r0[idx0]). G4P_HOMEIDX=1: legalised as on Rogue.
+    */
+   const bool apple_homes = instr->parent_func->parent_shader->ctx->apple_usc && !getenv("G4P_HOMEIDX");
+#define APPLE_HOME_REF(r) \
+   (apple_homes && pco_ref_get_reg_class(r) == PCO_REG_CLASS_TEMP && pco_ref_get_reg_index(r) >= PCO_APPLE_HOME_BASE && \
+    pco_ref_get_reg_index(r) < PCO_APPLE_HOME_BASE + PCO_APPLE_HOME_INDICES)
+
+   if (apple_homes && getenv("G4P_HOMEDBG")) {
+      pco_foreach_instr_dest_hwreg (pd, instr)
+         if (APPLE_HOME_REF(*pd) && pco_ref_get_reg_index(*pd) > ROGUE_MAX_REG_OFFSET)
+            mesa_loge("pco/apple: home past r255 kept: %s dest r%u (spilled %u)", pco_op_info[instr->op].str,
+                      pco_ref_get_reg_index(*pd), instr->parent_func->parent_shader->data.common.spilled_temps);
+      pco_foreach_instr_src_hwreg (ps, instr)
+         if (APPLE_HOME_REF(*ps) && pco_ref_get_reg_index(*ps) > ROGUE_MAX_REG_OFFSET)
+            mesa_loge("pco/apple: home past r255 kept: %s src r%u (spilled %u)", pco_op_info[instr->op].str,
+                      pco_ref_get_reg_index(*ps), instr->parent_func->parent_shader->data.common.spilled_temps);
+   }
    pco_foreach_instr_dest_hwreg (pdest, instr) {
-      if (pco_ref_get_reg_index(*pdest) <= ROGUE_MAX_REG_OFFSET)
+      if (pco_ref_get_reg_index(*pdest) <= ROGUE_MAX_REG_OFFSET || APPLE_HOME_REF(*pdest))
          continue;
 
       large_hwregs[large_hwreg_count++] = pdest;
@@ -814,7 +834,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
 
    /* Check srcs. */
    pco_foreach_instr_src_hwreg (psrc, instr) {
-      if (pco_ref_get_reg_index(*psrc) <= ROGUE_MAX_REG_OFFSET)
+      if (pco_ref_get_reg_index(*psrc) <= ROGUE_MAX_REG_OFFSET || APPLE_HOME_REF(*psrc))
          continue;
 
       large_hwregs[large_hwreg_count++] = psrc;
@@ -825,6 +845,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
       max_large_offset = MAX2(max_large_offset, pco_ref_get_reg_index(*psrc));
    }
 
+#undef APPLE_HOME_REF
    if (!large_hwreg_count)
       return false;
 

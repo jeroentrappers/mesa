@@ -50,7 +50,7 @@ struct apple_enc {
    pco_igrp *cur_igrp;     /* the group being encoded */
    bool home_mapped;       /* home indices remapped by lifetime (apple_map_homes) */
    uint16_t emit_word;     /* fragment: the pixel emit's first word, N << 12 | 0x11c for N output registers (9.67) */
-   uint8_t home_map[128];  /* home index - PCO_APPLE_HOME_BASE -> register above r31 - 32 */
+   uint8_t home_map[PCO_APPLE_HOME_INDICES]; /* home index - PCO_APPLE_HOME_BASE -> register above r31 - 32 */
    unsigned nhomes;        /* registers above r31 the map uses */
    unsigned home_skip;     /* experiment: homes start this far above r32 (G4P_HOMESKIP) */
    unsigned vin_total;     /* vertex: the shader's input registers when some are relocated above r31, else 0 */
@@ -222,7 +222,10 @@ static unsigned hw_reg(struct apple_enc *e, pco_ref ref)
    case PCO_REG_CLASS_TEMP:
       if ((!e->cs || !getenv("G4P_NOCSHOMES")) && pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) { /* a home above r31 (pco_ra's spills) */
          const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
-         return 32 + e->home_skip + (e->home_mapped && h < ARRAY_SIZE(e->home_map) ? e->home_map[h] : h);
+         if (e->home_mapped && h < ARRAY_SIZE(e->home_map))
+            return 32 + e->home_skip + e->home_map[h];
+         /* unmapped: one register per home, r32..r127 only */
+         return h < PCO_APPLE_MAX_HOMES ? 32 + e->home_skip + h : ~0U;
       }
       return e->nvtx + pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_COEFF:
@@ -2513,6 +2516,13 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             const pco_ref sr = group_src(igrp, instr->src[0]), dr = igrp->dests.w[0];
             mesa_loge("pco/apple: mbyp types: dest %d (val %u) source %d (val %u)", (int)dr.type, (unsigned)dr.val,
                       (int)sr.type, (unsigned)sr.val);
+            if (pco_ref_is_idx_reg(dr) || pco_ref_is_idx_reg(sr)) {
+               const pco_ref x = pco_ref_is_idx_reg(dr) ? dr : sr;
+               const unsigned k = e->idx_val[x.idx_reg.num & 1];
+               mesa_loge("pco/apple: mbyp indexed %s: class %d offset %u idx%u (value register %d)",
+                         pco_ref_is_idx_reg(dr) ? "dest" : "source", (int)x.reg_class, (unsigned)x.idx_reg.offset,
+                         (unsigned)x.idx_reg.num, k ? (int)k - 1 : -1);
+            }
             mesa_loge("pco/apple: mbyp in phase %u (stage %d internal %d): dest class %d index %u, source class %d index %u", p,
                       e->shader->stage, e->shader->is_internal, pco_ref_is_reg(dr) ? (int)pco_ref_get_reg_class(dr) : -1,
                       pco_ref_is_reg(dr) ? pco_ref_get_reg_index(dr) : 0,
@@ -3416,7 +3426,7 @@ static unsigned ref_home(pco_ref ref)
        pco_ref_get_reg_index(ref) < PCO_APPLE_HOME_BASE)
       return ~0U;
    const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
-   return h < 128 ? h : ~0U;
+   return h < PCO_APPLE_HOME_INDICES ? h : ~0U;
 }
 
 /*
@@ -3427,8 +3437,9 @@ static unsigned ref_home(pco_ref ref)
  */
 static bool apple_map_homes(struct apple_enc *e, pco_shader *shader)
 {
-   unsigned first[128], last[128], nidx = 0, n = 0;
-   for (unsigned h = 0; h < 128; h++)
+   static_assert(PCO_APPLE_HOME_BASE + PCO_APPLE_HOME_INDICES <= 2048, "11-bit register fields");
+   unsigned first[PCO_APPLE_HOME_INDICES], last[PCO_APPLE_HOME_INDICES], nidx = 0, n = 0;
+   for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
       first[h] = ~0U, last[h] = 0;
    /* loops: the outermost loop of each group's block, and each loop's span */
    struct { const pco_cf_node *loop; unsigned lo, hi; } loops[64];

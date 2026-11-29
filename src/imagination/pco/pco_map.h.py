@@ -132,6 +132,14 @@ static inline unsigned pco_map_reg_index(pco_ref ref)
 
 static inline unsigned pco_map_reg_index_bits(pco_ref ref)
 {
+   /*
+    * apple-g4p (2026-11-29): temporaries past r255 reach this only on the A8 path (spill homes, which pco_legalize.c
+    * leaves for the encoder's lifetime packing onto r32..r127); the Rogue variant is never encoded there: counted
+    * as an 8-bit index so every group keeps a variant
+    */
+   if (pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_TEMP &&
+       pco_ref_get_reg_index(ref) > ROGUE_MAX_REG_OFFSET)
+      return 8;
    if (pco_ref_is_reg(ref))
       return util_last_bit(pco_map_reg_index(ref));
    else if (pco_ref_is_idx_reg(ref))
