@@ -2456,6 +2456,8 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
       nir_src_rewrite(&tex->src[bi].src, nir_vec2(b, u, v));
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       tex->coord_components = 2;
+      /* 2026-11-29: not promoted to a 3D sample by image2DViewOf3D (pco_nir_tex.c: buffer views have no z slice) */
+      tex->backend_flags |= APPLE_BUF2D;
       const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
       if (li >= 0)
          nir_tex_instr_remove_src(tex, li);

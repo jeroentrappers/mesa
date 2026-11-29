@@ -329,8 +329,13 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * copy_image.compressed.*eac*.cubemap_to_cubemap); as a 2D-array state of the faces it reads its face
     */
    /* 2026-11-28 (default; G4P_NONATIVECUBE=1: off): a plain cube view stays CUBE (the shaders' cube samples are native, pco_apple.c) */
+   /*
+    * 2026-11-28 test (G4P_DEPTHCUBEARRAY=1): depth cube views keep the faces' 2D-array state: their shadow samples have
+    * no native A8 form (capture A8) and take the face-layer path, which needs that state (GLES3 texture.shadow.cube.*)
+    */
    const bool apple_native_cube = device->ws->features.apple_usc && !getenv("G4P_NONATIVECUBE") &&
-                                  mem_layout == PVR_MEMLAYOUT_TWIDDLED && iview_type == VK_IMAGE_VIEW_TYPE_CUBE;
+                                  mem_layout == PVR_MEMLAYOUT_TWIDDLED && iview_type == VK_IMAGE_VIEW_TYPE_CUBE &&
+                                  !(getenv("G4P_DEPTHCUBEARRAY") && vk_format_has_depth(info->format));
    if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_TWIDDLED && !getenv("G4P_NOTAO") &&
        !(info->flags & PVR_TEXFLAGS_BUFFER) && !apple_native_cube &&
        (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY))

@@ -4910,10 +4910,16 @@ zink_wait_on_batch(struct zink_context *ctx, uint64_t batch_id)
       /* not submitted yet */
       flush_batch(ctx, true);
       bs = ctx->last_batch_state;
-      assert(bs);
-      batch_id = bs->fence.batch_id;
+      batch_id = bs ? bs->fence.batch_id : 0;
    }
-   assert(batch_id);
+   /*
+    * no batch id after the flush: the submit failed (device lost: a GPU job that did not finish, a pipeline the
+    * driver could not create). Report it instead of asserting (the process aborted; apple-g4p, 2026-11-28).
+    */
+   if (!batch_id) {
+      check_device_lost(ctx);
+      return;
+   }
    if (!zink_screen_timeline_wait(zink_screen(ctx->base.screen), batch_id, UINT64_MAX))
       check_device_lost(ctx);
 }

@@ -597,7 +597,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                   nir_umod_imm(b, tex_srcs[nir_tex_src_coord], 8192),
                   nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], 8192));
    } else if (data->common.image_2d_view_of_3d && tex->op != nir_texop_lod &&
-              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
+              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array && !(tex->backend_flags & APPLE_BUF2D)) {
       tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
       params.sampler_dim = tex->sampler_dim;
 
@@ -858,7 +858,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       UNREACHABLE("");
    }
 
-   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)(tex->backend_flags & ~APPLE_TEX3D));
+   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D)));
 
    if (tex->is_shadow) {
       nir_def *compare_op =
@@ -924,7 +924,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                p.lod_replace = nir_u2f32(b, level);
                p.sample_components = 1;
                nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
-               nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~APPLE_TEX3D));
+               nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D)));
                t[k] = nir_channel(b, apple_tex_shadow(b, nir_channel(b, &s4->def, 0), comparator, compare_op), 0);
             }
             nir_def *top = apple_lerp(b, t[0], t[1], fu), *bot = apple_lerp(b, t[2], t[3], fu);
@@ -963,7 +963,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          p.addr_hi = nir_channel(b, a2, 1);
          p.sample_components = tex->def.num_components;
          nir_intrinsic_instr *s2 = pco_emit_nir_smp(b, &p);
-         nir_intrinsic_set_access(s2, (enum gl_access_qualifier)(tex->backend_flags & ~APPLE_TEX3D));
+         nir_intrinsic_set_access(s2, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D)));
          r2[k] = &s2->def;
       }
       nir_def *blend = apple_lerp(b, r2[0], r2[1], f);

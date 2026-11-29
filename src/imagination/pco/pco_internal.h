@@ -3387,5 +3387,7 @@ static inline unsigned pco_nir_blend_load_to_mask(nir_intrinsic_op op)
 #define APPLE_TEX3D (1u << 30)
 /* apple-g4p: a cube / 3D sample left as one for the A8's three-coordinate form (pco_nir.c, pco_apple.c) */
 #define APPLE_NATIVE (1u << 29)
+/* apple-g4p: a 2D sample lowered from a buffer fetch (pco_nir.c apple_lower_txf): never a 2D view of a 3D image */
+#define APPLE_BUF2D (1u << 28)
 
 #endif /* PCO_INTERNAL_H */

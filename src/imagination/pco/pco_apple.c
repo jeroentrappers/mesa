@@ -485,7 +485,7 @@ static unsigned reload_scratch(struct apple_enc *e)
       /* 2026-11-28: not in a group whose store / atomic uses r0..r2 itself (pack / select scratch called this
        * directly, without new_scratch's check: they clobbered the store's address / data) */
       if (cs_group_owns_low(e->cur_igrp) && !getenv("G4P_CSLOWSCALL"))
-         return ~0U;
+         return getenv("G4P_CSBORROW") ? borrow_scratch(e) : ~0U;
       /*
        * 2026-11-28: not r0 (r1..r4 only). tools/gl/g4pcsprobe on the phone: with r0 among the scratch, fract hung
        * the GPU and the sign-bit kernels wrote garbage; without r0 every kernel computes right, and the in-select
@@ -500,7 +500,8 @@ static unsigned reload_scratch(struct apple_enc *e)
             e->reload_taken |= 1u << (16 + r);
             return r;
          }
-      return ~0U;
+      /* 2026-11-28 test: r1..r4 taken: a borrowed register (saved above the homes for the group), G4P_CSBORROW=1 */
+      return getenv("G4P_CSBORROW") ? borrow_scratch(e) : ~0U;
    }
    if (!e->shader->data.common.spilled_temps || !e->cur_igrp || getenv("G4P_NORELOADSC"))
       return borrow_scratch(e);
@@ -982,6 +983,12 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned lo = int_src(e, group_src(igrp, instr->src[0]));
       const unsigned hi = int_src(e, group_src(igrp, instr->src[1]));
       const unsigned x = int_src(e, group_src(igrp, instr->src[2]));
+      /* 2026-11-28: the high word unused (no destination: robustness2 address arithmetic): the low word only */
+      if (d0 && !d1 && pco_ref_is_null(igrp->dests.w[1]) && lo != ~0U && x != ~0U && pco_ref_is_null(instr->src[3]) &&
+          !getenv("G4P_NOADD64LO")) {
+         enc_alu2(e, d0, lo, x, ALU_IADD);
+         return !e->failed;
+      }
       if (!d0 || !d1 || lo == ~0U || hi == ~0U || x == ~0U || !pco_ref_is_null(instr->src[3])) {
          if (getenv("G4P_WSIDBG"))
             mesa_loge("pco/apple: add64_32 refused: d %x %x lo %x hi %x x %x carry %d (x class %d index %u)", d0, d1, lo, hi,
@@ -1985,7 +1992,13 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
    movc_ft_set[0] = movc_ft_set[1] = false;
    for (unsigned ph = 0; ph < 2 && !getenv("G4P_NOMOVCALU"); ph++) {
       const pco_instr *a = igrp->instrs[ph ? PCO_OP_PHASE_1 : PCO_OP_PHASE_0];
-      if (!a || (a->op != PCO_OP_FADD && a->op != PCO_OP_FMUL))
+      /*
+       * 2026-11-28: also a 64-bit address add's low word (add64_32 without carry-in, phase 0: robustness2 address
+       * selects), the integer add of s0 and s2 (the high word goes nowhere in such a group). G4P_NOMOVCADD64=1: refused.
+       */
+      const bool add64 = a && a->op == PCO_OP_ADD64_32 && ph == 0 && pco_ref_is_null(a->src[3]) &&
+                         !getenv("G4P_NOMOVCADD64");
+      if (!a || (a->op != PCO_OP_FADD && a->op != PCO_OP_FMUL && !add64))
          continue;
       if (!igrp->instrs[PCO_OP_PHASE_2_TST] || !igrp->instrs[PCO_OP_PHASE_2_MOV])
          return false;
@@ -1994,15 +2007,15 @@ static bool enc_movc_group(struct apple_enc *e, pco_igrp *igrp)
       if (t + 3 > APPLE_MAX_REG)
          return false;
       e->nscratch = t + 1;
-      const unsigned ra = src_to_reg(e, group_src(igrp, a->src[0]), t + 1);
-      const unsigned rb = src_to_reg(e, group_src(igrp, a->src[1]), t + 2);
+      const unsigned ra = add64 ? int_src(e, group_src(igrp, a->src[0])) : src_to_reg(e, group_src(igrp, a->src[0]), t + 1);
+      const unsigned rb = add64 ? int_src(e, group_src(igrp, a->src[2])) : src_to_reg(e, group_src(igrp, a->src[1]), t + 2);
       if (ra > APPLE_MAX_REG || rb > APPLE_MAX_REG) {
          e->nscratch = saved;
          return false;
       }
       const uint16_t sat = pco_instr_has_mod(a, PCO_OP_MOD_SAT) && pco_instr_get_mod(a, PCO_OP_MOD_SAT) ? 2 : 0;
       e->max_temp = MAX2(e->max_temp, t + 3);
-      enc_alu2(e, reg_word(e, t), ra, rb, (a->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat);
+      enc_alu2(e, reg_word(e, t), ra, rb, add64 ? ALU_IADD : (a->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat);
       movc_ft_set[ph] = true;
       movc_ft_ref[ph] = pco_ref_hwreg(t - e->nvtx, PCO_REG_CLASS_TEMP);
       e->nscratch = t + 1;
@@ -2363,6 +2376,21 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
    if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && getenv("G4P_WSIDBG"))
       mesa_loge("pco/apple: select not encoded: fs %d fs_mask %u nscratch %u grp_scratch %u dst %04x", e->fs,
                 e->fs_mask, e->nscratch, e->grp_scratch, dst_word(e, igrp->dests.w[0]));
+   if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && getenv("G4P_SELDBG")) {
+      const pco_instr *tt = igrp->instrs[PCO_OP_PHASE_2_TST], *mm = igrp->instrs[PCO_OP_PHASE_2_MOV];
+      for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++)
+         if (igrp->instrs[ph])
+            mesa_loge("  phase %u op %u", ph, igrp->instrs[ph]->op);
+      if (tt)
+         mesa_loge("  tst type %u cond %u", pco_instr_get_mod(tt, PCO_OP_MOD_TST_TYPE_MAIN),
+                   pco_instr_get_mod(tt, PCO_OP_MOD_TST_OP_MAIN));
+      for (unsigned i = 0; i < 3 && mm; i++) {
+         const pco_ref q = group_src(igrp, mm->src[i]);
+         mesa_loge("  movc src%u: reg %d class %d idx %u io %d", i, pco_ref_is_reg(q),
+                   pco_ref_is_reg(q) ? (int)pco_ref_get_reg_class(q) : -1, pco_ref_is_reg(q) ? pco_ref_get_reg_index(q) : 0,
+                   pco_ref_is_io(q) ? (int)pco_ref_get_io(q) : -1);
+      }
+   }
    for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT && !e->failed; p++) {
       pco_instr *instr = igrp->instrs[p];
       if (!instr)
