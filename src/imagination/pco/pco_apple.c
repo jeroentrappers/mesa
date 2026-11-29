@@ -2037,6 +2037,15 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       case PCO_TST_OP_MAIN_NOTEQUAL: op = 0x6155; inv = true; break;
       default: return false;
       }
+      /*
+       * 2026-11-29: outside the fragment pair (which takes 5d as a > b, strict, 9.63), 615d is not a >= b at equality
+       * either: vertex if (in0 >= 1.0) with in0 = 1.0 took the else branch (GLES3 conditionals.if.*_vertex). a >= b as
+       * !(a < b), a <= b as !(b < a), as OrchardLinux/mesa 3c323a553 does for the A8 (MIT). G4P_FGE5D=1: the old 615d.
+       */
+      if (op == 0x615d && !(e->fs && !getenv("G4P_NOFSSEL")) && !getenv("G4P_FGE5D")) {
+         op = 0x6159;
+         inv = !inv;
+      }
    } else if (type == PCO_TST_TYPE_MAIN_U32 || type == PCO_TST_TYPE_MAIN_S32) {
       op = type == PCO_TST_TYPE_MAIN_U32 ? 0x61b6 : 0x61be;
       switch (c) {
