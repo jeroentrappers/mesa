@@ -1375,11 +1375,27 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                       pco_ref_is_reg(cf) ? pco_ref_get_reg_index(cf) : ~0u);
          return false;
       }
+      const unsigned c0 = pco_ref_get_reg_index(cf);
+      /*
+       * gl_FragCoord.z / .w (2026-11-29): the position sets (pco: Z at set 0, W after it) read screen-linear, one
+       * component: `0918 2d` (Apple's A8 form, in OrchardLinux/mesa 80aea79a2, MIT), `0918 (0x0100 | 2d) cf` for a
+       * later set (their inference). The perspective pair iterate divided Z by set 0, itself (z / z = 1).
+       * G4P_NOPOSITR=1: off.
+       */
+      if (!persp && k == 1 && r <= APPLE_MAX_REG && !(c0 & 3) &&
+          c0 < 4u * (e->shader->data.fs.uses.z + e->shader->data.fs.uses.w) && !getenv("G4P_NOPOSITR")) {
+         e->max_temp = MAX2(e->max_temp, r + 1);
+         if (c0)
+            EMIT(e, 0x0918, (uint16_t)(0x0100 | 2 * r), (uint16_t)c0);
+         else
+            EMIT(e, 0x0918, (uint16_t)(2 * r));
+         EMIT(e, 0x004d);
+         return true;
+      }
       /*
        * pairs of components (9.35: coefficients 4 apart per component, 2-component f32 iterates): an odd last
        * component goes through a scratch pair and a move
        */
-      const unsigned c0 = pco_ref_get_reg_index(cf);
       if (r + k > APPLE_MAX_REG + 1 && r < 128) {
          /* a destination past r31: iterate into scratch pairs, then move each component into place */
          unsigned base = e->nscratch;
