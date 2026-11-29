@@ -6113,21 +6113,23 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
    if (!p)
       return NULL;
    *bpp = vk_format_get_blocksize(surf->vk_format);
+   /* 2026-11-29: a wide image's texels are 32-bit slots (common/pvr_apple_wide.h): the extent in slots */
+   const uint32_t slot = surf->apple_slot ? surf->apple_slot : *bpp;
    /*
     * the whole surface must lie in the mapping (9.69: a surface larger than its buffer overwrote the heap next to a
     * mapping and zeroed the device's allocator under Zink)
     */
    const bool t3m = t3 && !getenv("G4P_3DSLICES"); /* the measured 3D order: the whole level, apple_texel3() */
-   const uint64_t extent = t3m ? apple_slice_texels(surf) * util_next_power_of_two(MAX2(surf->depth, 4)) * *bpp
-                           : t3 ? apple_slice_texels(surf) * *bpp
+   const uint64_t extent = t3m ? apple_slice_texels(surf) * util_next_power_of_two(MAX2(surf->depth, 4)) * slot
+                           : t3 ? apple_slice_texels(surf) * slot
                            : surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED
                               ? (uint64_t)util_next_power_of_two(MAX2(surf->width, 1)) *
-                                   util_next_power_of_two(MAX2(surf->height, 1)) * *bpp
-                              : ((uint64_t)(MAX2(surf->height, 1) - 1) * surf->stride + surf->width) * *bpp *
+                                   util_next_power_of_two(MAX2(surf->height, 1)) * slot
+                              : ((uint64_t)(MAX2(surf->height, 1) - 1) * surf->stride + surf->width) * slot *
                                    MAX2(surf->sample_count, 1);
    const uint64_t slice = t3m ? 0
-                          : t3 ? (uint64_t)(uint32_t)surf->z_position * apple_slice_texels(surf) * *bpp
-                          : surf->depth > 1 ? (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * *bpp : 0;
+                          : t3 ? (uint64_t)(uint32_t)surf->z_position * apple_slice_texels(surf) * slot
+                          : surf->depth > 1 ? (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * slot : 0;
    if (getenv("G4P_SYNCDBG"))
       mesa_loge("g4p xfer: va %" PRIx64 " ptr %p avail %" PRIu64 " extent %" PRIu64 " %ux%u stride %u bpp %u layout %d",
                 surf->dev_addr.addr, (void *)p, avail, extent, surf->width, surf->height, surf->stride, *bpp,
@@ -6169,6 +6171,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
    struct pvr_winsys *ws = device->ws;
    uint32_t dbpp = 0, sbpp = 0;
    uint8_t *dst = apple_surface_ptr(ws, &cmd->dst, &dbpp);
+   const uint32_t dslot = cmd->dst.apple_slot ? cmd->dst.apple_slot : dbpp; /* common/pvr_apple_wide.h */
    const enum pipe_format dpf = vk_format_to_pipe_format(cmd->dst.vk_format);
    const struct util_format_description *dd = util_format_description(dpf);
 
@@ -6199,7 +6202,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
             const uint8_t s8 = cmd->clear_color[1].ui;
             for (int32_t y = y0; y < y1; y++)
                for (int32_t x = x0; x < x1; x++) {
-                  uint8_t *t = dst + apple_texel(&cmd->dst, x, y) * dbpp;
+                  uint8_t *t = dst + apple_texel(&cmd->dst, x, y) * dslot;
                   if (wz)
                      memcpy(t, &cmd->clear_color[0].f, 4);
                   if (ws8)
@@ -6229,7 +6232,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
       }
       for (int32_t y = y0; y < y1; y++)
          for (int32_t x = x0; x < x1; x++)
-            memcpy(dst + apple_texel(&cmd->dst, x, y) * dbpp, texel, dbpp);
+            memcpy(dst + apple_texel(&cmd->dst, x, y) * dslot, texel, dbpp);
       apple_tex3d_probe(&cmd->dst, dst, dbpp);
       return true;
    }
@@ -6238,6 +6241,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
       return false;
    const struct pvr_transfer_cmd_source *src = &cmd->sources[0];
    const uint8_t *sp = apple_surface_ptr(ws, &src->surface, &sbpp);
+   const uint32_t sslot = src->surface.apple_slot ? src->surface.apple_slot : sbpp;
    const enum pipe_format spf = vk_format_to_pipe_format(src->surface.vk_format);
    if (!sp || sbpp > 16)
       return false;
@@ -6285,8 +6289,8 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
             for (int32_t x = MAX2(dr->offset.x, x0); x < MIN2(dr->offset.x + (int32_t)dr->extent.width, x1); x++) {
                const int32_t sx = CLAMP(sr->offset.x + x - dr->offset.x, 0, sw0 - 1);
                const int32_t sy = CLAMP(sr->offset.y + y - dr->offset.y, 0, sh0 - 1);
-               const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sbpp;
-               uint8_t *dp = dst + apple_texel(&cmd->dst, x, y) * dbpp;
+               const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sslot;
+               uint8_t *dp = dst + apple_texel(&cmd->dst, x, y) * dslot;
                if (zs_dst)
                   memcpy(dp + zs_off, t + zs_soff, zs_len); /* into the combined texel, the other aspect kept */
                else
@@ -6319,10 +6323,10 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
             if (src->mappings[m].flip_x)
                u = 1.0f - u;
             const float fx = sr->offset.x + u * sr->extent.width;
-            uint8_t *dp = dst + apple_texel(&cmd->dst, dx, dy) * dbpp;
+            uint8_t *dp = dst + apple_texel(&cmd->dst, dx, dy) * dslot;
             if (!linear) {
                const int32_t sx = CLAMP((int32_t)floorf(fx), 0, sw - 1), sy = CLAMP((int32_t)floorf(fy), 0, sh - 1);
-               const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sbpp;
+               const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sslot;
                if (ss > 1 || ds > 1) {
                   /* multisampled ends: a resolve averages the samples (integers: sample 0), else sample for sample */
                   if (ss > 1 && ds == 1 && !integer && !depth) {
@@ -6364,7 +6368,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
                const int32_t sx = CLAMP(ix + (int32_t)(k & 1), 0, sw - 1), sy = CLAMP(iy + (int32_t)(k >> 1), 0, sh - 1);
                const float w = (k & 1 ? wx : 1.0f - wx) * (k >> 1 ? wy : 1.0f - wy);
                float c[4];
-               util_format_unpack_rgba(spf, c, sp + apple_texel(&src->surface, sx, sy) * sbpp, 1);
+               util_format_unpack_rgba(spf, c, sp + apple_texel(&src->surface, sx, sy) * sslot, 1);
                for (unsigned i = 0; i < 4; i++)
                   acc[i] += w * c[i];
             }

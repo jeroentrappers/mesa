@@ -10,6 +10,7 @@
  * \brief PCO NIR texture/image/sampler lowering passes.
  */
 
+#include "common/pvr_apple_wide.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -1168,7 +1169,7 @@ static nir_def *apple_image_pack(nir_builder *b, enum pipe_format f, nir_def *v,
    const unsigned bits[4] = { size, size, size, size };
    nir_def *c = nir_trim_vector(b, v, n);
    nir_def *words[4];
-   *nwords = d->block.bits / 32;
+   *nwords = MAX2(d->block.bits / 32, 1); /* a wide R8 / R16 texel: its 32-bit slot (common/pvr_apple_wide.h) */
    if (size == 32) {
       for (unsigned i = 0; i < n; i++)
          words[i] = nir_channel(b, c, i);
@@ -1817,11 +1818,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * synchronization *_read_image_vertex). G4P_NOIMG1D=1: 1D as before.
     */
    const enum pipe_format apple_fmt = nir_intrinsic_format(intr);
-   if (ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !msaa && apple_image_format_ok(apple_fmt) &&
+   /* 2026-11-29: R8 / R16 images too, as 32-bit slots (common/pvr_apple_wide.h, pvr_image.c apple_wide) */
+   const bool apple_wide = pvr_apple_wide_pipe(apple_fmt);
+   if (ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !msaa && (apple_image_format_ok(apple_fmt) || apple_wide) &&
        (intr->intrinsic == nir_intrinsic_image_deref_store || intr->intrinsic == nir_intrinsic_image_deref_load) &&
        (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D ||
         (image_dim == GLSL_SAMPLER_DIM_1D && !getenv("G4P_NOIMG1D")))) {
-      const unsigned bpp = util_format_get_blocksize(apple_fmt);
+      const unsigned bpp = pvr_apple_texel_bytes(apple_fmt, apple_wide);
       nir_def *tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
                                                 .binding = binding);
       nir_def *ic = int_coords;

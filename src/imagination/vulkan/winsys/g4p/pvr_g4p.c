@@ -54,6 +54,8 @@
 #include "util/format/u_format.h"
 #include "util/format_srgb.h"
 #include "vk_format.h"
+#include "common/pvr_apple_mrt.h"
+#include "common/pvr_apple_wide.h"
 
 #define G4P_CODE_BASE 0x300000000ULL
 #define G4P_STATIC_VA APPLE_G4P_CODE_VA_START
@@ -1013,6 +1015,37 @@ static struct g4p_target_fmt g4p_target_format(VkFormat f)
    return t;
 }
 
+/*
+ * 2026-11-29: a wide image's target (common/pvr_apple_wide.h, stream tail flags bit 4): 32-bit pixels, the value in
+ * the low bytes. The 32-bit format's word (R8 integers as RGBA8UI raw, R16 integers as RG16UI raw, R16F as RG16F, R8
+ * as RGBA8), with the narrow format's output registers (what the shader writes; the rest of the pixel is never
+ * read). Other formats keep their own form. G4P_NOWIDERT=1: always the narrow form.
+ */
+static struct g4p_target_fmt g4p_target_format_wide(VkFormat f, bool wide)
+{
+   const struct g4p_target_fmt narrow = g4p_target_format(f);
+   if (!wide || getenv("G4P_NOWIDERT"))
+      return narrow;
+   switch (f) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT:
+   case VK_FORMAT_R16_UINT:
+   case VK_FORMAT_R16_SINT:
+   case VK_FORMAT_R16_SFLOAT: {
+      const enum pipe_format w = pvr_apple_wide_as(vk_format_to_pipe_format(f));
+      if (w == PIPE_FORMAT_NONE)
+         return narrow;
+      struct g4p_target_fmt t = g4p_target_format(vk_format_from_pipe_format(w));
+      t.regs = narrow.regs;
+      t.mrt = false;
+      return t;
+   }
+   default:
+      return narrow;
+   }
+}
+
 /* 9.69: a colour target of a multi-target end of tile */
 struct g4p_mrt_target {
    VkFormat fmt;
@@ -1480,7 +1513,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * RGB10A2 0x000e0002, R32F 0x00360000). fmt_regs: the output registers the pixel emits (1 for R / RG f16
        * pairs and R32F, 4 for RGBA32F); fmt_f32: the outputs are 32-bit floats.
        */
-      const struct g4p_target_fmt tf0 = g4p_target_format(fmt0);
+      const struct g4p_target_fmt tf0 = g4p_target_format_wide(fmt0, pbe_flags & 0x10);
       uint32_t fmt_word = tf0.word;
       unsigned fmt_regs = tf0.regs;
       bool fmt_f32 = tf0.raw32, fmt_raw16 = tf0.raw16;

@@ -1606,6 +1606,7 @@ struct pvr_emit_state {
    /* apple-g4p (9.69): a linear target the A8's PBE cannot store (rows not 16-byte multiples or base not 64-aligned) */
    bool apple_unstorable;
    VkFormat formatn[PVR_MAX_COLOR_ATTACHMENTS];
+   bool widen[PVR_MAX_COLOR_ATTACHMENTS]; /* apple-g4p: a wide image's target (common/pvr_apple_wide.h) */
 
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
@@ -1735,6 +1736,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             }
          }
          emit_state->formatn[emit_state->emit_count] = iview->vk.format;
+         emit_state->widen[emit_state->emit_count] = pvr_image_view_get_image(iview)->apple_wide;
 
          pvr_setup_pbe_state(dev_info,
                              rstate,
@@ -1871,6 +1873,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->has_pbe_cs_words0 = emit_state.emit_count > 0;
       job->pbe_swap_rb0 = emit_state.swap_rb0;
       job->pbe_format0 = emit_state.format0;
+      job->pbe_wide0 = emit_state.emit_count && emit_state.widen[0];
       if (job->has_pbe_cs_words0)
          memcpy(job->pbe_cs_words0,
                 emit_state.pbe_cs_words[0],
@@ -1882,6 +1885,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       for (unsigned k = 1; k < MIN2(emit_state.emit_count, 4); k++) {
          job->pbe_swap_rbn[k - 1] = emit_state.swap_rbn[k];
          job->pbe_formatn[k - 1] = emit_state.formatn[k];
+         job->pbe_widen[k - 1] = emit_state.widen[k];
          memcpy(job->pbe_cs_wordsn[k - 1], emit_state.pbe_cs_words[k], sizeof(job->pbe_cs_wordsn[k - 1]));
       }
    }

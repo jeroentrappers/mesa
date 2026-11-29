@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "common/pvr_apple_wide.h"
 #include "pvr_image.h"
 
 #include <assert.h>
@@ -181,7 +182,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       info.extent.width = u_minify(info.extent.width, info.base_level);
       info.extent.height = u_minify(info.extent.height, info.base_level);
       info.extent.depth = u_minify(info.extent.depth, info.base_level);
-      info.stride = ml->pitch / vk_format_get_blocksize(image->vk.format);
+      info.stride = ml->pitch / pvr_apple_texel_bytes(vk_format_to_pipe_format(image->vk.format), image->apple_wide);
       info.base_level = 0;
    }
 
@@ -262,6 +263,16 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    format_swizzle = util_format_description(pipe_format)->swizzle;
 
    util_format_compose_swizzles(format_swizzle, input_swizzle, info.swizzle);
+
+   /*
+    * 2026-11-29 (common/pvr_apple_wide.h): a wide image's texels are sampled as the 32-bit format of their channel
+    * type (red in the slot's low bytes); the swizzle above is the view format's own, so the rest is never read
+    */
+   if (image->apple_wide) {
+      const enum pipe_format wf = pvr_apple_wide_as(vk_format_to_pipe_format(info.format));
+      if (wf != PIPE_FORMAT_NONE)
+         info.format = vk_format_from_pipe_format(wf);
+   }
 
    result = pvr_arch_pack_tex_state(device,
                                     &info,
