@@ -6072,6 +6072,32 @@ static VkResult pvr_setup_descriptor_mappings(
             break;
          }
 
+         case PVR_BUFFER_TYPE_APPLE_SETADDR: {
+            /* apple-g4p: a descriptor set kept in memory: its address, DMA'd from a small upload */
+            const unsigned ds = special_buff_entry->data;
+            const struct pvr_descriptor_set *set = ds < PVR_MAX_DESCRIPTOR_SETS ? desc_state->sets[ds] : NULL;
+            const uint64_t none = cmd_buffer->device->heaps.general_heap->base_addr.addr;
+            /* [0] the set, [1] (4 dwords) an upload of its dynamic descriptors, as PVR_BUFFER_TYPE_DYNAMIC DMAs them */
+            uint64_t addrs[2] = { set ? set->dev_addr.addr : none, none };
+            if (special_buff_entry->size_in_dwords >= 4 && set && set->layout->dynamic_buffer_count) {
+               struct pvr_suballoc_bo *dyn_bo;
+               result = pvr_arch_cmd_buffer_upload_general(
+                  cmd_buffer, set->dynamic_buffers,
+                  set->layout->dynamic_buffer_count * sizeof(struct pvr_buffer_descriptor), &dyn_bo);
+               if (result != VK_SUCCESS)
+                  return result;
+               addrs[1] = dyn_bo->dev_addr.addr;
+            }
+            struct pvr_suballoc_bo *addr_bo;
+            result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, addrs, special_buff_entry->size_in_dwords * 4,
+                                                        &addr_bo);
+            if (result != VK_SUCCESS)
+               return result;
+            PVR_WRITE(qword_buffer, addr_bo->dev_addr.addr, special_buff_entry->const_offset,
+                      pds_info->data_size_in_dwords);
+            break;
+         }
+
          case PVR_BUFFER_TYPE_APPLE_SMP: {
             /* apple-g4p (9.60): sampler words in the bound descriptor set */
             const unsigned ds = special_buff_entry->data & 0xff, dw = special_buff_entry->data >> 8;

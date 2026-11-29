@@ -37,7 +37,15 @@ typedef struct _trans_ctx {
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
    BITSET_WORD *int_types; /** NIR SSA int vars. */
+
+   /* apple-g4p: values apple_desc_ref loaded, and the (virtual) shared register each one stands for */
+   unsigned apple_vssa[64], apple_vsh[64], apple_vn;
 } trans_ctx;
+
+static pco_ref apple_desc_ref(trans_ctx *tctx, pco_ref ref);
+static void apple_desc_addr_comps(trans_ctx *tctx, unsigned sh_index, pco_ref comps[2]);
+static pco_instr *apple_dynidx(trans_ctx *tctx, pco_ref dest0, pco_ref dest1, pco_ref src0, pco_ref src1, pco_ref elem,
+                               pco_ref stride);
 
 /* Forward declarations. */
 static pco_block *trans_cf_nodes(trans_ctx *tctx,
@@ -733,7 +741,7 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
       tile_buffers->start + tile_buffer_id * tile_buffers->stride;
 
    pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+   apple_desc_addr_comps(tctx, sh_index, base_addr);
 
    pco_ref addr_data_comps[3] = {
       [2] = src,
@@ -933,6 +941,141 @@ static unsigned fetch_resource_base_reg(const pco_common_data *common,
    return reg_index;
 }
 
+/*
+ * apple-g4p (2026-11-29): descriptor words of a set kept in memory (pvr_setup_descriptors: the stage's shareds would
+ * pass the A8's 256; Vulkan binding_model.descriptorset_random.sets4 needed 342, read past sh255 through idx0: 'mbyp
+ * form'). @ref is a shared register (vector) of the set's virtual range: its words are loaded from the set's address
+ * (two shareds) into a new value. Other refs are returned as they are.
+ */
+static pco_ref apple_desc_ref(trans_ctx *tctx, pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_SHARED ||
+       pco_ref_get_reg_index(ref) < PCO_APPLE_DESC_VIRT_BASE)
+      return ref;
+   const pco_common_data *common = &tctx->shader->data.common;
+   const unsigned i = pco_ref_get_reg_index(ref);
+   const unsigned ds = (i - PCO_APPLE_DESC_VIRT_BASE) / PCO_APPLE_DESC_VIRT_SPAN;
+   assert(ds < ARRAY_SIZE(common->desc_sets));
+   const pco_descriptor_set_data *d = &common->desc_sets[ds];
+   assert(d->apple_addr.count >= 2 && i >= d->range.start);
+   const unsigned chans = pco_ref_get_chans(ref);
+
+   /* one load per word: a multi-word load needs two scratch register pairs, which compute programs often lack */
+   pco_ref base[2], words[NIR_MAX_VEC_COMPONENTS];
+   assert(chans <= ARRAY_SIZE(words));
+   pco_ref_hwreg_addr_comps(d->apple_addr.start, PCO_REG_CLASS_SHARED, base);
+   for (unsigned c = 0; c < chans; c++) {
+      pco_ref off = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, off, pco_ref_imm32((i + c - d->range.start) * 4));
+      pco_ref a[2];
+      pco_ref_new_ssa_addr_comps(tctx->func, a);
+      pco_add64_32(&tctx->b, a[0], a[1], base[0], base[1], off, pco_ref_null(), .s = true);
+      pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
+      pco_vec(&tctx->b, addr, 2, a);
+      words[c] = pco_ref_new_ssa32(tctx->func);
+      pco_ld(&tctx->b, words[c], pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1), addr);
+   }
+   if (chans == 1) {
+      if (tctx->apple_vn < ARRAY_SIZE(tctx->apple_vssa)) {
+         tctx->apple_vssa[tctx->apple_vn] = words[0].val;
+         tctx->apple_vsh[tctx->apple_vn++] = i;
+      }
+      return words[0];
+   }
+   pco_ref v = pco_ref_new_ssa(tctx->func, 32, chans);
+   pco_vec(&tctx->b, v, chans, words);
+   return v;
+}
+
+/*
+ * apple-g4p (2026-11-29): pco_dynidx (a descriptor word at a dynamic array element: idx0 = elem * stride, sh<n>[idx0])
+ * on the A8, which has no index-register shareds (Vulkan binding_model.descriptorset_random *.unifindexed.*: uniform
+ * buffer arrays, refused 'imadd32' to idx0): the word is loaded from the set's address (pvr_setup_descriptors gives a
+ * set read at a dynamic index two shareds for it) + (n - set start + elem * stride) * 4. Else pco_dynidx.
+ */
+/* the set whose descriptors (*dyn: dynamic descriptors, read from their upload) shared register sh holds */
+static const pco_descriptor_set_data *apple_desc_set_of(const pco_common_data *common, pco_ref sh, bool *dyn)
+{
+   if (!pco_ref_is_reg(sh) || pco_ref_get_reg_class(sh) != PCO_REG_CLASS_SHARED)
+      return NULL;
+   const unsigned i = pco_ref_get_reg_index(sh);
+   for (unsigned ds = 0; ds < ARRAY_SIZE(common->desc_sets); ds++) {
+      const pco_descriptor_set_data *d = &common->desc_sets[ds];
+      if (d->apple_addr.count < 2)
+         continue;
+      if (d->range.count && i >= d->range.start && i < d->range.start + d->range.count) {
+         *dyn = false;
+         return d;
+      }
+      if (d->apple_addr.count == 4 && d->dynamic_range.count && i >= d->dynamic_range.start &&
+          i < d->dynamic_range.start + d->dynamic_range.count) {
+         *dyn = true;
+         return d;
+      }
+   }
+   return NULL;
+}
+
+static pco_ref apple_dyn_word(trans_ctx *tctx, const pco_descriptor_set_data *d, bool dyn, pco_ref sh, pco_ref elem,
+                              pco_ref stride)
+{
+   pco_ref base[2];
+   pco_ref_hwreg_addr_comps(d->apple_addr.start + (dyn ? 2 : 0), PCO_REG_CLASS_SHARED, base);
+   pco_ref off = pco_ref_new_ssa32(tctx->func);
+   pco_movi32(&tctx->b, off,
+              pco_ref_imm32(pco_ref_get_reg_index(sh) - (dyn ? d->dynamic_range.start : d->range.start)));
+   pco_ref dw = pco_ref_new_ssa32(tctx->func);
+   pco_imadd32(&tctx->b, dw, elem, stride, off, pco_ref_null(), .s = false);
+   pco_ref four = pco_ref_new_ssa32(tctx->func);
+   pco_movi32(&tctx->b, four, pco_ref_imm32(4));
+   pco_ref zero = pco_ref_new_ssa32(tctx->func);
+   pco_movi32(&tctx->b, zero, pco_ref_imm32(0));
+   pco_ref bytes = pco_ref_new_ssa32(tctx->func);
+   pco_imadd32(&tctx->b, bytes, dw, four, zero, pco_ref_null(), .s = false);
+   pco_ref a[2];
+   pco_ref_new_ssa_addr_comps(tctx->func, a);
+   pco_add64_32(&tctx->b, a[0], a[1], base[0], base[1], bytes, pco_ref_null(), .s = true);
+   pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
+   pco_vec(&tctx->b, addr, 2, a);
+   pco_ref v = pco_ref_new_ssa32(tctx->func);
+   pco_ld(&tctx->b, v, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1), addr);
+   return v;
+}
+
+static pco_instr *apple_dynidx(trans_ctx *tctx, pco_ref dest0, pco_ref dest1, pco_ref src0, pco_ref src1, pco_ref elem,
+                               pco_ref stride)
+{
+   const pco_common_data *common = &tctx->shader->data.common;
+   /* a word apple_desc_ref already loaded (element 0 of a set in memory): the register it stands for */
+   pco_ref *srcs[2] = { &src0, &src1 };
+   for (unsigned s = 0; s < 2; s++)
+      if (pco_ref_is_ssa(*srcs[s]))
+         for (unsigned k = 0; k < tctx->apple_vn; k++)
+            if (tctx->apple_vssa[k] == srcs[s]->val) {
+               *srcs[s] = pco_ref_hwreg(tctx->apple_vsh[k], PCO_REG_CLASS_SHARED);
+               break;
+            }
+   bool dyn = false, dyn1 = false;
+   const pco_descriptor_set_data *d = tctx->shader->ctx->apple_usc ? apple_desc_set_of(common, src0, &dyn) : NULL;
+   if (!d || pco_ref_get_chans(src0) != 1 || pco_ref_get_chans(dest0) != 1 ||
+       (!pco_ref_is_null(src1) && (apple_desc_set_of(common, src1, &dyn1) != d || dyn1 != dyn)) ||
+       getenv("G4P_NODYNMEM"))
+      return pco_dynidx(&tctx->b, dest0, dest1, src0, src1, elem, stride);
+   pco_instr *in = pco_mov(&tctx->b, dest0, apple_dyn_word(tctx, d, dyn, src0, elem, stride));
+   if (!pco_ref_is_null(dest1))
+      in = pco_mov(&tctx->b, dest1, apple_dyn_word(tctx, d, dyn, src1, elem, stride));
+   return in;
+}
+
+/* the two address words of the descriptor at sh_index (apple_desc_ref) */
+static void apple_desc_addr_comps(trans_ctx *tctx, unsigned sh_index, pco_ref comps[2])
+{
+   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, comps);
+   if (sh_index >= PCO_APPLE_DESC_VIRT_BASE)
+      for (unsigned c = 0; c < 2; c++)
+         comps[c] = apple_desc_ref(tctx, comps[c]);
+}
+
 static unsigned fetch_resource_base_reg_packed(const pco_common_data *common,
                                                uint32_t packed_desc,
                                                unsigned elem,
@@ -1008,7 +1151,7 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
       tile_buffers->start + tile_buffer_id * tile_buffers->stride;
 
    pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+   apple_desc_addr_comps(tctx, sh_index, base_addr);
 
    pco_ref addr_comps[2];
    pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
@@ -1390,7 +1533,7 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    }
 
    pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+   apple_desc_addr_comps(tctx, sh_index, base_addr);
 
    if (is_dynidx) {
       pco_ref dynidx_addr_comps[2];
@@ -1399,7 +1542,7 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
       dynidx_stride = pco_ref_new_ssa32(tctx->func);
       pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
 
-      pco_dynidx(&tctx->b,
+      apple_dynidx(tctx,
                  dynidx_addr_comps[0],
                  dynidx_addr_comps[1],
                  base_addr[0],
@@ -1428,10 +1571,11 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
 
    pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
    dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
+   dyn_off_reg = apple_desc_ref(tctx, dyn_off_reg);
 
    if (is_dynidx) {
       pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
-      pco_dynidx(&tctx->b,
+      apple_dynidx(tctx,
                  dynidx_dyn_off_reg,
                  pco_ref_null(),
                  dyn_off_reg,
@@ -1561,13 +1705,14 @@ static pco_instr *trans_get_buffer_size(trans_ctx *tctx,
 
    pco_ref size_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
    size_reg = pco_ref_offset(size_reg, 2);
+   size_reg = apple_desc_ref(tctx, size_reg);
 
    if (is_dynidx) {
       dynidx_stride = pco_ref_new_ssa32(tctx->func);
       pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
 
       pco_ref dynidx_size_reg = pco_ref_new_ssa32(tctx->func);
-      pco_dynidx(&tctx->b,
+      apple_dynidx(tctx,
                  dynidx_size_reg,
                  pco_ref_null(),
                  size_reg,
@@ -1618,7 +1763,7 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
       fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, NULL, NULL, NULL);
 
    pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+   apple_desc_addr_comps(tctx, sh_index, base_addr);
 
    if (is_dynidx) {
       pco_ref dynidx_addr_comps[2];
@@ -1627,7 +1772,7 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
       dynidx_stride = pco_ref_new_ssa32(tctx->func);
       pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
 
-      pco_dynidx(&tctx->b,
+      apple_dynidx(tctx,
                  dynidx_addr_comps[0],
                  dynidx_addr_comps[1],
                  base_addr[0],
@@ -1658,10 +1803,11 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
 
    pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
    dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
+   dyn_off_reg = apple_desc_ref(tctx, dyn_off_reg);
 
    if (is_dynidx) {
       pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
-      pco_dynidx(&tctx->b,
+      apple_dynidx(tctx,
                  dynidx_dyn_off_reg,
                  pco_ref_null(),
                  dyn_off_reg,
@@ -1752,7 +1898,7 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
       fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, NULL, NULL, NULL);
 
    pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+   apple_desc_addr_comps(tctx, sh_index, base_addr);
 
    if (is_dynidx) {
       pco_ref dynidx_addr_comps[2];
@@ -1761,7 +1907,7 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
       dynidx_stride = pco_ref_new_ssa32(tctx->func);
       pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
 
-      pco_dynidx(&tctx->b,
+      apple_dynidx(tctx,
                  dynidx_addr_comps[0],
                  dynidx_addr_comps[1],
                  base_addr[0],
@@ -1792,10 +1938,11 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
 
    pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
    dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
+   dyn_off_reg = apple_desc_ref(tctx, dyn_off_reg);
 
    if (is_dynidx) {
       pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
-      pco_dynidx(&tctx->b,
+      apple_dynidx(tctx,
                  dynidx_dyn_off_reg,
                  pco_ref_null(),
                  dyn_off_reg,
@@ -2154,7 +2301,7 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
 
    state_words = pco_ref_offset(state_words, start_comp);
 
-   return state_words;
+   return apple_desc_ref(tctx, state_words);
 }
 
 static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
@@ -2625,10 +2772,10 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
       pco_ref dword_is_zero =
          pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
 
-      pco_ref dword_reg = pco_ref_hwreg(sh_index + u, PCO_REG_CLASS_SHARED);
+      pco_ref dword_reg = apple_desc_ref(tctx, pco_ref_hwreg(sh_index + u, PCO_REG_CLASS_SHARED));
       if (is_dynidx) {
          pco_ref dynidx_dword_reg = pco_ref_new_ssa32(tctx->func);
-         pco_dynidx(&tctx->b,
+         apple_dynidx(tctx,
                     dynidx_dword_reg,
                     pco_ref_null(),
                     dword_reg,

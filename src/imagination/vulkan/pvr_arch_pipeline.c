@@ -525,7 +525,16 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       if (!desc_set_data->used)
          continue;
 
-      if (desc_set_range->count > 0) {
+      if (desc_set_data->apple_addr.count) {
+         /* apple-g4p: the set's address (pvr_setup_descriptors: kept in memory, or read at a dynamic index) */
+         program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+            .type = PVR_BUFFER_TYPE_APPLE_SETADDR,
+            .size_in_dwords = desc_set_data->apple_addr.count,
+            .destination = desc_set_data->apple_addr.start,
+            .desc_set = desc_set,
+         };
+      }
+      if (desc_set_range->count > 0 && desc_set_range->start < PCO_APPLE_DESC_VIRT_BASE) {
          program.descriptor_sets[program.descriptor_set_count++] =
             (struct pvr_pds_descriptor_set){
                .descriptor_set = desc_set,
@@ -616,8 +625,8 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
             mesa_loge("g4p sh: stage %d set %u range sh%u+%u", stage, ds, d->range.start, d->range.count);
          for (unsigned b = 0; b < d->binding_count; b++)
             if (d->bindings[b].range.count)
-               mesa_loge("g4p sh:   binding %u sh%u+%u (stride %u)", b, d->bindings[b].range.start,
-                         d->bindings[b].range.count, d->bindings[b].range.stride);
+               mesa_loge("g4p sh:   binding %u sh%u+%u (stride %u)%s", b, d->bindings[b].range.start,
+                         d->bindings[b].range.count, d->bindings[b].range.stride, d->bindings[b].used ? " used" : "");
       }
    if (getenv("G4P_SHDBG")) { /* apple-g4p: the stage's shared-register DMA plan */
       for (unsigned i = 0; i < program.descriptor_set_count; i++)
@@ -2461,6 +2470,37 @@ static void pvr_init_descriptors(pco_data *data,
    }
 }
 
+/*
+ * apple-g4p: whether a descriptor set may stay in memory: every used binding the texture unit reads (its state must
+ * be in shareds) has each element in the low copies (apple_img / apple_smp), which are DMA'd from the set itself
+ */
+static bool pvr_apple_set_texstate_low(const pco_data *data, const struct pvr_descriptor_set_layout *sl,
+                                       unsigned ds)
+{
+   const pco_descriptor_set_data *d = &data->common.desc_sets[ds];
+   for (unsigned b = 0; b < sl->binding_count && b < d->binding_count; b++) {
+      if (!d->bindings || !d->bindings[b].used)
+         continue;
+      const VkDescriptorType t = sl->bindings[b].type;
+      const bool smp = t == VK_DESCRIPTOR_TYPE_SAMPLER || t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      const bool img = t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                       t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || t == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                       t == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER || t == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+      for (unsigned e = 0; e < MAX2(sl->bindings[b].descriptor_count, 1) && (smp || img); e++) {
+         bool hs = !smp, hi = !img;
+         for (unsigned u = 0; u < data->common.apple_smp_count && !hs; u++)
+            hs = data->common.apple_smp[u].set == ds && data->common.apple_smp[u].binding == b &&
+                 data->common.apple_smp[u].elem == e;
+         for (unsigned u = 0; u < data->common.apple_img_count && !hi; u++)
+            hi = data->common.apple_img[u].set == ds && data->common.apple_img[u].binding == b &&
+                 data->common.apple_img[u].elem == e;
+         if (!hs || !hi)
+            return false;
+      }
+   }
+   return true;
+}
+
 static void pvr_setup_descriptors(pco_data *data,
                                   nir_shader *nir,
                                   struct vk_pipeline_layout *layout)
@@ -2468,6 +2508,56 @@ static void pvr_setup_descriptors(pco_data *data,
    mesa_shader_stage stage = nir->info.stage;
 
    data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+
+   /*
+    * apple-g4p (2026-11-29): the A8 has 256 shareds; past them pco reached the descriptors through idx0, which the
+    * A8 does not have (Vulkan binding_model.descriptorset_random.sets4: 342, refused 'mbyp form'). When the sets,
+    * the dynamic descriptors, the push constants and a reserve would pass 256, the largest sets stay in memory: a
+    * virtual range (pco_data.h PCO_APPLE_DESC_VIRT_BASE), their address in two shareds, each word read with a load
+    * (pco_trans_nir.c apple_desc_ref). The sampler / image state the texture unit reads comes from its low copies
+    * (apple_smp / apple_img). G4P_NODESCMEM=1: off. G4P_DESCMEM=1: every used set in memory (a test).
+    */
+   bool apple_mem[PVR_MAX_DESCRIPTOR_SETS] = { false };
+   if (data->common.apple_desc_mem) {
+      /* the reserve: what is allocated after the descriptors and the push constants (system values, preamble) */
+      unsigned need = data->common.shareds + 8, size[PVR_MAX_DESCRIPTOR_SETS] = { 0 };
+      bool ok[PVR_MAX_DESCRIPTOR_SETS] = { false };
+      for (unsigned ds = 0; ds < layout->set_count; ++ds) {
+         const struct pvr_descriptor_set_layout *sl = vk_to_pvr_descriptor_set_layout(layout->set_layouts[ds]);
+         if (!(BITFIELD_BIT(stage) & sl->stage_flags) || !data->common.desc_sets[ds].used)
+            continue;
+         size[ds] = sl->size / sizeof(uint32_t);
+         ok[ds] = pvr_apple_set_texstate_low(data, sl, ds);
+         need += size[ds] + sl->dynamic_buffer_count * sizeof(struct pvr_buffer_descriptor) / sizeof(uint32_t) +
+                 (data->common.desc_sets[ds].apple_dyn ? 4 : 0);
+      }
+      if (data->common.push_consts.used > 0) {
+         unsigned pc = 0;
+         for (unsigned u = 0; u < layout->push_range_count; ++u)
+            if (mesa_to_vk_shader_stage(stage) & layout->push_ranges[u].stageFlags)
+               pc = MAX2(pc, layout->push_ranges[u].offset + layout->push_ranges[u].size);
+         /* compute: the workgroup count, three dwords (the dwords before it are skipped: apple_pc_skip) */
+         need += pc / 4 + (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs ? 3 : 0);
+      }
+      while (need > 256 || getenv("G4P_DESCMEM")) {
+         /*
+          * sets whose texture state is all in the low copies first; then (the stage does not fit in any case: it
+          * would be refused) the others, whose samples of uncopied state are then refused alone
+          */
+         unsigned big = ~0U;
+         for (unsigned pass = 0; pass < 2 && big == ~0U; pass++)
+            for (unsigned ds = 0; ds < layout->set_count; ++ds)
+               if (!apple_mem[ds] && (ok[ds] || (pass && need > 256)) && size[ds] > 2 &&
+                   (big == ~0U || size[ds] > size[big]))
+                  big = ds;
+         if (big == ~0U)
+            break;
+         apple_mem[big] = true;
+         need -= size[big] - 2;
+         if (getenv("G4P_WSIDBG") || getenv("G4P_SHDBG"))
+            mesa_loge("apple-g4p: stage %d descriptor set %u (%u dwords) kept in memory", stage, big, size[big]);
+      }
+   }
 
    /* Allocate shareds for the descriptors. */
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
@@ -2489,9 +2579,23 @@ static void pvr_setup_descriptors(pco_data *data,
       if (!desc_set_data->used)
          continue;
 
-      desc_set_range->start = data->common.shareds;
-      desc_set_range->count = desc_set_size_dw;
-      data->common.shareds += desc_set_size_dw;
+      if (apple_mem[desc_set]) {
+         desc_set_range->start = PCO_APPLE_DESC_VIRT_BASE + desc_set * PCO_APPLE_DESC_VIRT_SPAN;
+         desc_set_range->count = desc_set_size_dw;
+         assert(desc_set_size_dw <= PCO_APPLE_DESC_VIRT_SPAN);
+      } else {
+         desc_set_range->start = data->common.shareds;
+         desc_set_range->count = desc_set_size_dw;
+         data->common.shareds += desc_set_size_dw;
+      }
+      /* in memory, or read at a dynamic index (apple_dynidx): the set's address */
+      if (apple_mem[desc_set] || (data->common.apple_desc_mem && desc_set_data->apple_dyn && !getenv("G4P_NODYNMEM"))) {
+         /* + the address of the dynamic descriptors' upload when the set has any (two more) */
+         const unsigned n = set_layout->dynamic_buffer_count ? 4 : 2;
+         data->common.shareds = ALIGN_POT(data->common.shareds, 2);
+         desc_set_data->apple_addr = (pco_range){ .start = data->common.shareds, .count = n };
+         data->common.shareds += n;
+      }
 
       for (unsigned binding = 0; binding < set_layout->binding_count;
            ++binding) {

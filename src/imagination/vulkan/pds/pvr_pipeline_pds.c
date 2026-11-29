@@ -1620,6 +1620,7 @@ void pvr_pds_generate_descriptor_upload_program(
       case PVR_BUFFER_TYPE_SAMPLE_LOCATIONS:
       case PVR_BUFFER_TYPE_GLOBAL_SHMEM:
       case PVR_BUFFER_TYPE_APPLE_UBO:
+      case PVR_BUFFER_TYPE_APPLE_SETADDR:
       case PVR_BUFFER_TYPE_APPLE_SMP: {
          struct pvr_const_map_entry_special_buffer *special_buffer_entry;
 
@@ -1633,6 +1634,10 @@ void pvr_pds_generate_descriptor_upload_program(
 
          switch (buffer->type) {
          case PVR_BUFFER_TYPE_DYNAMIC:
+            special_buffer_entry->data = buffer->desc_set;
+            break;
+
+         case PVR_BUFFER_TYPE_APPLE_SETADDR:
             special_buffer_entry->data = buffer->desc_set;
             break;
 

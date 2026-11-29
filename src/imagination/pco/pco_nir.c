@@ -2863,6 +2863,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL);
 
    /* (vertex programs too: no address arithmetic, no null guard; 9.60) */
+   data->common.apple_desc_mem = ctx->apple_usc && !nir->info.internal && !getenv("G4P_NODESCMEM");
    data->common.apple_fs_ubo = (nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX) &&
                                ctx->apple_usc && !nir->info.internal &&
                                !getenv("G4P_NOFSUBO");

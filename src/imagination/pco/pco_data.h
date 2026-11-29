@@ -201,9 +201,20 @@ typedef struct _pco_binding_data {
 } pco_binding_data;
 
 /** PCO descriptor set data. */
+#define PCO_APPLE_DESC_VIRT_BASE 1024u
+#define PCO_APPLE_DESC_VIRT_SPAN 1024u
+
 typedef struct _pco_descriptor_set_data {
    pco_range range; /** Descriptor location range. */
    pco_range dynamic_range; /** Dynamic descriptor location range. */
+   /*
+    * apple-g4p (2026-11-29): a set kept in memory (the stage's shareds would pass the A8's 256): range is virtual
+    * (PCO_APPLE_DESC_VIRT_BASE + set * PCO_APPLE_DESC_VIRT_SPAN), its words are loaded from the set's address, which
+    * the descriptor program puts in these two shareds
+    */
+   pco_range apple_addr;
+   /* apple-g4p: a descriptor of the set is read at a dynamic index: its address in apple_addr too (pco_trans_nir.c apple_dynidx) */
+   bool apple_dyn;
 
    unsigned binding_count; /** Number of bindings. */
    pco_binding_data *bindings; /** Descriptor set bindings. */
@@ -222,7 +233,10 @@ typedef struct _pco_push_const_data {
 typedef struct _pco_common_data {
    /** apple-g4p: an A8 fragment shader, its constant-offset uniform buffer loads read from shareds (9.60). */
    bool apple_fs_ubo;
+   bool apple_desc_mem; /* apple-g4p: descriptor sets may stay in memory (pco_descriptor_set_data.apple_addr) */
    bool apple_stub; /* apple-g4p: not encodable, a minimal A8 program stands in (9.69) */
+   unsigned apple_spill_rounds; /* apple-g4p: register-allocation rounds that spilled (pco_ra.c) */
+   bool apple_form_refusal; /* apple-g4p: refused for an instruction form fewer temporaries cannot fix (no retry) */
    unsigned apple_pc_skip; /* apple-g4p: push-constant dwords not DMA'd (compute: the workgroup count alone) */
    void *apple_wg_ids; /* apple-g4p: compile-time only, the rebuilt workgroup IDs (pco_nir.c) */
    bool apple_num_wgs; /* apple-g4p: gl_NumWorkGroups read from the push constants (9.69) */

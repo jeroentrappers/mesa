@@ -33,6 +33,13 @@ set_resource_used(pco_common_data *common, unsigned desc_set, unsigned binding)
    binding_data->used = true;
 }
 
+/* apple-g4p: a descriptor of the set read at a dynamic array index (pco_data.h apple_dyn) */
+static void mark_dyn(pco_common_data *common, unsigned desc_set, nir_def *elem)
+{
+   if (desc_set < ARRAY_SIZE(common->desc_sets) && !nir_def_is_const(elem))
+      common->desc_sets[desc_set].apple_dyn = true;
+}
+
 /**
  * \brief Lowers load_vulkan_descriptor.
  *
@@ -57,6 +64,7 @@ static bool lower_load_vulkan_descriptor(nir_builder *b,
    nir_def *elem = vk_res_idx->src[0].ssa;
 
    set_resource_used(common, desc_set, binding);
+   mark_dyn(common, desc_set, elem);
 
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -111,6 +119,7 @@ static bool lower_tex_deref_to_binding(nir_builder *b,
    nir_def *elem = array_elem_from_deref(b, deref);
 
    set_resource_used(common, desc_set, binding);
+   mark_dyn(common, desc_set, elem);
 
    uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
    if (deref_src->src_type == nir_tex_src_texture_deref) {
@@ -186,6 +195,8 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
    unsigned desc_set = var->data.descriptor_set;
    unsigned binding = var->data.binding;
    set_resource_used(&data->common, desc_set, binding);
+   if (deref->deref_type == nir_deref_type_array)
+      mark_dyn(&data->common, desc_set, deref->arr.index.ssa);
 
    if (nir_intrinsic_format(intr) == PIPE_FORMAT_NONE)
       nir_intrinsic_set_format(intr, var->data.image.format);
