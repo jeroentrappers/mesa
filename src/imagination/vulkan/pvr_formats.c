@@ -825,14 +825,23 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       /* Default value is the minimum value found in all existing cores. */
       /* apple-g4p: one sample only (see pvr_physical_device.c, 9.69) */
       const uint32_t max_multisample =
-         pdevice->ws->features.apple_usc && !getenv("G4P_MSAA") ? 1
+         pdevice->ws->features.apple_usc && getenv("G4P_NOMSAA") ? 1
                                                                : PVR_GET_FEATURE_VALUE(&pdevice->dev_info, max_multisample, 4);
 
-      /* apple-g4p (G4P_MSAA=1): 1 and 4 samples (the captured 4x; 2x unmeasured), no 4x for 128-bit texels (Metal) */
+      /*
+       * apple-g4p: 1 and 4 samples (the captured 4x, re/MSAA-A8.md; 2x unmeasured), up to 64-bit texels (Metal),
+       * not for one-channel colour formats or RG8: those lost the device at 4x (GLES3 fbo.msaa.*.r8 / rg8 / r16f /
+       * r32f, 2026-11-29). G4P_MSAAALL=1: every format up to 64 bits; G4P_NOMSAA=1: one sample only.
+       */
+      const VkFormat f = info->format;
+      const bool apple_narrow = !vk_format_is_depth_or_stencil(f) &&
+                                (vk_format_get_nr_components(f) == 1 || f == VK_FORMAT_R8G8_UNORM ||
+                                 f == VK_FORMAT_R8G8_SNORM || f == VK_FORMAT_R8G8_UINT || f == VK_FORMAT_R8G8_SINT ||
+                                 f == VK_FORMAT_R8G8_SRGB);
+      const bool apple_4x = vk_format_get_blocksizebits(f) <= 64 && (!apple_narrow || getenv("G4P_MSAAALL"));
       const uint32_t max_sample_bits =
          pdevice->ws->features.apple_usc && max_multisample > 1
-            ? (vk_format_get_blocksizebits(info->format) > 64 ? VK_SAMPLE_COUNT_1_BIT
-                                                        : VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
+            ? (apple_4x ? VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT)
             : ((max_multisample << 1) - 1);
 
       const uint32_t max_array_layers =

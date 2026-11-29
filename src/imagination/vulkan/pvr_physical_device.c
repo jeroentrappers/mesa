@@ -624,18 +624,19 @@ static bool pvr_physical_device_get_properties(
 
    /* Default value based on the minimum value found in all existing cores. */
    /*
-    * apple-g4p (9.69): no MSAA on the A8 path yet (multisampled renders hung the GPU under the Vulkan CTS): one
-    * sample only until it is (G4P_MSAA=1 offers Rogue's count again)
+    * apple-g4p: 4x MSAA from Apple's captured words (re/MSAA-A8.md; 9.69's multisampled renders hung the GPU
+    * before them), on by default since 2026-11-29 (GLES3 / GLES3.1 multisample lists +60 passes); G4P_NOMSAA=1: one
+    * sample only
     */
    const uint32_t max_multisample =
-      pdevice->ws->features.apple_usc && !getenv("G4P_MSAA") ? 1 : PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4);
+      pdevice->ws->features.apple_usc && getenv("G4P_NOMSAA") ? 1 : PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4);
 
    UNUSED const uint32_t sub_pixel_precision =
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
 
    const uint32_t max_render_size = rogue_get_render_size_max(dev_info);
 
-   /* apple-g4p (G4P_MSAA=1): 1 and 4 samples, as the formats (pvr_formats.c; 2x is not measured) */
+   /* apple-g4p: 1 and 4 samples, as the formats (pvr_formats.c; 2x is not measured) */
    const uint32_t max_sample_bits = pdevice->ws->features.apple_usc && max_multisample > 1
                                        ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
                                        : ((max_multisample << 1) - 1);
