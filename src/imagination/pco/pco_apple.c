@@ -315,6 +315,16 @@ static unsigned src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scrat
  * a shared register move `0198 d ss (0x4100 | n >> 5 << 1) 0154 0038`, ss = 0x0181 | (n & 31) << 2 (iOS: sh0..11;
  * sh32..255: word 3 bits 3:1, g4pvk TRI=F with the UBO at sh36 / 64 / 100 / 128 / 164 / 204, 9.60)
  */
+/*
+ * 2026-11-30: fragment stores in the fragment bank-1 form `2110 (0x0100 | 2 data) (0x8100 | 2 pair) 4020` + wait,
+ * as the fragment load (iOS 8110): the 2510 form's fragment stores did not land (Vulkan 'frag' cases on the phone:
+ * 27 Fail -> Pass, none lost). G4P_NOFSST1=1: the 2510 form.
+ */
+static bool apple_fsst1(void)
+{
+   return !getenv("G4P_NOFSST1");
+}
+
 static bool enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
 {
    /*
@@ -1264,8 +1274,8 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             }
             if (c)
                enc_alu2(e, REG(p), p, four, ALU_IADD);
-            EMIT(e, e->fs && getenv("G4P_FSST1") ? 0x2110 : 0x2510, (uint16_t)((e->fs && getenv("G4P_FSST1") ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
-            if (e->fs && getenv("G4P_FSST1") && !getenv("G4P_FSSTNOWAIT"))
+            EMIT(e, e->fs && apple_fsst1() ? 0x2110 : 0x2510, (uint16_t)((e->fs && apple_fsst1() ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
+            if (e->fs && apple_fsst1() && !getenv("G4P_FSSTNOWAIT"))
                EMIT(e, 0x004d); /* the store done before anything else (a 3D job hung without, 2026-11-28) */
          }
          return !e->failed;
@@ -1307,8 +1317,8 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                enc_alu2(e, REG(t), base, four, ALU_IADD);
                a = t;
             }
-            EMIT(e, e->fs && getenv("G4P_FSST1") ? 0x2110 : 0x2510, (uint16_t)((e->fs && getenv("G4P_FSST1") ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
-            if (e->fs && getenv("G4P_FSST1") && !getenv("G4P_FSSTNOWAIT"))
+            EMIT(e, e->fs && apple_fsst1() ? 0x2110 : 0x2510, (uint16_t)((e->fs && apple_fsst1() ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
+            if (e->fs && apple_fsst1() && !getenv("G4P_FSSTNOWAIT"))
                EMIT(e, 0x004d);
          }
          return !e->failed;
