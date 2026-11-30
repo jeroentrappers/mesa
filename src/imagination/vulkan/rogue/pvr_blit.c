@@ -2313,8 +2313,9 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
       .depth = 1,
    };
 
-   assert(
-      !PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, gs_rta_support));
+   /* apple-g4p: the A8 renders layer 0 only, whatever dev_info says (pvr_rogue_CmdClearAttachments) */
+   assert(!PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, gs_rta_support) ||
+          cmd_buffer->device->ws->features.apple_usc);
 
    /* From the Vulkan 1.3.229 spec VUID-VkClearAttachment-aspectMask-00019:
     *
@@ -2989,9 +2990,12 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
       VkExtent3D mip_extent;
       pvr_calc_mip_level_extents(image, level, &mip_extent);
 
-      for (uint32_t r = 0; r < rectCount; r++) {
-         if (pRects[r].baseArrayLayer)
-            continue; /* no layered rendering on the A8 */
+      /*
+       * 2026-11-30: every layer of the rect (the A8 renders layer 0 only, but a transfer fill reaches any layer:
+       * CTS image_clearing clear_color_attachment.multiple_layers / cube_layers)
+       */
+      for (uint32_t r = 0; r < rectCount; r++)
+      for (uint32_t l = pRects[r].baseArrayLayer; l < pRects[r].baseArrayLayer + MAX2(pRects[r].layerCount, 1); l++) {
          struct pvr_transfer_cmd *transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
          if (!transfer_cmd) {
             vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -3002,7 +3006,7 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
             transfer_cmd->clear_color[i].ui = cv.uint32[i];
          const VkOffset3D offset = { 0 };
          pvr_setup_transfer_surface(cmd_buffer->device, &transfer_cmd->dst, &transfer_cmd->scissor, image,
-                                    iview->vk.base_array_layer, level, &offset, &mip_extent, 0, image->vk.format,
+                                    iview->vk.base_array_layer + l, level, &offset, &mip_extent, 0, image->vk.format,
                                     aspect);
          transfer_cmd->scissor = pRects[r].rect;
          if (pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd) != VK_SUCCESS) {
@@ -3041,6 +3045,47 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
     * only, other layers skipped with a warning. G4P_LAYERS=1 keeps them.
     */
    VkClearRect apple_rects[16];
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_LAYERS") && !getenv("G4P_NOLAYERCLEAR")) {
+      /* 2026-11-30: a clear of layers past 0 goes by render split, every layer filled by transfer */
+      bool layered = false;
+      for (uint32_t i = 0; i < rectCount; i++)
+         layered |= pRects[i].baseArrayLayer || pRects[i].layerCount > 1;
+      if (layered && apple_split_clear(cmd_buffer, commandBuffer, attachmentCount, pAttachments, rectCount, pRects))
+         return;
+      /*
+       * a render pass object (no saved dynamic rendering): the layers past 0 as deferred transfer fills after the
+       * render (the A8 renders layer 0 only, so nothing draws them in between); layer 0 continues below
+       */
+      if (layered && !state->current_sub_cmd->is_dynamic_render && state->render_pass_info.pass) {
+         const struct pvr_render_pass_info *pi = &state->render_pass_info;
+         const struct pvr_renderpass_hwsetup_subpass *hw_pass = pvr_arch_get_hw_subpass(pi->pass, pi->subpass_idx);
+         const struct pvr_render_subpass *sp = &pi->pass->subpasses[hw_pass->index];
+         const struct pvr_renderpass_hwsetup_render *hw_render =
+            pvr_arch_pass_info_get_hw_render(pi, sub_cmd->hw_render_idx);
+         for (uint32_t a = 0; a < attachmentCount; a++) {
+            const VkClearAttachment *ca = &pAttachments[a];
+            if (ca->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+               if (ca->colorAttachment >= sp->color_count ||
+                   sp->color_attachments[ca->colorAttachment] == VK_ATTACHMENT_UNUSED)
+                  continue;
+            } else if (hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED) {
+               continue;
+            }
+            for (uint32_t i = 0; i < rectCount; i++) {
+               if (!pRects[i].baseArrayLayer && pRects[i].layerCount <= 1)
+                  continue;
+               if (getenv("G4P_WSIDBG"))
+                  mesa_loge("g4p: deferred layer clear: rect %u layers %u+%u, view mask %#x", i, pRects[i].baseArrayLayer,
+                            pRects[i].layerCount, hw_render->view_mask);
+               VkResult r = pvr_add_deferred_rta_clear(cmd_buffer, ca, &pRects[i], false);
+               if (r != VK_SUCCESS) {
+                  pvr_cmd_buffer_set_error_unwarned(cmd_buffer, r);
+                  return;
+               }
+            }
+         }
+      }
+   }
    if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_LAYERS")) {
       uint32_t n = 0;
       bool dropped = false;
