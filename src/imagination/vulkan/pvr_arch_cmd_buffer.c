@@ -5158,7 +5158,9 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       uint32_t n = 0;
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
          n += pRenderingInfo->pColorAttachments[i].imageView != VK_NULL_HANDLE;
-      if (pRenderingInfo->layerCount > 1 && !getenv("G4P_LAYERS")) {
+      /* 2026-11-30: layerCount is ignored with a view mask (multiview: one render per view); G4P_NOMULTIVIEW=1 refuses */
+      if (pRenderingInfo->layerCount > 1 && !getenv("G4P_LAYERS") &&
+          (!pRenderingInfo->viewMask || getenv("G4P_NOMULTIVIEW"))) {
          mesa_loge("apple-g4p: rendering %u layers not supported yet", pRenderingInfo->layerCount);
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
          return;
@@ -11724,7 +11726,11 @@ void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
                                       VkQueryPool queryPool,
                                       uint32_t query)
 {
-   UNREACHABLE("Timestamp queries are not supported.");
+   /*
+    * apple-g4p: timestampValidBits is 0, so a timestamp write is not valid usage; CTS multiview queries write one
+    * anyway and check the values only in their _and_timestamps variants (NotSupported). Nothing is written, the query
+    * stays unavailable (was UNREACHABLE: undefined behaviour in a release build).
+    */
 }
 
 VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)

@@ -63,6 +63,10 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: /* apple-g4p: CPU-counted (9.69) */
       return 1u;
 
+   case VK_QUERY_TYPE_TIMESTAMP:
+      /* timestampValidBits is 0, but a pool may still be made (CTS multiview queries make one and write it) */
+      return 1u;
+
    default:
       break;
    }
@@ -136,6 +140,7 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
 
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TIMESTAMP: /* storage only: timestamps are never written (CmdWriteTimestamp2) */
       return pvr_occlusion_query_pool_setup(device, pool);
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
@@ -166,6 +171,7 @@ static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
 
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TIMESTAMP:
       pvr_occlusion_query_pool_cleanup(pool);
       break;
 
@@ -390,6 +396,7 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
 
       switch (pool->query_type) {
       case VK_QUERY_TYPE_OCCLUSION:
+      case VK_QUERY_TYPE_TIMESTAMP:
          pvr_occlusion_query_pool_get_result(device, pool, query_idx, &count);
          break;
 
