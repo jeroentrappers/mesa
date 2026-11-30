@@ -1333,6 +1333,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
        * G4P_NOVTXSTORES=1: off.
        */
       supported_features.vertexPipelineStoresAndAtomics = !getenv("G4P_NOVTXSTORES");
+      /* 2026-11-30 test: fragment-stage stores / atomics off (G4P_NOFRAGSTORES=1) */
+      if (getenv("G4P_NOFRAGSTORES"))
+         supported_features.fragmentStoresAndAtomics = false;
    }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,
