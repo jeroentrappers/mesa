@@ -2944,6 +2944,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (ctx->apple_usc && nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info && !internal && !getenv("G4P_NOSWXFB")) {
       const nir_lower_xfb_to_stores_options xo = { .address_format = nir_address_format_64bit_global,
                                                    .keep_outputs = true };
+      /* fold constant io offsets into the base first (gl_ClipDistance[i]: nir_io_add_intrinsic_xfb_info wants offset 0) */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_io_add_intrinsic_xfb_info);
       NIR_PASS(_, nir, nir_lower_xfb_to_stores, &xo);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_xfb_sysvals, nir_metadata_none, data);
