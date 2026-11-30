@@ -4744,6 +4744,9 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
             pbe_emits++;
          } else if (!attachment->is_pbe_downscalable) {
             surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
+         } else if (pvr_apple_f16_outputs && !getenv("G4P_PBERESOLVE2")) {
+            /* apple-g4p (2026-11-30): the source stored too: a transfer resolve (pvr_arch_hw_pass.c, the same rule) */
+            surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
          } else {
             surface->resolve_type = PVR_RESOLVE_TYPE_INVALID;
          }

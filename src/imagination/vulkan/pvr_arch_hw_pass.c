@@ -1268,6 +1268,13 @@ static VkResult pvr_close_render(const struct pvr_device *device,
             } else if (resolve_src->remaining_count == 0U) {
                eot_attach->resolve_type = PVR_RESOLVE_TYPE_PBE;
                hw_render->pbe_emits++;
+            } else if (pvr_apple_f16_outputs && !getenv("G4P_PBERESOLVE2")) {
+               /*
+                * apple-g4p (2026-11-30): the multisampled source is stored too: resolved by a transfer from it.
+                * Apple's 4x end of tile is captured resolving only (re/MSAA-A8.md); a store and a resolve emit in one
+                * end of tile came out as noise (GLES3 fbo.msaa). G4P_PBERESOLVE2=1: the second PBE emit.
+                */
+               eot_attach->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
             } else {
                eot_attach->resolve_type = PVR_RESOLVE_TYPE_INVALID;
             }

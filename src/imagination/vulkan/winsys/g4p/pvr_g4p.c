@@ -1631,6 +1631,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          zero_mbg[3] = 0;
          mbg = zero_mbg;
       }
+      if (getenv("G4P_RENDERLOG"))
+         mesa_loge("g4p: render %ux%u isp_aa %u: %s", w, h, isp_aa & 3,
+                   load_usc ? (mrtn ? "load (several targets)" : "load") : mbg ? "clear / background" : "no background");
       if (mbg) {
          uint32_t *bgd = (uint32_t *)(m + ST_BGD);
          const uint64_t src = ((uint64_t)mbg[1] << 32 | mbg[0]) & 0xffffffffffULL;
