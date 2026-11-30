@@ -2868,6 +2868,12 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
       if (pAttachments[k].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
          return false;
    }
+   /*
+    * 2026-11-30: a render begun without clear values (no attachment with a clear load op: clear_values NULL, the
+    * store below segfaulted; CTS renderpass attachment / amber clears, Crash): not this path
+    */
+   if (!pass_info->clear_values)
+      return false;
    for (uint32_t k = 0; k < attachmentCount; k++) {
       const uint32_t local = pAttachments[k].colorAttachment;
       uint32_t global;
@@ -2877,6 +2883,9 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
          global = hw_render->color_init[local].index;
       else
          return false;
+      /* 2026-11-30: a clear of an unused attachment has no effect (indexed clear_values with ~0: CTS unused_clear_attachments Crash) */
+      if (global == VK_ATTACHMENT_UNUSED)
+         continue;
       for (uint32_t v = 0; v < ls->load_op_count; v++) {
          struct pvr_load_op *lo = &ls->load_ops[v];
          const uint32_t n = lo->is_hw_object ? lo->hw_render->color_init_count : lo->subpass->color_count;
