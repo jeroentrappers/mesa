@@ -2801,6 +2801,13 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
     */
    if (getenv("G4P_TILEBUF"))
       g->dev_info.features.has_eight_output_registers = false;
+   /*
+    * 2026-11-30: no render target arrays on the A8 (layer 0 only): GX6250's gs_rta_support sent multi-layer clears
+    * through the layered geometry clear (TA did not finish: CTS image_clearing multiple_layers / cube_layers hung).
+    * Without it Mesa's non-RTA paths apply (deferred transfer clears of the other layers). G4P_RTA=1: keep it.
+    */
+   if (!getenv("G4P_RTA"))
+      g->dev_info.features.has_gs_rta_support = false;
 
    result = g4p_heap_init(g, &g->pds_heap, G4P_CODE_BASE, G4P_STATIC_VA + G4P_STATIC_SIZE, G4P_PDS_END);
    if (result == VK_SUCCESS)
