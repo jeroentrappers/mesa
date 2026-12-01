@@ -2037,9 +2037,16 @@ static unsigned apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_
    const struct util_format_description *d = util_format_description(pf);
    const int fc = util_format_get_first_non_void_channel(pf);
    if (!d || fc < 0 || util_format_is_pure_integer(pf) || d->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
-       d->channel[fc].size > 16 || d->channel[fc].type == UTIL_FORMAT_TYPE_FLOAT ||
-       (d->block.bits == 16 && d->nr_channels >= 3))
+       d->channel[fc].size > 16 || d->channel[fc].type == UTIL_FORMAT_TYPE_FLOAT)
       return 0;
+   /* 565 / 5551 / 4444: the fragment program packs them into the format's 16-bit word, one register */
+   if (d->block.bits == 16 && d->nr_channels >= 3) {
+      uint16_t w = 0;
+      util_format_pack_rgba(pf, &w, v.float32, 1);
+      memset(out, 0, 4 * sizeof(uint32_t));
+      out[0] = w;
+      return 1;
+   }
    /* channel k of the format = the logical component its swizzle names */
    float ch[4] = { 0, 0, 0, 1 };
    for (unsigned k = 0; k < 4; k++) {
