@@ -29,6 +29,7 @@
 
 #include <c11/threads.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/memfd.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -167,6 +168,8 @@ void drm_shim_fd_unregister(int fd)
       return;
 
    _mesa_hash_table_destroy(shim_fd->handles, handle_delete_fxn);
+   if (shim_fd->prime_bo)
+      drm_shim_bo_put(shim_fd->prime_bo);
    free(shim_fd);
 }
 
@@ -277,6 +280,63 @@ drm_shim_ioctl_syncobj_create(int fd, unsigned long request, void *arg)
    return 0;
 }
 
+/*
+ * PRIME: an export is a memfd of the BO's size (lseek() gives the size) registered as a shim fd that remembers the
+ * BO; mmap() of it maps the BO's memory, an import gives a handle to the same BO.
+ */
+static int
+drm_shim_ioctl_prime_handle_to_fd(int fd, unsigned long request, void *arg)
+{
+   struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+   struct drm_prime_handle *args = arg;
+   struct shim_bo *bo = drm_shim_bo_lookup(shim_fd, args->handle);
+
+   if (!bo)
+      return -ENOENT;
+   int pfd = memfd_create("shim prime", (args->flags & DRM_CLOEXEC) ? MFD_CLOEXEC : 0);
+   if (pfd < 0 || ftruncate(pfd, bo->size)) {
+      drm_shim_bo_put(bo);
+      return -ENOMEM;
+   }
+   drm_shim_fd_register(pfd, NULL);
+   drm_shim_fd_lookup(pfd)->prime_bo = bo; /* the lookup's reference */
+   args->fd = pfd;
+   return 0;
+}
+
+static int
+drm_shim_ioctl_prime_fd_to_handle(int fd, unsigned long request, void *arg)
+{
+   struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+   struct drm_prime_handle *args = arg;
+   struct shim_fd *pfd = drm_shim_fd_lookup(args->fd);
+
+   if (!pfd || !pfd->prime_bo)
+      return -EINVAL;
+   args->handle = drm_shim_bo_get_handle(shim_fd, pfd->prime_bo);
+   return 0;
+}
+
+/* syncobj export: any real fd (nothing is ever pending on the shim); an import gives a handle again */
+static int
+drm_shim_ioctl_syncobj_handle_to_fd(int fd, unsigned long request, void *arg)
+{
+   struct drm_syncobj_handle *args = arg;
+
+   args->fd = memfd_create("shim syncobj", MFD_CLOEXEC);
+   return args->fd < 0 ? -ENOMEM : 0;
+}
+
+static int
+drm_shim_ioctl_syncobj_fd_to_handle(int fd, unsigned long request, void *arg)
+{
+   struct drm_syncobj_handle *args = arg;
+
+   if (!(args->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE))
+      args->handle = 1;
+   return 0;
+}
+
 static int
 drm_shim_ioctl_stub(int fd, unsigned long request, void *arg)
 {
@@ -288,10 +348,12 @@ ioctl_fn_t core_ioctls[] = {
    [_IOC_NR(DRM_IOCTL_GET_UNIQUE)] = drm_shim_ioctl_get_unique,
    [_IOC_NR(DRM_IOCTL_GET_CAP)] = drm_shim_ioctl_get_cap,
    [_IOC_NR(DRM_IOCTL_GEM_CLOSE)] = drm_shim_ioctl_gem_close,
+   [_IOC_NR(DRM_IOCTL_PRIME_HANDLE_TO_FD)] = drm_shim_ioctl_prime_handle_to_fd,
+   [_IOC_NR(DRM_IOCTL_PRIME_FD_TO_HANDLE)] = drm_shim_ioctl_prime_fd_to_handle,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_CREATE)] = drm_shim_ioctl_syncobj_create,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_DESTROY)] = drm_shim_ioctl_stub,
-   [_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)] = drm_shim_ioctl_stub,
-   [_IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)] = drm_shim_ioctl_stub,
+   [_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)] = drm_shim_ioctl_syncobj_handle_to_fd,
+   [_IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)] = drm_shim_ioctl_syncobj_fd_to_handle,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)] = drm_shim_ioctl_stub,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_TRANSFER)] = drm_shim_ioctl_stub,
    [_IOC_NR(DRM_IOCTL_SYNCOBJ_RESET)] = drm_shim_ioctl_stub,
@@ -451,6 +513,13 @@ drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
        offset >= shim_device.iomem_region.start &&
        offset + length <= shim_device.iomem_region.start + shim_device.iomem_region.size) {
       return shim_device.iomem_region.mmap(length, prot, flags, offset);
+   }
+
+   if (shim_fd->prime_bo) {
+      struct shim_bo *pbo = shim_fd->prime_bo;
+      if (offset < 0 || offset + length > pbo->size)
+         return MAP_FAILED;
+      return mmap(NULL, length, prot, flags, shim_device.mem_fd, pbo->mem_addr + offset);
    }
 
    mtx_lock(&shim_device.lock);

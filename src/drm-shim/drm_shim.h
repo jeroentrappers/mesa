@@ -82,6 +82,8 @@ struct shim_fd {
    mtx_t handle_lock;
    /* mapping from int gem handle to struct shim_bo *. */
    struct hash_table *handles;
+   /* a PRIME export (a dma-buf stand-in): mmap of this fd maps this BO */
+   struct shim_bo *prime_bo;
 };
 
 struct shim_bo {
