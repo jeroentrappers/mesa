@@ -1316,6 +1316,76 @@ static nir_def *apple_image_pack(nir_builder *b, enum pipe_format f, nir_def *v,
    return nir_vec(b, words, *nwords);
 }
 
+/*
+ * apple-g4p (2026-12-01): apple_image_pack() for a formatless store: the format's memory form from the descriptor
+ * (@info: the meta PCK_INFO word >> PVR_APPLE_FMTLESS_SHIFT, common/pvr_apple_wide.h), the data type from the shader
+ * (@base). Every candidate packing is computed and the descriptor's is selected: no control flow. Returns 4 words
+ * (those past the texel's are not stored).
+ */
+static nir_def *apple_image_pack_rt(nir_builder *b, nir_def *info, nir_def *v, nir_alu_type base)
+{
+   static const unsigned b8[4] = { 8, 8, 8, 8 }, b16[4] = { 16, 16, 16, 16 };
+   nir_def *size = nir_ubitfield_extract_imm(b, info, 5, 2);
+   nir_def *n1 = nir_ubitfield_extract_imm(b, info, 7, 2);
+   nir_def *cls = nir_ubitfield_extract_imm(b, info, 9, 3);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *c[4];
+   v = nir_pad_vector_imm_int(b, v, 0, 4);
+   for (unsigned i = 0; i < 4; i++) /* the channels past the format's count: 0 (a wide slot's unused bytes) */
+      c[i] = i ? nir_bcsel(b, nir_uge_imm(b, n1, i), nir_channel(b, v, i), zero) : nir_channel(b, v, 0);
+   nir_def *vz = nir_vec(b, c, 4);
+   nir_def *i16 = vz, *i8 = vz;
+   if (base == nir_type_float) {
+      nir_def *h[4];
+      for (unsigned i = 0; i < 4; i++)
+         h[i] = nir_iand_imm(b, nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, vz, i), nir_imm_float(b, 0))), 0xffff);
+      nir_def *f16 = nir_vec(b, h, 4);
+      nir_def *un16 = nir_format_float_to_unorm(b, vz, b16), *sn16 = nir_format_float_to_snorm(b, vz, b16);
+      nir_def *un8 = nir_format_float_to_unorm(b, vz, b8), *sn8 = nir_format_float_to_snorm(b, vz, b8);
+      i16 = nir_bcsel(b, nir_ieq_imm(b, cls, 1), un16, nir_bcsel(b, nir_ieq_imm(b, cls, 2), sn16, f16));
+      i8 = nir_bcsel(b, nir_ieq_imm(b, cls, 2), sn8, un8);
+   }
+   nir_def *w16 = nir_vec4(b, nir_format_pack_uint(b, nir_channels(b, i16, 0x3), b16, 2),
+                           nir_format_pack_uint(b, nir_channels(b, i16, 0xc), b16, 2), zero, zero);
+   nir_def *w8 = nir_vec4(b, nir_format_pack_uint(b, i8, b8, 4), zero, zero, zero);
+   return nir_bcsel(b, nir_ieq_imm(b, size, 3), vz, nir_bcsel(b, nir_ieq_imm(b, size, 2), w16, w8));
+}
+
+/* apple_image_unpack() for a formatless load: @words the texel's 4 words (those past it: anything), see above */
+static nir_def *apple_image_unpack_rt(nir_builder *b, nir_def *info, nir_def *words, nir_alu_type base)
+{
+   static const unsigned b8[4] = { 8, 8, 8, 8 }, b16[4] = { 16, 16, 16, 16 };
+   nir_def *size = nir_ubitfield_extract_imm(b, info, 5, 2);
+   nir_def *n1 = nir_ubitfield_extract_imm(b, info, 7, 2);
+   nir_def *cls = nir_ubitfield_extract_imm(b, info, 9, 3);
+   const bool flt = base == nir_type_float;
+   nir_def *c[4];
+   for (unsigned i = 0; i < 4; i++) {
+      nir_def *w32 = nir_channel(b, words, i);
+      nir_def *w16 = nir_channel(b, words, i / 2), *w8 = nir_channel(b, words, 0);
+      nir_def *u16 = nir_ubitfield_extract_imm(b, w16, (i % 2) * 16, 16);
+      nir_def *s16 = nir_ibitfield_extract_imm(b, w16, (i % 2) * 16, 16);
+      nir_def *u8 = nir_ubitfield_extract_imm(b, w8, i * 8, 8);
+      nir_def *s8 = nir_ibitfield_extract_imm(b, w8, i * 8, 8);
+      nir_def *v16, *v8;
+      if (flt) {
+         nir_def *f16 = nir_channel(b, nir_unpack_half_2x16(b, u16), 0);
+         v16 = nir_bcsel(b, nir_ieq_imm(b, cls, 1), nir_format_unorm_to_float(b, u16, b16),
+                         nir_bcsel(b, nir_ieq_imm(b, cls, 2), nir_format_snorm_to_float(b, s16, b16), f16));
+         v8 = nir_bcsel(b, nir_ieq_imm(b, cls, 2), nir_format_snorm_to_float(b, s8, b8),
+                        nir_format_unorm_to_float(b, u8, b8));
+      } else {
+         v16 = nir_bcsel(b, nir_ieq_imm(b, cls, 4), s16, u16);
+         v8 = nir_bcsel(b, nir_ieq_imm(b, cls, 4), s8, u8);
+      }
+      nir_def *v = nir_bcsel(b, nir_ieq_imm(b, size, 3), w32, nir_bcsel(b, nir_ieq_imm(b, size, 2), v16, v8));
+      /* the missing channels: 0, 0, 0, 1 */
+      nir_def *dflt = i == 3 ? (flt ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1)) : nir_imm_int(b, 0);
+      c[i] = i ? nir_bcsel(b, nir_uge_imm(b, n1, i), v, dflt) : v;
+   }
+   return nir_vec(b, c, 4);
+}
+
 static nir_def *apple_image_unpack(nir_builder *b, enum pipe_format f, nir_def *words)
 {
    const struct util_format_description *d = util_format_description(f);
@@ -1349,6 +1419,15 @@ static nir_def *apple_image_unpack(nir_builder *b, enum pipe_format f, nir_def *
       c[i] = nir_channel(b, r, i);
    return nir_vec(b, c, 4);
 }
+/* whether @instr is inside a loop */
+static bool apple_instr_in_loop(nir_instr *instr)
+{
+   for (nir_cf_node *n = &instr->block->cf_node; n; n = n->parent)
+      if (n->type == nir_cf_node_loop)
+         return true;
+   return false;
+}
+
 static bool
 lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -1509,6 +1588,36 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       coords = nir_vector_insert_imm(b, coords, z, 2);
    }
 
+   /*
+    * apple-g4p (2026-12-01): a formatless store taken by the memory path below (apple_image_pack_rt()). Not inside a
+    * loop of a compute program: on the phone the three robustness2 no_fmt_qual dontunroll .comp cases (1D / 3D,
+    * the stores in a loop) lost the device ("compute job did not finish") while the unrolled ones and the vertex
+    * dontunroll one passed; the formatted path's dontunroll storage_image .comp cases hang as well (fan-robust2
+    * Crash), so the encoder's stores in a compute loop are the suspect, not the packing. Those stay refused as
+    * before. G4P_FMTLESSCSLOOP=1: in compute loops too.
+    */
+   const bool apple_cs_loop = b->shader->info.stage == MESA_SHADER_COMPUTE && apple_instr_in_loop(&intr->instr) &&
+                              !getenv("G4P_FMTLESSCSLOOP");
+   const bool apple_fmtless_mem =
+      ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !getenv("G4P_NOFMTLESSMEM") && !msaa && write_data &&
+      !apple_cs_loop &&
+      format == PIPE_FORMAT_NONE &&
+      (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
+       image_dim == GLSL_SAMPLER_DIM_BUF || (image_dim == GLSL_SAMPLER_DIM_1D && !getenv("G4P_NOIMG1D")));
+   /*
+    * and a formatless load of a 1D image (its sample is refused on the A8). Other formatless loads keep the sample,
+    * which reads the format from the state: it encodes in most compute programs (Vulkan image.load_store
+    * .without_format) but not in all (.without_any_format 2d / 3d: smp refused). G4P_FMTLESSLDMEM=1: every
+    * vertex / compute formatless load from memory too (opt-in: it changes programs that encoded).
+    */
+   const bool apple_fmtless_ld =
+      ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !getenv("G4P_NOFMTLESSMEM") && !msaa && !apple_cs_loop &&
+      intr->intrinsic == nir_intrinsic_image_deref_load && format == PIPE_FORMAT_NONE &&
+      ((image_dim == GLSL_SAMPLER_DIM_1D && !getenv("G4P_NOIMG1D")) ||
+       (b->shader->info.stage != MESA_SHADER_FRAGMENT && getenv("G4P_FMTLESSLDMEM") &&
+        (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
+         image_dim == GLSL_SAMPLER_DIM_BUF)));
+
    if (write_data) {
       assert(intr->num_components == 4);
       assert(write_data->num_components == 4);
@@ -1556,7 +1665,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                }
             }
          }
-      } else {
+      } else if (!apple_fmtless_mem) {
          /* Formatless write. */
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
                                                    PCO_IMAGE_META_COUNT,
@@ -2004,6 +2113,73 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          nir_def *v = apple_image_unpack(b, apple_fmt, words);
          nir_def_rewrite_uses(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
       }
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+
+   /*
+    * apple-g4p (2026-12-01): a formatless store as the memory store above, packed at run time from the format's
+    * memory form in the descriptor (apple_image_pack_rt(), common/pvr_apple_wide.h); dropped for formats without one
+    * (and for null descriptors: their meta is zero). G4P_NOFMTLESSMEM=1: the Rogue form (pck.prog, refused).
+    */
+   if (apple_fmtless_mem || apple_fmtless_ld) {
+      assert(image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_1D);
+      nir_def *tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
+                                                .binding = binding);
+      nir_def *info = nir_ushr_imm(b, nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO), PVR_APPLE_FMTLESS_SHIFT);
+      nir_def *bpp = nir_iand_imm(b, info, 0x1f);
+      nir_def *ic = int_coords;
+      nir_def *x = nir_channel(b, ic, 0), *y = ic->num_components > 1 ? nir_channel(b, ic, 1) : nir_imm_int(b, 0);
+      nir_def *layer = is_array ? int_array_index
+                       : image_dim == GLSL_SAMPLER_DIM_3D && ic->num_components > 2 ? nir_channel(b, ic, 2)
+                                                                                     : nir_imm_int(b, 0);
+      nir_def *stride = usclib_apple_tex_state_stride(b, tex_state); /* pixels */
+      nir_def *layer_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+      nir_def *tall = nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0);
+      nir_def *layer_bytes = nir_bcsel(b, tall, nir_imul(b, nir_iand_imm(b, layer_meta, 0x7fffffff),
+                                                          nir_imul(b, stride, bpp)),
+                                       layer_meta);
+      nir_def *off = nir_iadd(b, nir_imul(b, nir_iadd(b, nir_imul(b, y, stride), x), bpp),
+                              nir_imul(b, layer, layer_bytes));
+      nir_def *base = usclib_tex_state_address(b, tex_state);
+      data->common.uses.usclib = true;
+      if (apple_fmtless_ld) {
+         /*
+          * one word load each, a word past the texel's reading word 0 again; no memory form (and a null descriptor,
+          * whose meta is zero: Zink has no null guard for images): no load, zeros
+          */
+         nir_def *zero4 = nir_imm_zero(b, 4, 32);
+         nir_if *nif = nir_push_if(b, nir_ine_imm(b, bpp, 0));
+         nir_def *nw = nir_ushr_imm(b, bpp, 2), *w[4];
+         for (unsigned k = 0; k < 4; k++) {
+            nir_def *o = k ? nir_iadd(b, off, nir_bcsel(b, nir_ult(b, nir_imm_int(b, k), nw), nir_imm_int(b, 4 * k),
+                                                        nir_imm_int(b, 0)))
+                           : off;
+            w[k] = nir_load_global_2x32(b, 1, 32, nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1), o),
+                                        .align_mul = 4);
+         }
+         nir_def *v = apple_image_unpack_rt(b, info, nir_vec(b, w, 4), nir_alu_type_get_base_type(type));
+         nir_pop_if(b, nif);
+         v = nir_if_phi(b, v, zero4);
+         nir_def_rewrite_uses(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
+         nir_instr_remove(&intr->instr);
+         return true;
+      }
+      nir_def *words = apple_image_pack_rt(b, info, intr->src[3].ssa, nir_alu_type_get_base_type(type));
+      nir_push_if(b, nir_ine_imm(b, bpp, 0));
+      {
+         /* bpp / 4 words; a word past the texel's stores word 0 again at the texel (no control flow per word) */
+         nir_def *nw = nir_ushr_imm(b, bpp, 2);
+         for (unsigned w = 0; w < 4; w++) {
+            nir_def *in = w ? nir_ult(b, nir_imm_int(b, w), nw) : NULL;
+            nir_def *o = w ? nir_iadd(b, off, nir_bcsel(b, in, nir_imm_int(b, 4 * w), nir_imm_int(b, 0))) : off;
+            nir_def *d = w ? nir_bcsel(b, in, nir_channel(b, words, w), nir_channel(b, words, 0))
+                           : nir_channel(b, words, 0);
+            nir_def *addr = nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1), o);
+            nir_store_global_2x32(b, d, addr, .write_mask = 0x1, .align_mul = 4);
+         }
+      }
+      nir_pop_if(b, NULL);
       nir_instr_remove(&intr->instr);
       return true;
    }

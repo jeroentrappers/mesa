@@ -1770,6 +1770,16 @@ static nir_def *apple_spread16(nir_builder *b, nir_def *x)
    return x;
 }
 
+static bool apple_lower_usub_sat(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->op != nir_op_usub_sat || alu->def.bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0), *s = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def_replace(&alu->def, nir_bcsel(b, nir_ult(b, a, s), nir_imm_zero(b, a->num_components, 32), nir_isub(b, a, s)));
+   return true;
+}
+
 static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
    if (alu->def.bit_size != 32)
@@ -3212,6 +3222,17 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_var_mem_push_const | nir_var_mem_shared,
             NULL,
             NULL);
+
+   /*
+    * apple-g4p (2026-12-01): usub_sat as a compare and a select. pco's form is uadd_sat's group (a 64-bit add of
+    * -b and a, its high word tested), and the encoder's select reads that group's high word as zero: the result was
+    * a - b always (an SSBO's runtime array length after a header, nir_lower_explicit_io's usub_sat(size, offset):
+    * 0xfffffff0 / stride for a null or short buffer; Vulkan robustness2 storage_buffer* null_descriptor
+    * ssbo0_1_pad.val.length()). uadd_sat has the same lowering (apple_lower_alu), before this point.
+    * G4P_NOUSUBSAT=1: pco's form.
+    */
+   if (ctx->apple_usc && !getenv("G4P_NOUSUBSAT"))
+      NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_usub_sat, nir_metadata_control_flow, NULL);
 
    /* (vertex programs too: no address arithmetic, no null guard; 9.60) */
    data->common.apple_desc_mem = ctx->apple_usc && !nir->info.internal && !getenv("G4P_NODESCMEM");
