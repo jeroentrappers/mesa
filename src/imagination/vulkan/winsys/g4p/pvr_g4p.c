@@ -391,18 +391,34 @@ static VkResult g4p_buffer_get_fd(struct pvr_winsys_bo *pbo, int *const fd_out)
    return VK_SUCCESS;
 }
 
+/*
+ * 2026-12-01: imported buffers (PRIME: the display's carve-out buffers, which also back every exportable allocation,
+ * pvr_device.c; or another device's export) are mapped through their dma-buf (adp-t7000 and apple-g4p both implement
+ * the dma-buf mmap). apple-g4p has no CPU mapping of an import (its import is an sg table), and every transfer runs on
+ * the CPU (pvr_arch_job_transfer.c apple_cpu_transfer): without this a copy / clear / blit of external memory was
+ * silently skipped (CTS synchronization* cross_instance / signal_order.shared_*: "Memory contents don't match").
+ * G4P_NOIMPORTMAP=1: imports unmapped, as before.
+ */
+static bool g4p_import_map_ok(const struct g4p_bo *bo)
+{
+   return bo->dmabuf_fd >= 0 && !getenv("G4P_NOIMPORTMAP");
+}
+
 static VkResult g4p_buffer_map(struct pvr_winsys_bo *pbo, void *addr)
 {
    struct g4p_bo *bo = to_g4p_bo(pbo);
    void *map;
    VkResult result;
 
-   if (pbo->is_imported) {
+   if (pbo->is_imported && !g4p_import_map_ok(bo)) {
       mesa_loge("apple-g4p: map of an imported buffer (%" PRIu64 " bytes) refused", (uint64_t)pbo->size);
       return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED); /* no CPU mapping through apple-g4p */
    }
-   result = pvr_mmap(addr, pbo->size, PROT_READ | PROT_WRITE, MAP_SHARED, pbo->ws->render_fd, bo->mmap_offset,
-                     &map);
+   if (pbo->is_imported)
+      result = pvr_mmap(addr, pbo->size, PROT_READ | PROT_WRITE, MAP_SHARED, bo->dmabuf_fd, 0, &map);
+   else
+      result = pvr_mmap(addr, pbo->size, PROT_READ | PROT_WRITE, MAP_SHARED, pbo->ws->render_fd, bo->mmap_offset,
+                        &map);
    if (result != VK_SUCCESS) {
       mesa_loge("apple-g4p: mmap of %" PRIu64 " bytes at offset %#" PRIx64 " failed (errno %d)", (uint64_t)pbo->size,
                 (uint64_t)bo->mmap_offset, errno);
@@ -2576,10 +2592,12 @@ static void *g4p_apple_cpu_ptr(struct pvr_winsys *ws, uint64_t va, uint64_t *ava
    void *base = bo->map;
    if (!base) {
       struct g4p_bo *gb = to_g4p_bo(bo);
-      if (bo->is_imported)
+      if (bo->is_imported && !g4p_import_map_ok(gb))
          return NULL;
       if (!gb->apple_map) {
-         void *m = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, ws->render_fd, gb->mmap_offset);
+         void *m = bo->is_imported
+                      ? mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, gb->dmabuf_fd, 0)
+                      : mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, ws->render_fd, gb->mmap_offset);
          if (m == MAP_FAILED)
             return NULL;
          if (!p_atomic_cmpxchg(&gb->apple_map, NULL, m))
