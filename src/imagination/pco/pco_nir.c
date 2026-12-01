@@ -1898,13 +1898,66 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
          return false;
       r = nir_imax(b, nir_imin(b, a, nir_imm_int(b, 1)), nir_imm_int(b, -1));
       break;
+   /*
+    * 2026-12-01: sin / cos to fp32 accuracy (dEQP builtin_functions.precision sin / cos / tan: NIR's lowered_sincos
+    * parabola is off by up to 1.1e-3, over highp's 2^-11 and mediump's 2 ulp near the zeros). The structure of v3d's
+    * ntq_fsincos (periods of pi, the sign from the period's parity) with cephes sinf's three-part pi (Cody-Waite: k *
+    * P1 is exact for |k| < 2^16 even without a fused multiply-add) and the Taylor series of sin to r^11 on
+    * [-pi/2, pi/2]. sin: x = k pi + r, sin x = (-1)^k sin r; cos: x = (k + 1/2) pi + r, cos x = -(-1)^k sin r.
+    * Laptop model (float32, fused and unfused): 0 out of bounds for highp / mediump / lowp, worst error 1.6e-7
+    * inside [-pi, pi]. Clamped to [-1, 1] (huge arguments). G4P_FASTTRIG=1: the old parabola.
+    */
    case nir_op_fsin:
    case nir_op_fcos: {
-      const float c = alu->op == nir_op_fsin ? 0.5f : 0.75f;
-      nir_def *y = nir_fadd_imm(b, nir_fmul_imm(b, a, 0.5 / M_PI), c);
-      nir_def *x = nir_fadd_imm(b, nir_fmul_imm(b, nir_ffract(b, y), 2.0), -1.0);
-      x = nir_fmul_imm(b, nir_fsub(b, x, nir_fmul(b, x, nir_fabs(b, x))), 4.0);
-      r = nir_ffma(b, nir_ffma(b, x, nir_fabs(b, x), nir_fneg(b, x)), nir_imm_float(b, 0.225f), x);
+      if (getenv("G4P_FASTTRIG")) {
+         const float c = alu->op == nir_op_fsin ? 0.5f : 0.75f;
+         nir_def *y = nir_fadd_imm(b, nir_fmul_imm(b, a, 0.5 / M_PI), c);
+         nir_def *x = nir_fadd_imm(b, nir_fmul_imm(b, nir_ffract(b, y), 2.0), -1.0);
+         x = nir_fmul_imm(b, nir_fsub(b, x, nir_fmul(b, x, nir_fabs(b, x))), 4.0);
+         r = nir_ffma(b, nir_ffma(b, x, nir_fabs(b, x), nir_fneg(b, x)), nir_imm_float(b, 0.225f), x);
+         break;
+      }
+      const bool cosine = alu->op == nir_op_fcos;
+      const uint32_t old_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_exact; /* no reassociation / folding of the split constants */
+      nir_def *k, *m;
+      if (cosine) {
+         k = nir_ffloor(b, nir_fmul_imm(b, a, 0.31830988618379067));
+         m = nir_fadd_imm(b, k, 0.5);
+      } else {
+         k = nir_ffloor(b, nir_ffma(b, a, nir_imm_float(b, 0.31830988618379067f), nir_imm_float(b, 0.5f)));
+         m = k;
+      }
+      nir_def *nm = nir_fneg(b, m);
+      nir_def *x = nir_ffma(b, nm, nir_imm_float(b, 3.140625f), a);
+      x = nir_ffma(b, nm, nir_imm_float(b, 9.67502593994140625e-4f), x);
+      x = nir_ffma(b, nm, nir_imm_float(b, 1.509957990978376432e-7f), x);
+      nir_def *x2 = nir_fmul(b, x, x);
+      static const float s[] = { -1.6666667163e-01f, 8.3333337680e-03f, -1.9841270114e-04f, 2.7557314297e-06f,
+                                 -2.5052108385e-08f };
+      nir_def *p = nir_imm_float(b, s[4]);
+      for (int i = 3; i >= 0; i--)
+         p = nir_ffma(b, p, x2, nir_imm_float(b, s[i]));
+      nir_def *sr = nir_ffma(b, nir_fmul(b, x, x2), p, x);
+      /* (-1)^k from k / 2's fraction (0 or 1/2): 1 - 4 f for sin, 4 f - 1 for cos */
+      nir_def *h = nir_fmul_imm(b, k, 0.5);
+      nir_def *odd = nir_fsub(b, h, nir_ffloor(b, h));
+      nir_def *sg = nir_ffma(b, odd, nir_imm_float(b, cosine ? 4.0f : -4.0f), nir_imm_float(b, cosine ? -1.0f : 1.0f));
+      r = nir_fmin(b, nir_fmax(b, nir_fmul(b, sr, sg), nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f));
+      b->fp_math_ctrl = old_ctrl;
+      break;
+   }
+   /*
+    * 2026-12-01: fsign as selects (v3d's ntq_fsign: 1 / -1 / the input itself for zero and NaN). pco's group is
+    * (x >= 0 as s32) ? sat(x * inf) : -1, and on the A8 0 * inf = NaN survives the saturate: sign(0) was NaN (dEQP precision.sign,
+    * and acos / asinh through NIR's asin / vtn's asinh, which multiply by sign(x): the one NaN at input 0).
+    * G4P_NOFSIGN=1: pco's group.
+    */
+   case nir_op_fsign: {
+      if (getenv("G4P_NOFSIGN"))
+         return false;
+      r = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), a), nir_imm_float(b, 1.0f),
+                    nir_bcsel(b, nir_flt(b, a, nir_imm_float(b, 0.0f)), nir_imm_float(b, -1.0f), a));
       break;
    }
    /*
