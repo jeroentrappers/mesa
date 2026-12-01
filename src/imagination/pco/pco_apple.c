@@ -2387,12 +2387,223 @@ static bool enc_dual_move_group(struct apple_enc *e, pco_igrp *igrp)
    return enc_move(e, d0, src[0]) && enc_move(e, d1, src[1]);
 }
 
+static void enc_jump_back(struct apple_enc *e, unsigned start);
+
+/*
+ * Threadgroup-memory address scale: the doublings of a word index. Ours: the byte offset (index * 4, 2). Apple's
+ * compiler addresses in 16-bit units (iOS 2026-11-30, c30-a4-tgatomic: (U2 + 4 * (l & 3)) >> 1 into the address
+ * half; xtra-cs-tgaddr: 2 * index + base), so ours touches twice the memory Apple's does (the same words for every
+ * access of a program, so results agree while the allocation holds). G4P_SHMX2=1: Apple's scale (index * 2);
+ * G4P_SHMDW=1: the index itself (probe).
+ */
+static unsigned shm_doublings(void)
+{
+   return getenv("G4P_SHMDW") ? 0 : getenv("G4P_SHMX2") ? 1 : 2;
+}
+
+/* whether a shader holds a shared-memory atomic group (pco's iadd32 / xchg / cmpxchg / min / max / logical .atomic) */
+static bool shader_has_shared_atomic(pco_shader *shader)
+{
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_igrp_in_func (igrp, f) {
+         if (igrp->hdr.atom)
+            return true;
+      }
+   }
+   return false;
+}
+
+/*
+ * 2026-12-01: the register holding an index register's value (idx_val: a scratch copy made by the group that wrote
+ * the index register) is the group's first scratch register again in the group that uses it (scratch restarts at
+ * cs_scratch every group): the address computation's `mov a, off` overwrote it, so every computed shared offset
+ * was off * 4 (a8diff, VK compute with s[j] at a computed j). Keep scratch allocation of this group above it.
+ */
+static void shm_keep_idx(struct apple_enc *e, pco_ref m)
+{
+   if (!pco_ref_is_idx_reg(m) || getenv("G4P_NOSHMIDXKEEP"))
+      return;
+   const unsigned ir = e->idx_val[m.idx_reg.num & 1];
+   if (ir && ir - 1 >= e->nscratch && ir - 1 <= APPLE_MAX_REG) {
+      e->nscratch = ir;
+      e->max_temp = MAX2(e->max_temp, ir);
+   }
+}
+
+/*
+ * A threadgroup-memory byte offset in a fresh scratch register for a shared (coefficient) reference: cf<n> or
+ * cf<idx + n>, as the shared load / store (PCO_OP_MBYP) computes it. ~0 when not encodable.
+ */
+static unsigned enc_shm_addr(struct apple_enc *e, pco_ref m)
+{
+   const unsigned sh0 = e->shader->data.cs.shmem.start;
+   const bool ix = pco_ref_is_idx_reg(m);
+   const unsigned off = ix ? m.idx_reg.offset : pco_ref_get_reg_index(m);
+   const unsigned ir = ix ? e->idx_val[m.idx_reg.num & 1] : 0;
+
+   if (off < sh0 || (ix && !ir))
+      return ~0U;
+   const unsigned a = new_scratch(e);
+   if (e->failed || a > APPLE_MAX_REG)
+      return ~0U;
+   enc_mov_imm(e, REG(a), off - sh0);
+   if (ix)
+      enc_alu2(e, REG(a), a, ir - 1, ALU_IADD);
+   for (unsigned k = 0; k < shm_doublings(); k++)
+      enc_alu2(e, REG(a), a, a, ALU_IADD);
+   return a;
+}
+
+static bool is_shm_ref(struct apple_enc *e, pco_ref r)
+{
+   return (pco_ref_is_reg(r) || pco_ref_is_idx_reg(r)) && pco_ref_get_reg_class(r) == PCO_REG_CLASS_COEFF &&
+          e->shader->data.cs.shmem.count;
+}
+
+/*
+ * 2026-12-01: a 32-bit threadgroup (shared) memory atomic in compute, Apple's A8 form (iOS capture
+ * gfx-20261130-105349, c30-a4-tgatomic-{add,min,max,xchg,cmpxchg}-*, all correct on iOS): a load-linked /
+ * store-conditional retry loop on the threadgroup-memory access words.
+ *    push    21c8 m m 86d0                                (a loop level)
+ *    L: LL   1515 (0x0500 | 2 o) (0x4000 | h)   024d      (o = [h], h = the address half register; 0x4000 exclusive)
+ *    op      n = f(o, value)                              (iadd / and / or / xor / umin.. / select)
+ *    SC      1514 (0x0500 | 2 n) (0xc000 | h)             (store n to [h] if the reservation holds; 0x8000 store)
+ *            042f                                         (Apple's word after every SC: the SC outcome -> predicate)
+ *            21c8 m m a6d7                                (the lanes whose SC took leave the loop)
+ *            004d
+ *    jump back to L while any lane is active (0101), pop 21c8 m m 86d2.
+ * The address is the same half-register offset our shared load / store use (h = 2 a: the low half of a, which holds
+ * the byte offset). Apple also spins a lane-dependent back-off (counter, `000f`, up to 64 rounds) between attempts:
+ * left out (progress needs only one SC per address per round); G4P_NOTGATOM=1: refused as before.
+ * pco's group layouts (pco_map.py): old value -> the TEMP destination, memory -> the COEFF destination / source.
+ */
+static bool enc_shared_atomic_group(struct apple_enc *e, pco_igrp *igrp)
+{
+   const pco_instr *p0 = igrp->instrs[PCO_OP_PHASE_0], *p1 = igrp->instrs[PCO_OP_PHASE_1];
+   const pco_instr *tst = igrp->instrs[PCO_OP_PHASE_2_TST];
+   enum { A_ADD, A_AND, A_OR, A_XOR, A_XCHG, A_UMIN, A_UMAX, A_IMIN, A_IMAX, A_CMPXCHG } kind;
+   pco_ref vref = pco_ref_null(), sref = pco_ref_null(), shm = pco_ref_null(), dref = pco_ref_null();
+
+   if (!e->cs || !e->cs_frame || getenv("G4P_NOTGATOM") || igrp->hdr.rpt > 1 || igrp->hdr.end || !p0)
+      return false;
+   for (unsigned i = 0; i < 4; i++) {
+      if (is_shm_ref(e, igrp->srcs.s[i])) {
+         shm = igrp->srcs.s[i];
+         break;
+      }
+   }
+   for (unsigned i = 0; i < 2; i++) {
+      if (!is_shm_ref(e, igrp->dests.w[i]))
+         dref = igrp->dests.w[i];
+   }
+   if (pco_ref_is_null(shm))
+      return false;
+   if (p0->op == PCO_OP_IMADD32) {
+      kind = A_ADD;
+      vref = group_src(igrp, p0->src[2]);
+   } else if (p0->op == PCO_OP_BBYP0S1 && p1 && p1->op == PCO_OP_LOGICAL) {
+      switch (pco_instr_get_mod(p1, PCO_OP_MOD_LOGIOP)) {
+      case PCO_LOGIOP_AND: kind = A_AND; break;
+      case PCO_LOGIOP_OR: kind = A_OR; break;
+      case PCO_LOGIOP_XOR: kind = A_XOR; break;
+      default: return false;
+      }
+      vref = group_src(igrp, p1->src[3]);
+   } else if (p0->op == PCO_OP_MBYP && tst && tst->op == PCO_OP_TST) {
+      const bool s = pco_instr_get_mod(tst, PCO_OP_MOD_TST_TYPE_MAIN) == PCO_TST_TYPE_MAIN_S32;
+      if (!s && pco_instr_get_mod(tst, PCO_OP_MOD_TST_TYPE_MAIN) != PCO_TST_TYPE_MAIN_U32)
+         return false;
+      switch (pco_instr_get_mod(tst, PCO_OP_MOD_TST_OP_MAIN)) {
+      case PCO_TST_OP_MAIN_LESS: kind = s ? A_IMIN : A_UMIN; break;
+      case PCO_TST_OP_MAIN_GREATER: kind = s ? A_IMAX : A_UMAX; break;
+      case PCO_TST_OP_MAIN_EQUAL: kind = A_CMPXCHG; sref = igrp->srcs.s[1]; break;
+      default: return false;
+      }
+      vref = group_src(igrp, p0->src[0]);
+   } else if (p0->op == PCO_OP_MBYP && p1 && p1->op == PCO_OP_MBYP && !tst) {
+      kind = A_XCHG;
+      vref = group_src(igrp, p0->src[0]);
+   } else {
+      return false;
+   }
+
+   const unsigned m = e->cs_scratch - 1;
+   shm_keep_idx(e, shm);
+   const unsigned v = int_src(e, vref);
+   const unsigned sw = kind == A_CMPXCHG ? int_src(e, sref) : 0;
+   const unsigned a = enc_shm_addr(e, shm);
+   const unsigned o = new_scratch(e), n = new_scratch(e);
+   unsigned t = ~0U, ones = ~0U;
+   if (kind == A_CMPXCHG) {
+      t = new_scratch(e);
+      ones = new_scratch(e);
+   }
+   const unsigned d = pco_ref_is_null(dref) ? ~0U : hw_reg(e, dref);
+   if (e->failed || v > APPLE_MAX_REG || sw > APPLE_MAX_REG || a > APPLE_MAX_REG || o > APPLE_MAX_REG ||
+       n > APPLE_MAX_REG || (kind == A_CMPXCHG && (t > APPLE_MAX_REG || ones > APPLE_MAX_REG)) ||
+       (d != ~0U && d > APPLE_MAX_REG))
+      return false;
+   if (kind == A_CMPXCHG)
+      enc_mov_imm(e, REG(ones), 0xffffffffu);
+
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d0);
+   const unsigned start = enc_halfwords(e);
+   EMIT(e, 0x1515, (uint16_t)(0x0500 | 2 * o), (uint16_t)(0x4000 | 2 * a), 0x024d);
+   switch (kind) {
+   case A_ADD: enc_alu2(e, REG(n), o, v, ALU_IADD); break;
+   case A_AND: enc_alu2(e, REG(n), o, v, ALU_AND); break;
+   case A_OR: enc_alu2(e, REG(n), o, v, ALU_OR); break;
+   case A_XOR: enc_alu2(e, REG(n), o, v, ALU_XOR); break;
+   case A_XCHG: enc_alu2(e, REG(n), v, v, ALU_OR); break;
+   case A_UMIN:
+   case A_UMAX:
+   case A_IMIN:
+   case A_IMAX: {
+      /* Apple: `3199 n (o | v) 21b2 0008` (umin; umax 21b3), the signed pair 21ba / 21bb (enc_minmax_group) */
+      static const uint16_t mm[] = { [A_UMIN] = 0x21b2, [A_UMAX] = 0x21b3, [A_IMIN] = 0x21ba, [A_IMAX] = 0x21bb };
+      EMIT(e, 0x3199, REG(n), (uint16_t)(o << 2 | (0x01 | v << 2) << 8), mm[kind], 0x0008);
+      break;
+   }
+   case A_CMPXCHG:
+      /*
+       * n = o == cmp ? swap : o, branch-free from proven ops (Apple's one-word select `399a n (cmp | o) swap 20bd` is
+       * not used): t = min_u(o ^ cmp, 1) - 1 (all ones where equal), n = o ^ ((o ^ swap) & t). The SC runs for every
+       * lane (a strong compare-exchange, as Apple's).
+       */
+      enc_alu2(e, REG(t), o, v, ALU_XOR);
+      enc_mov_imm(e, REG(n), 1);
+      EMIT(e, 0x3199, REG(t), (uint16_t)(t << 2 | (0x01 | n << 2) << 8), 0x21b2, 0x0008);
+      enc_alu2(e, REG(t), t, ones, ALU_IADD);
+      enc_alu2(e, REG(n), o, sw, ALU_XOR);
+      enc_alu2(e, REG(n), n, t, ALU_AND);
+      enc_alu2(e, REG(n), n, o, ALU_XOR);
+      break;
+   }
+   EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * n), (uint16_t)(0xc000 | 2 * a));
+   EMIT(e, 0x042f);
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0xa6d7);
+   EMIT(e, 0x004d);
+   enc_jump_back(e, start);
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
+   if (d != ~0U) {
+      enc_alu2(e, REG(d), o, o, ALU_OR);
+      e->max_temp = MAX2(e->max_temp, d + 1);
+   }
+   e->kmask = 0;
+   return !e->failed;
+}
+
 static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    /* scratch registers live within a group: every group starts from the first one (compute: 9.31; others: 9.53) */
    e->nscratch = e->cs ? e->cs_scratch : e->grp_scratch;
    e->cur_igrp = igrp;
    e->reload_taken = 0;
+   if (igrp->hdr.atom && e->cs && !getenv("G4P_NOTGATOM")) { /* shared-memory atomics (2026-12-01) */
+      if (!enc_shared_atomic_group(e, igrp))
+         unsupported(e, "shared atomic", igrp->instrs[PCO_OP_PHASE_0] ? igrp->instrs[PCO_OP_PHASE_0]->op : 0);
+      return;
+   }
    if (enc_discard_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp) || enc_dual_move_group(e, igrp))
       return;
    if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && getenv("G4P_WSIDBG"))
@@ -2488,14 +2699,13 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   unsupported(e, "shared memory access", instr->op);
                   return;
                }
+               shm_keep_idx(e, m);
                const unsigned a = new_scratch(e);
                enc_mov_imm(e, REG(a), off - sh0);
                if (ix)
                   enc_alu2(e, REG(a), a, ir - 1, ALU_IADD);
-               if (!getenv("G4P_SHMDW")) {
+               for (unsigned k = 0; k < shm_doublings(); k++)
                   enc_alu2(e, REG(a), a, a, ALU_IADD);
-                  enc_alu2(e, REG(a), a, a, ALU_IADD);
-               }
                unsigned aw = a;
                if (getenv("G4P_SHMR4")) { /* experiment: the corpus words with the address in r4 */
                   enc_alu2(e, REG(4), a, a, ALU_OR);
@@ -3692,6 +3902,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       pco_foreach_func_in_shader (f, shader)
          e.cs_frame |= cf_list_has_if(&f->body);
       e.cs_frame |= apple_cs_padded(shader);
+      e.cs_frame |= !getenv("G4P_NOTGATOM") && shader_has_shared_atomic(shader); /* the atomic loop's mask level */
       if (e.cs_frame) /* the frame's mask register */
          e.max_temp = MAX2(e.max_temp, ++e.nscratch);
       e.cs_scratch = e.nscratch;
