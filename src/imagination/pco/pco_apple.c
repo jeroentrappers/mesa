@@ -1835,6 +1835,25 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
               (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | h << 2) << 8), 0x0120, 0x0460);
          return !e->failed;
       }
+      if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
+          igrp->hdr.rpt <= 1 && dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) &&
+          !getenv("G4P_NOPCKRN") && !getenv("G4P_NOPCKRN1")) {
+         /*
+          * 2026-12-01: the same rounding with one scratch register (no two free below r32: GLES3.1
+          * opaque_type_indexing.sampler.const_literal.compute.isampler2darray, 14 values in homes, the conversion in
+          * place): t = 0.5, t = x + t, t = floor(t), dst = conv(t). G4P_NOPCKRN1=1: refused as before.
+          */
+         const unsigned t = e->nscratch <= APPLE_MAX_REG ? new_scratch(e) : reload_scratch(e);
+         if (t != ~0U && t <= APPLE_MAX_REG && t != rs && !e->failed) {
+            enc_mov_imm(e, REG(t), 0x3f000000u);
+            enc_alu2(e, REG(t), rs, t, ALU_FADD);
+            EMIT(e, e->fs ? 0x019c : 0x219c, REG(t), (uint16_t)(0x0100 | t << 2), 0x0040);
+            EMIT(e, e->fs ? 0x0199 : 0x1199, dst,
+                 (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | t << 2) << 8), 0x0120, 0x0460);
+            e->max_temp = MAX2(e->max_temp, t + 1);
+            return !e->failed;
+         }
+      }
       if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) && pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) &&
           igrp->hdr.rpt <= 1 && dst && rs > 31 && rs < 128 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) &&
           !getenv("G4P_NOPCKHOME")) {

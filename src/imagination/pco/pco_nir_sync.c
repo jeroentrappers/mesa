@@ -23,12 +23,80 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 /** Context struct for barrier lowering. */
 struct pco_barrier_ctx {
    bool *uses_usclib;
    unsigned cnt_seq_offset;
+   bool apple;
 };
+
+/*
+ * apple-g4p (2026-12-01): a workgroup barrier for workgroups over one task, without pco's mutexes (the A8 has no
+ * MUTEX form; its threadgroup memory has load-linked / store-conditional, which the encoder uses for shared atomics).
+ * The structure of Apple's own barrier (iOS capture c30-a3-barrier-*, brkosebay's A9 g5p_barrier.h, MIT): an
+ * arrival counter updated by an LL / SC loop, the last arrival bumps a generation, the others spin on the
+ * generation. Apple keeps its counter in a separate memory (`1516` words, not decoded); ours are pco's two
+ * reserved threadgroup words (counter, sequence), counting invocations:
+ *    seq = shared[sequence]                       (read before arriving)
+ *    old = atomicAdd(shared[counter], 1)          (the encoder's LL / SC loop; tagged by default, below)
+ *    if (old == wg_size - 1) { shared[counter] = 0; shared[sequence] = seq + 1; }
+ *    while (shared[sequence] == seq) ;
+ * The last arrival's stores come before the spin in program order, so lanes of its task leave at once.
+ * G4P_TGBARNOTAG=1: the untagged counter (relies on the PDS zeroing it, as Rogue does).
+ * Opt-in, G4P_TGBARRIER=1: it hung the GPU on the phone (2026-12-01, image_load_store qualifiers coherent, tag or not);
+ * default: pco's mutex barrier (refused by the A8 encoder, the stand-in) as before.
+ */
+static void apple_barrier(nir_builder *b, unsigned wg_size, unsigned counter_offset, unsigned sequence_offset)
+{
+   const enum gl_access_qualifier acc = ACCESS_COHERENT | ACCESS_VOLATILE;
+   nir_def *cnt = nir_imm_int(b, counter_offset), *seqo = nir_imm_int(b, sequence_offset);
+   nir_def *seq = nir_load_shared(b, 1, 32, seqo, .align_mul = 4, .access = acc);
+   if (getenv("G4P_TGBARNOTAG")) {
+      nir_def *old = nir_shared_atomic(b, 32, cnt, nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
+      nir_push_if(b, nir_ieq_imm(b, old, wg_size - 1));
+      {
+         nir_store_shared(b, nir_imm_int(b, 0), cnt, .write_mask = 0x1, .align_mul = 4, .access = acc);
+         nir_store_shared(b, nir_iadd_imm(b, seq, 1), seqo, .write_mask = 0x1, .align_mul = 4, .access = acc);
+      }
+      nir_pop_if(b, NULL);
+   } else {
+      /*
+       * The counter word tagged with the workgroup (bits 16..31: 0x8000 | linear group ID & 0x7fff; bits 0..15: the
+       * arrivals): a word without this group's tag (threadgroup memory left by another program, not zeroed) counts
+       * as 0, so stale contents cannot keep the count from reaching the group size (a hang). The arrival is a
+       * compare-exchange loop (the encoder's LL / SC compare-exchange), the last arrival writes the tag alone.
+       */
+      nir_def *gid = nir_channel(b, nir_load_workgroup_id(b), 0);
+      nir_def *tag = nir_ior_imm(b, nir_ishl_imm(b, nir_iand_imm(b, gid, 0x7fff), 16), 0x80000000u);
+      nir_push_loop(b);
+      {
+         nir_def *w = nir_load_shared(b, 1, 32, cnt, .align_mul = 4, .access = acc);
+         nir_def *base = nir_bcsel(b, nir_ieq(b, nir_iand_imm(b, w, 0xffff0000u), tag), w, tag);
+         nir_def *r = nir_shared_atomic_swap(b, 32, cnt, w, nir_iadd_imm(b, base, 1),
+                                             .atomic_op = nir_atomic_op_cmpxchg);
+         nir_push_if(b, nir_ieq(b, r, w));
+         {
+            nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, base, 0xffff), wg_size - 1));
+            {
+               nir_store_shared(b, tag, cnt, .write_mask = 0x1, .align_mul = 4, .access = acc);
+               nir_store_shared(b, nir_iadd_imm(b, seq, 1), seqo, .write_mask = 0x1, .align_mul = 4, .access = acc);
+            }
+            nir_pop_if(b, NULL);
+            nir_jump(b, nir_jump_break);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_loop(b, NULL);
+   }
+   nir_push_loop(b);
+   {
+      nir_def *now = nir_load_shared(b, 1, 32, seqo, .align_mul = 4, .access = acc);
+      nir_break_if(b, nir_ine(b, now, seq));
+   }
+   nir_pop_loop(b, NULL);
+}
 
 /**
  * \brief Lowers a barrier instruction.
@@ -68,6 +136,13 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned counter_offset = ctx->cnt_seq_offset;
    unsigned sequence_offset = counter_offset + sizeof(uint32_t);
 
+   if (ctx->apple) {
+      b->cursor = nir_before_instr(&intr->instr);
+      apple_barrier(b, wg_size, counter_offset, sequence_offset);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+
    *ctx->uses_usclib = true;
 
    unsigned num_slots = DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK);
@@ -87,11 +162,12 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  * \param[in,out] shader NIR shader.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data)
+bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
 {
    struct pco_barrier_ctx ctx = {
       .uses_usclib = &data->common.uses.usclib,
       .cnt_seq_offset = ~0,
+      .apple = apple && getenv("G4P_TGBARRIER"),
    };
 
    bool progress = nir_shader_intrinsics_pass(shader,

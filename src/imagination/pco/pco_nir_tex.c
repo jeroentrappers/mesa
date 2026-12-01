@@ -1701,7 +1701,35 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       nir_def *twiddled_offset = NULL;
       nir_def *array_index = NULL;
-      switch (image_dim) {
+      /*
+       * apple-g4p (2026-12-01): A8 storage images are linear (pvr_image.c: STORAGE is never twiddled), so the
+       * atomics of layered / 3D images take the address the A8 image loads / stores use (below, apple_image_pack()):
+       * (y * stride + x) * 4 + layer * layer bytes, the layer size from the meta word (bit 31: the A8's "tall" layer
+       * count in rows). Rogue's twiddled offset plus the raw meta word as a byte stride put every layer past 0 far
+       * outside the image (GLES3.1 image_load_store.{2d_array,cube,3d}.atomic.*: wrong results, 3D faults).
+       * 2D images keep the twiddle path (they pass on the phone). G4P_NOIMGATOMLIN=1: as before.
+       */
+      if (ctx->apple_usc && !getenv("G4P_NOIMGATOMLIN") && (is_array || image_dim == GLSL_SAMPLER_DIM_3D)) {
+         nir_def *tm = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
+                                             .binding = binding);
+         nir_def *x = nir_channel(b, coords, 0), *y = nir_channel(b, coords, 1), *layer = nir_channel(b, coords, 2);
+         if (is_array)
+            layer = nir_iclamp(b, layer, nir_imm_int(b, 0), usclib_tex_state_array_max(b, tex_state));
+         nir_def *stride = usclib_apple_tex_state_stride(b, tex_state); /* pixels */
+         nir_def *layer_meta = nir_channel(b, tm, PCO_IMAGE_META_LAYER_SIZE);
+         nir_def *tall = nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0);
+         nir_def *layer_bytes = nir_bcsel(b, tall, nir_imul(b, nir_iand_imm(b, layer_meta, 0x7fffffff),
+                                                             nir_imul_imm(b, stride, 4)),
+                                          layer_meta);
+         twiddled_offset = nir_iadd(b, nir_imul_imm(b, nir_iadd(b, nir_imul(b, y, stride), x), 4),
+                                    nir_imul(b, layer, layer_bytes));
+         is_array = false; /* the layer is in the offset */
+         data->common.uses.usclib = true;
+      }
+      switch (twiddled_offset ? GLSL_SAMPLER_DIM_SUBPASS : image_dim) {
+      case GLSL_SAMPLER_DIM_SUBPASS:
+         break;
+
       case GLSL_SAMPLER_DIM_1D: {
          twiddled_offset = nir_channel(b, coords, 0);
          twiddled_offset =
