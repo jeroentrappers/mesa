@@ -204,6 +204,16 @@ static void enc_alu_lit(struct apple_enc *e, uint16_t dst, uint32_t imm, unsigne
 
 static void enc_alu2(struct apple_enc *e, uint16_t dst, unsigned ra, unsigned rb, uint16_t op)
 {
+   /*
+    * 2026-11-30: a source above r31 needs the extension word (5-bit fields: r35 read as r3). Callers' helpers (the
+    * shift-by-doubling of an address in a home, and others) passed such registers here: tile-buffer stores of
+    * large fragment programs went to wrong addresses (GLES3 fragment_out ivec4 > 128 bits). G4P_NOALU2WIDE=1: as before.
+    */
+   if ((ra > APPLE_MAX_REG || rb > APPLE_MAX_REG) && ra < 256 && rb < 256 && !getenv("G4P_NOALU2WIDE")) {
+      EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(0x0101 | (ra & 31) << 2 | (rb & 31) << 10),
+           (uint16_t)(0x0100 | (ra >> 5) << 1 | (rb >> 5) << 9), op);
+      return;
+   }
    EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), op);
 }
 
