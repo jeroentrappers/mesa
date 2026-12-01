@@ -63,9 +63,17 @@ static uint32_t pvr_get_accum_format_bitsize(VkFormat vk_format)
  */
 static int32_t pvr_mrt_alloc_from_buffer(const struct pvr_device_info *dev_info,
                                          struct pvr_mrt_alloc_mask *buffer,
-                                         uint32_t pixel_size)
+                                         uint32_t pixel_size,
+                                         bool out_regs)
 {
-   const uint32_t max_out_regs = rogue_get_max_output_regs_per_pixel(dev_info);
+   /*
+    * apple-g4p (2026-12-01): the A8's end of tile stores 4 output registers a pixel; targets past them go to tile
+    * buffers (copied out after the render). Only the output-register allocation is capped (a device-wide
+    * four-register setting broke 27 GLES3.1 cases: copy_image, atomic counters). without G4P_TILEBUF=1: 8 registers.
+    */
+   const uint32_t max_out_regs = out_regs && pvr_apple_f16_outputs && getenv("G4P_TILEBUF")
+                                    ? MIN2(rogue_get_max_output_regs_per_pixel(dev_info), 4u)
+                                    : rogue_get_max_output_regs_per_pixel(dev_info);
    uint32_t alignment = 1U;
 
    if (PVR_HAS_FEATURE(dev_info, pbe2_in_xe)) {
@@ -138,7 +146,7 @@ static VkResult pvr_alloc_mrt(const struct pvr_device_info *dev_info,
          : DIV_ROUND_UP(pvr_get_accum_format_bitsize(format), 32U);
 
    const int32_t output_reg =
-      pvr_mrt_alloc_from_buffer(dev_info, &alloc->output_reg, pixel_size);
+      pvr_mrt_alloc_from_buffer(dev_info, &alloc->output_reg, pixel_size, true);
 
    if (output_reg != -1) {
       resource->type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
@@ -155,7 +163,7 @@ static VkResult pvr_alloc_mrt(const struct pvr_device_info *dev_info,
          struct pvr_mrt_alloc_mask *tib_alloc = &alloc->tile_buffers[tib];
 
          const int32_t tile_buffer_offset =
-            pvr_mrt_alloc_from_buffer(dev_info, tib_alloc, pixel_size);
+            pvr_mrt_alloc_from_buffer(dev_info, tib_alloc, pixel_size, false);
 
          if (tile_buffer_offset != -1) {
             resource->mem.tile_buffer = tib;
@@ -190,7 +198,8 @@ static VkResult pvr_alloc_mrt(const struct pvr_device_info *dev_info,
          ASSERTED const int32_t tile_buffer_offset =
             pvr_mrt_alloc_from_buffer(dev_info,
                                       tib_alloc,
-                                      pixel_size);
+                                      pixel_size,
+                                      false);
          assert(tile_buffer_offset == 0);
       }
 

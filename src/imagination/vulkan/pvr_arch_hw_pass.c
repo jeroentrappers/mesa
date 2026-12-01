@@ -395,9 +395,13 @@ static void pvr_mark_surface_alloc(struct pvr_renderpass_context *ctx,
 static int32_t
 pvr_is_space_in_buffer(const struct pvr_device_info *dev_info,
                        struct pvr_renderpass_alloc_buffer *buffer,
-                       uint32_t pixel_size)
+                       uint32_t pixel_size,
+                       bool out_regs)
 {
-   const uint32_t max_out_regs = rogue_get_max_output_regs_per_pixel(dev_info);
+   /* apple-g4p (2026-12-01): output registers capped at 4 (pvr_arch_mrt.c pvr_mrt_alloc_from_buffer) */
+   const uint32_t max_out_regs = out_regs && pvr_apple_f16_outputs && getenv("G4P_TILEBUF")
+                                    ? MIN2(rogue_get_max_output_regs_per_pixel(dev_info), 4u)
+                                    : rogue_get_max_output_regs_per_pixel(dev_info);
    uint32_t alignment = 1U;
 
    if (PVR_HAS_FEATURE(dev_info, pbe2_in_xe)) {
@@ -674,7 +678,7 @@ pvr_surface_alloc_color_storage(const struct pvr_device_info *dev_info,
 
    /* Try allocating pixel output registers. */
    const int32_t output_reg =
-      pvr_is_space_in_buffer(dev_info, &alloc->output_reg, pixel_size);
+      pvr_is_space_in_buffer(dev_info, &alloc->output_reg, pixel_size, true);
    if (output_reg != -1) {
       resource->type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
       resource->reg.output_reg = (uint32_t)output_reg;
@@ -690,7 +694,8 @@ pvr_surface_alloc_color_storage(const struct pvr_device_info *dev_info,
          const int32_t tile_buffer_offset =
             pvr_is_space_in_buffer(dev_info,
                                    &alloc->tile_buffers[i],
-                                   pixel_size);
+                                   pixel_size,
+                                   false);
 
          if (tile_buffer_offset != -1) {
             resource->mem.tile_buffer = i;

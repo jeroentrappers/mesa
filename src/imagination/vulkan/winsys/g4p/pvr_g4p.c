@@ -2799,7 +2799,8 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
     * 2026-11-28 (G4P_TILEBUF=1): four output registers per pixel (re/A8-GPU-MODEL.md section 12: the PBE source
     * field is 2 bits, 128 bits stored per pixel): targets past them go to tile buffers (copied out after the render)
     */
-   if (getenv("G4P_TILEBUF"))
+   /* 2026-12-01: device-wide only with G4P_TB4DEV=1 (it broke 27 GLES3.1 cases); the allocators cap instead */
+   if (getenv("G4P_TB4DEV"))
       g->dev_info.features.has_eight_output_registers = false;
    /*
     * 2026-11-30: no render target arrays on the A8 (layer 0 only): GX6250's gs_rta_support sent multi-layer clears

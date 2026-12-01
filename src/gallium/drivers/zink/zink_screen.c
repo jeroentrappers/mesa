@@ -909,7 +909,9 @@ zink_init_screen_caps(struct zink_screen *screen)
     * Metal on that GPU family): a GL framebuffer over it is unsupported (fbobject.c) rather than misrendered
     */
    if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
-       strstr(screen->info.driver_props.driverInfo, "apple-g4p") && !getenv("G4P_NOFBBITS"))
+       strstr(screen->info.driver_props.driverInfo, "apple-g4p") && !getenv("G4P_NOFBBITS") &&
+       /* 2026-12-01: with pvr's G4P_TILEBUF=1 targets past 128 bits go to tile buffers (8 MB each, kept: opt-in) */
+       !getenv("G4P_TILEBUF"))
       caps->max_color_target_bits = 128;
 
    caps->occlusion_query = screen->info.feats.features.occlusionQueryPrecise;

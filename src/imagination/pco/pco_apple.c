@@ -3636,7 +3636,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       unsigned ntargets = 0;
       /* the four colour attachments' slots only (later slots carry other data, with formats in GLES3 cases) */
       /* G4P_TILEBUF: targets in tile buffers are stores (pco_trans_nir.c), not the end of tile's */
-      const bool tilebuf = getenv("G4P_TILEBUF") != NULL;
+      const bool tilebuf = getenv("G4P_TILEBUF");
       for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++)
          ntargets += shader->data.fs.outputs[i].count > 0 && shader->data.fs.output_formats[i] != PIPE_FORMAT_NONE &&
                      !(tilebuf && (shader->data.fs.output_tile_buffers & BITFIELD_BIT(i - FRAG_RESULT_DATA0)));
