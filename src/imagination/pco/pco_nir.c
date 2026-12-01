@@ -2461,6 +2461,50 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
          return true;
       }
    }
+   /*
+    * 2026-12-01: 3D gradient samples (any stage) and fragment bias samples as native explicit-level ones: the level
+    * from the gradients (or the derivatives) scaled by the size, log2 of the larger length (+ the bias)
+    */
+   if (!getenv("G4P_NONATIVE3D") && n3new &&
+       (tex->op == nir_texop_txd || (tex->op == nir_texop_txb && b->shader->info.stage == MESA_SHADER_FRAGMENT)) &&
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0) {
+      const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      if (ci >= 0) {
+         b->cursor = nir_before_instr(instr);
+         nir_def *coord = tex->src[ci].src.ssa;
+         nir_def *size = nir_i2f32(b, nir_build_texture_query(b, tex, nir_texop_txs, 3, nir_type_int32, false, true));
+         /* an offset folded into the coordinate at the base level's size (the native sample has no offset form) */
+         const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+         if (oi >= 0) {
+            nir_def *oc = nir_fadd(b, coord, nir_fdiv(b, nir_i2f32(b, tex->src[oi].src.ssa), size));
+            nir_src_rewrite(&tex->src[ci].src, oc);
+            nir_tex_instr_remove_src(tex, oi);
+         }
+         nir_def *dx, *dy;
+         if (tex->op == nir_texop_txd) {
+            dx = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_ddx)].src.ssa;
+            dy = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_ddy)].src.ssa;
+         } else {
+            dx = nir_ddx(b, coord);
+            dy = nir_ddy(b, coord);
+         }
+         nir_def *lx = nir_fdot(b, nir_fmul(b, dx, size), nir_fmul(b, dx, size));
+         nir_def *ly = nir_fdot(b, nir_fmul(b, dy, size), nir_fmul(b, dy, size));
+         nir_def *lod = nir_fmul_imm(b, nir_flog2(b, nir_fmax(b, nir_fmax(b, lx, ly), nir_imm_float(b, 1e-20f))), 0.5f);
+         if (tex->op == nir_texop_txb) {
+            const int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+            lod = nir_fadd(b, lod, tex->src[bi].src.ssa);
+            nir_tex_instr_remove_src(tex, bi);
+         } else {
+            nir_tex_instr_remove_src(tex, nir_tex_instr_src_index(tex, nir_tex_src_ddx));
+            nir_tex_instr_remove_src(tex, nir_tex_instr_src_index(tex, nir_tex_src_ddy));
+         }
+         nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_fmax(b, lod, nir_imm_float(b, 0.0f)));
+         tex->op = nir_texop_txl;
+         tex->backend_flags |= APPLE_NATIVE;
+         return true;
+      }
+   }
    if (!getenv("G4P_NONATIVE3D") &&
        ((b->shader->info.stage == MESA_SHADER_FRAGMENT &&
          (tex->op == nir_texop_tex || (n3new && (tex->op == nir_texop_txl || tex->op == nir_texop_txb)))) ||
