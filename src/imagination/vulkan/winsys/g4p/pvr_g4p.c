@@ -1644,7 +1644,28 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          bgd[3] = 0;
          bg_data = sbase + ST_BGD;
          /* several targets (9.69): Mesa's load-op program below (it samples every loaded target, outputs in order) */
-         if (load_usc && col && !mrtn && !(dbg && strstr(dbg, "noload")) && !(dbg && strstr(dbg, "mesaload"))) {
+         /*
+          * 2026-12-01: Apple's load program emits the sample as f16 pairs (or 32-bit words): wrong for targets whose
+          * output registers hold something else, 8 / 16-bit integers (sampled as UNORM: Mesa's program converts them
+          * back), 565 / 5551 / 4444 (packed) and sRGB (encoded by the program): Mesa's load-op program for those
+          * (GLES3 fbo.color.clear 23 -> 33 of 36). G4P_APPLELOADALL=1: Apple's for every single target.
+          */
+         bool mesa_load_fmt = false;
+         switch (fmt0) {
+         case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+         case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+         case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
+         case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_B5G6R5_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
+         case VK_FORMAT_B5G5R5A1_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+         case VK_FORMAT_B4G4R4A4_UNORM_PACK16: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB:
+         case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+            mesa_load_fmt = !getenv("G4P_APPLELOADALL");
+            break;
+         default:
+            break;
+         }
+         if (load_usc && col && !mrtn && !mesa_load_fmt && !(dbg && strstr(dbg, "noload")) &&
+             !(dbg && strstr(dbg, "mesaload"))) {
             /*
              * a render-pass load (9.62) with Apple's A8 load program (AGXMetalA8's bytes, as brkosebay's A8 Mesa path
              * carries them, g5p_mrt_load_usc_g4p(), MIT): the fragment position through the 2x3 matrix in common

@@ -1300,6 +1300,32 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          nir_intrinsic_instr *smp = pco_emit_nir_smp(&b, &params);
          nir_def *smp_data =
             nir_channels(&b, &smp->def, nir_component_mask(chans));
+         /*
+          * apple-g4p (2026-12-01): 8 / 16-bit integer attachments are sampled as UNORM on the A8 (kinds 1..4 of
+          * pvr_arch_tex_state.c); user shaders convert back in pco_nir_tex.c, this program samples directly: the same
+          * round(v (2^n - 1)), sign-extended for SINT. G4P_NOLOADINT=1: as before.
+          */
+         {
+            const VkFormat lf = load_op->clears_loads_state.dest_vk_format[rt_idx];
+            unsigned bits = 0;
+            bool sgn = false;
+            switch (lf) {
+            case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT: bits = 8; break;
+            case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT: bits = 8; sgn = true; break;
+            case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16B16A16_UINT: bits = 16; break;
+            case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16B16A16_SINT: bits = 16; sgn = true; break;
+            default: break;
+            }
+            if (pvr_apple_f16_outputs && bits && !msaa && !getenv("G4P_NOINTUNORM") && !getenv("G4P_NOLOADINT")) {
+               const float scale = (float)((1u << bits) - 1);
+               nir_def *u = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, smp_data, scale), 0.5f));
+               if (sgn) {
+                  const unsigned half = 1u << (bits - 1), range = 1u << bits;
+                  u = nir_isub(&b, u, nir_bcsel(&b, nir_uge_imm(&b, u, half), nir_imm_int(&b, range), nir_imm_int(&b, 0)));
+               }
+               smp_data = u;
+            }
+         }
 
          nir_store_output(&b,
                           smp_data,
