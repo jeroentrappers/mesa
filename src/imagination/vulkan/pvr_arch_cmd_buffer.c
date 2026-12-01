@@ -1710,7 +1710,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                                                             iview->vk.base_array_layer);
             if (img->memlayout == PVR_MEMLAYOUT_LINEAR && (ml->pitch % 16 || a % 64))
                emit_state->apple_unstorable = true;
-            if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY && getenv("G4P_TILEBUF") &&
+            if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY && !getenv("G4P_NOTILEBUF") &&
                 emit_state->apple_tbcopy_count < PVR_MAX_COLOR_ATTACHMENTS) {
                emit_state->apple_tbcopy[emit_state->apple_tbcopy_count++] = (struct pvr_apple_tbcopy){
                   .tile_buffer = mrt_resource->mem.tile_buffer,
@@ -1760,7 +1760,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
       }
    }
 
-   assert(emit_state->emit_count == hw_render->pbe_emits || getenv("G4P_TILEBUF"));
+   assert(emit_state->emit_count == hw_render->pbe_emits || !getenv("G4P_NOTILEBUF"));
 }
 
 static inline bool

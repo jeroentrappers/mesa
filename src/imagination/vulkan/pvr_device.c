@@ -100,7 +100,7 @@ static uint32_t pvr_get_tile_buffer_size(const struct pvr_device *device)
     * apple-g4p (2026-11-28, G4P_TILEBUF=1): the A8's tile buffers are plain images of 8 dwords per pixel, 512
     * pixels a row (pco_trans_nir.c), for renders up to 512 x 512
     */
-   if (device->pdevice->ws->features.apple_usc && getenv("G4P_TILEBUF"))
+   if (device->pdevice->ws->features.apple_usc && !getenv("G4P_NOTILEBUF"))
       return 512 * 512 * 8 * sizeof(uint32_t);
    /* On a multicore system duplicate the buffer for each core. */
    /* TODO: Optimise tile buffer size to use core_count, not max_num_cores. */

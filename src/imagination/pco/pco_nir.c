@@ -2097,6 +2097,78 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, UNUSED void *data)
 }
 
 /*
+ * apple-g4p (2026-12-01): a cube textureGather (not shadow) as four level-0 cube samples: the face and its (s, t) from
+ * the direction (GL's selection table), the footprint's texel centres on that face, each turned back into a direction
+ * (a centre past an edge lands on the neighbouring face). GLES3.1 texture.gather.basic.cube.*. G4P_NOGATHERCUBE=1: off.
+ */
+static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || tex->is_shadow || tex->is_array ||
+       nir_tex_instr_has_explicit_tg4_offsets(tex) || nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
+      return false;
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0 || nir_tex_instr_src_type(tex, ci) != nir_type_float)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *x = nir_channel(b, coord, 0), *y = nir_channel(b, coord, 1), *z = nir_channel(b, coord, 2);
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *isx = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *isy = nir_iand(b, nir_inot(b, isx), nir_fge(b, ay, az));
+   nir_def *px = nir_fge_imm(b, x, 0.0f), *py = nir_fge_imm(b, y, 0.0f), *pz = nir_fge_imm(b, z, 0.0f);
+   /* sc, tc, ma per face: +X (-z, -y), -X (z, -y), +Y (x, z), -Y (x, -z), +Z (x, -y), -Z (-x, -y) */
+   nir_def *sc = nir_bcsel(b, isx, nir_bcsel(b, px, nir_fneg(b, z), z),
+                           nir_bcsel(b, isy, x, nir_bcsel(b, pz, x, nir_fneg(b, x))));
+   nir_def *tc = nir_bcsel(b, isy, nir_bcsel(b, py, z, nir_fneg(b, z)), nir_fneg(b, y));
+   nir_def *ma = nir_bcsel(b, isx, ax, nir_bcsel(b, isy, ay, az));
+   nir_def *fs = nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, sc, ma), 1.0f), 0.5f);
+   nir_def *ft = nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, tc, ma), 1.0f), 0.5f);
+   nir_def *w = nir_i2f32(b, nir_channel(b, nir_build_texture_query(b, tex, nir_texop_txs, 2, nir_type_int32, false, false), 0));
+   nir_def *i0 = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, fs, w), -0.5f));
+   nir_def *j0 = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, ft, w), -0.5f));
+   static const int d[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
+   nir_def *chans[4];
+   for (unsigned k = 0; k < 4; k++) {
+      /* the centre on the face in [-1, 1], then the direction for that face (|ma| = 1) */
+      nir_def *s2 = nir_fadd_imm(b, nir_fmul_imm(b, nir_fdiv(b, nir_fadd_imm(b, i0, d[k][0] + 0.5f), w), 2.0f), -1.0f);
+      nir_def *t2 = nir_fadd_imm(b, nir_fmul_imm(b, nir_fdiv(b, nir_fadd_imm(b, j0, d[k][1] + 0.5f), w), 2.0f), -1.0f);
+      nir_def *one = nir_imm_float(b, 1.0f), *mone = nir_imm_float(b, -1.0f);
+      /* +X: (1, -t, -s); -X: (-1, -t, s); +Y: (s, 1, t); -Y: (s, -1, -t); +Z: (s, -t, 1); -Z: (-s, -t, -1) */
+      nir_def *dx = nir_bcsel(b, isx, nir_bcsel(b, px, one, mone),
+                              nir_bcsel(b, isy, s2, nir_bcsel(b, pz, s2, nir_fneg(b, s2))));
+      nir_def *dy = nir_bcsel(b, isy, nir_bcsel(b, py, one, mone), nir_fneg(b, t2));
+      nir_def *dz = nir_bcsel(b, isx, nir_bcsel(b, px, nir_fneg(b, s2), s2),
+                              nir_bcsel(b, isy, nir_bcsel(b, py, t2, nir_fneg(b, t2)), nir_bcsel(b, pz, one, mone)));
+      unsigned nkeep = 0;
+      for (unsigned s = 0; s < tex->num_srcs; s++)
+         nkeep += tex->src[s].src_type != nir_tex_src_coord;
+      nir_tex_instr *t = nir_tex_instr_create(b->shader, nkeep + 2);
+      t->op = nir_texop_txl;
+      t->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+      t->coord_components = 3;
+      t->dest_type = tex->dest_type;
+      t->texture_index = tex->texture_index;
+      t->sampler_index = tex->sampler_index;
+      t->backend_flags = tex->backend_flags;
+      unsigned n = 0;
+      for (unsigned s = 0; s < tex->num_srcs; s++)
+         if (tex->src[s].src_type != nir_tex_src_coord)
+            t->src[n++] = nir_tex_src_for_ssa(tex->src[s].src_type, tex->src[s].src.ssa);
+      t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec3(b, dx, dy, dz));
+      t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      nir_def_init(&t->instr, &t->def, 4, tex->def.bit_size);
+      nir_builder_instr_insert(b, &t->instr);
+      chans[k] = nir_channel(b, &t->def, tex->component);
+   }
+   nir_def_replace(&tex->def, nir_vec(b, chans, 4));
+   return true;
+}
+
+/*
  * apple-g4p (9.69): cube texture ops as 2D-array ones: the A8's linear cube views are 2D-array stride states of six
  * faces per cube (pvr_arch_tex_state.c), sampled as one tall image (pco_nir_tex.c). The direction picks the face and
  * its (s, t) as GL's cube map selection does (major axis; layer = cube * 6 + face). No filtering across faces; size
@@ -2980,6 +3052,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (ctx->apple_usc && !getenv("G4P_NOGATHER"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, NULL);
+   if (ctx->apple_usc && !getenv("G4P_NOGATHER") && !getenv("G4P_NOGATHERCUBE"))
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4_cube, nir_metadata_control_flow, NULL);
    /*
     * apple-g4p (9.69): projective samples divided up front, for every dimension: the A8's 3D / cube / 1D rewrites
     * below do not carry a projector (GLES3 textureProj* of 3D textures: smp refused, 20 shaders in the sample)

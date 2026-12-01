@@ -69,9 +69,9 @@ static int32_t pvr_mrt_alloc_from_buffer(const struct pvr_device_info *dev_info,
    /*
     * apple-g4p (2026-12-01): the A8's end of tile stores 4 output registers a pixel; targets past them go to tile
     * buffers (copied out after the render). Only the output-register allocation is capped (a device-wide
-    * four-register setting broke 27 GLES3.1 cases: copy_image, atomic counters). without G4P_TILEBUF=1: 8 registers.
+    * four-register setting broke 27 GLES3.1 cases: copy_image, atomic counters). G4P_NOTILEBUF=1: 8 registers.
     */
-   const uint32_t max_out_regs = out_regs && pvr_apple_f16_outputs && getenv("G4P_TILEBUF")
+   const uint32_t max_out_regs = out_regs && pvr_apple_f16_outputs && !getenv("G4P_NOTILEBUF")
                                     ? MIN2(rogue_get_max_output_regs_per_pixel(dev_info), 4u)
                                     : rogue_get_max_output_regs_per_pixel(dev_info);
    uint32_t alignment = 1U;

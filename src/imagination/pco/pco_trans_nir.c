@@ -760,7 +760,7 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
     * pixel, 512 pixels a row, offset ((y << 9 | x) << 5) + 4 component from the pixel position; the driver copies
     * them into their targets after the render (pvr_arch_queue.c)
     */
-   const bool apple_tb = tctx->pco_ctx->apple_usc && getenv("G4P_TILEBUF");
+   const bool apple_tb = tctx->pco_ctx->apple_usc && !getenv("G4P_NOTILEBUF");
    if (apple_tb && getenv("G4P_TBDBG"))
       mesa_loge("g4p tb store: location %u tile buffer %u component %u (offset %u) chans %u", location,
                 tile_buffer_id, component, range->offset, pco_ref_get_chans(src));
