@@ -6527,7 +6527,9 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
          for (uint32_t x = 0; x < c->width; x++) {
             const uint64_t so = (((uint64_t)y << 9 | x) * 8 + c->offset_dw) * 4, dofs = apple_texel(&surf, x, y) * bpp;
             if (so + bpp <= savail && dofs + bpp <= davail) {
-               if (in && c->clear)
+               if (in && getenv("G4P_TBFILL"))
+                  memset((uint8_t *)src + so, 0xa5, bpp); /* debug: tells a store that did not land from one of 0 */
+               else if (in && c->clear)
                   memcpy((uint8_t *)src + so, c->clear_raw, bpp);
                else if (in)
                   memcpy((uint8_t *)src + so, dst + dofs, bpp);
