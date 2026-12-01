@@ -2271,8 +2271,9 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
       pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, chans);
 
    if (meta) {
+      /* apple-g4p: sampler meta past the count reads the gather words (the border colour, pco_data.h) */
       assert(start_comp + chans <=
-             (smp ? PCO_SAMPLER_META_COUNT : PCO_IMAGE_META_COUNT));
+             (smp ? PCO_SAMPLER_META_COUNT + ROGUE_NUM_TEXSTATE_DWORDS : PCO_IMAGE_META_COUNT));
 
       /* Metadata comes after state words. */
       state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);

@@ -3389,5 +3389,10 @@ static inline unsigned pco_nir_blend_load_to_mask(nir_intrinsic_op op)
 #define APPLE_NATIVE (1u << 29)
 /* apple-g4p: a 2D sample lowered from a buffer fetch (pco_nir.c apple_lower_txf): never a 2D view of a 3D image */
 #define APPLE_BUF2D (1u << 28)
+/*
+ * apple-g4p: one of the four texel-centre samples of an emulated textureGather (pco_nir.c apple_lower_tg4): a centre
+ * outside the texture on a clamp-to-border axis reads the sampler's border colour (pco_nir_tex.c), no PCF
+ */
+#define APPLE_GATHER (1u << 27)
 
 #endif /* PCO_INTERNAL_H */

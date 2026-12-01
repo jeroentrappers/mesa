@@ -178,6 +178,17 @@ enum pco_sampler_meta {
    PCO_SAMPLER_META_COUNT,
 };
 
+/*
+ * apple-g4p: clamp to border is emulated in the shader for textureGather (pco_nir.c apple_lower_tg4, pco_nir_tex.c):
+ * the A8 samples CLAMP_TO_BORDER as clamp to edge (pvr_arch_sampler.c). The sampler's meta RSVD0 bits 4 + 5 are set
+ * when U is in clamp-to-border mode, bits 6 + 7 for V (the gather's footprint mask: two columns, two rows), bit 8 W; the border colour (four raw 32-bit lanes, the colour's own type) is in the
+ * sampler descriptor's gather words, which the A8 does not use otherwise: read as sampler meta components
+ * PCO_SAMPLER_META_APPLE_BORDER .. + 3. A combined image sampler's copy has the colour through the view swizzle
+ * (pvr_arch_descriptor_set.c write_image_sampler).
+ */
+#define PCO_SAMPLER_META_APPLE_BORDER_AXES_SHIFT 4u
+#define PCO_SAMPLER_META_APPLE_BORDER PCO_SAMPLER_META_COUNT
+
 /** PCO descriptor binding data. */
 typedef struct _pco_binding_data {
    pco_range range; /** Descriptor location range. */

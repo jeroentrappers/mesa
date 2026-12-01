@@ -500,6 +500,26 @@ static nir_def *apple_tex_shadow(nir_builder *b, nir_def *data, nir_def *ref, ni
    return nir_vec(b, comps, data->num_components);
 }
 
+/*
+ * apple-g4p (2026-12-01): clamp to border for the texel-centre samples of an emulated shadow textureGather
+ * (APPLE_GATHER, pco_nir.c apple_lower_tg4, which handles the other gathers itself). The A8 samples CLAMP_TO_BORDER as
+ * clamp to edge (pvr_arch_sampler.c: its border-colour table is not set up, 9.51), so a centre outside [0, 1] on an
+ * axis in clamp-to-border mode (sampler meta RSVD0 bit 4 U, bit 6 V) compares the border colour's first lane (the
+ * gather words, pco_data.h) instead of the edge texel. A gather does not filter, so replacing whole texels is exact.
+ */
+static nir_def *apple_gather_border_hit(nir_builder *b, nir_def *coords, nir_def *axes)
+{
+   nir_def *hit = nir_imm_false(b);
+   for (unsigned a = 0; a < 2; a++) {
+      nir_def *x = nir_channel(b, coords, a);
+      nir_def *out = nir_ior(b, nir_flt_imm(b, x, 0.0f), nir_fgt_imm(b, x, 1.0f));
+      nir_def *mode =
+         nir_ine_imm(b, nir_iand_imm(b, axes, 1u << (PCO_SAMPLER_META_APPLE_BORDER_AXES_SHIFT + 2 * a)), 0);
+      hit = nir_ior(b, hit, nir_iand(b, out, mode));
+   }
+   return hit;
+}
+
 /**
  * \brief Lowers a texture instruction.
  *
@@ -631,7 +651,12 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                              smp_elem,
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
-                             .flags = tex->op == nir_texop_tg4);
+                             /*
+                              * apple-g4p (2026-12-01): the A8 has no gather form (pco_nir.c emulates gathers with
+                              * texel-centre samples); a tg4 left raw (cube shadow) takes the normal words: the gather
+                              * words hold a border colour there (pco_data.h), not sampler state
+                              */
+                             .flags = tex->op == nir_texop_tg4 && !(ctx->apple_usc && !getenv("G4P_NOGATHERBORDER")));
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
@@ -913,9 +938,27 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       UNREACHABLE("");
    }
 
-   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D)));
+   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER)));
+
+   /* apple-g4p (2026-12-01): a gather's texel centre outside a clamp-to-border axis (apple_gather_border_hit) */
+   nir_def *border_hit = NULL, *border = NULL;
+   if (ctx->apple_usc && (tex->backend_flags & APPLE_GATHER) && tex->is_shadow && tex->op == nir_texop_txl &&
+       smp_desc_set != ~0u && float_coords && float_coords->bit_size == 32 && result->bit_size == 32) {
+      nir_def *axes = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+                                            .component = PCO_SAMPLER_META_RSVD0);
+      border_hit = apple_gather_border_hit(b, float_coords, axes);
+      border = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+                                     .component = PCO_SAMPLER_META_APPLE_BORDER);
+   }
 
    if (tex->is_shadow) {
+      /* a depth border: the border's first component is the texel the comparator is compared with */
+      if (border_hit) {
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < result->num_components; c++)
+            comps[c] = nir_bcsel(b, border_hit, border, nir_channel(b, result, c));
+         result = nir_vec(b, comps, result->num_components);
+      }
       nir_def *compare_op =
          nir_load_smp_meta_pco(b,
                                1,
@@ -948,7 +991,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
           * each compared, blended by the bilinear weights. 2D / 2D arrays (and the cube faces lowered to them).
           * G4P_NOPCF=1: off.
           */
+         /* not for a gather's texel-centre samples (APPLE_GATHER): a gather does not filter */
          if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !use_int_coords && !getenv("G4P_NOPCF") &&
+             !(tex->backend_flags & APPLE_GATHER) &&
              (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
              params.coords->bit_size == 32) {
             nir_def *fmeta = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
@@ -979,7 +1024,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                p.lod_replace = nir_u2f32(b, level);
                p.sample_components = 1;
                nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
-               nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D)));
+               nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER)));
                t[k] = nir_channel(b, apple_tex_shadow(b, nir_channel(b, &s4->def, 0), comparator, compare_op), 0);
             }
             nir_def *top = apple_lerp(b, t[0], t[1], fu), *bot = apple_lerp(b, t[2], t[3], fu);
@@ -1018,7 +1063,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          p.addr_hi = nir_channel(b, a2, 1);
          p.sample_components = tex->def.num_components;
          nir_intrinsic_instr *s2 = pco_emit_nir_smp(b, &p);
-         nir_intrinsic_set_access(s2, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D)));
+         nir_intrinsic_set_access(s2, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER)));
          r2[k] = &s2->def;
       }
       nir_def *blend = apple_lerp(b, r2[0], r2[1], f);

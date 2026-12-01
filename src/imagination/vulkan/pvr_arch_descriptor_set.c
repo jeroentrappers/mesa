@@ -18,6 +18,9 @@
 #include "pvr_image.h"
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
+#include "util/u_math.h"
+#include "vk_format.h"
+#include "vk_sampler.h"
 
 static void
 write_buffer(const struct pvr_descriptor_set *set,
@@ -139,6 +142,25 @@ write_image_sampler(const struct pvr_descriptor_set *set,
             image_sampler_desc.sampler.gather_words[i] |=
                image_view->sampler_words[i];
          }
+      }
+
+      /*
+       * apple-g4p (2026-12-01): the border colour of the shader's clamp-to-border emulation (gathers, pco_data.h)
+       * through the view swizzle, as the hardware would return it (borderColorSwizzleFromImage)
+       */
+      const uint32_t border_axes = 0x1fu << PCO_SAMPLER_META_APPLE_BORDER_AXES_SHIFT;
+      if ((image_sampler_desc.sampler.meta[PCO_SAMPLER_META_RSVD0] & border_axes) && !sampler_words_present) {
+         uint32_t lanes[4], swizzled[4];
+         unsigned char swz[4];
+         memcpy(lanes, image_sampler_desc.sampler.gather_words, sizeof(lanes));
+         vk_component_mapping_to_pipe_swizzle(image_view->vk.swizzle, swz);
+         const bool is_int = vk_border_color_is_int(sampler->vk.border_color);
+         for (unsigned c = 0; c < 4; c++) {
+            swizzled[c] = swz[c] <= PIPE_SWIZZLE_W ? lanes[swz[c]]
+                          : swz[c] == PIPE_SWIZZLE_1 ? (is_int ? 1u : fui(1.0f))
+                                                     : 0u;
+         }
+         memcpy(image_sampler_desc.sampler.gather_words, swizzled, sizeof(swizzled));
       }
    }
 

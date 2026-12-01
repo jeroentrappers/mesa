@@ -2078,20 +2078,36 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
    return true;
 }
 
+/* 2D / 2D-array textureGathers apple_lower_tg4 takes (the border emulation's register guard counts them) */
+static bool apple_tg4_is_2d(const nir_tex_instr *tex)
+{
+   return tex->op == nir_texop_tg4 && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+          !nir_tex_instr_has_explicit_tg4_offsets((nir_tex_instr *)tex);
+}
+
+static unsigned apple_count_tg4_2d(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl (impl, nir)
+      nir_foreach_block (block, impl)
+         nir_foreach_instr (instr, block)
+            n += instr->type == nir_instr_type_tex && apple_tg4_is_2d(nir_instr_as_tex(instr));
+   return n;
+}
+
 /*
  * apple-g4p (9.69): textureGather as four explicit-level samples at the footprint's texel centres (no A8 gather form
  * is known; a sample at a texel centre is that texel with any filter, and the hardware applies the wrap mode):
  * i0 = floor(u w - 0.5), j0 = floor(v h - 0.5), result (t(i0, j1), t(i1, j1), t(i1, j0), t(i0, j0)) of the gathered
  * channel. 2D and 2D-array, one optional offset; not shadow gathers or the four-offset form. G4P_NOGATHER=1: off.
  */
-static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, UNUSED void *data)
+static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
 {
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    /* 9.69: shadow gathers too: four depth compares at the texel centres (the comparator kept, result channel 0) */
-   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
-       (tex->is_shadow && getenv("G4P_NOGATHERSHADOW")) || nir_tex_instr_has_explicit_tg4_offsets(tex))
+   if (!apple_tg4_is_2d(tex) || (tex->is_shadow && getenv("G4P_NOGATHERSHADOW")))
       return false;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
@@ -2113,6 +2129,51 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, UNUSED void *data)
    }
    nir_def *i0 = nir_ffloor(b, tu), *j0 = nir_ffloor(b, tv);
    static const int d[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
+
+   /*
+    * 2026-12-01: clamp to border. The A8 samples CLAMP_TO_BORDER as clamp to edge (pvr_arch_sampler.c: the
+    * border-colour table is not set up, 9.51), which put the edge texels where the footprint leaves the texture
+    * (GLES3.1 texture.border_clamp gathers of unorm8 / compressed / depth formats). A footprint texel outside the
+    * texture on an axis in clamp-to-border mode is the sampler's border colour (the gather words, through the view
+    * swizzle: pco_data.h). The outside texels as one mask (bits 4 / 5: column i0 / i0 + 1, bits 6 / 7: row j0 /
+    * j0 + 1), and-ed with the sampler's (meta RSVD0: 4 + 5 U, 6 + 7 V): one value live across the samples. Shadow
+    * gathers compare the border instead (pco_nir_tex.c, APPLE_GATHER). G4P_NOGATHERBORDER=1: off.
+    */
+   const bool border_emul = *(const bool *)data;
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_backend2);
+   unsigned smp_set = ~0u, smp_binding = 0;
+   if (tex->sampler_index != ~0u)
+      pco_unpack_desc(tex->sampler_index, &smp_set, &smp_binding);
+   nir_def *smp_elem = si >= 0 ? tex->src[si].src.ssa : nir_imm_int(b, 0);
+   nir_def *border_mask = NULL;
+   if (border_emul && !tex->is_shadow && smp_set != ~0u && tex->def.bit_size == 32) {
+      /* only the columns / rows of the lanes read (textureGatherOffsets reads one lane of each gather) */
+      const nir_component_mask_t read = nir_def_components_read(&tex->def);
+      unsigned need = 0;
+      for (unsigned k = 0; k < 4; k++)
+         if (read & (1u << k))
+            need |= 1u << d[k][0] | 4u << d[k][1];
+      /*
+       * texel x outside 0 .. n - 1: n / 2 - |x + 0.5 - n / 2| < 0 (never 0: x is an integer), its sign bit moved to
+       * the mask bit (ALU ops, no selects)
+       */
+      nir_def *m = NULL;
+      for (unsigned q = 0; q < 4; q++) {
+         if (!(need & (1u << q)))
+            continue;
+         const unsigned bit = PCO_SAMPLER_META_APPLE_BORDER_AXES_SHIFT + q;
+         nir_def *n = q < 2 ? w : h, *half = nir_fmul_imm(b, n, 0.5f);
+         nir_def *x = nir_fadd(b, q < 2 ? i0 : j0, nir_fsub_imm(b, (q & 1) + 0.5f, half));
+         nir_def *v = nir_fsub(b, half, nir_fabs(b, x));
+         nir_def *mb = nir_iand_imm(b, nir_ushr_imm(b, v, 31 - bit), 1u << bit);
+         m = m ? nir_ior(b, m, mb) : mb;
+      }
+      /* the sampler's mask has the bits of the axes in clamp-to-border mode (pco_data.h) */
+      nir_def *axes = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_set, .binding = smp_binding,
+                                            .component = PCO_SAMPLER_META_RSVD0);
+      border_mask = m ? nir_iand(b, m, axes) : NULL;
+   }
+
    nir_def *chans[4];
    for (unsigned k = 0; k < 4; k++) {
       nir_def *u = nir_fdiv(b, nir_fadd_imm(b, i0, d[k][0] + 0.5f), w);
@@ -2133,6 +2194,8 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, UNUSED void *data)
       t->texture_index = tex->texture_index;
       t->sampler_index = tex->sampler_index;
       t->backend_flags = tex->backend_flags;
+      if (border_emul && tex->is_shadow)
+         t->backend_flags |= APPLE_GATHER;
       unsigned n = 0;
       for (unsigned s = 0; s < tex->num_srcs; s++) {
          if (tex->src[s].src_type == nir_tex_src_coord || tex->src[s].src_type == nir_tex_src_offset)
@@ -2144,6 +2207,15 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, UNUSED void *data)
       nir_def_init(&t->instr, &t->def, 4, tex->def.bit_size);
       nir_builder_instr_insert(b, &t->instr);
       chans[k] = nir_channel(b, &t->def, tex->is_shadow ? 0 : tex->component);
+   }
+   if (border_mask) {
+      /* the gathered lane of the border colour, loaded after the samples (short-lived) */
+      nir_def *border = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_set, .binding = smp_binding,
+                                              .component = PCO_SAMPLER_META_APPLE_BORDER + tex->component);
+      for (unsigned k = 0; k < 4; k++) {
+         const unsigned bits = (1u << d[k][0] | 4u << d[k][1]) << PCO_SAMPLER_META_APPLE_BORDER_AXES_SHIFT;
+         chans[k] = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, border_mask, bits), 0), border, chans[k]);
+      }
    }
    nir_def_replace(&tex->def, nir_vec(b, chans, 4));
    return true;
@@ -3201,8 +3273,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
 
-   if (ctx->apple_usc && !getenv("G4P_NOGATHER"))
-      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, NULL);
+   if (ctx->apple_usc && !getenv("G4P_NOGATHER")) {
+      /*
+       * 2026-12-01: the clamp-to-border emulation for at most two gathers a shader: textureGatherOffsets (four
+       * gathers) of 2D arrays ran out of scratch registers with it (GLES3.1 texture.gather.offsets.*.2d_array.rgba8,
+       * refused); G4P_GATHERBORDERALL=1: every shader
+       */
+      bool border_emul = !getenv("G4P_NOGATHERBORDER") &&
+                         (apple_count_tg4_2d(nir) <= 2 || getenv("G4P_GATHERBORDERALL"));
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, &border_emul);
+   }
    if (ctx->apple_usc && !getenv("G4P_NOGATHER") && !getenv("G4P_NOGATHERCUBE"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4_cube, nir_metadata_control_flow, NULL);
    /*

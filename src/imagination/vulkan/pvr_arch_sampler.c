@@ -22,6 +22,11 @@
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_physical_device.h"
+#include "pvr_winsys.h"
+
+#include "util/format/u_format.h"
+#include "vk_format.h"
+#include "vk_sampler.h"
 
 static uint32_t
 pvr_sampler_get_hw_filter_from_vk(const struct pvr_device_info *dev_info,
@@ -286,6 +291,43 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       sampler->descriptor.words[0] = (uint64_t)mode << 32 | 0xfff;
       sampler->descriptor.words[1] = 0;
       memcpy(sampler->descriptor.gather_words, sampler->descriptor.words, sizeof(sampler->descriptor.words));
+   }
+
+   /*
+    * apple-g4p (2026-12-01): clamp to border is sampled as clamp to edge above; textureGather emulates it in the
+    * shader (pco_nir.c apple_lower_tg4): meta RSVD0 bits 4..8 the axes in clamp-to-border mode, the border
+    * colour in the gather words (the A8 has no gather form and never reads them: its gathers are texel-centre samples
+    * with the normal words). Raw 32-bit lanes of the colour's type; float colours clamped to the range of a
+    * normalized border format, as the hardware's packed table would. G4P_NOGATHERBORDER=1: off.
+    */
+   if (device->ws->features.apple_usc && !getenv("G4P_NOGATHERBORDER")) {
+      const VkSamplerAddressMode modes[3] = { pCreateInfo->addressModeU, pCreateInfo->addressModeV,
+                                              pCreateInfo->addressModeW };
+      /* bits 4 + 5: U, 6 + 7: V, 8: W (pco_data.h) */
+      static const uint32_t axis_bits[3] = { 0x3, 0xc, 0x10 };
+      uint32_t axes = 0;
+      for (unsigned i = 0; i < 3; i++)
+         if (modes[i] == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
+            axes |= axis_bits[i] << PCO_SAMPLER_META_APPLE_BORDER_AXES_SHIFT;
+      sampler->descriptor.meta[PCO_SAMPLER_META_RSVD0] |= axes;
+
+      VkClearColorValue color = sampler->vk.border_color_value;
+      if (!vk_border_color_is_int(sampler->vk.border_color) && sampler->vk.format != VK_FORMAT_UNDEFINED) {
+         const struct util_format_description *desc =
+            util_format_description(vk_format_to_pipe_format(sampler->vk.format));
+         const int ch = util_format_get_first_non_void_channel(desc->format);
+         if (ch >= 0 && desc->channel[ch].normalized) {
+            const float lo = desc->channel[ch].type == UTIL_FORMAT_TYPE_SIGNED ? -1.0f : 0.0f;
+            for (unsigned i = 0; i < 4; i++)
+               color.float32[i] = CLAMP(color.float32[i], lo, 1.0f);
+         }
+      }
+      if (axes) {
+         uint32_t lanes[4];
+         memcpy(lanes, color.uint32, sizeof(lanes));
+         sampler->descriptor.gather_words[0] = (uint64_t)lanes[1] << 32 | lanes[0];
+         sampler->descriptor.gather_words[1] = (uint64_t)lanes[3] << 32 | lanes[2];
+      }
    }
 
    *pSampler = pvr_sampler_to_handle(sampler);
