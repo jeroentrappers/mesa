@@ -8362,6 +8362,16 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
                                  !cmd_buffer->device->ws->features.apple_usc
                               ? ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL
                               : ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE;
+   /*
+    * apple-g4p (2026-12-01, experiment, G4P_PERSAMPLE=1): per-sample shading, Rogue's model: a fragment program that
+    * needs it (gl_SampleID / gl_SamplePosition / sample-qualified inputs / min sample shading / a written
+    * gl_SampleMask: fs.uses.sample_shading, pco_nir.c) runs at the FULL rate, as Apple's 4x end of tile does (task
+    * word 1 0x14, re/MSAA-A8.md section 3), and reads its sample from the end of tile's source (pco_apple.c)
+    */
+   if (cmd_buffer->device->ws->features.apple_usc && getenv("G4P_PERSAMPLE") &&
+       dynamic_state->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT &&
+       state->gfx_pipeline->fs_data.fs.uses.sample_shading)
+      doutu_src.sample_rate = ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL;
 
    ROGUE_PDSINST_DOUTU_SRC0_pack(
       &pds_fragment_program_buffer[program->doutu_offset],

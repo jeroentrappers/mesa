@@ -2471,9 +2471,18 @@ static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
+   /*
+    * 2026-12-01: native 3D samples too (APPLE_NATIVE, left 3D by apple_lower_tex_3d: vertex tex / txl, fragment tex /
+    * txl, textureGrad made txl by apple_lower_txd_array): their offset went to pco's lookup word (.soo), which the
+    * A8 encoder drops (GLES3 texturegradoffset.sampler3d_fixed_vertex, textureprojgradoffset.usampler3d_vertex,
+    * Vulkan texturegradoffset.mirrored.sampler3d_fixed_fragment). G4P_NOTEXOFF3D=1: as before.
+    */
+   const bool n3 = tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array && (tex->backend_flags & APPLE_NATIVE) &&
+                   !getenv("G4P_NOTEXOFF3D");
    if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
-       tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !n3))
       return false;
+   const unsigned ns = n3 ? 3 : 2; /* spatial coordinates the offset moves */
    const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset), ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (oi < 0 || ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
@@ -2482,13 +2491,13 @@ static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void
    if (coord->bit_size != 32 || nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0)
       return false;
    b->cursor = nir_before_instr(instr);
-   nir_def *size = nir_trim_vector(b, nir_build_texture_query(b, tex, nir_texop_txs, tex->is_array ? 3 : 2,
-                                                             nir_type_int32, false, false), 2);
+   nir_def *size = nir_trim_vector(b, nir_build_texture_query(b, tex, nir_texop_txs, tex->is_array || n3 ? 3 : 2,
+                                                             nir_type_int32, false, false), ns);
    /* implicit level (fragment): the level from the coordinate derivatives, so the offset is the level's texels */
    /* (bias samples keep the hardware level: with the derived level + bias GLES3 textureoffset.*_bias_* failed) */
    if (tex->op == nir_texop_tex && b->shader->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOOFFLOD")) {
       nir_def *sz = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
-      nir_def *uv = nir_trim_vector(b, coord, 2);
+      nir_def *uv = nir_trim_vector(b, coord, ns);
       nir_def *dx = nir_fmul(b, nir_ddx(b, uv), sz), *dy = nir_fmul(b, nir_ddy(b, uv), sz);
       nir_def *rho = nir_fmax(b, nir_fsqrt(b, nir_fdot(b, dx, dx)), nir_fsqrt(b, nir_fdot(b, dy, dy)));
       nir_def *lod = nir_flog2(b, nir_fmax(b, rho, nir_imm_float(b, 1e-20f)));
@@ -2507,10 +2516,10 @@ static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void
    }
    nir_def *sizef = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
    const int oi2 = nir_tex_instr_src_index(tex, nir_tex_src_offset); /* sources moved with the bias removed */
-   nir_def *off = nir_fdiv(b, nir_i2f32(b, nir_trim_vector(b, tex->src[oi2].src.ssa, 2)), sizef);
+   nir_def *off = nir_fdiv(b, nir_i2f32(b, nir_trim_vector(b, tex->src[oi2].src.ssa, ns)), sizef);
    nir_def *c[4];
    for (unsigned i = 0; i < tex->coord_components; i++)
-      c[i] = i < 2 ? nir_fadd(b, nir_channel(b, coord, i), nir_channel(b, off, i)) : nir_channel(b, coord, i);
+      c[i] = i < ns ? nir_fadd(b, nir_channel(b, coord, i), nir_channel(b, off, i)) : nir_channel(b, coord, i);
    nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src, nir_vec(b, c, tex->coord_components));
    nir_tex_instr_remove_src(tex, oi2);
    return true;
@@ -2974,12 +2983,30 @@ static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, v
  * at the pixel centre, input mask 1) and the layer 0 (pco reads them from special registers the A8 encoder has no
  * form for: GLES3.1 multisample_interpolation / sample_variables, "alu source" refused)
  */
-static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+/*
+ * apple-g4p (2026-12-01, experiment, G4P_PERSAMPLE=1): the position of sample s in the A8's 4x pattern, (6, 2) (14, 6)
+ * (2, 10) (10, 14) / 16 (PPP_MULTISAMPLECTL 0xeaa26e26, re/MSAA-A8.md section 2; Vulkan's standard 4x locations, which
+ * Zink reports for GL_SAMPLE_POSITION), as packed nibbles
+ */
+static nir_def *apple_sample_pos_4x(nir_builder *b, nir_def *s)
+{
+   nir_def *sh = nir_ishl_imm(b, nir_iand_imm(b, s, 3), 2);
+   nir_def *x = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, 0xa2e6), sh), 15);
+   nir_def *y = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, 0xea62), sh), 15);
+   return nir_fmul_imm(b, nir_u2f32(b, nir_vec2(b, x, y)), 1.0f / 16.0f);
+}
+
+static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    b->cursor = nir_before_instr(&intr->instr);
+   /* data: per-sample shading (G4P_PERSAMPLE=1, a program that runs at the FULL rate): the sample from the hardware */
+   const bool persample = data != NULL;
    nir_def *r;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_sample_id:
+      if (persample)
+         return false;
+      FALLTHROUGH;
    case nir_intrinsic_load_layer_id:
       r = nir_imm_intN_t(b, 0, intr->def.bit_size);
       break;
@@ -2987,6 +3014,11 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
    case nir_intrinsic_load_sample_pos:
    case nir_intrinsic_load_sample_pos_or_center:
    case nir_intrinsic_load_sample_pos_from_id:
+      if (persample && intr->def.bit_size == 32) {
+         r = apple_sample_pos_4x(b, intr->intrinsic == nir_intrinsic_load_sample_pos_from_id ? intr->src[0].ssa
+                                                                                              : nir_load_sample_id(b));
+         break;
+      }
       r = nir_imm_vec2(b, 0.5f, 0.5f);
       break;
    /*
@@ -2998,9 +3030,18 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
       if (nir_def_instr_type(bary) != nir_instr_type_intrinsic || getenv("G4P_NOINTERPOFFSET"))
          return false;
       nir_intrinsic_instr *bi = nir_instr_as_intrinsic(nir_def_instr(bary));
-      if (bi->intrinsic != nir_intrinsic_load_barycentric_at_offset)
+      nir_def *off;
+      if (persample && bary->bit_size == 32 &&
+          (bi->intrinsic == nir_intrinsic_load_barycentric_at_sample ||
+           bi->intrinsic == nir_intrinsic_load_barycentric_sample)) {
+         /* per sample: interpolateAtSample / sample-qualified inputs as the offset of that sample from the centre */
+         nir_def *s = bi->intrinsic == nir_intrinsic_load_barycentric_at_sample ? bi->src[0].ssa : nir_load_sample_id(b);
+         off = nir_fadd_imm(b, apple_sample_pos_4x(b, s), -0.5f);
+      } else if (bi->intrinsic != nir_intrinsic_load_barycentric_at_offset) {
          return false;
-      nir_def *off = bi->src[0].ssa;
+      } else {
+         off = bi->src[0].ssa;
+      }
       nir_def *pix = nir_load_barycentric_pixel(b, bary->bit_size, .interp_mode = nir_intrinsic_interp_mode(bi));
       nir_intrinsic_instr *ld = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
       nir_builder_instr_insert(b, &ld->instr);
@@ -3011,14 +3052,27 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
    }
    /* interpolation at a sample / the centroid of a single-sampled pixel: at the pixel centre */
    case nir_intrinsic_load_barycentric_at_sample:
-   case nir_intrinsic_load_barycentric_centroid:
    case nir_intrinsic_load_barycentric_sample:
+      if (persample && intr->def.bit_size == 32)
+         return false; /* their loads were rewritten above (the barycentric is visited first: left for them) */
+      FALLTHROUGH;
+   case nir_intrinsic_load_barycentric_centroid:
       r = nir_load_barycentric_pixel(b, intr->def.bit_size, .interp_mode = nir_intrinsic_interp_mode(intr));
       break;
    default:
       return false;
    }
    nir_def_replace(&intr->def, r);
+   return true;
+}
+
+/* G4P_PERSAMPLE=1: at the FULL rate gl_SampleMaskIn is the running sample's bit (coverage of it assumed) */
+static bool apple_lower_sample_mask_in_persample(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_sample_mask_in)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b)));
    return true;
 }
 
@@ -3328,13 +3382,35 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          .discard_ok = true,
       };
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
+      /*
+       * 2026-12-01 (experiment, G4P_PERSAMPLE=1): a program that needs per-sample shading (sample ID / position /
+       * sample-qualified or at-sample inputs, min sample shading, a written gl_SampleMask) keeps its sample ID (read
+       * from the hardware, pco_apple.c) and runs at the FULL rate (pvr_arch_cmd_buffer.c); gl_SampleMask is then
+       * Rogue's per-sample discard and gl_SampleMaskIn this sample's bit
+       */
+      const bool apple_persample = ctx->apple_usc && !internal && getenv("G4P_PERSAMPLE") &&
+                                   (nir->info.fs.uses_sample_shading ||
+                                    nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK));
+      if (apple_persample)
+         data->fs.uses.sample_shading = true;
       if (ctx->apple_usc && !getenv("G4P_NOSAMPLESYSVALS")) /* single-sampled: sample / centroid at the centre */
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_sysvals, nir_metadata_control_flow, NULL);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_sysvals, nir_metadata_control_flow,
+                  apple_persample ? (void *)data : NULL);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
-      if (!internal && !ctx->apple_usc)
+      if (!internal && (!ctx->apple_usc || apple_persample))
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+      /*
+       * 2026-12-01: the helper-invocation lowering just above builds (1 << sample ID) & input mask, a sample ID read
+       * after the fold (GLES3.1 min_sample_shading.*_discard: "logical (53) not encodable", pipeline skipped):
+       * folded again. G4P_NOSAMPLESYSVALS2=1: not.
+       */
+      if (ctx->apple_usc && !getenv("G4P_NOSAMPLESYSVALS") && !getenv("G4P_NOSAMPLESYSVALS2") && !apple_persample)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_sysvals, nir_metadata_control_flow, NULL);
+      if (apple_persample)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_mask_in_persample, nir_metadata_control_flow,
+                  NULL);
       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, ctx->apple_usc);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
       /* If needed, duplicate the point size for xfb prior to it being clamped.

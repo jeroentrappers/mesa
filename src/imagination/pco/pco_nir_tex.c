@@ -887,6 +887,16 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    if (BITSET_TEST(tex_src_set, nir_tex_src_ms_index)) {
       params.ms_index = tex_srcs[nir_tex_src_ms_index];
+      /*
+       * apple-g4p (2026-12-01, experiment, G4P_MSPERM=hex): the stored 4x surface's sample order is not known
+       * (re/MSAA-A8.md section 3): sample s is fetched as nibble s of the value (read right to left: G4P_MSPERM=3210 is the identity, 0123 reverses), to find
+       * the order that matches the rasterizer's positions (GLES3.1 texture.multisample.samples_4.sample_position)
+       */
+      const char *perm = ctx->apple_usc ? getenv("G4P_MSPERM") : NULL;
+      if (perm && params.ms_index->bit_size == 32) {
+         const uint32_t pv = (uint32_t)strtoul(perm, NULL, 16);
+         params.ms_index = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, pv), nir_ishl_imm(b, nir_iand_imm(b, params.ms_index, 7), 2)), 15);
+      }
       BITSET_CLEAR(tex_src_set, nir_tex_src_ms_index);
    }
 
@@ -902,6 +912,66 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    }
 
    assert(BITSET_IS_EMPTY(tex_src_set));
+
+   /*
+    * apple-g4p (2026-12-01): textureQueryLod computed in the shader. The A8 encoder has no sample-information form:
+    * pco's smp.coeffs was emitted as a plain sample, and its result vector did not even allocate (every Vulkan
+    * glsl.texture_functions.query.texturequerylod.* fragment case: "register allocation failed", pipeline skipped).
+    * lambda' = log2(rho), rho the larger length of the coordinate derivatives scaled by the view's base size
+    * (isotropic, as apple_lower_txd_array / Rogue's lower_txd; cube: the face coordinates of the major axis); the level
+    * is lambda' clamped by the sampler's min / max LOD (sampler word 0, 4.6 fixed point; quirk 51025's +0.5 of a
+    * nearest mip filter taken off) and by the view's levels, rounded for a nearest mip filter (ceil(l + 0.5) - 1).
+    * G4P_NOLODQ=1: as before.
+    */
+   if (tex->op == nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOLODQ") && float_coords->bit_size == 32 &&
+       (tex->sampler_dim == GLSL_SAMPLER_DIM_1D || tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+        tex->sampler_dim == GLSL_SAMPLER_DIM_3D || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)) {
+      const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+      const unsigned nsp = tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1 : tex->sampler_dim == GLSL_SAMPLER_DIM_2D ? 2 : 3;
+      nir_def *c = nir_trim_vector(b, float_coords, nsp);
+      if (cube) {
+         /* the two minor components over the major one, halved: the face's [0, 1] coordinates up to a constant */
+         nir_def *x = nir_channel(b, c, 0), *y = nir_channel(b, c, 1), *z = nir_channel(b, c, 2);
+         nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+         nir_def *xmaj = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+         nir_def *ymaj = nir_iand(b, nir_inot(b, xmaj), nir_fge(b, ay, az));
+         nir_def *ma = nir_bcsel(b, xmaj, ax, nir_bcsel(b, ymaj, ay, az));
+         nir_def *sa = nir_bcsel(b, xmaj, y, x), *sb = nir_bcsel(b, nir_ior(b, xmaj, ymaj), z, y);
+         nir_def *h = nir_fdiv(b, nir_imm_float(b, 0.5f), ma);
+         c = nir_vec2(b, nir_fmul(b, sa, h), nir_fmul(b, sb, h));
+      }
+      const unsigned nd = cube ? 2 : nsp;
+      data->common.uses.usclib = true;
+      nir_def *size_comps = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                                                    nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
+                                                    nir_imm_int(b, MAX2(nd, 2)), nir_imm_int(b, tex->sampler_dim),
+                                                    nir_imm_bool(b, false), nir_imm_bool(b, false), nir_imm_int(b, 0));
+      nir_def *size = nir_i2f32(b, nir_imax(b, nir_trim_vector(b, size_comps, nd), nir_imm_int(b, 1)));
+      nir_def *dx = nir_fmul(b, nir_ddx(b, c), size), *dy = nir_fmul(b, nir_ddy(b, c), size);
+      nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
+      /* a zero footprint: a large negative LOD (the test's bound is -maxSamplerLodBias), not -inf / NaN */
+      nir_def *lambda = nir_fmax(b, nir_fmul_imm(b, nir_flog2(b, rho2), 0.5f), nir_imm_float(b, -1000.0f));
+      nir_def *w0 = nir_channel(b, smp_state, 0), *w1 = nir_channel(b, smp_state, 1);
+      nir_def *mipf = nir_i2b(b, nir_iand_imm(b, w1, 1u << (40 - 32)));
+      nir_def *minl = nir_ubitfield_extract_imm(b, w0, 13, 10);
+      nir_def *maxl = nir_ior(b, nir_ushr_imm(b, w0, 23), nir_ishl_imm(b, nir_iand_imm(b, w1, 1), 9));
+      nir_def *minf = nir_fmul_imm(b, nir_u2f32(b, minl), 1.0f / 64.0f /* 4.6 */);
+      nir_def *maxf = nir_fmul_imm(b, nir_u2f32(b, maxl), 1.0f / 64.0f /* 4.6 */);
+      if (PVR_HAS_QUIRK(ctx->dev_info, 51025)) {
+         nir_def *bias = nir_bcsel(b, mipf, nir_imm_float(b, 0.0f), nir_imm_float(b, 0.5f));
+         minf = nir_fmax(b, nir_fsub(b, minf, bias), nir_imm_float(b, 0.0f));
+         maxf = nir_fmax(b, nir_fsub(b, maxf, bias), nir_imm_float(b, 0.0f));
+      }
+      nir_def *levels = usclib_tex_state_levels_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      nir_def *last = nir_u2f32(b, nir_imax(b, nir_iadd_imm(b, levels, -1), nir_imm_int(b, 0)));
+      nir_def *l = nir_fmin(b, nir_fmax(b, lambda, minf), maxf);
+      l = nir_fmin(b, nir_fmax(b, l, nir_imm_float(b, 0.0f)), last);
+      nir_def *ln = nir_fmin(b, nir_fmax(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, l, 0.5f)), -1.0f),
+                                         nir_imm_float(b, 0.0f)), last);
+      nir_def *result = nir_vec2(b, nir_bcsel(b, mipf, l, ln), lambda);
+      nir_def_rewrite_uses(&tex->def, result);
+      return true;
+   }
 
    nir_def *result;
    nir_intrinsic_instr *smp;

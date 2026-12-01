@@ -563,6 +563,27 @@ static unsigned reload_scratch(struct apple_enc *e)
    return borrow_scratch(e);
 }
 
+/*
+ * 2026-12-01 (experiment, G4P_PERSAMPLE=1): the running sample's index (pco's SAMP_NUM special register), read as
+ * Apple's 4x end of tile reads it before its multisample fetch: `0198 d 0119 0110 0154 0038` (re/MSAA-A8.md section
+ * 3; Apple then forms sample << 16 with alu3.f0 #0, r, #0x10). The source words are a guess from that one capture:
+ * G4P_SAMPIDSRC=w2:w3 (hex) tries others on the phone. Not encodable (as before) without the switch.
+ */
+static bool is_samp_num(struct apple_enc *e, pco_ref ref)
+{
+   return e->fs && getenv("G4P_PERSAMPLE") && pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SPEC &&
+          pco_ref_get_reg_index(ref) == PCO_SR_SAMP_NUM && !ref_has_mods(ref);
+}
+
+static void enc_samp_num(struct apple_enc *e, uint16_t dst)
+{
+   unsigned w2 = 0x0119, w3 = 0x0110;
+   const char *v = getenv("G4P_SAMPIDSRC");
+   if (v)
+      sscanf(v, "%x:%x", &w2, &w3);
+   EMIT(e, 0x0198, dst, (uint16_t)w2, (uint16_t)w3, 0x0154, 0x0038);
+}
+
 static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
 {
    uint32_t val;
@@ -582,6 +603,12 @@ static unsigned src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
       const unsigned pr = e->pos_reg + (pco_ref_get_reg_index(ref) == PCO_SR_Y_P);
       e->max_temp = MAX2(e->max_temp, scratch + 1);
       EMIT(e, 0x0198, reg_word(e, scratch), (uint16_t)(0x0100 | pr << 2), 0x0154, 0x0038);
+      return scratch;
+   }
+
+   if (is_samp_num(e, ref) && scratch <= APPLE_MAX_REG) {
+      e->max_temp = MAX2(e->max_temp, scratch + 1);
+      enc_samp_num(e, reg_word(e, scratch));
       return scratch;
    }
 
@@ -637,6 +664,10 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
 
    if (ref_has_mods(src) || !pco_ref_is_reg(src))
       return false;
+   if (is_samp_num(e, src) && (dst & 0xff) / 2 <= APPLE_MAX_REG) {
+      enc_samp_num(e, dst);
+      return true;
+   }
    if (r != ~0U) {
       e->max_temp = MAX2(e->max_temp, r + 1);
       if (r > APPLE_MAX_REG) {
@@ -1704,7 +1735,12 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             * W3 bit 0 (iOS's 4x end of tile: 0188 -> 0189 with r2 = sample << 16, re/MSAA-A8.md section 3)
             */
            (uint16_t)((vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188) | (cube ? 0x0040 : 0) |
-                      (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx ? 0x0001 : 0)),
+                      (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx ? 0x0001 : 0) |
+                      /*
+                       * 2026-12-01 (experiment, G4P_MS018D=1): Apple's multisample read (`texture2d_ms.read`, iOS
+                       * cap1130) is mode 018d, W3 bit 2 over the end of tile's 0189, same vector (u, v, sample << 16)
+                       */
+                      (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx && getenv("G4P_MS018D") ? 0x0004 : 0)),
            (uint16_t)(0x0100 | 2 * cr), vlod ? 0x8000 : vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
