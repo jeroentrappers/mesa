@@ -838,7 +838,8 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
                                 (vk_format_get_nr_components(f) == 1 || f == VK_FORMAT_R8G8_UNORM ||
                                  f == VK_FORMAT_R8G8_SNORM || f == VK_FORMAT_R8G8_UINT || f == VK_FORMAT_R8G8_SINT ||
                                  f == VK_FORMAT_R8G8_SRGB);
-      const bool apple_4x = vk_format_get_blocksizebits(f) <= 64 && (!apple_narrow || getenv("G4P_MSAAALL"));
+      /* 2026-11-30: narrow formats too (GLES3 / GLES3.1 multisample lists +7 each, none lost); G4P_NOMSAANARROW=1: 1x */
+      const bool apple_4x = vk_format_get_blocksizebits(f) <= 64 && (!apple_narrow || !getenv("G4P_NOMSAANARROW"));
       const uint32_t max_sample_bits =
          pdevice->ws->features.apple_usc && max_multisample > 1
             ? (apple_4x ? VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT)
