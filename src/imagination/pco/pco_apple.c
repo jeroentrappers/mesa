@@ -507,7 +507,7 @@ static unsigned reload_scratch(struct apple_enc *e)
       /* 2026-11-28: not in a group whose store / atomic uses r0..r2 itself (pack / select scratch called this
        * directly, without new_scratch's check: they clobbered the store's address / data) */
       if (cs_group_owns_low(e->cur_igrp) && !getenv("G4P_CSLOWSCALL"))
-         return getenv("G4P_CSBORROW") ? borrow_scratch(e) : ~0U;
+         return !getenv("G4P_NOCSBORROW") ? borrow_scratch(e) : ~0U;
       /*
        * 2026-11-28: not r0 (r1..r4 only). tools/gl/g4pcsprobe on the phone: with r0 among the scratch, fract hung
        * the GPU and the sign-bit kernels wrote garbage; without r0 every kernel computes right, and the in-select
@@ -523,7 +523,7 @@ static unsigned reload_scratch(struct apple_enc *e)
             return r;
          }
       /* 2026-11-28 test: r1..r4 taken: a borrowed register (saved above the homes for the group), G4P_CSBORROW=1 */
-      return getenv("G4P_CSBORROW") ? borrow_scratch(e) : ~0U;
+      return !getenv("G4P_NOCSBORROW") ? borrow_scratch(e) : ~0U;
    }
    if (!e->shader->data.common.spilled_temps || !e->cur_igrp || getenv("G4P_NORELOADSC"))
       return borrow_scratch(e);
