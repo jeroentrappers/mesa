@@ -1733,6 +1733,13 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                   memcpy(tc->clear_raw, render_pass_info->clear_values[surface->attachment_idx].color.uint32,
                          sizeof(tc->clear_raw));
                }
+               /*
+                * 2026-11-30: a target in a tile buffer is copied out after the render (the A8's end of tile stores
+                * the output registers only): no end-of-tile emit, so the winsys counts the register targets alone
+                * (it saw 3 targets / 6 registers for 2 + 1 and stored the first only). G4P_TBEMIT=1: emitted too.
+                */
+               if (!getenv("G4P_TBEMIT"))
+                  continue;
             }
          }
          emit_state->formatn[emit_state->emit_count] = iview->vk.format;
@@ -1753,7 +1760,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
       }
    }
 
-   assert(emit_state->emit_count == hw_render->pbe_emits);
+   assert(emit_state->emit_count == hw_render->pbe_emits || getenv("G4P_TILEBUF"));
 }
 
 static inline bool

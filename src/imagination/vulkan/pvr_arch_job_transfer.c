@@ -6500,7 +6500,8 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                    c->tile_buffer, c->offset_dw, c->addr, c->width, c->height, c->format, c->clear);
       const uint32_t bpp = vk_format_get_blocksize(c->format);
       const struct util_format_description *d = vk_format_description(c->format);
-      if (!d || d->block.bits / MAX2(d->nr_channels, 1) != 32 || bpp % 4 || bpp > 16 ||
+      /* 2026-11-30: any whole-word format (16-bit channels are packed pairs in the registers, as in memory); G4P_TB32ONLY=1: 32-bit channels only */
+      if (!d || (getenv("G4P_TB32ONLY") && d->block.bits / MAX2(d->nr_channels, 1) != 32) || bpp % 4 || bpp > 16 ||
           c->tile_buffer >= device->tile_buffer_state.buffer_count || c->offset_dw * 4 + bpp > 32) {
          mesa_logw_once("apple-g4p: tile-buffer target format %d not copied out", c->format);
          continue;
@@ -6519,6 +6520,8 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
          const uint32_t *w = (const uint32_t *)src, *t = (const uint32_t *)dst;
          mesa_loge("g4p tb out %u: buffer words %08x %08x %08x %08x | %08x %08x; target %08x %08x %08x %08x", i, w[0],
                    w[1], w[2], w[3], w[8], w[9], t[0], t[1], t[2], t[3]);
+         const uint32_t *m = (const uint32_t *)(src + ((7u << 9 | 13u) * 8 + c->offset_dw) * 4);
+         mesa_loge("g4p tb out %u: pixel (13, 7) words %08x %08x %08x %08x", i, m[0], m[1], m[2], m[3]);
       }
       for (uint32_t y = 0; y < c->height; y++)
          for (uint32_t x = 0; x < c->width; x++) {
