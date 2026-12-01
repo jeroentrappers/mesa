@@ -2408,8 +2408,62 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
     * 2026-11-28 (default; G4P_NONATIVE3D=1: off; with 3D-twiddled images): fragment 3D samples at the implicit level stay 3D, the A8's
     * own three-coordinate sample on a 3D state (iOS capture 2026-11-27, re/IOS-TEXSTATE-3D-CUBE.md)
     */
+   /*
+    * 2026-12-01: with 3D-twiddled images every 3D op must take the native sample (the slice rewrite below reads a
+    * linear layout: GLES3 texture_functions 3D cases crashed): fragment txl / txb too, and texelFetch as a native
+    * explicit-level sample at the texel centre. G4P_NATIVE3DOLD=1: as before.
+    */
+   const bool n3new = !getenv("G4P_NATIVE3DOLD");
+   if (!getenv("G4P_NONATIVE3D") && n3new && tex->op == nir_texop_txf &&
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0 && nir_tex_instr_src_index(tex, nir_tex_src_ms_index) < 0) {
+      const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+      const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+      if (ci >= 0) {
+         b->cursor = nir_before_instr(instr);
+         nir_def *ic = tex->src[ci].src.ssa;
+         if (oi >= 0)
+            ic = nir_iadd(b, ic, tex->src[oi].src.ssa);
+         nir_def *lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
+         nir_tex_instr *q = nir_tex_instr_create(b->shader, 1 + (tex->num_srcs - 1 - (li >= 0) - (oi >= 0)) + 1);
+         /* the size at that level: a txs with the texture / sampler sources and the level */
+         q->op = nir_texop_txs;
+         q->sampler_dim = GLSL_SAMPLER_DIM_3D;
+         q->dest_type = nir_type_int32;
+         q->texture_index = tex->texture_index;
+         q->sampler_index = tex->sampler_index;
+         unsigned n = 0;
+         for (unsigned s2 = 0; s2 < tex->num_srcs; s2++) {
+            const nir_tex_src_type t = tex->src[s2].src_type;
+            if (t == nir_tex_src_coord || t == nir_tex_src_lod || t == nir_tex_src_offset)
+               continue;
+            q->src[n++] = nir_tex_src_for_ssa(t, tex->src[s2].src.ssa);
+         }
+         q->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+         q->num_srcs = n;
+         nir_def_init(&q->instr, &q->def, 3, 32);
+         nir_builder_instr_insert(b, &q->instr);
+         nir_def *fc = nir_fdiv(b, nir_fadd_imm(b, nir_i2f32(b, ic), 0.5f), nir_i2f32(b, &q->def));
+         /* the fetch becomes txl: coordinate and level replaced, the offset dropped */
+         nir_def *flod = nir_i2f32(b, lod);
+         for (unsigned s2 = 0; s2 < tex->num_srcs; s2++) {
+            if (tex->src[s2].src_type == nir_tex_src_coord)
+               nir_src_rewrite(&tex->src[s2].src, fc);
+            else if (tex->src[s2].src_type == nir_tex_src_lod)
+               nir_src_rewrite(&tex->src[s2].src, flod);
+         }
+         if (oi >= 0)
+            nir_tex_instr_remove_src(tex, nir_tex_instr_src_index(tex, nir_tex_src_offset));
+         if (li < 0)
+            nir_tex_instr_add_src(tex, nir_tex_src_lod, flod);
+         tex->op = nir_texop_txl;
+         tex->backend_flags |= APPLE_NATIVE;
+         return true;
+      }
+   }
    if (!getenv("G4P_NONATIVE3D") &&
-       ((b->shader->info.stage == MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex) ||
+       ((b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+         (tex->op == nir_texop_tex || (n3new && (tex->op == nir_texop_txl || tex->op == nir_texop_txb)))) ||
         (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
       tex->backend_flags |= APPLE_NATIVE;
       return false;
