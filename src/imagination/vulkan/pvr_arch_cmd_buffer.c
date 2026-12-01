@@ -1716,8 +1716,16 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                   .tile_buffer = mrt_resource->mem.tile_buffer,
                   .offset_dw = mrt_resource->mem.offset_dw,
                   .addr = a,
-                  .width = MIN2(iview->vk.extent.width, 512),
-                  .height = MIN2(iview->vk.extent.height, 512),
+                  /*
+                   * 2026-12-01: past 512 columns too, as far as the banded layout keeps pixels apart (pco_trans_nir.c:
+                   * 8192 columns of up to 32 rows; the shader executor's 8192 x 3 targets were copied for x < 512
+                   * only). G4P_TBPITCH512=1: 512 x 512 as before.
+                   */
+                  .width = getenv("G4P_TBPITCH512") ? MIN2(iview->vk.extent.width, 512)
+                                                    : MIN2(iview->vk.extent.width, 8192),
+                  .height = getenv("G4P_TBPITCH512") || iview->vk.extent.width <= 512
+                               ? MIN2(iview->vk.extent.height, 512)
+                               : MIN2(iview->vk.extent.height, 32),
                   .stride = pvr_stride_from_pitch(ml->pitch, iview->vk.format),
                   .format = iview->vk.format,
                   .layout = img->memlayout,

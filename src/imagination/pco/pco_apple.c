@@ -436,7 +436,16 @@ static unsigned borrow_scratch(struct apple_enc *e)
       /* 2026-11-28: nor a scratch register this group already has (r >= grp_scratch, below nscratch) */
       bool skip = group_uses_reg(e, e->cur_igrp, r) || (e->pos_reg && (r == e->pos_reg || r == e->pos_reg + 1)) ||
                   (e->fs_mask && r == e->fs_mask) || (r >= e->grp_scratch && r < e->nscratch) ||
-                  (e->cs && r < 5); /* compute: r0..r4 are the stores' / reload scratch */
+                  (e->cs && r < 5) || /* compute: r0..r4 are the stores' / reload scratch */
+                  /*
+                   * 2026-12-01: nor any register of the group-scratch range: callers hand out scratch below
+                   * nscratch's count too (a source with a modifier copied into the group's first scratch register),
+                   * so with one scratch register left (r31) a constant of the same group borrowed r31 over the
+                   * floor it held: fadd(floor(a), c) became c + c (a8diff, GLES3 precision.transpose.lowp_fragment
+                   * .mat2x4: the flat varyings' round_even, every tile-buffer output wrong). Vertex / fragment (compute borrows from a group that owns r0..r2 with
+                   * free scratch left, where r31 is free). G4P_BORROWOLD=1: as before.
+                   */
+                  (!e->cs && r >= e->grp_scratch && !getenv("G4P_BORROWOLD"));
       for (unsigned b = 0; b < e->borrow_n && !skip; b++)
          skip = e->borrow_reg[b] == r;
       if (skip)
@@ -472,7 +481,8 @@ static unsigned scratch_pair(struct apple_enc *e)
       bool skip = false;
       for (unsigned q = r; q <= r + 1 && !skip; q++) {
          skip = group_uses_reg(e, e->cur_igrp, q) || (e->pos_reg && (q == e->pos_reg || q == e->pos_reg + 1)) ||
-                (e->fs_mask && q == e->fs_mask) || (q >= e->grp_scratch && q < e->nscratch) || (e->cs && q < 5);
+                (e->fs_mask && q == e->fs_mask) || (q >= e->grp_scratch && q < e->nscratch) || (e->cs && q < 5) ||
+                (!e->cs && q >= e->grp_scratch && !getenv("G4P_BORROWOLD")); /* 2026-12-01: as borrow_scratch */
          for (unsigned b = 0; b < e->borrow_n && !skip; b++)
             skip = e->borrow_reg[b] == q;
       }
@@ -3939,9 +3949,34 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          e.cs_frame |= cf_list_has_if(&f->body);
       e.cs_frame |= apple_cs_padded(shader);
       e.cs_frame |= !getenv("G4P_NOTGATOM") && shader_has_shared_atomic(shader); /* the atomic loop's mask level */
-      if (e.cs_frame) /* the frame's mask register */
+      /*
+       * 2026-12-01: MAX2 evaluates the ++ twice, so the mask register is one past the next free one (a hole). Kept
+       * for programs where that still lands below r32 (their encoding unchanged); where it would land on r32, the
+       * mask takes the free register instead (GLES3.1 precision outerproduct.lowp_compute.mat2x3: r9 + 22
+       * temporaries, mask r31). G4P_NOCSMASKCHK=1: always the old place.
+       */
+      if (e.cs_frame && e.nscratch + 1 > APPLE_MAX_REG && e.nscratch <= APPLE_MAX_REG && !getenv("G4P_NOCSMASKCHK")) {
+         e.nscratch++;
+         e.max_temp = MAX2(e.max_temp, e.nscratch);
+      } else if (e.cs_frame) { /* the frame's mask register */
          e.max_temp = MAX2(e.max_temp, ++e.nscratch);
+      }
       e.cs_scratch = e.nscratch;
+      /*
+       * 2026-12-01: the frame's mask register (cs_scratch - 1: r9 + the RA's temporaries, + 1 with the hole above)
+       * must be below
+       * r32: the push / pop / if forms carry it in a 5-bit field (0x0100 | m << 2: r32 sets the operand's bit-7 flag
+       * and reads r0). With 23+ temporaries it landed on r32 / r33 and the GPU hung (GLES3.1 precision
+       * asin.lowp_compute.vec3, outerproduct.highp_compute.mat3x2 / mediump_compute.mat2x4, usubborrow.uvec4
+       * compute). Refused here, so the pipeline compiles it again with fewer temporaries (pvr_arch_pipeline.c).
+       * G4P_NOCSMASKCHK=1: not checked.
+       */
+      if (e.cs_frame && e.cs_scratch - 1 > APPLE_MAX_REG && !getenv("G4P_NOCSMASKCHK")) {
+         cur_igrp = NULL; /* no group yet (a previous shader's would be printed) */
+         unsupported(&e, "compute frame mask register above r31", e.cs_scratch - 1);
+      }
+      if (getenv("G4P_REGDBG"))
+         mesa_loge("pco/apple: compute: frame %d, mask register r%u", e.cs_frame, e.cs_scratch - 1);
    }
    e.fs = shader->stage == MESA_SHADER_FRAGMENT;
    if (e.fs) {

@@ -1056,8 +1056,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       unsigned spill_index = ra_get_best_spill_node(ra_graph);
       /* G4P_FSGROW24: fragment programs at most 24 (glmark2 terrain then fails to allocate, 9.63) */
+      /*
+       * 2026-12-01: compute programs grow to 22 registers with the reload ones (r9 + 22, then the frame's mask
+       * register at r31, pco_apple.c): past that the mask landed above r31, where its 5-bit field reads r0, and the
+       * GPU hung (GLES3.1 precision outerproduct compute: 28 temporaries). G4P_NOCSGROWCAP=1: 26 as before.
+       */
       const unsigned apple_grow_max =
-         func->parent_shader->stage == MESA_SHADER_FRAGMENT && getenv("G4P_FSGROW24") ? 24 : 26;
+         func->parent_shader->stage == MESA_SHADER_FRAGMENT && getenv("G4P_FSGROW24") ? 24
+         : func->parent_shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSGROWCAP")
+            ? 22 - MIN2(ctx->temp_alloc_offset, 22u)
+            : 26;
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->allocable_temps < apple_grow_max) {
          /*
           * apple-g4p: nothing left to spill (vectors are not spilled) under the A8 cap: two more registers and
