@@ -48,6 +48,8 @@
 #include "util/bitscan.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/half_float.h"
+#include "util/format_srgb.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -2021,6 +2023,40 @@ pvr_clear_needs_rt_id_output(struct pvr_device_info *dev_info,
    return false;
 }
 
+/*
+ * apple-g4p (2026-12-01): the A8 holds 8 / 16-bit normalised targets (not 16F, not the packed 565 / 5551 / 4444) as
+ * f16 pairs in the output registers, sRGB already encoded (pco_nir_pvfio.c); a geometry clear's constants must be
+ * in that form (Mesa's accumulation packing put R8's 0xff where an f16 is read: the clear came out 0). Returns the
+ * output registers (one for one / two channels, two for more), 0 when the format keeps Mesa's packing.
+ */
+static unsigned apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_t out[4])
+{
+   if (!pvr_apple_f16_outputs || getenv("G4P_NOF16CLEAR"))
+      return 0;
+   const enum pipe_format pf = vk_format_to_pipe_format(vkf);
+   const struct util_format_description *d = util_format_description(pf);
+   const int fc = util_format_get_first_non_void_channel(pf);
+   if (!d || fc < 0 || util_format_is_pure_integer(pf) || d->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       d->channel[fc].size > 16 || d->channel[fc].type == UTIL_FORMAT_TYPE_FLOAT ||
+       (d->block.bits == 16 && d->nr_channels >= 3))
+      return 0;
+   /* channel k of the format = the logical component its swizzle names */
+   float ch[4] = { 0, 0, 0, 1 };
+   for (unsigned k = 0; k < 4; k++) {
+      for (unsigned l = 0; l < 4; l++)
+         if (d->swizzle[l] == k) {
+            ch[k] = v.float32[l];
+            if (util_format_is_srgb(pf) && l < 3)
+               ch[k] = util_format_linear_to_srgb_float(ch[k]);
+         }
+   }
+   const unsigned regs = d->nr_channels > 2 ? 2 : 1;
+   memset(out, 0, 4 * sizeof(uint32_t));
+   for (unsigned r = 0; r < regs; r++)
+      out[r] = _mesa_float_to_half(ch[2 * r]) | (uint32_t)_mesa_float_to_half(ch[2 * r + 1]) << 16;
+   return regs;
+}
+
 static VkResult pvr_clear_color_attachment_static_create_consts_buffer(
    struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_clear_attach_props *props,
@@ -2102,6 +2138,12 @@ static VkResult pvr_clear_color_attachment_static(
 
    out_reg_count =
       DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
+   {
+      uint32_t tmp[4];
+      const unsigned ar = apple_f16_clear_color(format, (VkClearColorValue){ 0 }, tmp);
+      if (ar)
+         out_reg_count = ar;
+   }
 
    if (uses_tile_buffer) {
       tile_buffer_idx = mrt_resource->mem.tile_buffer;
@@ -2594,6 +2636,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          pvr_get_hw_clear_color(format,
                                 attachment->clearValue.color,
                                 packed_clear_color);
+         apple_f16_clear_color(format, attachment->clearValue.color, packed_clear_color);
 
          result = pvr_clear_color_attachment_static(cmd_buffer,
                                                     mrt_resource,
@@ -3127,7 +3170,12 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
    if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_GEOMCLEAR") &&
        apple_split_clear(cmd_buffer, commandBuffer, attachmentCount, pAttachments, rectCount, pRects))
       return;
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_GEOMCLEAR")) {
+   /*
+    * 2026-12-01: the geometry clear works on the A8 (the passthrough's per-component outputs, the unified window, f16
+    * clear constants): drawn when the split does not apply (render pass objects, secondary buffers).
+    * G4P_NOGEOMCLEAR=1: skipped as before.
+    */
+   if (cmd_buffer->device->ws->features.apple_usc && getenv("G4P_NOGEOMCLEAR")) {
       mesa_logw_once("apple-g4p: attachment clears after draws in a render pass are skipped (not done yet)");
       return;
    }

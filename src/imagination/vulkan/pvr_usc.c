@@ -1371,7 +1371,13 @@ pco_shader *pvr_uscgen_vs_passthrough(pco_ctx *ctx)
    pco_data data = { 0 };
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, pco_nir_options(), "vs_passthrough");
    /* uvsw_write_pco(offset, data) */
-   nir_uvsw_write_pco(&b, nir_imm_int(&b, 0), nir_load_vtxin_pco(&b, 3, nir_imm_int(&b, 0)));
+   /*
+    * apple-g4p (2026-12-01): one write per component: the A8 encoder emitted only the first component of a vector
+    * write (`vout r0 -> 0`, y and z lost: the geometry clear's quad was degenerate and drew nothing)
+    */
+   nir_def *pos = nir_load_vtxin_pco(&b, 3, nir_imm_int(&b, 0));
+   for (unsigned c = 0; c < 3; c++)
+      nir_uvsw_write_pco(&b, nir_imm_int(&b, c), nir_channel(&b, pos, c));
    nir_uvsw_write_pco(&b, nir_imm_int(&b, 3), nir_imm_float(&b, 1.0f));
    return build_shader(ctx, b.shader, &data);
 }
