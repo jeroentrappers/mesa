@@ -508,6 +508,60 @@ static nir_def *apple_tex_shadow(nir_builder *b, nir_def *data, nir_def *ref, ni
  * \param[in] cb_data User callback data.
  * \return True if progress was made.
  */
+/*
+ * apple-g4p: 8 / 16-bit integer textures (and input attachments) are sampled as UNORM / raw words on the A8
+ * (pvr_arch_tex_state.c, the kind in PCK_INFO bits 24..26); this turns @result back into the integer.
+ */
+static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *tex_meta)
+{
+      nir_def *pck = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+      nir_def *kind = nir_ubitfield_extract_imm(b, pck, 24, 3);
+      nir_def *chans[4];
+      for (unsigned c = 0; c < result->num_components; c++) {
+         nir_def *v = nir_channel(b, result, c);
+         nir_def *wide = nir_uge_imm(b, kind, 3);
+         nir_def *scale = nir_bcsel(b, wide, nir_imm_float(b, 65535.0f), nir_imm_float(b, 255.0f));
+         nir_def *u = nir_f2u32(b, nir_ffma(b, v, scale, nir_imm_float(b, 0.5f)));
+         /* sign extension without shifts by a register amount: u - (u >= half ? range : 0) */
+         nir_def *half = nir_bcsel(b, wide, nir_imm_int(b, 0x8000), nir_imm_int(b, 0x80));
+         nir_def *range = nir_bcsel(b, wide, nir_imm_int(b, 0x10000), nir_imm_int(b, 0x100));
+         nir_def *sx = nir_isub(b, u, nir_bcsel(b, nir_uge(b, u, half), range, nir_imm_int(b, 0)));
+         nir_def *is_signed = nir_ieq_imm(b, nir_iand_imm(b, kind, 1), 0); /* 2, 4 */
+         nir_def *conv = nir_bcsel(b, is_signed, sx, u);
+         /*
+          * 9.69: a lane the view swizzle makes a constant (R8I's alpha: 1.0 from the UNORM sample) is that constant,
+          * 0 or 1, not 255 (sign-extended to -1: GLES3 texture.format.sized.*r8i / rg16i / rgb8i, alpha off by 255)
+          */
+         nir_def *data_lane = nir_ine_imm(b, nir_iand_imm(b, pck, 1u << (27 + c)), 0);
+         conv = nir_bcsel(b, data_lane, conv, nir_f2u32(b, v));
+         chans[c] = nir_bcsel(b, nir_ieq_imm(b, kind, 0), v, conv);
+      }
+      nir_def *unorm_result = nir_vec(b, chans, result->num_components);
+
+      /*
+       * kinds 5..7: the state is R32UI and channel 0 the texel's raw word (pvr_arch_tex_state.c): 5 RG16UI, 6 RG16I
+       * (low, high, 0, 1), 7 RGB10A2UI (10, 10, 10, 2 bits)
+       */
+      nir_def *w = nir_channel(b, result, 0); /* the raw word: before the UNORM rebuild above */
+      nir_def *raw0 = nir_iand_imm(b, w, 0xffff), *raw1 = nir_ushr_imm(b, w, 16);
+      nir_def *sraw0 = nir_isub(b, raw0, nir_bcsel(b, nir_uge_imm(b, raw0, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
+      nir_def *sraw1 = nir_isub(b, raw1, nir_bcsel(b, nir_uge_imm(b, raw1, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
+      nir_def *rg[4] = { raw0, raw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
+      nir_def *srg[4] = { sraw0, sraw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
+      nir_def *a10[4] = { nir_iand_imm(b, w, 0x3ff), nir_iand_imm(b, nir_ushr_imm(b, w, 10), 0x3ff),
+                          nir_iand_imm(b, nir_ushr_imm(b, w, 20), 0x3ff), nir_ushr_imm(b, w, 30) };
+      nir_def *rk[4];
+      for (unsigned c = 0; c < result->num_components; c++) {
+         nir_def *v = nir_channel(b, unorm_result, c);
+         v = nir_bcsel(b, nir_ieq_imm(b, kind, 5), rg[c], v);
+         v = nir_bcsel(b, nir_ieq_imm(b, kind, 6), srg[c], v);
+         v = nir_bcsel(b, nir_ieq_imm(b, kind, 7), a10[c], v);
+         rk[c] = v;
+      }
+      result = getenv("G4P_NORAW32INT") ? unorm_result : nir_vec(b, rk, result->num_components);
+      return result;
+}
+
 static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 {
    struct state *state = cb_data;
@@ -978,53 +1032,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     */
    const nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
    if (ctx->apple_usc && (base == nir_type_uint || base == nir_type_int) && !getenv("G4P_NOINTUNORM") &&
-       result->bit_size == 32) {
-      nir_def *pck = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
-      nir_def *kind = nir_ubitfield_extract_imm(b, pck, 24, 3);
-      nir_def *chans[4];
-      for (unsigned c = 0; c < result->num_components; c++) {
-         nir_def *v = nir_channel(b, result, c);
-         nir_def *wide = nir_uge_imm(b, kind, 3);
-         nir_def *scale = nir_bcsel(b, wide, nir_imm_float(b, 65535.0f), nir_imm_float(b, 255.0f));
-         nir_def *u = nir_f2u32(b, nir_ffma(b, v, scale, nir_imm_float(b, 0.5f)));
-         /* sign extension without shifts by a register amount: u - (u >= half ? range : 0) */
-         nir_def *half = nir_bcsel(b, wide, nir_imm_int(b, 0x8000), nir_imm_int(b, 0x80));
-         nir_def *range = nir_bcsel(b, wide, nir_imm_int(b, 0x10000), nir_imm_int(b, 0x100));
-         nir_def *sx = nir_isub(b, u, nir_bcsel(b, nir_uge(b, u, half), range, nir_imm_int(b, 0)));
-         nir_def *is_signed = nir_ieq_imm(b, nir_iand_imm(b, kind, 1), 0); /* 2, 4 */
-         nir_def *conv = nir_bcsel(b, is_signed, sx, u);
-         /*
-          * 9.69: a lane the view swizzle makes a constant (R8I's alpha: 1.0 from the UNORM sample) is that constant,
-          * 0 or 1, not 255 (sign-extended to -1: GLES3 texture.format.sized.*r8i / rg16i / rgb8i, alpha off by 255)
-          */
-         nir_def *data_lane = nir_ine_imm(b, nir_iand_imm(b, pck, 1u << (27 + c)), 0);
-         conv = nir_bcsel(b, data_lane, conv, nir_f2u32(b, v));
-         chans[c] = nir_bcsel(b, nir_ieq_imm(b, kind, 0), v, conv);
-      }
-      nir_def *unorm_result = nir_vec(b, chans, result->num_components);
-
-      /*
-       * kinds 5..7: the state is R32UI and channel 0 the texel's raw word (pvr_arch_tex_state.c): 5 RG16UI, 6 RG16I
-       * (low, high, 0, 1), 7 RGB10A2UI (10, 10, 10, 2 bits)
-       */
-      nir_def *w = nir_channel(b, result, 0); /* the raw word: before the UNORM rebuild above */
-      nir_def *raw0 = nir_iand_imm(b, w, 0xffff), *raw1 = nir_ushr_imm(b, w, 16);
-      nir_def *sraw0 = nir_isub(b, raw0, nir_bcsel(b, nir_uge_imm(b, raw0, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
-      nir_def *sraw1 = nir_isub(b, raw1, nir_bcsel(b, nir_uge_imm(b, raw1, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
-      nir_def *rg[4] = { raw0, raw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
-      nir_def *srg[4] = { sraw0, sraw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
-      nir_def *a10[4] = { nir_iand_imm(b, w, 0x3ff), nir_iand_imm(b, nir_ushr_imm(b, w, 10), 0x3ff),
-                          nir_iand_imm(b, nir_ushr_imm(b, w, 20), 0x3ff), nir_ushr_imm(b, w, 30) };
-      nir_def *rk[4];
-      for (unsigned c = 0; c < result->num_components; c++) {
-         nir_def *v = nir_channel(b, unorm_result, c);
-         v = nir_bcsel(b, nir_ieq_imm(b, kind, 5), rg[c], v);
-         v = nir_bcsel(b, nir_ieq_imm(b, kind, 6), srg[c], v);
-         v = nir_bcsel(b, nir_ieq_imm(b, kind, 7), a10[c], v);
-         rk[c] = v;
-      }
-      result = getenv("G4P_NORAW32INT") ? unorm_result : nir_vec(b, rk, result->num_components);
-   }
+       result->bit_size == 32)
+      result = apple_int_unorm_fixup(b, result, tex_meta);
    nir_def_rewrite_uses(&tex->def, result);
    return true;
 }
@@ -1917,6 +1926,18 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
 
+   if (is_load && ia && ctx->apple_usc && !getenv("G4P_NOINTUNORM") && !getenv("G4P_NOATTINT") &&
+       (nir_alu_type_get_base_type(type) == nir_type_uint || nir_alu_type_get_base_type(type) == nir_type_int) &&
+       smp->def.bit_size == 32) {
+      /* 2026-12-01: input attachments of 8 / 16-bit integer formats: sampled as UNORM / raw words (ATTACHMENT states
+       * take the workaround too), converted back as the texture path does */
+      b->cursor = nir_after_instr(&smp->instr);
+      nir_def *tm = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set, .binding = binding);
+      nir_def *fixed = apple_int_unorm_fixup(b, &smp->def, tm);
+      nir_def_rewrite_uses(&intr->def, fixed);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
    if (is_load) {
       nir_def_rewrite_uses(&intr->def, &smp->def);
       nir_instr_remove(&intr->instr);

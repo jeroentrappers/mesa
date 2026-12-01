@@ -265,7 +265,11 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 {
    uint32_t apple_int_kind = 0;
    VkFormat apple_tex_format =
-      device->ws->features.apple_usc && info->tex_state_type == PVR_TEXTURE_STATE_SAMPLE && !getenv("G4P_NOINTUNORM")
+      /* 2026-12-01: input attachments (ATTACHMENT states) too, converted back in pco_nir_tex.c (G4P_NOATTINT=1: not) */
+      device->ws->features.apple_usc &&
+            (info->tex_state_type == PVR_TEXTURE_STATE_SAMPLE ||
+             (info->tex_state_type == PVR_TEXTURE_STATE_ATTACHMENT && !getenv("G4P_NOATTINT"))) &&
+            !getenv("G4P_NOINTUNORM")
          ? pvr_apple_int_as_unorm(info->format, &apple_int_kind)
          : info->format;
    /* the raw kinds unpack the format's own channel order: a view swizzle other than the format's keeps the format */
