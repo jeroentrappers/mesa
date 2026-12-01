@@ -425,9 +425,11 @@ static unsigned borrow_scratch(struct apple_enc *e)
 {
    /*
     * 2026-11-28: compute only with G4P_CSBORROW=1 (GLES3.1 quick sample with it and low scratch off: 5 ssbo.layout
-    * Pass -> Fail)
+    * Pass -> Fail). 2026-12-01: compute too by default (G4P_NOCSBORROW=1: not): those losses were the restores' wide
+    * reads (enc_alu2 read a home above r31 as the register 32 lower); GLES3.1 ssbo.layout open cases 6 -> Pass,
+    * 857 compute / SSBO sample cases none lost
     */
-   if ((e->cs && !getenv("G4P_CSBORROW")) || !e->cur_igrp || e->borrow_n >= ARRAY_SIZE(e->borrow_reg) ||
+   if ((e->cs && getenv("G4P_NOCSBORROW")) || !e->cur_igrp || e->borrow_n >= ARRAY_SIZE(e->borrow_reg) ||
        getenv("G4P_NOBORROW"))
       return ~0U;
    for (unsigned r = APPLE_MAX_REG + 1; r-- > 0;) {
@@ -463,7 +465,7 @@ static unsigned scratch_pair(struct apple_enc *e)
       e->max_temp = MAX2(e->max_temp, p + 2);
       return p;
    }
-   if ((e->cs && !getenv("G4P_CSBORROW")) || !e->cur_igrp || e->borrow_n + 2 > ARRAY_SIZE(e->borrow_reg) ||
+   if ((e->cs && getenv("G4P_NOCSBORROW")) || !e->cur_igrp || e->borrow_n + 2 > ARRAY_SIZE(e->borrow_reg) ||
        getenv("G4P_NOBORROW"))
       return ~0U;
    for (unsigned r = APPLE_MAX_REG; r-- > 0;) {
