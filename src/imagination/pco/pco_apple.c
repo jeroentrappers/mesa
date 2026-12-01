@@ -69,6 +69,7 @@ struct apple_enc {
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
+   unsigned tgbar_left; /* compute: Apple barriers still to encode (their N counts down, enc_tgbarrier) */
    /* pco registers (A8 numbering) whose value is a known constant, set by an immediate move in this block */
    uint64_t kmask;
    uint32_t kval[64];
@@ -2658,6 +2659,163 @@ static bool enc_shared_atomic_group(struct apple_enc *e, pco_igrp *igrp)
    return !e->failed;
 }
 
+/* the Apple workgroup-barrier markers (pco_nir_sync.c: a mutex op of the barrier id) in a shader */
+static unsigned shader_tgbarriers(pco_shader *shader)
+{
+   unsigned n = 0;
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_igrp_in_func (igrp, f) {
+         for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT; p++) {
+            const pco_instr *in = igrp->instrs[p];
+            n += in && in->op == PCO_OP_MUTEX && pco_ref_is_imm(in->src[0]) &&
+                 pco_ref_get_imm(in->src[0]) == PCO_MUTEX_ID_BARRIER;
+         }
+      }
+   }
+   return n;
+}
+
+/* a jump with a condition word (0x0100 always, 0x0101 any active, 0x0120 / 0x0121 / 0x0161 Apple's barrier forms), offset in bytes from the jump */
+static void enc_jump_word(struct apple_enc *e, uint16_t cond, int32_t off)
+{
+   EMIT(e, cond, (uint16_t)((off & 0xfe) | ((off >> 8) & 1) | 0x100 | (off & 0xfe00)),
+        (uint16_t)(((off >> 16) & 0xff) | ((off >> 24) & 0x7f) << 9));
+}
+
+static void enc_jump_patch(struct apple_enc *e, unsigned at, int32_t off)
+{
+   uint16_t *w = (uint16_t *)e->buf->data + at;
+   w[1] = (uint16_t)((off & 0xfe) | ((off >> 8) & 1) | 0x100 | (off & 0xfe00));
+   w[2] = (uint16_t)(((off >> 16) & 0xff) | ((off >> 24) & 0x7f) << 9);
+}
+
+/*
+ * 2026-12-02: Apple's A8 workgroup barrier (G4P_TGBARRIER=1), word for word from Apple's compiler output (iOS capture
+ * gfx-20261130-105349: c30-a3-barrier-32 / -256 and reduce-64 / -256 (two barriers, one in a loop), xtra-cs-barrier64
+ * / 128, every tgatomic kernel; the same structure as brkosebay's A9 g5p_barrier.h, MIT, whose word formulas these are).
+ * The barrier word is a 32-bit word in the common store (the `1516` load family, address in 16-bit units; `1516 0004`
+ * reads the workgroup ID the kick DOUTWs there): low half the tasks arrived, high half the generation. iOS's kick for
+ * these kernels DOUTWs a 64-bit zero into common dwords 0..1 (data 0x90000002) instead of the workgroup ID
+ * (pvr_compute_update_kernel_apple, pco_cs_data.apple_tgbar_kick). One lane per task (0182: lane == 0) arrives:
+ *         (T = tasks - 1: Apple loads it from a driver uniform, `0d16 8106 0008`; here an immediate)
+ *         1181 (0101 | T << 9) 0120 a5bd 0070          T == 0?
+ *         0120 -> skip                                 (one task: nothing to wait for)
+ *         0182 0101 0120 0121 0110 a1bd 00b0           lane == 0
+ *         21c8 m m 86d1                                push
+ *   LL:   1516 (0100 | 2r) (4000 | a)  004d            r = [a], load-linked
+ *         398a (0300 | 2r) (017f | T << 9) 71fe (0100 | r << 2) 3fbd 0058   r.lo == T ? 0xffff : r.lo
+ *         1189 (0300 | 2r) (0103 | r << 10) 0120 0ea1  r += 1 (the last: count 0, generation + 1)
+ *         21a8 (0300 | 2r + 1) (0102 | r << 2) 06c5
+ *         1516 (0100 | 2r) (c000 | a)  004d            store-conditional
+ *         0161 -> LL                                   (the SC failed)
+ *         1181 (0101 | r << 10) 0120 a5bd 0070         r.lo == 0: the last to arrive
+ *         (N << 11) | 042f                             wake the tasks sleeping on barrier N
+ *         0120 -> pop
+ *   spin: (N << 11) | 000f                             sleep on barrier N
+ *         0d16 (0100 | T) (a + 1)  004d                T = the generation (16-bit load of the high half)
+ *         3181 (0100 | T << 9 | (2r + 1) << 1) acbd    still the old one?
+ *         0121 -> spin
+ *   pop:  21c8 m m 86d2
+ *   skip: 004d
+ * N: Apple numbers a program's barriers down to 1, wrapping in 1..15 (brkosebay, A9 b30..b70; A8 reduce-256: 2, 1).
+ * T and r are two scratch registers (T, r: 16-bit register halves in the formulas). a: the barrier word's half index
+ * (0 for kick form 1, 4 = dword 2 for form 2, Apple's xtra-cs-tgaddr / corpus tgmem address).
+ */
+static bool enc_tgbarrier(struct apple_enc *e)
+{
+   const unsigned tasks = e->shader->data.cs.apple_tgbar_tasks, form = e->shader->data.cs.apple_tgbar_kick;
+   const unsigned m = e->cs_scratch - 1;
+
+   if (!e->cs || !e->cs_frame || !tasks || tasks > 32 || (form != 1 && form != 2))
+      return false;
+   if (tasks == 1) /* not reached (pco removes barriers of one task), but harmless: lanes of a task run together */
+      return true;
+   if (getenv("G4P_TGBARPROBE")) {
+      /*
+       * 2026-12-02: a probe that cannot hang (no loop, no sleep): lane 0 of each task makes one LL / SC arrival on
+       * the barrier word, then reads the word back (plain 1516 load, as Apple's msread kernel), and stores what it
+       * saw into the program's threadgroup memory at index lid (the LL value), lid + 1 (the value read right after
+       * the SC) and lid + 2 (read again after G4P_TGBARPROBE more reads: did the other task arrive meanwhile?),
+       * lid = its local index (32 x task). The shader reads them back after the "barrier" (cs-v3 bartrace.comp).
+       */
+      const unsigned pr = new_scratch(e), ps = new_scratch(e), pq = new_scratch(e), px = new_scratch(e),
+                     py = new_scratch(e);
+      const unsigned a = form == 2 ? 4 : 0;
+      if (e->failed || py > APPLE_MAX_REG)
+         return false;
+      EMIT(e, 0x004d);
+      EMIT(e, 0x0182, 0x0101, 0x0120, 0x0121, 0x0110, 0xa1bd, 0x00b0);
+      EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d1);
+      EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pr), (uint16_t)(0x4000 | a));
+      EMIT(e, 0x004d);
+      enc_alu2(e, REG(ps), pr, pr, ALU_OR);
+      EMIT(e, 0x1189, (uint16_t)(0x0300 | 2 * pr), (uint16_t)(0x0103 | pr << 10), 0x0120, 0x0ea1);
+      EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pr), (uint16_t)(0xc000 | a));
+      EMIT(e, 0x004d);
+      EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
+      EMIT(e, 0x004d);
+      enc_alu2(e, REG(px), CS_LID, CS_LID, ALU_OR);
+      for (unsigned k = 0; k < shm_doublings(); k++)
+         enc_alu2(e, REG(px), px, px, ALU_IADD);
+      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * ps), (uint16_t)(0x8000 | 2 * px), 0x004d);
+      enc_mov_imm(e, REG(py), 1u << shm_doublings());
+      enc_alu2(e, REG(px), px, py, ALU_IADD);
+      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * pq), (uint16_t)(0x8000 | 2 * px), 0x004d);
+      /* then G4P_TGBARPROBE more plain reads in a row (no branch), the last one stored at lid + 2 */
+      const unsigned nrd = MIN2((unsigned)atoi(getenv("G4P_TGBARPROBE")), 512);
+      for (unsigned k = 0; k < nrd; k++) {
+         EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
+         EMIT(e, 0x004d);
+      }
+      enc_alu2(e, REG(px), px, py, ALU_IADD);
+      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * pq), (uint16_t)(0x8000 | 2 * px), 0x004d);
+      EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
+      e->kmask = 0;
+      return !e->failed;
+   }
+   const unsigned rl = new_scratch(e), tl = new_scratch(e);
+   if (e->failed || rl > APPLE_MAX_REG || tl > APPLE_MAX_REG)
+      return false;
+   const unsigned rem = e->tgbar_left ? e->tgbar_left-- : 1;
+   const unsigned N = ((rem - 1) % 15) + 1;
+   const unsigned T = 2 * tl, r = rl, a = form == 2 ? 4 : 0;
+
+   EMIT(e, 0x004d);
+   enc_mov_imm(e, REG(tl), tasks - 1);
+   EMIT(e, 0x1181, (uint16_t)(0x0101 | T << 9), 0x0120, 0xa5bd, 0x0070);
+   const unsigned skip = enc_halfwords(e);
+   enc_jump_word(e, 0x0120, 0);
+   EMIT(e, 0x0182, 0x0101, 0x0120, 0x0121, 0x0110, 0xa1bd, 0x00b0);
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d1);
+   const unsigned ll = enc_halfwords(e);
+   EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * r), (uint16_t)(0x4000 | a));
+   EMIT(e, 0x004d);
+   EMIT(e, 0x398a, (uint16_t)(0x0300 | 2 * r), (uint16_t)(0x017f | T << 9), 0x71fe, (uint16_t)(0x0100 | r << 2), 0x3fbd,
+        0x0058);
+   EMIT(e, 0x1189, (uint16_t)(0x0300 | 2 * r), (uint16_t)(0x0103 | r << 10), 0x0120, 0x0ea1);
+   EMIT(e, 0x21a8, (uint16_t)(0x0300 | (2 * r + 1)), (uint16_t)(0x0102 | r << 2), 0x06c5);
+   EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * r), (uint16_t)(0xc000 | a));
+   EMIT(e, 0x004d);
+   enc_jump_word(e, 0x0161, 2 * ((int32_t)ll - (int32_t)enc_halfwords(e)));
+   EMIT(e, 0x1181, (uint16_t)(0x0101 | r << 10), 0x0120, 0xa5bd, 0x0070);
+   EMIT(e, (uint16_t)(N << 11 | 0x042f));
+   const unsigned last = enc_halfwords(e);
+   enc_jump_word(e, 0x0120, 0);
+   const unsigned spin = enc_halfwords(e);
+   EMIT(e, (uint16_t)(N << 11 | 0x000f));
+   EMIT(e, 0x0d16, (uint16_t)(0x0100 | T), (uint16_t)(a + 1));
+   EMIT(e, 0x004d);
+   EMIT(e, 0x3181, (uint16_t)(0x0100 | T << 9 | (2 * r + 1) << 1), 0xacbd);
+   enc_jump_word(e, 0x0121, 2 * ((int32_t)spin - (int32_t)enc_halfwords(e)));
+   const unsigned pop = enc_halfwords(e);
+   enc_jump_patch(e, last, 2 * ((int32_t)pop - (int32_t)last));
+   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
+   enc_jump_patch(e, skip, 2 * ((int32_t)enc_halfwords(e) - (int32_t)skip));
+   EMIT(e, 0x004d);
+   e->kmask = 0;
+   return !e->failed;
+}
+
 static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    /* scratch registers live within a group: every group starts from the first one (compute: 9.31; others: 9.53) */
@@ -3126,6 +3284,14 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          }
          break;
       }
+      case PCO_OP_MUTEX:
+         /* 2026-12-02: Apple's workgroup barrier (pco_nir_sync.c's marker, G4P_TGBARRIER=1) */
+         if (!pco_ref_is_imm(instr->src[0]) || pco_ref_get_imm(instr->src[0]) != PCO_MUTEX_ID_BARRIER ||
+             igrp->hdr.end || !enc_tgbarrier(e))
+            unsupported(e, pco_op_info[instr->op].str, instr->op);
+         if (e->failed)
+            return;
+         break;
       case PCO_OP_WDF:
       case PCO_OP_NOP:
          /*
@@ -3968,6 +4134,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          e.cs_frame |= cf_list_has_if(&f->body);
       e.cs_frame |= apple_cs_padded(shader);
       e.cs_frame |= !getenv("G4P_NOTGATOM") && shader_has_shared_atomic(shader); /* the atomic loop's mask level */
+      e.tgbar_left = shader->data.cs.apple_tgbar_kick ? shader_tgbarriers(shader) : 0;
+      e.cs_frame |= e.tgbar_left > 0; /* the barrier's push / pop (enc_tgbarrier) */
       /*
        * 2026-12-01: MAX2 evaluates the ++ twice, so the mask register is one past the next free one (a hole). Kept
        * for programs where that still lands below r32 (their encoding unchanged); where it would land on r32, the

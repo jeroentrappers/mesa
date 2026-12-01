@@ -24,12 +24,14 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /** Context struct for barrier lowering. */
 struct pco_barrier_ctx {
    bool *uses_usclib;
    unsigned cnt_seq_offset;
    bool apple;
+   bool apple_hw; /* Apple's barrier form (encoder, pco_apple.c enc_tgbarrier) */
 };
 
 /*
@@ -45,7 +47,7 @@ struct pco_barrier_ctx {
  *    while (shared[sequence] == seq) ;
  * The last arrival's stores come before the spin in program order, so lanes of its task leave at once.
  * G4P_TGBARNOTAG=1: the untagged counter (relies on the PDS zeroing it, as Rogue does).
- * Opt-in, G4P_TGBARRIER=1: it hung the GPU on the phone (2026-12-01, image_load_store qualifiers coherent, tag or not);
+ * Opt-in, G4P_TGBARRIER=spin (=1 before 2026-12-02; =1 is now Apple's form, enc_tgbarrier): it hung the GPU on the phone (2026-12-01, image_load_store qualifiers coherent, tag or not);
  * default: pco's mutex barrier (refused by the A8 encoder, the stand-in) as before.
  */
 static void apple_barrier(nir_builder *b, unsigned wg_size, unsigned counter_offset, unsigned sequence_offset)
@@ -126,7 +128,7 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    }
 
    struct pco_barrier_ctx *ctx = cb_data;
-   if (ctx->cnt_seq_offset == ~0) {
+   if (ctx->cnt_seq_offset == ~0 && !ctx->apple_hw) {
       ctx->cnt_seq_offset = info->shared_size;
       /* Reserve 2x 32-bit coeffs for the barrier and sequence counters. */
       info->shared_size += 2 * sizeof(uint32_t);
@@ -135,6 +137,17 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    unsigned counter_offset = ctx->cnt_seq_offset;
    unsigned sequence_offset = counter_offset + sizeof(uint32_t);
+
+   if (ctx->apple_hw) {
+      /*
+       * apple-g4p (2026-12-02): Apple's barrier as one marker the A8 encoder expands (pco_apple.c enc_tgbarrier):
+       * a mutex op of the barrier id, which the A8 has no other use for. Nothing of the shared memory is reserved.
+       */
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_mutex_pco(b, PCO_MUTEX_ID_BARRIER, PCO_MUTEX_OP_LOCK);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
 
    if (ctx->apple) {
       b->cursor = nir_before_instr(&intr->instr);
@@ -169,6 +182,32 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
       .cnt_seq_offset = ~0,
       .apple = apple && getenv("G4P_TGBARRIER"),
    };
+   /*
+    * apple-g4p (2026-12-02): G4P_TGBARRIER=1: Apple's barrier (common-store barrier word, sleep / wake); =spin: the
+    * shared-memory spin barrier of cs.diff v1 (hung the phone); unset: pco's mutex barrier (refused) as before
+    */
+   const char *tgb = getenv("G4P_TGBARRIER");
+   ctx.apple_hw = ctx.apple && tgb && strcmp(tgb, "spin") && shader->info.stage == MESA_SHADER_COMPUTE;
+   ctx.apple = ctx.apple && tgb && !strcmp(tgb, "spin");
+   if (ctx.apple_hw) {
+      bool uses_wgid = false;
+      nir_foreach_function_impl (impl, shader) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_workgroup_id ||
+                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_num_workgroups))
+                  uses_wgid = true;
+            }
+         }
+      }
+      const unsigned wg = shader->info.workgroup_size[0] * shader->info.workgroup_size[1] *
+                          shader->info.workgroup_size[2];
+      data->cs.apple_tgbar_tasks = DIV_ROUND_UP(wg, ROGUE_MAX_INSTANCES_PER_TASK);
+      /* G4P_TGBARKICK=1 / 2: that form whatever the shader reads (1 with workgroup IDs: they read the zeroed word) */
+      const int force = getenv("G4P_TGBARKICK") ? atoi(getenv("G4P_TGBARKICK")) : 0;
+      data->cs.apple_tgbar_kick = force == 1 || force == 2 ? force : uses_wgid ? 2 : 1;
+   }
 
    bool progress = nir_shader_intrinsics_pass(shader,
                                               lower_barrier,
@@ -176,6 +215,8 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
                                               &ctx);
 
    data->common.uses.barriers |= progress;
+   if (ctx.apple_hw && (!progress || data->cs.apple_tgbar_tasks <= 1))
+      data->cs.apple_tgbar_kick = 0; /* no barrier past one task left: the usual kick */
 
    return progress;
 }

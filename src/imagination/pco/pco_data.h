@@ -156,6 +156,13 @@ typedef struct _pco_cs_data {
    pco_range shmem;
    bool zero_shmem;
    bool global_shmem;
+   /*
+    * apple-g4p (2026-12-02): Apple's workgroup barrier (pco_nir_sync.c): 0 none; 1 the barrier word in common-store
+    * dword 0, zeroed by iOS's barrier kick (64-bit zero DOUTW, no workgroup ID); 2 the workgroup ID in dword 0 as
+    * usual and the barrier word in dword 2, zeroed by a second DOUTW (pvr_compute_update_kernel_apple)
+    */
+   unsigned apple_tgbar_kick;
+   unsigned apple_tgbar_tasks; /** tasks of 32 invocations per workgroup */
 } pco_cs_data;
 
 /** PCO image descriptor metadata. */

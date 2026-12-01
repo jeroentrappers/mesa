@@ -6845,9 +6845,47 @@ static void pvr_compute_update_kernel_apple(
    prog[9] = (uint32_t)(doutu.src0 >> 32);
    prog[10] = 0x90000000;
    prog[11] = 0x80000000;
+   /*
+    * 2026-12-02: Apple's workgroup barrier (pco_apple.c enc_tgbarrier) keeps its word in the common store, zeroed per
+    * workgroup by the kick. Form 1 is iOS's barrier kick word for word (every captured kernel with a barrier or a
+    * threadgroup atomic, gfx-20261130-105349: c2c00003 f0040101 d3000000 f0054001 fc000002 d3000000, data {DOUTU,
+    * 0, 0, 0x90000002, 0x80000000}): the coefficient task DOUTWs the 64-bit zero const64[1] into common dwords 0..1
+    * (BSIZE ALL64) instead of the workgroup ID. Form 2 (the shader reads the workgroup ID): the ID into dword 0 as
+    * usual (not last), then the zero into dwords 2..3 (last): c2c00004 f0024001 f0060201 d3000000 f0034001 fc000002
+    * d3000000, data {DOUTU, 0x10000000, 0x80000000, 0, 0, 0x90004002}.
+    */
+   uint32_t prog_bar[16] = { 0 };
+   const uint32_t *kick = prog;
+   unsigned kick_words = ARRAY_SIZE(prog), kick_data_size = 1;
+   if (cs_data->cs.apple_tgbar_kick == 1) {
+      const uint32_t code[6] = { 0xc2c00003, 0xf0040101, 0xd3000000, 0xf0054001, 0xfc000002, 0xd3000000 };
+      memcpy(prog_bar, code, sizeof(code));
+      prog_bar[8] = prog[8];
+      prog_bar[9] = prog[9];
+      prog_bar[10] = 0;
+      prog_bar[11] = 0;
+      prog_bar[12] = 0x90000002;
+      prog_bar[13] = 0x80000000;
+      kick = prog_bar;
+      kick_words = 14;
+      kick_data_size = 2;
+   } else if (cs_data->cs.apple_tgbar_kick == 2) {
+      const uint32_t code[7] = { 0xc2c00004, 0xf0024001, 0xf0060201, 0xd3000000, 0xf0034001, 0xfc000002, 0xd3000000 };
+      memcpy(prog_bar, code, sizeof(code));
+      prog_bar[8] = prog[8];
+      prog_bar[9] = prog[9];
+      prog_bar[10] = 0x10000000;
+      prog_bar[11] = 0x80000000;
+      prog_bar[12] = 0;
+      prog_bar[13] = 0;
+      prog_bar[14] = 0x90004002;
+      kick = prog_bar;
+      kick_words = 15;
+      kick_data_size = 2;
+   }
 
    VkResult result =
-      pvr_cmd_buffer_upload_pds_data(cmd_buffer, prog, ARRAY_SIZE(prog), 16, &upload);
+      pvr_cmd_buffer_upload_pds_data(cmd_buffer, kick, kick_words, 16, &upload);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       return;
@@ -6861,11 +6899,18 @@ static void pvr_compute_update_kernel_apple(
       .indirect_buffer_addr = PVR_DEV_ADDR_INVALID,
       .usc_target = ROGUE_CDMCTRL_USC_TARGET_ANY,
       .pds_temp_size = 1,
-      .pds_data_size = 1,
+      .pds_data_size = kick_data_size,
       .pds_code_offset = upload.data_offset,
       .pds_data_offset = upload.data_offset + 32,
-      .sd_type = cs_data->common.shareds ? ROGUE_CDMCTRL_SD_TYPE_USC
-                                          : ROGUE_CDMCTRL_SD_TYPE_NONE,
+      /*
+       * 2026-12-02: barrier kernels with iOS's sequential-dependency type, NONE (pipeline +0x6a4's low bits, 0 in
+       * every captured kernel, with shareds or not): a USC sequential dependency is the prime suspect for the
+       * barrier hang (if it serializes the tasks of a workgroup, a waiting task never lets the next start).
+       * G4P_TGBARSD=1: USC as for the other kernels.
+       */
+      .sd_type = cs_data->common.shareds && !(cs_data->cs.apple_tgbar_kick && !getenv("G4P_TGBARSD"))
+                    ? ROGUE_CDMCTRL_SD_TYPE_USC
+                    : ROGUE_CDMCTRL_SD_TYPE_NONE,
       .usc_unified_size = DIV_ROUND_UP(temps << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
       .usc_common_size =
          MAX2(1, DIV_ROUND_UP(PVR_DW_TO_BYTES(coeff_regs), ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_UNIT_SIZE)),
