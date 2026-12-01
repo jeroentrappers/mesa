@@ -50,6 +50,7 @@
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 #include "util/format/u_format.h"
+#include "util/half_float.h"
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_sync.h"
@@ -6501,11 +6502,24 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
       const uint32_t bpp = vk_format_get_blocksize(c->format);
       const struct util_format_description *d = vk_format_description(c->format);
       /* 2026-11-30: any whole-word format (16-bit channels are packed pairs in the registers, as in memory); G4P_TB32ONLY=1: 32-bit channels only */
-      if (!d || (getenv("G4P_TB32ONLY") && d->block.bits / MAX2(d->nr_channels, 1) != 32) || bpp % 4 || bpp > 16 ||
+      if (!d || (getenv("G4P_TB32ONLY") && d->block.bits / MAX2(d->nr_channels, 1) != 32) || bpp > 16 ||
           c->tile_buffer >= device->tile_buffer_state.buffer_count || c->offset_dw * 4 + bpp > 32) {
          mesa_logw_once("apple-g4p: tile-buffer target format %d not copied out", c->format);
          continue;
       }
+      /*
+       * 2026-11-30: 8 / 16-bit normalised targets (not 16F, not the 16-bit packed 565 / 5551 / 4444) are f16 pairs in
+       * the output registers (pco_nir_pvfio.c): one dword for one or two channels, two for more, in channel order;
+       * sRGB already encoded by the shader. Converted here instead of copied. G4P_TBRAW=1: copied raw.
+       */
+      const enum pipe_format pf = vk_format_to_pipe_format(c->format);
+      const struct util_format_description *pd = util_format_description(pf);
+      const int fc = util_format_get_first_non_void_channel(pf);
+      const bool f16pairs = !getenv("G4P_TBRAW") && pd && fc >= 0 && !util_format_is_pure_integer(pf) &&
+                            pd->layout == UTIL_FORMAT_LAYOUT_PLAIN && pd->channel[fc].size <= 16 &&
+                            pd->channel[fc].type != UTIL_FORMAT_TYPE_FLOAT && pd->block.bits != 16 * (pd->nr_channels >= 3);
+      const enum pipe_format lin = util_format_linear(pf);
+      const unsigned rwords = pd && pd->nr_channels > 2 ? 2 : 1;
       const struct pvr_bo *tb = device->tile_buffer_state.buffers[c->tile_buffer];
       uint64_t savail = 0, davail = 0;
       const uint8_t *src = ws->ops->apple_cpu_ptr(ws, tb->vma->dev_addr.addr, &savail);
@@ -6526,6 +6540,28 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
       for (uint32_t y = 0; y < c->height; y++)
          for (uint32_t x = 0; x < c->width; x++) {
             const uint64_t so = (((uint64_t)y << 9 | x) * 8 + c->offset_dw) * 4, dofs = apple_texel(&surf, x, y) * bpp;
+            if (f16pairs && so + 4 * rwords <= savail && dofs + bpp <= davail) {
+               uint16_t *h = (uint16_t *)((uint8_t *)src + so);
+               float rgba[4] = { 0, 0, 0, 1 }, ch[4] = { 0, 0, 0, 1 };
+               if (in) {
+                  if (c->clear)
+                     memcpy(rgba, c->clear_raw, sizeof(rgba));
+                  else
+                     util_format_unpack_rgba(lin, rgba, dst + dofs, 1);
+                  for (unsigned k = 0; k < 4; k++)
+                     if (pd->swizzle[k] < 4)
+                        ch[pd->swizzle[k]] = rgba[k];
+                  for (unsigned k = 0; k < 2 * rwords; k++)
+                     h[k] = _mesa_float_to_half(ch[k]);
+               } else {
+                  for (unsigned k = 0; k < 2 * rwords && k < 4; k++)
+                     ch[k] = _mesa_half_to_float(h[k]);
+                  for (unsigned k = 0; k < 4; k++)
+                     rgba[k] = pd->swizzle[k] < 4 ? ch[pd->swizzle[k]] : pd->swizzle[k] == PIPE_SWIZZLE_1 ? 1.0f : 0.0f;
+                  util_format_pack_rgba(lin, dst + dofs, rgba, 1);
+               }
+               continue;
+            }
             if (so + bpp <= savail && dofs + bpp <= davail) {
                if (in && getenv("G4P_TBFILL"))
                   memset((uint8_t *)src + so, 0xa5, bpp); /* debug: tells a store that did not land from one of 0 */
