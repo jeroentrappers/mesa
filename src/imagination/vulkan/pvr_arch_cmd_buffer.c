@@ -7565,8 +7565,12 @@ static void pvr_cmd_dispatch_into(
       struct pvr_push_constants *pc = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
       if (memcmp(&pc->data[PVR_APPLE_NUM_WGS_OFFSET], workgroup_size, 12) ||
           pc->bytes_updated < PVR_APPLE_NUM_WGS_OFFSET + 12) {
+         /*
+          * apple-g4p (2026-12-02): bytes_updated only grows (update_push_constants): the geometry shader emulation's
+          * dispatches push its block past gl_NumWorkGroups (PVR_APPLE_POLY_PC_OFFSET); cutting the upload to 140
+          * bytes left the block's addresses unuploaded and the VS as compute read address 0
+          */
          update_push_constants(pc, PVR_APPLE_NUM_WGS_OFFSET, 12, workgroup_size);
-         pc->bytes_updated = PVR_APPLE_NUM_WGS_OFFSET + 12;
       }
    }
 
@@ -10493,6 +10497,27 @@ static void pvr_apple_poly_dispatch(struct pvr_cmd_buffer *cmd_buffer,
 
    pvr_cmd_dispatch_into(cmd_buffer, &pre->compute, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, grid);
 
+   /* G4P_POLYDBG=1: the push constants as uploaded for the dispatch (the block's addresses read back) */
+   if (getenv("G4P_POLYDBG")) {
+      const struct pvr_push_constants *up = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
+      struct pvr_winsys *ws = cmd_buffer->device->ws;
+      uint64_t avail = 0;
+      const uint32_t *m = ws->ops->apple_cpu_ptr ? ws->ops->apple_cpu_ptr(ws, up->dev_addr.addr, &avail) : NULL;
+      char line[256];
+      int len = snprintf(line, sizeof(line), "g4p poly dispatch: push constants %u bytes at %#" PRIx64 " (program reads %u)",
+                         up->bytes_updated, up->dev_addr.addr, cp->cs_data.common.push_consts.used * 4);
+      /* the vertex / geometry params, ro sink and first vertex buffer addresses */
+      static const unsigned offs[] = { PVR_POLY_PC_VERTEX_PARAMS, PVR_POLY_PC_GEOMETRY_PARAMS, PVR_POLY_PC_RO_SINK,
+                                       PVR_POLY_PC_VBO };
+      for (unsigned i = 0; i < ARRAY_SIZE(offs) && len < (int)sizeof(line); i++) {
+         const unsigned off = offs[i];
+         const bool in = m && off + 8 <= MIN2(avail, up->bytes_updated);
+         len += snprintf(line + len, sizeof(line) - len, " [%u]=%s%#" PRIx64, off, in ? "" : "(not uploaded) ",
+                         in ? ((uint64_t)m[off / 4 + 1] << 32 | m[off / 4]) : 0);
+      }
+      mesa_loge("%s", line);
+   }
+
    pre->compute.num_shared_regs = state->max_shared_regs;
    state->compute_pipeline = saved_pipeline;
    state->compute_desc_state = saved_desc;
@@ -10695,6 +10720,11 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
    const uint64_t gp_addr = pvr_apple_poly_upload(cmd_buffer, &gp, sizeof(gp));
    if (!ro_sink || !vp_addr || !gp_addr || !vp.output_buffer || (idx_bytes && !gp.output_index_buffer))
       return true;
+   if (dbg)
+      mesa_loge("g4p poly draw: vp at %#" PRIx64 ": index_buffer %#" PRIx64 " size %u range %u verts %u output_buffer %#" PRIx64
+                " outputs %#" PRIx64 "; gp at %#" PRIx64 "; ro_sink %#" PRIx64,
+                vp_addr, vp.index_buffer, vp.index_size_B, vp.index_buffer_range_el, vp.verts_per_instance,
+                vp.output_buffer, vp.outputs, gp_addr, ro_sink);
 
    /* the per-draw push constant block (pvr_poly.h PVR_POLY_PC_*) */
    uint32_t blk[PVR_APPLE_POLY_PC_SIZE / 4] = { 0 };

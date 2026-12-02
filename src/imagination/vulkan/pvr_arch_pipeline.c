@@ -3699,9 +3699,17 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
       };
       NIR_PASS(_, nir, nir_pvr_lower_ycbcr_tex, lookup_ycbcr_conversion, &ycbcr_state);
    }
+   if (getenv("G4P_POLYNIR")) {
+      fprintf(stderr, "g4p poly: pipeline %p %s NIR:\n", (void *)gfx_pipeline, kind);
+      nir_print_shader(nir, stderr);
+   }
    pco_lower_nir(pco_ctx, nir, &data);
    pco_postprocess_nir(pco_ctx, nir, &data);
    pvr_postprocess_shader_data(&data, nir, ci, layout, NULL);
+   if (getenv("G4P_POLYNIR")) {
+      fprintf(stderr, "g4p poly: pipeline %p %s NIR after pco:\n", (void *)gfx_pipeline, kind);
+      nir_print_shader(nir, stderr);
+   }
 
    /* vectors spill in the emulation's compute programs (as G4P_POLYCHECK measures them); G4P_POLY_NOVECSPILL=1: not */
    pco_apple_vecspill_cs = !getenv("G4P_POLY_NOVECSPILL");
