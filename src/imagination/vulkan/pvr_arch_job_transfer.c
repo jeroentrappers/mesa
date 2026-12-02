@@ -6073,9 +6073,32 @@ static uint64_t apple_texel3(const struct pvr_transfer_cmd_surface *surf, uint32
    return o;
 }
 
+/*
+ * apple-g4p (2026-12-03): environment switches read once (apple_texel() runs per texel: two getenv() scans of the whole
+ * environment for each, on a 1024x1024 transfer about two million; tools/glperf upload 18.8 MB/s)
+ */
+static bool apple_env_once(const char *name, int *cache)
+{
+   if (*cache < 0)
+      *cache = getenv(name) != NULL;
+   return *cache;
+}
+static int apple_env_3dslices = -1, apple_env_twxy = -1;
+
+/* the 16 low bits of v moved to the even bit positions (Morton interleave) */
+static inline uint64_t apple_spread16(uint32_t v)
+{
+   v &= 0xffffu;
+   v = (v | v << 8) & 0x00ff00ffu;
+   v = (v | v << 4) & 0x0f0f0f0fu;
+   v = (v | v << 2) & 0x33333333u;
+   v = (v | v << 1) & 0x55555555u;
+   return v;
+}
+
 static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_t x, uint32_t y)
 {
-   if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_3DSLICES"))
+   if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !apple_env_once("G4P_3DSLICES", &apple_env_3dslices))
       return apple_texel3(surf, x, y, (uint32_t)surf->z_position);
    /*
     * 2026-11-28: a multisampled (linear) surface keeps each pixel's samples next to each other in sample order,
@@ -6090,15 +6113,14 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
    /* the larger dimension's bits above the square part (from the unswapped coordinates: a tall image took x's) */
    const uint64_t extra = (uint64_t)(lw > lh ? x >> lm : y >> lm) << (2 * lm);
    /* the A8's order (9.69, g4pvk TRI=5: exact only so): y in the even bits; G4P_TWXY=1 the other way */
-   if (!getenv("G4P_TWXY")) {
+   if (!apple_env_once("G4P_TWXY", &apple_env_twxy)) {
       const uint32_t t = x;
       x = y;
       y = t;
    }
-   uint64_t o = 0;
-   for (unsigned b = 0; b < lm; b++)
-      o |= (uint64_t)((x >> b) & 1) << (2 * b) | (uint64_t)((y >> b) & 1) << (2 * b + 1);
-   return o | extra;
+   /* 2026-12-03: bit b of x at 2b, of y at 2b + 1 by spreading the low lm bits (was a loop per bit) */
+   const uint32_t m = lm >= 16 ? 0xffffu : (1u << lm) - 1;
+   return apple_spread16(x & m) | apple_spread16(y & m) << 1 | extra;
 }
 
 /* 2026-12-02: 3D sources whose slices the CPU blit can address from the pointer apple_surface_ptr() gave */
