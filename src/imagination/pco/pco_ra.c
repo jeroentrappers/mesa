@@ -23,6 +23,7 @@
 #include "util/hash_table.h"
 #include "util/macros.h"
 #include "util/register_allocate.h"
+#include "util/set.h"
 #include "util/sparse_array.h"
 #include "util/u_dynarray.h"
 
@@ -62,6 +63,10 @@ typedef struct _pco_ra_ctx {
    unsigned temp_alloc_offset;
    unsigned spilled_temps;
    unsigned spill_rounds; /* apple-g4p: allocation rounds that spilled (the batch size grows with them) */
+   /* apple-g4p: instructions vector spilling made or already spilled (never spilled again; NULL: none yet) */
+   struct set *vspill_done;
+   unsigned vspill_forced; /* apple-g4p: vectors G4P_VECSPILL_FORCE spilled */
+   unsigned apple_grown; /* apple-g4p: registers added by growth (nothing scalar left to spill under the cap) */
 
    pco_ref spill_inst_addr_comps[2];
    pco_ref spill_addr_comps[2];
@@ -521,6 +526,200 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bo
 
    if (reindex)
       pco_index(func->parent_shader, false);
+}
+
+/*
+ * apple-g4p (2026-12-02): vector spilling. A vector the allocator needs contiguous registers for cannot use the
+ * three reload registers, so it is split around its homes instead: after the definition every component goes to its
+ * own home (comp + mbyp: the comp shares the vector's registers), before each use a new vector is assembled from the
+ * homes (mbyp into scalars coalesced by a vec), and a component read (comp) becomes a scalar move from its home before
+ * each use of it. The vector keeps a short life at its definition, the new ones at their uses; all of them go to
+ * vspill_done and are not spilled again. Only reached where allocation failed before (nothing scalar left to spill
+ * at the register cap), so programs that allocated before are unchanged. G4P_NOVECSPILL=1: off.
+ */
+static void vspill_mark(pco_ra_ctx *ctx, pco_instr *instr)
+{
+   _mesa_set_add(ctx->vspill_done, instr);
+}
+
+static pco_ref vspill_reload(pco_builder *b, pco_ra_ctx *ctx, pco_func *func, unsigned home)
+{
+   pco_ref t = pco_ref_new_ssa32(func);
+   vspill_mark(ctx, pco_mbyp(b, t, pco_ref_hwreg(PCO_APPLE_HOME_BASE + home, PCO_REG_CLASS_TEMP)));
+   return t;
+}
+
+static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
+{
+   void *mem = ralloc_context(NULL);
+   struct util_dynarray users = UTIL_DYNARRAY_INIT; /* instructions reading the vector or one of its comps */
+   util_dynarray_init(&users, mem);
+   struct util_dynarray comps = UTIL_DYNARRAY_INIT; /* comp instructions of the vector */
+   util_dynarray_init(&comps, mem);
+   pco_instr *def = NULL;
+   pco_ref vref = pco_ref_null();
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         if (pdest->val == vi) {
+            def = instr;
+            vref = *pdest;
+         }
+      }
+      if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->src[0]) && instr->src[0].val == vi &&
+          pco_ref_is_ssa(instr->dest[0])) {
+         util_dynarray_append(&comps, instr);
+         continue;
+      }
+      bool reads = false;
+      pco_foreach_instr_src_ssa (psrc, instr)
+         reads |= psrc->val == vi;
+      if (reads)
+         util_dynarray_append(&users, instr);
+   }
+   assert(def);
+
+   /*
+    * a vector made by a vec: its scalar sources share its registers (overrides), so its registers are live from the
+    * first source's definition on (GLES3 outerproduct.mediump_fragment.mat4: store data made early, stored at the
+    * end). First each such source goes to a home after its definition and comes back right before the vec (no longer
+    * coalesced); the vector itself is spilled when picked again. G4P_VECSPILL_NOSRC=1: the vector only.
+    */
+   if (def->op == PCO_OP_VEC && !getenv("G4P_VECSPILL_NOSRC")) {
+      unsigned nsrc = 0;
+      pco_foreach_instr_src_ssa (psrc, def) {
+         if (pco_ref_get_chans(*psrc) != 1)
+            continue;
+         pco_instr *sdef = NULL;
+         pco_foreach_instr_in_func (instr, func) {
+            pco_foreach_instr_dest_ssa (pd, instr) {
+               if (pd->val == psrc->val)
+                  sdef = instr;
+            }
+         }
+         if (!sdef || _mesa_set_search(ctx->vspill_done, sdef))
+            continue;
+         const unsigned h = ctx->spilled_temps++;
+         pco_instr *snext = pco_next_instr(sdef);
+         pco_builder sb = pco_builder_create(func, snext && snext->op == PCO_OP_WDF ? pco_cursor_after_instr(snext)
+                                                                                    : pco_cursor_after_instr(sdef));
+         pco_ref sv = pco_ref_reset_mods(*psrc);
+         vspill_mark(ctx, pco_mbyp(&sb, pco_ref_hwreg(PCO_APPLE_HOME_BASE + h, PCO_REG_CLASS_TEMP), sv));
+         sb = pco_builder_create(func, pco_cursor_before_instr(def));
+         pco_ref t = vspill_reload(&sb, ctx, func, h);
+         pco_ref_xfer_mods(&t, psrc, false);
+         *psrc = t;
+         nsrc++;
+      }
+      if (nsrc) {
+         if (getenv("G4P_SPILLDBG"))
+            mesa_loge("pco/apple: vec %%%u: %u sources to homes", vi, nsrc);
+         ralloc_free(mem);
+         pco_index(func->parent_shader, false);
+         return;
+      }
+   }
+
+   const unsigned chans = pco_ref_get_chans(vref);
+   const unsigned base = ctx->spilled_temps;
+   ctx->spilled_temps += chans;
+
+   /* the component reads: each comp's value is moved from its home right before each of its uses */
+   util_dynarray_foreach (&comps, pco_instr *, pc) {
+      pco_instr *comp = *pc;
+      const unsigned c = pco_ref_get_imm(comp->src[1]);
+      const unsigned cv = comp->dest[0].val;
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr == comp)
+            continue;
+         pco_ref t = pco_ref_null();
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (psrc->val != cv)
+               continue;
+            if (pco_ref_is_null(t)) {
+               pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+               t = vspill_reload(&b, ctx, func, base + c);
+            }
+            pco_ref nr = t;
+            pco_ref_xfer_mods(&nr, psrc, false);
+            *psrc = nr;
+         }
+      }
+      pco_instr_delete(comp);
+   }
+
+   /* the whole-vector reads: a new vector from the homes */
+   util_dynarray_foreach (&users, pco_instr *, pu) {
+      pco_instr *instr = *pu;
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+      pco_ref srcs[16];
+      assert(chans <= ARRAY_SIZE(srcs));
+      for (unsigned c = 0; c < chans; c++)
+         srcs[c] = vspill_reload(&b, ctx, func, base + c);
+      pco_ref nv = pco_ref_new_ssa(func, pco_ref_get_bits(vref), chans);
+      vspill_mark(ctx, pco_vec(&b, nv, chans, srcs));
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val != vi)
+            continue;
+         pco_ref nr = nv;
+         pco_ref_xfer_mods(&nr, psrc, false);
+         *psrc = nr;
+      }
+   }
+
+   /* the definition: every component into its home (after the data fence of a load / sample) */
+   pco_instr *next = pco_next_instr(def);
+   pco_builder b = pco_builder_create(func, next && next->op == PCO_OP_WDF ? pco_cursor_after_instr(next)
+                                                                             : pco_cursor_after_instr(def));
+   for (unsigned c = 0; c < chans; c++) {
+      pco_ref t = pco_ref_new_ssa32(func);
+      vspill_mark(ctx, pco_comp(&b, t, vref, pco_ref_val16(c)));
+      vspill_mark(ctx, pco_mbyp(&b, pco_ref_hwreg(PCO_APPLE_HOME_BASE + base + c, PCO_REG_CLASS_TEMP), t));
+   }
+   vspill_mark(ctx, def);
+
+   if (getenv("G4P_SPILLDBG"))
+      mesa_loge("pco/apple: vector %%%u (%u chans, op %s) to homes %u..%u: %u reads, %u comps", vi, chans,
+                pco_op_info[def->op].str, base, base + chans - 1, (unsigned)util_dynarray_num_elements(&users, pco_instr *),
+                (unsigned)util_dynarray_num_elements(&comps, pco_instr *));
+   ralloc_free(mem);
+   pco_index(func->parent_shader, false);
+}
+
+/* apple-g4p: the vector spill_vec_home spills next (~0: none left) */
+static unsigned apple_pick_vector(pco_func *func, pco_ra_ctx *ctx, struct ra_graph *ra_graph, void *mem,
+                                  struct hash_table_u64 *overrides, unsigned num_ssas)
+{
+   float *vcost = rzalloc_array_size(mem, sizeof(*vcost), num_ssas);
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (pco_ref_get_chans(*psrc) > 1)
+            vcost[psrc->val] += 1.0f;
+      }
+   }
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         /* 2026-12-02: at most 16 components (spill_vec_home's rebuild; Vulkan opaque_type_indexing compute) */
+         if (pco_ref_get_chans(*pdest) < 2 || pco_ref_get_chans(*pdest) > 16 ||
+             _mesa_hash_table_u64_search(overrides, pdest->val) ||
+             _mesa_set_search(ctx->vspill_done, instr))
+            vcost[pdest->val] = 0.0f;
+      }
+   }
+   /* a component read as an if condition (not an instruction source spill_vec_home rewrites): not that vector */
+   pco_foreach_if_in_func (pif, func) {
+      if (!pco_ref_is_ssa(pif->cond))
+         continue;
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->dest[0]) && instr->dest[0].val == pif->cond.val &&
+             pco_ref_is_ssa(instr->src[0]))
+            vcost[instr->src[0].val] = 0.0f;
+      }
+   }
+   for (unsigned u = 0; u < num_ssas; ++u)
+      ra_set_node_spill_cost(ra_graph, u, vcost[u]);
+   const unsigned vi = ra_get_best_spill_node(ra_graph);
+   return vi < num_ssas ? vi : ~0u;
 }
 
 static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
@@ -990,6 +1189,32 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       ralloc_free(ra_regs);
       return false;
    }
+   /*
+    * G4P_VECSPILL_FORCE=n (test only): n vectors of a vertex / fragment program that allocated go to homes anyway
+    * (spill_vec_home), to compare its IR with the program's IR without (a8diff's IR interpreter): the rewrite's
+    * semantics, on programs that allocate.
+    */
+   if (allocated && !force_spill && func->parent_shader->ctx->apple_usc && getenv("G4P_VECSPILL_FORCE") &&
+       func->type != PCO_FUNC_TYPE_PREAMBLE &&
+       (func->parent_shader->stage == MESA_SHADER_FRAGMENT || func->parent_shader->stage == MESA_SHADER_VERTEX) &&
+       ctx->vspill_forced < (unsigned)atoi(getenv("G4P_VECSPILL_FORCE")) &&
+       (ctx->temp_alloc_offset == 3 || !ctx->temp_alloc_offset)) {
+      if (!ctx->vspill_done)
+         ctx->vspill_done = _mesa_pointer_set_create(NULL);
+      const unsigned vi = apple_pick_vector(func, ctx, ra_graph, ra_regs, overrides, num_ssas);
+      if (vi != ~0u) {
+         if (!ctx->temp_alloc_offset) {
+            ctx->spill_data = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+            ctx->allocable_temps -= 3;
+            ctx->temp_alloc_offset = 3;
+            ctx->state = PCO_RA_CTX_STATE_SPILLING;
+         }
+         ctx->vspill_forced++;
+         spill_vec_home(vi, func, ctx);
+         ralloc_free(ra_regs);
+         return false;
+      }
+   }
    if (!allocated || force_spill) {
       const bool homes = func->parent_shader->ctx->apple_usc &&
                          (func->parent_shader->stage == MESA_SHADER_FRAGMENT ||
@@ -1051,6 +1276,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          }
       }
 
+      /* vector spilling's moves from and to homes are not spilled again (only set once it ran) */
+      if (ctx->vspill_done) {
+         pco_foreach_instr_in_func (instr, func) {
+            if (!_mesa_set_search(ctx->vspill_done, instr))
+               continue;
+            pco_foreach_instr_dest_ssa (pdest, instr)
+               uses[pdest->val] = 0;
+         }
+      }
+
       for (unsigned u = 0; u < num_ssas; ++u)
          ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
 
@@ -1066,12 +1301,43 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          : func->parent_shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSGROWCAP")
             ? 22 - MIN2(ctx->temp_alloc_offset, 22u)
             : 26;
+      if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
+          (ctx->vspill_done || ctx->allocable_temps >= apple_grow_max) && !getenv("G4P_NOVECSPILL") &&
+          /* vertex / fragment only (verified there); G4P_VECSPILL_CS=1: compute too */
+          (func->parent_shader->stage != MESA_SHADER_COMPUTE || getenv("G4P_VECSPILL_CS"))) {
+         /*
+          * apple-g4p (2026-12-02): nothing scalar left to spill at the cap: a vector (spill_vec_home). Candidates are
+          * vectors that are not part of a bigger one (overrides) and not made by vector spilling; the cost is the
+          * number of instructions that read the vector or one of its components.
+          */
+         if (!ctx->vspill_done) {
+            ctx->vspill_done = _mesa_pointer_set_create(NULL);
+            /*
+             * the encoder's retry (pco_apple_temp_cut): back to the budget before growth, the grown registers left
+             * loads without room below r32 (texture.units.8_units.only_cube.5: ld dest r30 count 3) and every retry
+             * grew back to the same allocation. The first compile keeps the grown budget (fewer homes).
+             * G4P_VECSPILL_NOGROW=1: the budget before growth on the first compile too.
+             */
+            if (pco_apple_temp_cut || getenv("G4P_VECSPILL_NOGROW")) {
+               ctx->allocable_temps -= ctx->apple_grown;
+               ctx->apple_grown = 0;
+            }
+         }
+         const unsigned vi = apple_pick_vector(func, ctx, ra_graph, ra_regs, overrides, num_ssas);
+         if (vi != ~0u) {
+            ctx->spill_rounds++;
+            spill_vec_home(vi, func, ctx);
+            ralloc_free(ra_regs);
+            return false;
+         }
+      }
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->allocable_temps < apple_grow_max) {
          /*
           * apple-g4p: nothing left to spill (vectors are not spilled) under the A8 cap: two more registers and
           * allocate again (the homes made so far stay; the encoder may then run short of select scratch)
           */
          ctx->allocable_temps += 2;
+         ctx->apple_grown += 2;
          ralloc_free(ra_regs);
          return true;
       }
@@ -1577,6 +1843,8 @@ bool pco_ra(pco_shader *shader)
          MAX2(shader->data.common.vtxins, func->vtxins);
    }
 
+   if (ctx.vspill_done)
+      _mesa_set_destroy(ctx.vspill_done, NULL);
    shader->data.common.spilled_temps = ctx.spilled_temps;
    shader->data.common.apple_spill_rounds = ctx.spill_rounds;
    /* 2026-12-01: compute homes that do not fit the registers go to memory (pco_apple.c apple_map_homes) */
