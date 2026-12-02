@@ -1572,6 +1572,31 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          }
       }
       mrtn = mrtn && mt_regs <= 4;
+      /*
+       * 2026-12-02 (common/pvr_apple_mrt.h): each target's first output register from the render's layout (Mesa's
+       * tail flags bit 7, bits 5..6), when every target has one and they neither overlap nor pass the four: unused
+       * colour slots or targets not stored between them. Same as the cumulative registers otherwise.
+       * G4P_NOMRTGAP=1: cumulative.
+       */
+      if (mrtn && pvr_apple_mrt_gaps()) {
+         unsigned given[4], used = 0, end = 0;
+         bool ok = true;
+         for (unsigned k = 0; ok && k < nt; k++) {
+            const uint32_t fl = k ? pbe_flagsn[k - 1] : pbe_flags;
+            given[k] = (fl >> 5) & 3;
+            ok = (fl & 0x80) && given[k] + mt[k].regs <= 4 && !(used & BITFIELD_RANGE(given[k], mt[k].regs));
+            used |= ok ? BITFIELD_RANGE(given[k], mt[k].regs) : 0;
+            end = MAX2(end, given[k] + mt[k].regs);
+         }
+         for (unsigned k = 0; ok && k < nt; k++) {
+            if (given[k] != mt[k].reg && getenv("G4P_WSIDBG"))
+               mesa_loge("g4p: target %u: first output register %u (render's layout; cumulative %u)", k, given[k],
+                         mt[k].reg);
+            mt[k].reg = given[k];
+         }
+         if (ok)
+            mt_regs = end;
+      }
       if (nextra && getenv("G4P_WSIDBG"))
          mesa_loge("g4p: %u colour targets, %u output registers%s", nt, mt_regs, mrtn ? " (multi-target end of tile)" : " (first only)");
       for (unsigned k = 0; nextra && getenv("G4P_WSIDBG") && k < nt; k++)
@@ -1591,7 +1616,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       pb[8] = pb[11] = 0x3f800000;
       pb[18] = (uint32_t)addr;
       pb[19] = (uint32_t)(addr >> 32);
-      pb[20] = getenv("G4P_PB20") ? (uint32_t)strtoul(getenv("G4P_PB20"), NULL, 0) : fmt_word;
+      /* bits 4..5: the first target's first output register too (2026-12-02, g4pvk 4 x R32F with G4P_PB20) */
+      pb[20] = getenv("G4P_PB20") ? (uint32_t)strtoul(getenv("G4P_PB20"), NULL, 0)
+                                  : fmt_word | (mrtn ? mt[0].reg << 4 : 0);
       if (getenv("G4P_PB21"))
          pb[21] = (uint32_t)strtoul(getenv("G4P_PB21"), NULL, 0);
       for (unsigned k = 1; mrtn && k < nt; k++) {

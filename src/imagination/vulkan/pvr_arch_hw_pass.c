@@ -1774,6 +1774,9 @@ pvr_is_subpass_space_available(const struct pvr_device_info *dev_info,
       bool ok = subpass->color_count <= 4;
       for (uint32_t i = 0U; ok && i < subpass->color_count; i++) {
          if (subpass->color_attachments[i] == VK_ATTACHMENT_UNUSED) {
+            /* 2026-12-02: the used targets' list (common/pvr_apple_mrt.h); G4P_NOMRTGAP=1: none packed */
+            if (pvr_apple_mrt_gaps())
+               continue;
             ok = false;
             break;
          }

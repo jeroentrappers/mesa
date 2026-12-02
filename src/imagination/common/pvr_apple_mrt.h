@@ -64,4 +64,32 @@ static inline bool pvr_apple_mrt_pack8(const enum pipe_format *f, unsigned n)
    return wide > 4 && packed <= 4;
 }
 
+/*
+ * 2026-12-02: colour attachment slots left unused between targets (Vulkan VK_ATTACHMENT_UNUSED, dynamic rendering
+ * without an image): the targets keep their own first output register (the end of tile's format word bits 4..5, every
+ * target's including the first, measured on the A8). G4P_NOMRTGAP=1: refused / first target only as before.
+ */
+static inline bool pvr_apple_mrt_gaps(void)
+{
+   return !getenv("G4P_NOMRTGAP");
+}
+
+/*
+ * the pack8 decision of a fragment shader from its four colour slots' formats (pco_nir_pvfio.c, pco_apple.c): the
+ * formatted slots from the first; with gaps allowed, every formatted slot (the render setup's compacted list).
+ */
+static inline bool pvr_apple_mrt_pack8_slots(const enum pipe_format *slot_fmt)
+{
+   enum pipe_format fl[4];
+   unsigned nf = 0;
+   const bool gaps = pvr_apple_mrt_gaps();
+   for (unsigned i = 0; i < 4; i++) {
+      if (slot_fmt[i] != PIPE_FORMAT_NONE)
+         fl[nf++] = slot_fmt[i];
+      else if (!gaps)
+         break;
+   }
+   return pvr_apple_mrt_pack8(fl, nf);
+}
+
 #endif

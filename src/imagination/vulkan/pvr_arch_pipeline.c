@@ -3564,8 +3564,11 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                   &mrt_setup);
    }
 
-   if (!pCreateInfo->renderPass)
+   if (!pCreateInfo->renderPass) {
       pvr_arch_destroy_mrt_setup(device, &mrt_setup);
+      /* apple-g4p (2026-12-02): the error paths below free it again (a refused pipeline: double free, abort) */
+      mrt_setup.mrt_resources = NULL;
+   }
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
       pco_shader **pco = &pco_shaders[stage];

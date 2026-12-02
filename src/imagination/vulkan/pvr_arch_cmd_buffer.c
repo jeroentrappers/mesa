@@ -1607,6 +1607,7 @@ struct pvr_emit_state {
    bool apple_unstorable;
    VkFormat formatn[PVR_MAX_COLOR_ATTACHMENTS];
    bool widen[PVR_MAX_COLOR_ATTACHMENTS]; /* apple-g4p: a wide image's target (common/pvr_apple_wide.h) */
+   uint32_t out_reg[PVR_MAX_COLOR_ATTACHMENTS]; /* apple-g4p: its first output register, ~0: in a tile buffer */
 
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
@@ -1752,6 +1753,8 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
          }
          emit_state->formatn[emit_state->emit_count] = iview->vk.format;
          emit_state->widen[emit_state->emit_count] = pvr_image_view_get_image(iview)->apple_wide;
+         emit_state->out_reg[emit_state->emit_count] =
+            mrt_resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG ? mrt_resource->reg.output_reg : ~0U;
 
          pvr_setup_pbe_state(dev_info,
                              rstate,
@@ -1894,6 +1897,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                 emit_state.pbe_cs_words[0],
                 sizeof(job->pbe_cs_words0));
       job->pbe_emit_count = emit_state.emit_count;
+      for (unsigned k = 0; k < 4; k++)
+         job->pbe_out_reg[k] = k < emit_state.emit_count && hw_render->eot_surface_count ? emit_state.out_reg[k] : ~0U;
       job->apple_unstorable = emit_state.apple_unstorable;
       job->apple_tbcopy_count = emit_state.apple_tbcopy_count;
       memcpy(job->apple_tbcopy, emit_state.apple_tbcopy, sizeof(job->apple_tbcopy));
@@ -5190,12 +5195,15 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
          return;
       }
-      if (n > 1 && n == pRenderingInfo->colorAttachmentCount && n <= 4) {
+      /* 2026-12-02: attachments without an image between them too (common/pvr_apple_mrt.h); G4P_NOMRTGAP=1: not */
+      if (n > 1 && (n == pRenderingInfo->colorAttachmentCount || pvr_apple_mrt_gaps()) && n <= 4) {
          VkFormat f[4];
          bool load = false;
-         for (uint32_t i = 0; i < n; i++) {
+         for (uint32_t i = 0, j = 0; i < pRenderingInfo->colorAttachmentCount && j < n; i++) {
+            if (pRenderingInfo->pColorAttachments[i].imageView == VK_NULL_HANDLE)
+               continue;
             VK_FROM_HANDLE(pvr_image_view, v, pRenderingInfo->pColorAttachments[i].imageView);
-            f[i] = v->vk.format;
+            f[j++] = v->vk.format;
             load |= pRenderingInfo->pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
          }
          if (pvr_apple_mrt_ok(f, n, load))

@@ -438,13 +438,8 @@ static bool lower_pfo_store(nir_builder *b,
       }
       output = nir_f2u32(b, acc);
    } else if (state->fs->apple && location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + 4 &&
-              pvr_apple_mrt_pack8_fmt(apple_orig) && ({
-                 enum pipe_format fl[4];
-                 unsigned nf = 0;
-                 for (unsigned i = 0; i < 4 && state->fs->output_formats[FRAG_RESULT_DATA0 + i] != PIPE_FORMAT_NONE; i++)
-                    fl[nf++] = state->fs->output_formats[FRAG_RESULT_DATA0 + i];
-                 pvr_apple_mrt_pack8(fl, nf);
-              })) {
+              pvr_apple_mrt_pack8_fmt(apple_orig) &&
+              pvr_apple_mrt_pack8_slots(&state->fs->output_formats[FRAG_RESULT_DATA0])) {
       /*
        * 2026-11-28 (common/pvr_apple_mrt.h): a multi-target render over 4 registers: this RGBA8 / BGRA8 target packed
        * into one raw register, the bytes in memory order: round(saturate(c) * 255) << 8 i, by integer multiplies and

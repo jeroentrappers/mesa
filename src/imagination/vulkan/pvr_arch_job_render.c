@@ -898,6 +898,14 @@ static inline uint32_t pvr_frag_km_stream_pds_eot_data_addr_offset(
    return PVR_DW_TO_BYTES(offset);
 }
 
+/* apple-g4p (2026-12-02): a target's first output register for the stream tail flags (bit 7 + bits 5..6) */
+static inline uint32_t pvr_apple_out_reg_flags(uint32_t reg)
+{
+   if (reg > 3 || getenv("G4P_NOMRTGAP"))
+      return 0;
+   return 0x80U | reg << 5;
+}
+
 static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
                                        struct pvr_render_job *job,
                                        struct pvr_winsys_fragment_state *state)
@@ -1281,13 +1289,17 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
     */
    /* flags bit 1: a render-pass load follows: {USC address low, high, shared count, temporaries} */
    /* flags bit 4 (2026-11-29): the target's image is wide (common/pvr_apple_wide.h): 32-bit pixels */
+   /*
+    * flags bit 7 (2026-12-02, every record): bits 5..6 are the target's first output register in the render's layout
+    * (unused colour slots between targets, common/pvr_apple_mrt.h); not with G4P_NOMRTGAP=1
+    */
    if (device->ws->features.frag_stream_pbe_state_tail && job->has_pbe_cs_words0 &&
        (uint8_t *)(stream_ptr + 8) <= state->fw_stream + ARRAY_SIZE(state->fw_stream)) {
       *stream_ptr++ = 0x47345000U | 3U;
       *stream_ptr++ = job->pbe_cs_words0[0];
       *stream_ptr++ = job->pbe_cs_words0[1];
       *stream_ptr++ = (job->pbe_swap_rb0 ? 1U : 0U) | (job->apple_load_usc ? 2U : 0U) | (job->apple_unstorable ? 8U : 0U) |
-                      (job->pbe_wide0 ? 0x10U : 0U) |
+                      (job->pbe_wide0 ? 0x10U : 0U) | pvr_apple_out_reg_flags(job->pbe_out_reg[0]) |
                       ((uint32_t)job->pbe_format0 & 0xffffffU) << 8;
       if (job->apple_load_usc) {
          *stream_ptr++ = (uint32_t)job->apple_load_usc;
@@ -1303,6 +1315,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          *stream_ptr++ = job->pbe_cs_wordsn[k - 1][0];
          *stream_ptr++ = job->pbe_cs_wordsn[k - 1][1];
          *stream_ptr++ = (job->pbe_swap_rbn[k - 1] ? 1U : 0U) | (job->pbe_widen[k - 1] ? 0x10U : 0U) |
+                         pvr_apple_out_reg_flags(job->pbe_out_reg[k]) |
                          ((uint32_t)job->pbe_formatn[k - 1] & 0xffffffU) << 8;
       }
    }

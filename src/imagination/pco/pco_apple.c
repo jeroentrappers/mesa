@@ -4570,6 +4570,29 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       }
       if (mrt_reg > 4)
          mrt2 = false;
+      /*
+       * 2026-12-02 (common/pvr_apple_mrt.h): unused colour slots between targets (or a first slot the shader does
+       * not write): any layout whose targets' registers do not overlap and fit in the four. Each target's first
+       * register goes to the end of tile from the render's layout (bits 4..5 of its format word, pvr_g4p.c).
+       */
+      if (ntargets > 1 && !mrt2 && !getenv("G4P_NOMRT") && pvr_apple_mrt_gaps() &&
+          (tilebuf || !shader->data.fs.output_tile_buffers)) {
+         const bool pack8 = pvr_apple_mrt_pack8_slots(&shader->data.fs.output_formats[FRAG_RESULT_DATA0]);
+         unsigned used = 0;
+         mrt2 = true;
+         for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++) {
+            const enum pipe_format f = shader->data.fs.output_formats[i];
+            if (!shader->data.fs.outputs[i].count || f == PIPE_FORMAT_NONE ||
+                (tilebuf && (shader->data.fs.output_tile_buffers & BITFIELD_BIT(i - FRAG_RESULT_DATA0))))
+               continue;
+            const unsigned regs = pack8 && pvr_apple_mrt_pack8_fmt(f) ? 1 : pvr_apple_mrt_regs_pipe(f);
+            const unsigned start = shader->data.fs.outputs[i].start;
+            if (!regs || start + regs > 4 || (used & BITFIELD_RANGE(start, regs)))
+               mrt2 = false;
+            else
+               used |= BITFIELD_RANGE(start, regs);
+         }
+      }
       if (ntargets > 1 && !mrt2 && !shader->is_internal && !getenv("G4P_MRT")) {
          for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
             if (shader->data.fs.outputs[i].count)

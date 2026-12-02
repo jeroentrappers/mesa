@@ -796,7 +796,8 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
             n++;
          }
          /* the targets in order, no unused slot between them (the outputs are packed in target order) */
-         if (n > 1 && !gap && pvr_apple_mrt_ok(f, n, load))
+         /* 2026-12-02: unused slots between them too (common/pvr_apple_mrt.h); G4P_NOMRTGAP=1: not */
+         if (n > 1 && (!gap || pvr_apple_mrt_gaps()) && pvr_apple_mrt_ok(f, n, load))
             continue;
          /*
           * 9.69: other shapes: created, the end of tile then stores the first target only (the others' draws are

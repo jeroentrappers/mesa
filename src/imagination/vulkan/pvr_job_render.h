@@ -165,6 +165,8 @@ struct pvr_render_job {
    bool pbe_swap_rbn[3];
    VkFormat pbe_formatn[3];
    bool pbe_widen[3];
+   /* apple-g4p (2026-12-02): every emit's first output register in the render's layout, ~0: none (flags bits 5..7) */
+   uint32_t pbe_out_reg[4];
    /* apple-g4p: a render-pass load (the load op's USC program and shared count, for the winsys's background) */
    uint64_t apple_load_usc;
    uint32_t apple_load_shareds;
