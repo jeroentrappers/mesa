@@ -880,9 +880,21 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
     * enc_samp_num words exactly) and the primitive's facing (index 24: brkosebay g5p_usc_ms_own_sample's note, MIT):
     * `0198 d 0131 0110 0154 0038`. Which facing is 1 is unknown: G4P_FACEINV=1 flips it (x ^ 1).
     */
-   if (e->fs && getenv("G4P_FACE") && pco_ref_get_reg_class(src) == PCO_REG_CLASS_SPEC &&
+   if (e->fs && !getenv("G4P_NOFACE") && pco_ref_get_reg_class(src) == PCO_REG_CLASS_SPEC &&
        pco_ref_get_reg_index(src) == PCO_SR_FACE_ORIENT && (dst & 0xff) / 2 <= APPLE_MAX_REG) {
-      EMIT(e, 0x0198, dst, 0x0131, 0x0110, 0x0154, 0x0038);
+      /*
+       * 2026-12-02 (iOS phase-B capture, fs_face): Apple reads the facing as a one-component iterate with W3 0x0080
+       * (`0918 (0100 | 2d) 0100 0080`, wait `004d`), then compares it with a shared dword; special 24 gave a per-draw
+       * constant on Linux. The iterate by default: Vulkan negative_viewport_height 32 / 32 pass on the phone (special 24:
+       * 8 / 32; G4P_FACEINV fails 24, so the value's sense is right as is). G4P_FACE=1: special 24; G4P_NOFACE=1: refused
+       * as before.
+       */
+      if (!getenv("G4P_FACE") || getenv("G4P_FACE")[0] != '1') {
+         EMIT(e, 0x0918, dst, 0x0100, 0x0080);
+         EMIT(e, 0x004d);
+      } else {
+         EMIT(e, 0x0198, dst, 0x0131, 0x0110, 0x0154, 0x0038);
+      }
       if (getenv("G4P_FACEINV")) {
          const unsigned one = new_scratch(e);
          if (e->failed)
