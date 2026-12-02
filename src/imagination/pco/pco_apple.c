@@ -1879,17 +1879,18 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * 0x8010). Captured: 01c8 implicit, 01e8 / 09e8 level (shared / per pixel), 01d8 bias (shared), 01f8 gradients
        * with the vector (x, y, z, dPdx.x, dPdy.x, dPdx.y, dPdy.y, dPdx.z, dPdy.z): the gradients interleaved as pco
        * emits them (the captured gradient3d((0.25, 0, 0), (0, 0.25, 0)) sat in r3..r8 as 0.25 0 0 0.25 0 0).
-       *   G4P_SMPBIAS=1: fragment 3D / cube bias as the per-lane 09d8 (inferred: 01d8 + bit 11, as 2D's 0998).
+       *   fragment 3D / cube bias as the per-lane 09d8 (inferred: 01d8 + bit 11, as 2D's 0998), default since
+       *   2026-12-03 (phone: GLES3 3D / cube texture cases 78 -> 87 / 87, Vulkan 24 -> 52 / 52); G4P_NOSMPBIAS=1 off.
        *   G4P_SMPBIAS2D=1: fragment 2D bias as the per-lane 0998 (the address override's bias form without W1 bit
        *   15; the plain 0188 drops the bias: GLES3 mipmap.2d.bias).
-       *   G4P_SMPGRAD=1: fragment 3D / cube textureGrad as 01f8 (captured). G4P_SMPGRAD2D=1: 2D as 01b8 (inferred,
+       *   fragment 3D / cube textureGrad as 01f8 (captured), default (G4P_NOSMPGRAD=1 off). G4P_SMPGRAD2D=1: 2D as 01b8 (inferred,
        *   vector u, v, dPdx.x, dPdy.x, dPdx.y, dPdy.y). Off: the gradients become a level (pco_nir.c), as before.
        */
       const bool fs_stage = e->shader->stage == MESA_SHADER_FRAGMENT;
       const bool xbias = fs_stage && lod == PCO_LOD_MODE_BIAS && !tao && !arr &&
-                         (cube ? !!getenv("G4P_SMPBIAS") : !!getenv("G4P_SMPBIAS2D"));
+                         (cube ? !getenv("G4P_NOSMPBIAS") : !!getenv("G4P_SMPBIAS2D"));
       const bool xgrad = fs_stage && lod == PCO_LOD_MODE_GRADIENTS && !tao && !arr &&
-                         (cube ? !!getenv("G4P_SMPGRAD") : !!getenv("G4P_SMPGRAD2D"));
+                         (cube ? !getenv("G4P_NOSMPGRAD") : !!getenv("G4P_SMPGRAD2D"));
       if (cube && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX) ||
                    (e->shader->stage == MESA_SHADER_FRAGMENT && lod != PCO_LOD_MODE_NORMAL &&
                     !(lod == PCO_LOD_MODE_REPLACE && !getenv("G4P_NOFSCUBELOD")) && !xbias && !xgrad) ||

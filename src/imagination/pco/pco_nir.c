@@ -2355,8 +2355,8 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
 }
 
 /*
- * apple-g4p (iOS phase-B capture 2026-12-02, B3): fragment 3D / cube samples with a bias (G4P_SMPBIAS=1, per-lane
- * 09d8 inferred) or gradients (G4P_SMPGRAD=1, 01f8 captured), and 2D gradients (G4P_SMPGRAD2D=1, 01b8 inferred) left
+ * apple-g4p (iOS phase-B capture 2026-12-02, B3): fragment 3D / cube samples with a bias (default since 2026-12-03,
+ * G4P_NOSMPBIAS=1 off; per-lane 09d8 inferred) or gradients (default, G4P_NOSMPGRAD=1 off; 01f8 captured), and 2D gradients (G4P_SMPGRAD2D=1, 01b8 inferred) left
  * as they are for the A8's own forms (pco_apple.c); otherwise made a level below, as before. No offsets (the native
  * forms have no lookup word) and no compares.
  */
@@ -2368,7 +2368,7 @@ static bool apple_smp_native_lod(nir_builder *b, nir_tex_instr *tex)
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
       return false;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
-      return (tex->op == nir_texop_txb && getenv("G4P_SMPBIAS")) || (tex->op == nir_texop_txd && getenv("G4P_SMPGRAD"));
+      return (tex->op == nir_texop_txb && !getenv("G4P_NOSMPBIAS")) || (tex->op == nir_texop_txd && !getenv("G4P_NOSMPGRAD"));
    return tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->op == nir_texop_txd && getenv("G4P_SMPGRAD2D");
 }
 
