@@ -199,7 +199,7 @@ static void pvr_poly_lower_io(nir_shader *nir)
 
 struct pvr_poly_vbo_state {
    const struct vk_vertex_input_state *vi;
-   uint8_t slot[MESA_VK_MAX_VERTEX_BINDINGS]; /* binding -> PVR_POLY_PC_VBO slot + 1 */
+   uint8_t slot[PVR_MAX_VERTEX_INPUT_BINDINGS]; /* binding -> PVR_POLY_PC_VBO slot + 1 */
    unsigned slots;
 };
 
@@ -226,13 +226,14 @@ static bool pvr_poly_lower_vs_input(nir_builder *b, nir_intrinsic_instr *intr, v
       stride = s->vi->bindings[binding].stride;
       per_instance = s->vi->bindings[binding].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
    }
-   binding = MIN2(binding, MESA_VK_MAX_VERTEX_BINDINGS - 1);
+   binding = MIN2(binding, PVR_MAX_VERTEX_INPUT_BINDINGS - 1);
    if (!s->slot[binding])
       s->slot[binding] = ++s->slots;
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *base = pvr_poly_load_pc(b, 64, PVR_POLY_PC_VBO + 8 * (s->slot[binding] - 1));
-   nir_def *idx = per_instance ? nir_load_instance_id(b) : nir_load_vertex_id(b);
+   /* apple-g4p (2026-12-02, M3): instance-rate attributes by the instance index (+ firstInstance) */
+   nir_def *idx = per_instance ? nir_iadd(b, nir_load_instance_id(b), nir_load_base_instance(b)) : nir_load_vertex_id(b);
    nir_def *byte = nir_iadd_imm(b, nir_imul_imm(b, idx, stride),
                                 offset + 4 * nir_intrinsic_component(intr));
    nir_def *addr = nir_iadd(b, base, nir_u2u64(b, byte));
@@ -526,7 +527,13 @@ void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot)
 
    if (slot == VARYING_SLOT_MAX)
       return;
-   if (!var && !BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID))
+   /*
+    * apple-g4p (2026-12-02, M3): SPIR-V's gl_PrimitiveID comes as a system value variable, before any
+    * nir_shader_gather_info (dEQP-VK.geometry.builtin_variable.in_block.primitive_id asserted in pco)
+    */
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+   const bool sysval_var = nir_find_variable_with_location(fs, nir_var_system_value, SYSTEM_VALUE_PRIMITIVE_ID);
+   if (!var && !sysval_var && !BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID))
       return;
    if (!var)
       var = nir_create_variable_with_location(fs, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID, glsl_uint_type());
@@ -537,9 +544,104 @@ void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot)
    nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
 }
 
+/*
+ * apple-g4p (2026-12-02, M3): the rast VS's outputs (store_output intrinsics, poly's form) back to stores of output
+ * variables, the form the graphics pipeline takes a vertex shader in (pco_link_nir links varyings by variable,
+ * pvr_alloc_vs_varyings allocates them by variable): the GS's own output variables where a plain scalar / vector one
+ * covers the store, else a vec4 of the store's type at the slot (counted in @unmatched); gl_PrimitiveID (moved to
+ * a VAR slot) a flat uint.
+ */
+struct pvr_poly_rast_vars {
+   nir_variable *gs_vars[64];
+   nir_variable *clones[64];
+   unsigned n;
+   nir_variable *made[VARYING_SLOT_MAX];
+   gl_varying_slot prim_id_slot;
+   unsigned unmatched;
+};
+
+/* the rast VS's output variable for a store at @loc, component @comp */
+static nir_variable *pvr_poly_rast_var(nir_shader *nir, struct pvr_poly_rast_vars *rv, gl_varying_slot loc,
+                                       unsigned comp, nir_alu_type type)
+{
+   for (unsigned i = 0; i < rv->n && loc != rv->prim_id_slot; i++) {
+      const nir_variable *v = rv->gs_vars[i];
+      if (v->data.location != (int)loc || !glsl_type_is_vector_or_scalar(v->type) || v->data.compact)
+         continue;
+      if (comp < v->data.location_frac || comp >= v->data.location_frac + glsl_get_components(v->type))
+         continue;
+      if (!rv->clones[i]) {
+         rv->clones[i] = nir_variable_clone(v, nir);
+         nir_shader_add_variable(nir, rv->clones[i]);
+      }
+      return rv->clones[i];
+   }
+   if (!rv->made[loc]) {
+      const bool prim_id = loc == rv->prim_id_slot;
+      /* scalar system outputs keep their scalar type (nir_lower_point_size wants a one-component gl_PointSize) */
+      const bool sys_int = loc == VARYING_SLOT_LAYER || loc == VARYING_SLOT_VIEWPORT || loc == VARYING_SLOT_VIEW_INDEX;
+      const bool scalar = prim_id || sys_int || loc == VARYING_SLOT_PSIZ;
+      const nir_alu_type bt = nir_alu_type_get_base_type(type);
+      const enum glsl_base_type gt = loc == VARYING_SLOT_PSIZ          ? GLSL_TYPE_FLOAT
+                                     : sys_int                         ? GLSL_TYPE_INT
+                                     : prim_id || bt == nir_type_uint ? GLSL_TYPE_UINT
+                                     : bt == nir_type_int             ? GLSL_TYPE_INT
+                                                                      : GLSL_TYPE_FLOAT;
+      nir_variable *v = nir_variable_create(nir, nir_var_shader_out, glsl_vector_type(gt, scalar ? 1 : 4),
+                                            prim_id ? "poly_primitive_id" : "poly_out");
+      v->data.location = loc;
+      if (gt != GLSL_TYPE_FLOAT)
+         v->data.interpolation = INTERP_MODE_FLAT;
+      rv->made[loc] = v;
+      if (!prim_id && !scalar && loc != VARYING_SLOT_POS)
+         rv->unmatched++;
+   }
+   return rv->made[loc];
+}
+
+static bool pvr_poly_rast_store_to_var(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct pvr_poly_rast_vars *rv = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const unsigned comp = nir_intrinsic_component(intr);
+   const gl_varying_slot loc = sem.location + nir_src_as_uint(intr->src[1]);
+   nir_variable *var = pvr_poly_rast_var(b->shader, rv, loc, comp, nir_intrinsic_src_type(intr));
+   const unsigned vcomps = glsl_get_components(var->type);
+   const unsigned shift = comp - var->data.location_frac;
+   const unsigned wm = (nir_intrinsic_write_mask(intr) << shift) & BITFIELD_MASK(vcomps);
+   nir_def *val = intr->src[0].ssa;
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *undef = nir_undef(b, 1, val->bit_size);
+   for (unsigned i = 0; i < vcomps; i++)
+      c[i] = i >= shift && i - shift < val->num_components ? nir_channel(b, val, i - shift) : undef;
+   if (wm) {
+      nir_def *v = vcomps == 1 ? c[0] : nir_vec(b, c, vcomps);
+      if (glsl_get_base_type(var->type) == GLSL_TYPE_BOOL)
+         v = nir_ine_imm(b, v, 0);
+      nir_store_deref(b, nir_build_deref_var(b, var), v, wm);
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool pvr_poly_impl_empty(nir_shader *nir)
+{
+   nir_foreach_block (block, nir_shader_get_entrypoint(nir)) {
+      if (!exec_list_is_empty(&block->instr_list))
+         return false;
+   }
+   return true;
+}
+
 unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                                  const struct vk_graphics_pipeline_state *state,
-                                 struct pvr_poly_variant out[PVR_POLY_MAX_VARIANTS])
+                                 struct pvr_poly_variant out[PVR_POLY_MAX_VARIANTS],
+                                 struct pvr_poly_build_info *info)
 {
    nir_shader *vs = stages[MESA_SHADER_VERTEX];
    nir_shader *tcs = stages[MESA_SHADER_TESS_CTRL];
@@ -557,6 +659,13 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                NULL);
       NIR_PASS(_, vs, nir_opt_cse);
       NIR_PASS(_, vs, poly_nir_lower_sw_vs);
+      nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
+      if (info) {
+         /* the mask poly_nir_lower_vs_before_gs lays the output buffer out by (poly_vertex_params.outputs) */
+         info->vs_outputs = vs->info.outputs_written;
+         memcpy(info->vbo_slot, vbo.slot, sizeof(info->vbo_slot));
+         info->vbo_slots = vbo.slots;
+      }
       NIR_PASS(_, vs, poly_nir_lower_vs_before_gs);
       NIR_PASS(_, vs, nir_shader_intrinsics_pass, pvr_poly_lower_compute_vs_ids, nir_metadata_control_flow, NULL);
       pvr_poly_make_compute(vs, 1);
@@ -592,14 +701,29 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
 
    if (gs) {
       nir_shader *count = NULL, *rast = NULL, *pre = NULL;
-      struct poly_gs_info info = { 0 };
+      struct poly_gs_info gs_info = { 0 };
+      /* copies of the GS's output variables (pvr_poly_lower_io turns the originals into temporaries) */
+      struct pvr_poly_rast_vars *rv = info ? rzalloc(gs, struct pvr_poly_rast_vars) : NULL;
+
+      if (rv) {
+         nir_foreach_shader_out_variable (var, gs) {
+            if (rv->n < ARRAY_SIZE(rv->gs_vars))
+               rv->gs_vars[rv->n++] = nir_variable_clone(var, gs);
+         }
+      }
 
       pvr_poly_lower_io(gs);
-      NIR_PASS(_, gs, poly_nir_lower_gs, &count, &rast, &pre, &info);
+      NIR_PASS(_, gs, poly_nir_lower_gs, &count, &rast, &pre, &gs_info);
 
       pvr_poly_make_compute(gs, 1);
       pvr_poly_finish(gs);
       out[n++] = (struct pvr_poly_variant){ "gs-main", gs };
+      if (info) {
+         info->gs = gs_info;
+         info->has_gs = true;
+         info->gs_main_empty = pvr_poly_impl_empty(gs);
+         info->prim_id_slot = VARYING_SLOT_MAX;
+      }
 
       if (count) {
          pvr_poly_make_compute(count, 1);
@@ -611,9 +735,20 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          out[n++] = (struct pvr_poly_variant){ "gs-pre", pre };
       }
       if (rast) {
-         pvr_poly_move_primitive_id_output(rast, pvr_poly_primitive_id_slot(rast->info.outputs_written));
+         const gl_varying_slot slot = pvr_poly_primitive_id_slot(rast->info.outputs_written);
+         const bool writes_prim_id = (rast->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) && slot != VARYING_SLOT_MAX;
+
+         pvr_poly_move_primitive_id_output(rast, slot);
          NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);
          pvr_poly_finish(rast);
+         if (rv) {
+            /* M3: the rast VS as the pipeline's vertex shader (pvr_arch_pipeline.c, G4P_POLYGS=1) */
+            rv->prim_id_slot = writes_prim_id ? slot : VARYING_SLOT_MAX;
+            NIR_PASS(_, rast, nir_shader_intrinsics_pass, pvr_poly_rast_store_to_var, nir_metadata_control_flow, rv);
+            nir_shader_gather_info(rast, nir_shader_get_entrypoint(rast));
+            info->prim_id_slot = rv->prim_id_slot;
+            info->rast_outputs_unmatched = rv->unmatched;
+         }
          out[n++] = (struct pvr_poly_variant){ "gs-rast-vs", rast };
       }
    }

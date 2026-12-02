@@ -66,6 +66,8 @@
 #include "pvr_winsys.h"
 #include "pdsc/pdsc_isa_pack.h"
 #include "pdsc/pdsc_precomp_programs.h"
+#include "poly/geometry.h"
+#include "poly/pvr_poly.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
 #include "util/compiler.h"
@@ -2670,6 +2672,22 @@ static void pvr_apple_loadop_restore(struct pvr_cmd_buffer *cmd_buffer)
    }
 }
 
+/*
+ * apple-g4p (2026-12-02, M3): the compute sub-command before a render (pvr_apple_poly_draw's dispatches) closed when
+ * the render's graphics sub-command ends, as a compute sub-command ends
+ */
+static VkResult pvr_apple_poly_pre_finish(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *gfx_sub_cmd)
+{
+   struct pvr_sub_cmd_compute *const pre = &gfx_sub_cmd->apple_poly_pre->compute;
+
+   gfx_sub_cmd->apple_poly_pre = NULL;
+   pvr_arch_compute_generate_fence(cmd_buffer, pre, true);
+   VkResult result = pvr_arch_csb_emit_terminate(&pre->control_stream);
+   /* the shared registers the dispatches needed, kept here while recording (pvr_apple_poly_dispatch) */
+   pre->num_shared_regs = MAX2(cmd_buffer->device->idfwdf_state.usc_shareds, pre->num_shared_regs);
+   return result;
+}
+
 VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
@@ -2696,6 +2714,11 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
    switch (sub_cmd->type) {
    case PVR_SUB_CMD_TYPE_GRAPHICS: {
       struct pvr_sub_cmd_gfx *const gfx_sub_cmd = &sub_cmd->gfx;
+      if (gfx_sub_cmd->apple_poly_pre) {
+         result = pvr_apple_poly_pre_finish(cmd_buffer, gfx_sub_cmd);
+         if (result != VK_SUCCESS)
+            return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+      }
       const bool secondary_cont =
          cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
          cmd_buffer->usage_flags &
@@ -3532,7 +3555,8 @@ void PVR_PER_ARCH(CmdPushConstants2KHR)(
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
 
-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT) {
+   /* apple-g4p (2026-12-02): the geometry stage's with the vertex stage's (G4P_POLYGS=1: its variants read them) */
+   if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)) {
       update_push_constants(
          &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY],
          pPushConstantsInfo->offset,
@@ -6199,8 +6223,8 @@ static VkResult pvr_setup_descriptor_mappings(
             if (!state->push_consts[stage].dev_addr.addr) {
                state->push_consts[stage].dirty = true;
                assert(!state->push_consts[stage].bytes_updated);
-               state->push_consts[stage].bytes_updated =
-                  sizeof(state->push_consts[stage].data);
+               /* apple-g4p (2026-12-02): the block before the emulation's (PVR_APPLE_POLY_PC_OFFSET), as before */
+               state->push_consts[stage].bytes_updated = PVR_APPLE_POLY_PC_OFFSET;
 
                result = pvr_cmd_upload_push_consts(cmd_buffer, stage);
 
@@ -7515,8 +7539,14 @@ static VkResult pvr_cmd_upload_push_consts(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
-static void pvr_cmd_dispatch(
+/*
+ * apple-g4p (2026-12-02): a dispatch of the bound compute pipeline (state->compute_pipeline, its descriptor and push
+ * constant state) into @sub_cmd, which need not be the current sub-command (pvr_apple_poly_dispatch records into the
+ * compute sub-command before a render); pvr_cmd_dispatch's body
+ */
+static void pvr_cmd_dispatch_into(
    struct pvr_cmd_buffer *const cmd_buffer,
+   struct pvr_sub_cmd_compute *const sub_cmd,
    const pvr_dev_addr_t indirect_addr,
    const uint32_t base_group[static const PVR_WORKGROUP_DIMENSIONS],
    const uint32_t workgroup_size[static const PVR_WORKGROUP_DIMENSIONS])
@@ -7525,23 +7555,8 @@ static void pvr_cmd_dispatch(
    const struct pvr_compute_pipeline *compute_pipeline =
       state->compute_pipeline;
    const pco_data *const cs_data = &compute_pipeline->cs_data;
-   struct pvr_sub_cmd_compute *sub_cmd;
    VkResult result;
 
-   /*
-    * apple-g4p (9.69): a compute shader the A8 cannot encode runs as a stand-in, which hung compute jobs (GLES3.1
-    * builtin precision compute cases): its dispatches are skipped, as stand-in draws are. G4P_STUBDRAW=1 runs them.
-    */
-   if (cmd_buffer->device->ws->features.apple_usc && cs_data->common.apple_stub && !getenv("G4P_STUBDRAW")) {
-      mesa_logw_once("apple-g4p: dispatches with a compute shader the A8 cannot encode yet are skipped");
-      return;
-   }
-
-   PVR_TRACE_BEGIN_COMPUTE(cmd_buffer);
-
-   pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
-
-   sub_cmd = &state->current_sub_cmd->compute;
    sub_cmd->uses_atomic_ops |= cs_data->common.uses.atomics;
    sub_cmd->uses_barrier |= cs_data->common.uses.barriers;
 
@@ -7600,6 +7615,33 @@ static void pvr_cmd_dispatch(
                              base_group,
                              workgroup_size);
 end_cmd_dispatch:
+   return;
+}
+
+static void pvr_cmd_dispatch(
+   struct pvr_cmd_buffer *const cmd_buffer,
+   const pvr_dev_addr_t indirect_addr,
+   const uint32_t base_group[static const PVR_WORKGROUP_DIMENSIONS],
+   const uint32_t workgroup_size[static const PVR_WORKGROUP_DIMENSIONS])
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const pco_data *const cs_data = &state->compute_pipeline->cs_data;
+
+   /*
+    * apple-g4p (9.69): a compute shader the A8 cannot encode runs as a stand-in, which hung compute jobs (GLES3.1
+    * builtin precision compute cases): its dispatches are skipped, as stand-in draws are. G4P_STUBDRAW=1 runs them.
+    */
+   if (cmd_buffer->device->ws->features.apple_usc && cs_data->common.apple_stub && !getenv("G4P_STUBDRAW")) {
+      mesa_logw_once("apple-g4p: dispatches with a compute shader the A8 cannot encode yet are skipped");
+      return;
+   }
+
+   PVR_TRACE_BEGIN_COMPUTE(cmd_buffer);
+
+   pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
+
+   pvr_cmd_dispatch_into(cmd_buffer, &state->current_sub_cmd->compute, indirect_addr, base_group, workgroup_size);
+
    PVR_TRACE_END_COMPUTE(cmd_buffer);
 }
 
@@ -10374,6 +10416,371 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
       xs->apple_needed += apple_topo_prims(topo, count) * MAX2(instances, 1);
 }
 
+
+/*
+ * apple-g4p (2026-12-02, M3 of re/GPU-GS-TESS-PLAN.md): draws of a geometry pipeline (G4P_POLYGS=1) through poly's
+ * compute emulation, as panvk prepare_poly / launch_gs do (direct draws, CPU-filled parameters): the VS as compute
+ * writes the vertex outputs to memory, the GS main program (when it does anything) the index buffer of a dynamic
+ * topology, then the rast VS re-runs the GS per output vertex in an ordinary draw of the shape poly chose. The
+ * dispatches go into a compute sub-command placed before the render's graphics sub-command (and a barrier event):
+ * jobs run one at a time on the A8, the render is not split. Per-draw buffers come from the general heap.
+ * G4P_POLYDBG=1 logs each draw. Not yet: indirect draws on the GPU, primitive restart, transform feedback,
+ * queries, secondary command buffers (M4-M7).
+ */
+static VkResult pvr_apple_poly_pre(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd **pre_out)
+{
+   struct pvr_sub_cmd *gfx = cmd_buffer->state.current_sub_cmd;
+
+   assert(gfx && gfx->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (!gfx->gfx.apple_poly_pre) {
+      struct pvr_sub_cmd *pre = vk_zalloc(&cmd_buffer->vk.pool->alloc, sizeof(*pre), 8,
+                                          VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      struct pvr_sub_cmd *ev = vk_zalloc(&cmd_buffer->vk.pool->alloc, sizeof(*ev), 8,
+                                         VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!pre || !ev) {
+         vk_free(&cmd_buffer->vk.pool->alloc, pre);
+         vk_free(&cmd_buffer->vk.pool->alloc, ev);
+         return vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      pre->type = PVR_SUB_CMD_TYPE_COMPUTE;
+      pre->owned = true;
+      pvr_csb_init(cmd_buffer->device, PVR_CMD_STREAM_TYPE_COMPUTE, &pre->compute.control_stream);
+      ev->type = PVR_SUB_CMD_TYPE_EVENT;
+      ev->owned = true;
+      ev->event = (struct pvr_sub_cmd_event){
+         .type = PVR_EVENT_TYPE_BARRIER,
+         .barrier = {
+            .wait_for_stage_mask = PVR_PIPELINE_STAGE_COMPUTE_BIT,
+            .wait_at_stage_mask = PVR_PIPELINE_STAGE_GEOM_BIT,
+         },
+      };
+      /* before the graphics sub-command: compute, barrier, graphics */
+      list_addtail(&pre->link, &gfx->link);
+      list_addtail(&ev->link, &gfx->link);
+      gfx->gfx.apple_poly_pre = pre;
+   }
+   *pre_out = gfx->gfx.apple_poly_pre;
+   return VK_SUCCESS;
+}
+
+/*
+ * a dispatch of @cp into the compute sub-command @pre with explicit state: the graphics descriptor sets and @pc as the
+ * compute push constants; the bound compute pipeline's state is put back afterwards (vkCmdDispatch is unaffected)
+ */
+static void pvr_apple_poly_dispatch(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_sub_cmd *pre,
+                                    const struct pvr_compute_pipeline *cp,
+                                    const struct pvr_push_constants *pc,
+                                    const uint32_t grid[static const PVR_WORKGROUP_DIMENSIONS])
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_compute_pipeline *saved_pipeline = state->compute_pipeline;
+   const struct pvr_descriptor_state saved_desc = state->compute_desc_state;
+   const struct pvr_push_constants saved_pc = state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
+   const uint32_t saved_offset = state->pds_compute_descriptor_data_offset;
+   const bool saved_desc_dirty = state->dirty.compute_desc_dirty;
+   const bool saved_binding = state->dirty.compute_pipeline_binding;
+   const uint32_t saved_shared = state->max_shared_regs;
+   const uint64_t saved_groups = state->apple_cs_groups;
+
+   state->compute_pipeline = cp;
+   state->compute_desc_state = state->gfx_desc_state;
+   state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE] = *pc;
+   state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE].dirty = true;
+   state->dirty.compute_desc_dirty = true;
+   state->dirty.compute_pipeline_binding = true;
+   state->max_shared_regs = pre->compute.num_shared_regs;
+
+   pvr_cmd_dispatch_into(cmd_buffer, &pre->compute, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, grid);
+
+   pre->compute.num_shared_regs = state->max_shared_regs;
+   state->compute_pipeline = saved_pipeline;
+   state->compute_desc_state = saved_desc;
+   state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE] = saved_pc;
+   state->pds_compute_descriptor_data_offset = saved_offset;
+   state->dirty.compute_desc_dirty = saved_desc_dirty;
+   state->dirty.compute_pipeline_binding = saved_binding;
+   state->max_shared_regs = saved_shared;
+   state->apple_cs_groups = saved_groups;
+}
+
+static enum mesa_prim pvr_apple_mesa_prim(VkPrimitiveTopology t)
+{
+   switch (t) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return MESA_PRIM_POINTS;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return MESA_PRIM_LINES;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return MESA_PRIM_LINE_STRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return MESA_PRIM_TRIANGLES;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return MESA_PRIM_TRIANGLE_STRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return MESA_PRIM_TRIANGLE_FAN;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return MESA_PRIM_LINES_ADJACENCY;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return MESA_PRIM_LINE_STRIP_ADJACENCY;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return MESA_PRIM_TRIANGLES_ADJACENCY;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
+   default: return MESA_PRIM_POINTS;
+   }
+}
+
+static VkPrimitiveTopology pvr_apple_rast_topology(enum mesa_prim m)
+{
+   switch (m) {
+   case MESA_PRIM_POINTS: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   case MESA_PRIM_LINES: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+   case MESA_PRIM_LINE_STRIP: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+   case MESA_PRIM_TRIANGLE_STRIP: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+   default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   }
+}
+
+/* the rast draw's index list (pvr_emit_vdm_index_list with the emulation's own 32-bit index buffer) */
+static void pvr_apple_poly_emit_index_list(struct pvr_cmd_buffer *cmd_buffer,
+                                           struct pvr_sub_cmd_gfx *const sub_cmd,
+                                           VkPrimitiveTopology topology,
+                                           pvr_dev_addr_t index_addr,
+                                           uint32_t index_count,
+                                           uint32_t instance_count)
+{
+   const pco_data *const vs_data = &cmd_buffer->state.gfx_pipeline->vs_data;
+   struct ROGUE_VDMCTRL_INDEX_LIST0 list_hdr = { pvr_cmd_header(VDMCTRL_INDEX_LIST0) };
+   struct pvr_csb *const csb = &sub_cmd->control_stream;
+
+   list_hdr.primitive_topology = pvr_get_hw_primitive_topology(topology);
+   list_hdr.index_count_present = true;
+   list_hdr.index_instance_count_present = instance_count > 1;
+   if (index_addr.addr) {
+      list_hdr.index_size = pvr_vdmctrl_index_size_from_type(VK_INDEX_TYPE_UINT32);
+      list_hdr.index_addr_present = true;
+      list_hdr.index_base_addrmsb = index_addr;
+   }
+   list_hdr.degen_cull_enable = PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, vdm_degenerate_culling) &&
+                                !vs_data->common.uses.side_effects;
+
+   pvr_csb_set_relocation_mark(csb);
+   pvr_csb_emit (csb, VDMCTRL_INDEX_LIST0, list0) {
+      list0 = list_hdr;
+   }
+   if (list_hdr.index_addr_present) {
+      pvr_csb_emit (csb, VDMCTRL_INDEX_LIST1, list1) {
+         list1.index_base_addrlsb = index_addr;
+      }
+   }
+   pvr_csb_emit (csb, VDMCTRL_INDEX_LIST2, list2) {
+      list2.index_count = index_count;
+   }
+   if (list_hdr.index_instance_count_present) {
+      pvr_csb_emit (csb, VDMCTRL_INDEX_LIST3, list3) {
+         list3.instance_count = instance_count - 1;
+      }
+   }
+   pvr_csb_clear_relocation_mark(csb);
+}
+
+static uint64_t pvr_apple_poly_upload(struct pvr_cmd_buffer *cmd_buffer, const void *data, uint64_t size)
+{
+   struct pvr_suballoc_bo *bo;
+
+   if (pvr_arch_cmd_buffer_upload_general(cmd_buffer, data, size, &bo) != VK_SUCCESS)
+      return 0;
+   return bo->dev_addr.addr;
+}
+
+static uint64_t pvr_apple_poly_alloc(struct pvr_cmd_buffer *cmd_buffer, uint64_t size)
+{
+   struct pvr_suballoc_bo *bo;
+
+   if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, size, &bo) != VK_SUCCESS)
+      return 0;
+   return bo->dev_addr.addr;
+}
+
+/* per-draw buffers above this are not allocated: the draw is dropped (logged) */
+#define PVR_APPLE_POLY_MAX_BUFFER (64ull << 20)
+
+/* true: the bound pipeline is a geometry pipeline and the draw was handled here (drawn or dropped) */
+static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
+                                bool indexed,
+                                uint32_t count,
+                                uint32_t instances,
+                                uint32_t first,
+                                int32_t vertex_offset,
+                                uint32_t first_instance)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct vk_dynamic_graphics_state *const dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const struct pvr_apple_poly_pipeline *p = state->gfx_pipeline ? state->gfx_pipeline->apple_poly : NULL;
+   const bool dbg = getenv("G4P_POLYDBG");
+   VkResult result;
+
+   if (!p)
+      return false;
+   if (!count || !instances)
+      return true;
+   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      mesa_logw_once("apple-g4p: geometry shader draws in secondary command buffers are not emulated yet");
+      return true;
+   }
+   if (indexed && dyn->ia.primitive_restart_enable)
+      mesa_logw_once("apple-g4p: geometry shader draws with primitive restart: restart is not unrolled yet");
+   if (state->xfb_state.apple_active)
+      mesa_logw_once("apple-g4p: transform feedback with a geometry shader is not emulated yet");
+
+   const enum mesa_prim prim = pvr_apple_mesa_prim(dyn->ia.primitive_topology);
+   const enum poly_gs_shape shape = (enum poly_gs_shape)p->gs_shape;
+   const uint32_t wg[3] = { 1, 1, 1 };
+   const uint32_t prims = u_decomposed_prims_for_vertices(prim, count);
+
+   if (!prims)
+      return true;
+   /*
+    * the variants run one invocation per workgroup and the A8 dispatch is linear (pvr_compute_update_kernel_apple):
+    * grids of more groups than the record-time dispatch path takes (CmdDispatchIndirect) are dropped for now
+    */
+   if ((uint64_t)count * instances > 65535 || (uint64_t)prims * instances > 65535) {
+      mesa_loge("apple-g4p: geometry shader draw dropped: %u vertices x %u instances is past 65535 workgroups", count,
+                instances);
+      return true;
+   }
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (result != VK_SUCCESS)
+      return true;
+   struct pvr_sub_cmd *pre = NULL;
+   if (pvr_apple_poly_pre(cmd_buffer, &pre) != VK_SUCCESS)
+      return true;
+
+   /* a zeroed sink for reads that must not fault (poly's ro_sink, unbound vertex buffers, no outputs) */
+   static const uint8_t zeros[64];
+   const uint64_t ro_sink = pvr_apple_poly_upload(cmd_buffer, zeros, sizeof(zeros));
+
+   struct poly_vertex_params vp;
+   poly_vertex_params_init(&vp, p->vs_outputs, wg);
+   if (indexed) {
+      const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+      const uint32_t isz = vk_index_type_to_bytes(state->index_buffer_binding.type);
+      const uint64_t off = state->index_buffer_binding.offset;
+      const uint64_t avail = ib && ib->vk.size > off ? ib->vk.size - off : 0;
+      const uint32_t range_el = (uint32_t)MIN2(avail / isz, UINT32_MAX);
+
+      vp.index_size_B = isz;
+      vp.index_buffer = poly_index_buffer(ib ? ib->dev_addr.addr + off : ro_sink, range_el, first, isz, ro_sink);
+      vp.index_buffer_range_el = poly_index_buffer_range_el(range_el, first);
+   }
+   poly_vertex_params_set_draw(&vp, count, instances);
+   const uint64_t vb_size = (uint64_t)poly_tcs_in_size(count * instances, p->vs_outputs);
+
+   struct poly_geometry_params gp;
+   poly_geometry_params_init(&gp, prim, wg);
+   poly_geometry_params_set_draw(&gp, prim, shape, p->gs_max_indices, count, instances);
+   const uint64_t idx_bytes = shape == POLY_GS_SHAPE_DYNAMIC_INDEXED ? (uint64_t)gp.draw.index_count * 4
+                              : shape == POLY_GS_SHAPE_STATIC_INDEXED ? (uint64_t)p->gs_max_indices * 4
+                                                                      : 0;
+   if (vb_size > PVR_APPLE_POLY_MAX_BUFFER || idx_bytes > PVR_APPLE_POLY_MAX_BUFFER) {
+      mesa_loge("apple-g4p: geometry shader draw dropped: vertex outputs %" PRIu64 " bytes, indices %" PRIu64
+                " bytes (cap %llu)",
+                vb_size, idx_bytes, PVR_APPLE_POLY_MAX_BUFFER);
+      return true;
+   }
+   vp.output_buffer = vb_size ? pvr_apple_poly_alloc(cmd_buffer, vb_size) : ro_sink;
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      gp.output_index_buffer = pvr_apple_poly_alloc(cmd_buffer, idx_bytes);
+      gp.draw.first_index = 0;
+   } else if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      /* poly's 8-bit static topology as 32-bit indices, 0xff restarts as 0xffffffff (the draw's cut index) */
+      uint32_t idx[ARRAY_SIZE(p->gs_topology)];
+      for (unsigned i = 0; i < p->gs_max_indices && i < ARRAY_SIZE(idx); i++)
+         idx[i] = p->gs_topology[i] == 0xff ? ~0u : p->gs_topology[i];
+      gp.output_index_buffer = pvr_apple_poly_upload(cmd_buffer, idx, idx_bytes);
+   }
+   const uint64_t vp_addr = pvr_apple_poly_upload(cmd_buffer, &vp, sizeof(vp));
+   const uint64_t gp_addr = pvr_apple_poly_upload(cmd_buffer, &gp, sizeof(gp));
+   if (!ro_sink || !vp_addr || !gp_addr || !vp.output_buffer || (idx_bytes && !gp.output_index_buffer))
+      return true;
+
+   /* the per-draw push constant block (pvr_poly.h PVR_POLY_PC_*) */
+   uint32_t blk[PVR_APPLE_POLY_PC_SIZE / 4] = { 0 };
+#define POLY_PC64(off, v)                                                                                             \
+   do {                                                                                                               \
+      blk[((off) - PVR_POLY_PC_OFFSET) / 4] = (uint32_t)(v);                                                          \
+      blk[((off) - PVR_POLY_PC_OFFSET) / 4 + 1] = (uint32_t)((uint64_t)(v) >> 32);                                    \
+   } while (0)
+#define POLY_PC32(off, v) blk[((off) - PVR_POLY_PC_OFFSET) / 4] = (uint32_t)(v)
+   POLY_PC64(PVR_POLY_PC_VERTEX_PARAMS, vp_addr);
+   POLY_PC64(PVR_POLY_PC_GEOMETRY_PARAMS, gp_addr);
+   POLY_PC64(PVR_POLY_PC_RO_SINK, ro_sink);
+   POLY_PC32(PVR_POLY_PC_TOPOLOGY, prim);
+   POLY_PC32(PVR_POLY_PC_PROVOKING_LAST, dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+   POLY_PC32(PVR_POLY_PC_FIRST_VERTEX, indexed ? (uint32_t)vertex_offset : first);
+   POLY_PC32(PVR_POLY_PC_BASE_INSTANCE, first_instance);
+   for (unsigned b = 0; b < ARRAY_SIZE(p->vbo_slot); b++) {
+      if (!p->vbo_slot[b])
+         continue;
+      const struct pvr_vertex_binding *vb = &state->vertex_bindings[b];
+      POLY_PC64(PVR_POLY_PC_VBO + 8 * (p->vbo_slot[b] - 1),
+                vb->buffer ? vb->buffer->dev_addr.addr + vb->offset : ro_sink);
+   }
+#undef POLY_PC64
+#undef POLY_PC32
+
+   /* the variants' push constants: the application's vertex / geometry ones, then the block */
+   struct pvr_push_constants pc = state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
+   pc.dev_addr = PVR_DEV_ADDR_INVALID;
+   update_push_constants(&pc, PVR_POLY_PC_OFFSET, sizeof(blk), blk);
+
+   if (pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state) != VK_SUCCESS)
+      return true;
+   const uint32_t vs_grid[3] = { count, instances, 1 };
+   const uint32_t gs_grid[3] = { gp.grid[0], gp.grid[1], 1 };
+   pvr_apple_poly_dispatch(cmd_buffer, pre, p->vs, &pc, vs_grid);
+   if (p->gs)
+      pvr_apple_poly_dispatch(cmd_buffer, pre, p->gs, &pc, gs_grid);
+
+   /* the rasterisation draw: poly's shape, the rast VS (the pipeline's vertex shader) */
+   const bool hw_indexed = poly_gs_indexed(shape);
+   const VkPrimitiveTopology rast_topo = pvr_apple_rast_topology((enum mesa_prim)p->gs_mode);
+   const VkPrimitiveTopology saved_topo = dyn->ia.primitive_topology;
+   const bool saved_restart = dyn->ia.primitive_restart_enable;
+   const VkIndexType saved_itype = state->index_buffer_binding.type;
+   const struct pvr_cmd_buffer_draw_state draw_state = { .draw_indexed = hw_indexed };
+
+   update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_POLY_PC_OFFSET, sizeof(blk),
+                         blk);
+   dyn->ia.primitive_topology = rast_topo;
+   dyn->ia.primitive_restart_enable = hw_indexed;
+   state->index_buffer_binding.type = VK_INDEX_TYPE_UINT32;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
+   state->dirty.isp_userpass = true;
+   pvr_update_draw_state(state, &draw_state);
+
+   result = pvr_validate_draw_state(cmd_buffer);
+   if (result == VK_SUCCESS)
+      pvr_apple_poly_emit_index_list(cmd_buffer, &state->current_sub_cmd->gfx, rast_topo,
+                                     hw_indexed ? PVR_DEV_ADDR(gp.output_index_buffer + 4ull * gp.draw.first_index)
+                                                : PVR_DEV_ADDR_INVALID,
+                                     gp.draw.index_count, gp.draw.instance_count);
+
+   /* the application's state back for the next draw */
+   dyn->ia.primitive_topology = saved_topo;
+   dyn->ia.primitive_restart_enable = saved_restart;
+   state->index_buffer_binding.type = saved_itype;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
+   state->dirty.isp_userpass = true;
+
+   if (dbg)
+      mesa_loge("g4p poly draw: %s count %u inst %u first %u voff %d finst %u prim %u -> %u prims, shape %u mode %u "
+                "max_indices %u; vertex outputs %" PRIu64 " B at %#" PRIx64 ", indices %" PRIu64 " B at %#" PRIx64
+                "; VS grid %ux%u, GS grid %ux%u%s; rast %s topo %d count %u inst %u%s",
+                indexed ? "indexed" : "direct", count, instances, first, vertex_offset, first_instance, prim, prims,
+                shape, p->gs_mode, p->gs_max_indices, vb_size, vp.output_buffer, idx_bytes, gp.output_index_buffer,
+                vs_grid[0], vs_grid[1], gs_grid[0], gs_grid[1], p->gs ? "" : " (none)",
+                hw_indexed ? "indexed" : "direct", rast_topo, gp.draw.index_count, gp.draw.instance_count,
+                result == VK_SUCCESS ? "" : " (not drawn)");
+   return true;
+}
+
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            uint32_t vertexCount,
                            uint32_t instanceCount,
@@ -10403,6 +10810,9 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    }
    apple_count_prims(cmd_buffer, vertexCount, instanceCount);
    if (apple_skip_stub_draw(cmd_buffer))
+      return;
+   /* apple-g4p (2026-12-02, M3): a geometry pipeline (G4P_POLYGS=1) draws through the emulation */
+   if (pvr_apple_poly_draw(cmd_buffer, false, vertexCount, instanceCount, firstVertex, 0, firstInstance))
       return;
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
@@ -10485,6 +10895,9 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    apple_count_prims(cmd_buffer, indexCount, instanceCount);
    if (apple_skip_stub_draw(cmd_buffer))
       return;
+   /* apple-g4p (2026-12-02, M3): a geometry pipeline (G4P_POLYGS=1) draws through the emulation */
+   if (pvr_apple_poly_draw(cmd_buffer, true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance))
+      return;
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED);
 
@@ -10565,6 +10978,12 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
       return;
    }
 
+   /* apple-g4p (2026-12-02): GPU-side parameters with a geometry pipeline: not emulated yet (M5) */
+   if (state->gfx_pipeline && state->gfx_pipeline->apple_poly) {
+      mesa_logw_once("apple-g4p: indirect geometry shader draws with GPU-side parameters are skipped");
+      return;
+   }
+
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
 
    apple_xfb_sink(cmd_buffer); /* GPU-side parameters: indices unknown */
@@ -10619,6 +11038,12 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
          if (d[0] && d[1] && d[0] <= (1u << 24) && d[1] <= (1u << 16) && d[2] <= (1u << 26))
             PVR_PER_ARCH(CmdDraw)(commandBuffer, d[0], d[1], d[2], d[3]);
       }
+      return;
+   }
+
+   /* apple-g4p (2026-12-02): GPU-side parameters with a geometry pipeline: not emulated yet (M5) */
+   if (state->gfx_pipeline && state->gfx_pipeline->apple_poly) {
+      mesa_logw_once("apple-g4p: indirect geometry shader draws with GPU-side parameters are skipped");
       return;
    }
 

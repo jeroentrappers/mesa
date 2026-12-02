@@ -239,6 +239,12 @@ struct pvr_sub_cmd_gfx {
 
    /* Recorded deferred RTA clears for secondary command buffers */
    struct util_dynarray unbound_deferred_clears;
+
+   /*
+    * apple-g4p (2026-12-02): the compute sub-command just before this one in the list (then a barrier event), with
+    * the geometry shader emulation's dispatches of this render's draws (pvr_apple_poly_draw); NULL: none
+    */
+   struct pvr_sub_cmd *apple_poly_pre;
 };
 
 struct pvr_sub_cmd_compute {
@@ -452,8 +458,11 @@ struct pvr_cmd_buffer_draw_state {
 };
 
 struct pvr_push_constants {
-   /* + apple-g4p: the workgroup count (PVR_APPLE_NUM_WGS_OFFSET), the transform feedback block (PVR_APPLE_XFB_OFFSET) */
-   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE + 16 + 48];
+   /*
+    * + apple-g4p: the workgroup count (PVR_APPLE_NUM_WGS_OFFSET), the transform feedback block (PVR_APPLE_XFB_OFFSET),
+    * the geometry shader emulation block (PVR_APPLE_POLY_PC_OFFSET, 2026-12-02)
+    */
+   uint8_t data[PVR_APPLE_POLY_PC_OFFSET + PVR_APPLE_POLY_PC_SIZE];
    unsigned bytes_updated;
    pvr_dev_addr_t dev_addr;
    bool dirty;

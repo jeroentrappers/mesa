@@ -126,11 +126,31 @@ struct pvr_compute_pipeline {
    const char *cs_nir_str;
 };
 
+/*
+ * apple-g4p (2026-12-02, M3 of re/GPU-GS-TESS-PLAN.md): a geometry pipeline run through poly's compute emulation
+ * (G4P_POLYGS=1): the VS as compute and the GS main program, dispatched before the render (pvr_arch_cmd_buffer.c
+ * pvr_apple_poly_draw); the pipeline's vertex shader is poly's rast VS. poly_gs_info's fields as plain types.
+ */
+struct pvr_apple_poly_pipeline {
+   struct pvr_compute_pipeline *vs; /* the VS as compute */
+   struct pvr_compute_pipeline *gs; /* the GS main program; NULL: nothing to run (static topology) */
+   uint32_t gs_mode;                /* rasterised primitive, enum mesa_prim */
+   uint32_t gs_shape;               /* enum poly_gs_shape */
+   uint32_t gs_max_indices;
+   uint8_t gs_topology[64];         /* POLY_GS_SHAPE_STATIC_INDEXED: the indices, 0xff restarts */
+   uint64_t vs_outputs;             /* poly_vertex_params.outputs */
+   uint8_t vbo_slot[PVR_MAX_VERTEX_INPUT_BINDINGS]; /* binding -> PVR_POLY_PC_VBO slot + 1 */
+   uint32_t vbo_slots;
+};
+
 struct pvr_graphics_pipeline {
    struct pvr_pipeline base;
 
    /* apple-g4p (9.69): a stage is the A8 stand-in program (not encodable): its draws are skipped */
    bool apple_stub;
+
+   /* apple-g4p (2026-12-02): geometry shader emulation (G4P_POLYGS=1); NULL otherwise */
+   struct pvr_apple_poly_pipeline *apple_poly;
 
    struct vk_dynamic_graphics_state dynamic_state;
 

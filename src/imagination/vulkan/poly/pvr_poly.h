@@ -16,6 +16,7 @@
 #include "common/pvr_limits.h"
 #include "compiler/shader_enums.h"
 #include "nir/nir.h"
+#include "poly/nir/poly_nir.h"
 
 struct vk_graphics_pipeline_state;
 
@@ -23,7 +24,7 @@ struct vk_graphics_pipeline_state;
  * The per-draw block of the emulation's system values, in the push constants after the transform feedback block
  * (bytes; the variants of an application shader). The driver kernels take their arguments from push constant 0 on.
  */
-#define PVR_POLY_PC_OFFSET (PVR_APPLE_XFB_OFFSET + PVR_APPLE_XFB_SIZE)
+#define PVR_POLY_PC_OFFSET PVR_APPLE_POLY_PC_OFFSET
 #define PVR_POLY_PC_VERTEX_PARAMS (PVR_POLY_PC_OFFSET + 0)   /* 64-bit poly_vertex_params address */
 #define PVR_POLY_PC_GEOMETRY_PARAMS (PVR_POLY_PC_OFFSET + 8) /* 64-bit poly_geometry_params address */
 #define PVR_POLY_PC_TESS_PARAMS (PVR_POLY_PC_OFFSET + 16)    /* 64-bit poly_tess_params address */
@@ -36,8 +37,25 @@ struct vk_graphics_pipeline_state;
 #define PVR_POLY_PC_BASE_INSTANCE (PVR_POLY_PC_OFFSET + 56)
 #define PVR_POLY_PC_DRAW_ID (PVR_POLY_PC_OFFSET + 60)
 #define PVR_POLY_PC_VBO (PVR_POLY_PC_OFFSET + 64) /* 64-bit vertex buffer addresses, the used bindings in order */
+#define PVR_POLY_PC_END (PVR_POLY_PC_OFFSET + PVR_APPLE_POLY_PC_SIZE)
 
 #define PVR_POLY_MAX_VARIANTS 8
+
+/*
+ * apple-g4p (2026-12-02): what the draw path needs from the variants of a geometry pipeline (M3,
+ * G4P_POLYGS=1): poly's GS info, the VS's output mask (poly_vertex_params.outputs), the rasterised vertex stage's
+ * gl_PrimitiveID slot and the vertex buffer bindings the VS as compute reads (binding -> PVR_POLY_PC_VBO slot + 1)
+ */
+struct pvr_poly_build_info {
+   struct poly_gs_info gs;
+   bool has_gs;
+   bool gs_main_empty; /* the GS main program does nothing (static topology, no side effects): not dispatched */
+   uint64_t vs_outputs;
+   gl_varying_slot prim_id_slot; /* VARYING_SLOT_MAX: the rast VS does not write gl_PrimitiveID */
+   uint8_t vbo_slot[PVR_MAX_VERTEX_INPUT_BINDINGS];
+   unsigned vbo_slots;
+   unsigned rast_outputs_unmatched; /* rast VS outputs without a plain GS output variable (given vec4 ones) */
+};
 
 struct pvr_poly_variant {
    const char *kind; /* vs-compute, tes-compute, tcs, tes-vs, gs-main, gs-count, gs-pre, gs-rast-vs */
@@ -53,6 +71,7 @@ void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot);
 
 unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                                  const struct vk_graphics_pipeline_state *state,
-                                 struct pvr_poly_variant out[PVR_POLY_MAX_VARIANTS]);
+                                 struct pvr_poly_variant out[PVR_POLY_MAX_VARIANTS],
+                                 struct pvr_poly_build_info *info);
 
 #endif /* PVR_POLY_H */
