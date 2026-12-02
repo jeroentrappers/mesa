@@ -4587,11 +4587,14 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    e.home_skip = getenv("G4P_HOMESKIP") ? atoi(getenv("G4P_HOMESKIP")) : 0;
    /*
     * 2026-12-01: compute homes that do not fit the registers go to memory (mapped again below, once the registers
-    * left above the scratch are known). Opt-in (G4P_MEMHOMES=1): 81 homes + 38 memory words hung robustness2 on the phone; default: refused as before. G4P_MEMHOMECAP=n (test): memory past
-    * n home registers in every compute shader with homes (tools: compare against the all-register encoding).
+    * left above the scratch are known). 81 homes + 38 memory words hung robustness2 on the phone (2026-12-01); with
+    * the register ceiling below r64 and the long-job deadline (2026-12-02) default: on the phone robustness2 compute
+    * 11 -> 15 / 20 pass, no hang, nothing lost. Only programs that were refused take memory homes. G4P_NOMEMHOMES=1:
+    * refused as before. G4P_MEMHOMECAP=n (test): memory past n home registers in every compute shader with homes
+    * (tools: compare against the all-register encoding).
     */
    bool mem_homes = false;
-   const bool mem_ok = e.cs && (getenv("G4P_MEMHOMES") || getenv("G4P_MEMHOMECAP")) && !getenv("G4P_NOHOMEREUSE") && !getenv("G4P_NOCSHOMES");
+   const bool mem_ok = e.cs && !getenv("G4P_NOMEMHOMES") && !getenv("G4P_NOHOMEREUSE") && !getenv("G4P_NOCSHOMES");
    if ((!e.cs || !getenv("G4P_NOCSHOMES")) && shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE")) {
       if (mem_ok && getenv("G4P_MEMHOMECAP"))
          mem_homes = true;
