@@ -1638,6 +1638,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
           */
          pb[20 + 4 * k] = mt[k].word | mt[k].reg << 4 | (mt[k].regs == 2 ? 0x100 : 0);
       }
+      for (unsigned k = 0; mrtn && k < nt && getenv("G4P_WSIDBG"); k++)
+         mesa_loge("g4p: target %u: format word %08x (reg %u, %u regs, t0 packed %d)", k, pb[20 + 4 * k], mt[k].reg,
+                   mt[k].regs, t0_packed);
       if (mrtn) {
          uint16_t tau2[33];
          g4p_mrt_eot(tau2, nt);

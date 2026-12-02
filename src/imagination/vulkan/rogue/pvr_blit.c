@@ -2993,8 +2993,17 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
                 (void *)ls, ls ? ls->load_op_count : 0, state->current_sub_cmd->is_dynamic_render);
    if (!ls || !ls->load_op_count)
       return false;
+   /*
+    * 2026-12-02: depth / stencil aspects too (render-pass objects): with no depth / stencil attachment in the render
+    * the clear has no effect; otherwise the render's depth / stencil init becomes a clear with the value stored below
+    * (job setup reads clear_values[ds_attach_idx]). Before, any depth / stencil aspect sent the whole clear, colours
+    * included, to the skipped geometry clear (CTS unused_clear_attachments *_depthonly / stencilonly / depthstencil).
+    * G4P_NOCLEARDSLOADOP=1: as before.
+    */
+   const bool ds_ok = !state->current_sub_cmd->is_dynamic_render && !getenv("G4P_NOCLEARDSLOADOP");
    for (uint32_t k = 0; k < attachmentCount; k++) {
-      if (pAttachments[k].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
+      if (pAttachments[k].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT &&
+          (!ds_ok || (pAttachments[k].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)))
          return false;
    }
    /*
@@ -3018,6 +3027,25 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
    if (!pass_info->clear_values)
       return false;
    for (uint32_t k = 0; k < attachmentCount; k++) {
+      if (pAttachments[k].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) {
+         const uint32_t ds = hw_render->ds_attach_idx;
+         if (ds == VK_ATTACHMENT_UNUSED)
+            continue; /* no depth / stencil attachment in this render: no effect */
+         if (!state->apple_loadop_saved.hw_render) { /* restored after the job (pvr_apple_loadop_restore) */
+            state->apple_loadop_saved.hw_render = hw_render;
+            state->apple_loadop_saved.depth_init = hw_render->depth_init;
+            state->apple_loadop_saved.stencil_init = hw_render->stencil_init;
+         }
+         if (pAttachments[k].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            hw_render->depth_init = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            pass_info->clear_values[ds].depthStencil.depth = pAttachments[k].clearValue.depthStencil.depth;
+         }
+         if (pAttachments[k].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            hw_render->stencil_init = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            pass_info->clear_values[ds].depthStencil.stencil = pAttachments[k].clearValue.depthStencil.stencil;
+         }
+         continue;
+      }
       const uint32_t local = pAttachments[k].colorAttachment;
       uint32_t global;
       if (state->current_sub_cmd->is_dynamic_render)
@@ -3037,6 +3065,20 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
                                                   : lo->subpass->color_attachments[i];
             if (idx != global)
                continue;
+            /* the masks before, once per load op: restored after the job (pvr_apple_loadop_restore) */
+            {
+               unsigned s = 0;
+               while (s < state->apple_loadop_saved.n && state->apple_loadop_saved.lo[s].lo != lo)
+                  s++;
+               if (s == state->apple_loadop_saved.n && s < ARRAY_SIZE(state->apple_loadop_saved.lo)) {
+                  state->apple_loadop_saved.lo[s].lo = lo;
+                  state->apple_loadop_saved.lo[s].load_mask = lo->clears_loads_state.rt_load_mask;
+                  state->apple_loadop_saved.lo[s].clear_mask = lo->clears_loads_state.rt_clear_mask;
+                  state->apple_loadop_saved.n++;
+               } else if (s == state->apple_loadop_saved.n) {
+                  return false; /* nothing left to save it in: not this path */
+               }
+            }
             lo->clears_loads_state.rt_load_mask &= ~BITFIELD_BIT(i);
             lo->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
          }

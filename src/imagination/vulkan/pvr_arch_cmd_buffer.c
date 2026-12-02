@@ -2654,6 +2654,22 @@ pvr_sub_cmd_gfx_geom_only_job_init(struct pvr_cmd_buffer *cmd_buffer,
    job->run_frag = false;
 }
 
+/* apple-g4p (2026-12-02): pvr_cmd_buffer_state::apple_loadop_saved back into the render pass object */
+static void pvr_apple_loadop_restore(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   for (unsigned i = 0; i < state->apple_loadop_saved.n; i++) {
+      state->apple_loadop_saved.lo[i].lo->clears_loads_state.rt_load_mask = state->apple_loadop_saved.lo[i].load_mask;
+      state->apple_loadop_saved.lo[i].lo->clears_loads_state.rt_clear_mask = state->apple_loadop_saved.lo[i].clear_mask;
+   }
+   state->apple_loadop_saved.n = 0;
+   if (state->apple_loadop_saved.hw_render) {
+      state->apple_loadop_saved.hw_render->depth_init = state->apple_loadop_saved.depth_init;
+      state->apple_loadop_saved.hw_render->stencil_init = state->apple_loadop_saved.stencil_init;
+      state->apple_loadop_saved.hw_render = NULL;
+   }
+}
+
 VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
@@ -2758,10 +2774,12 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
 
       if (gfx_sub_cmd->geom_only) {
          pvr_sub_cmd_gfx_geom_only_job_init(cmd_buffer, gfx_sub_cmd);
+         pvr_apple_loadop_restore(cmd_buffer);
       } else {
          result = pvr_sub_cmd_gfx_job_init(&device->pdevice->dev_info,
                                            cmd_buffer,
                                            gfx_sub_cmd);
+         pvr_apple_loadop_restore(cmd_buffer);
          if (result != VK_SUCCESS)
             return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       }

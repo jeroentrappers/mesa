@@ -522,6 +522,22 @@ struct pvr_cmd_buffer_xfb_state {
 };
 
 struct pvr_cmd_buffer_state {
+   /*
+    * apple-g4p (2026-12-02): load ops / render init ops the clear-as-load-op path (pvr_blit.c) switched to clears,
+    * with their values before, restored once the render's job is built: they belong to the render pass object, and a
+    * later begin of the same pass (without clear values) read clear_values NULL (segfault) and cleared instead of
+    * loading
+    */
+   struct {
+      unsigned n;
+      struct {
+         struct pvr_load_op *lo;
+         uint32_t load_mask, clear_mask;
+      } lo[8];
+      struct pvr_renderpass_hwsetup_render *hw_render;
+      VkAttachmentLoadOp depth_init, stencil_init;
+   } apple_loadop_saved;
+
    /* apple-g4p (9.69): the current vkCmdBeginRendering, for clears after draws done as a render split */
    struct {
       bool valid;
