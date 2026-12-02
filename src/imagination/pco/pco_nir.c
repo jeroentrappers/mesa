@@ -2232,16 +2232,19 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
 }
 
 /*
- * apple-g4p (2026-12-01): a cube textureGather (not shadow) as four level-0 cube samples: the face and its (s, t) from
+ * apple-g4p (2026-12-01): a cube textureGather as four level-0 cube samples: the face and its (s, t) from
  * the direction (GL's selection table), the footprint's texel centres on that face, each turned back into a direction
  * (a centre past an edge lands on the neighbouring face). GLES3.1 texture.gather.basic.cube.*. G4P_NOGATHERCUBE=1: off.
+ * A shadow gather (2026-12-02, as the iPhone 6s driver does it) takes four depth comparisons, the comparator kept as a
+ * source of each sample; G4P_NOGATHERCUBESHADOW=1 refuses it as before.
  */
 static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || tex->is_shadow || tex->is_array ||
+   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE ||
+       (tex->is_shadow && getenv("G4P_NOGATHERCUBESHADOW")) || tex->is_array ||
        nir_tex_instr_has_explicit_tg4_offsets(tex) || nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
       return false;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -2285,6 +2288,8 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       t->op = nir_texop_txl;
       t->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
       t->coord_components = 3;
+      t->is_shadow = tex->is_shadow;
+      t->is_new_style_shadow = tex->is_shadow;
       t->dest_type = tex->dest_type;
       t->texture_index = tex->texture_index;
       t->sampler_index = tex->sampler_index;
@@ -2295,9 +2300,9 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
             t->src[n++] = nir_tex_src_for_ssa(tex->src[s].src_type, tex->src[s].src.ssa);
       t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec3(b, dx, dy, dz));
       t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
-      nir_def_init(&t->instr, &t->def, 4, tex->def.bit_size);
+      nir_def_init(&t->instr, &t->def, tex->is_shadow ? 1 : 4, tex->def.bit_size);
       nir_builder_instr_insert(b, &t->instr);
-      chans[k] = nir_channel(b, &t->def, tex->component);
+      chans[k] = nir_channel(b, &t->def, tex->is_shadow ? 0 : tex->component);
    }
    nir_def_replace(&tex->def, nir_vec(b, chans, 4));
    return true;
