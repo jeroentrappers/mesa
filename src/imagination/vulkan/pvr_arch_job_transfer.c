@@ -47,6 +47,7 @@
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/u_math.h"
+#include "util/os_time.h"
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 #include "util/format/u_format.h"
@@ -6145,6 +6146,9 @@ static const uint8_t *apple_texel_z(const struct pvr_transfer_cmd_surface *surf,
    return p + dz * (int64_t)surf->height * surf->stride * slot + apple_texel(surf, x, y) * slot;
 }
 
+/* the extent (bytes from the returned pointer) the last apple_surface_ptr() call checked */
+static __thread uint64_t apple_last_extent;
+
 static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf, uint32_t *bpp)
 {
    const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_NONATIVE3D");
@@ -6186,7 +6190,34 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
    }
    if (surf->depth > 1) /* a slice of a 3D surface: slices one after another (linear, or apple_slice_texels()) */
       p += slice;
+   apple_last_extent = extent;
    return p;
+}
+
+/*
+ * apple-g4p (2026-12-03): a transfer source staged in cached memory. GPU buffers are CPU-mapped uncached
+ * (dma_alloc_coherent on a non-coherent SoC), and the per-texel loops read them 4 bytes at a time in twiddled order:
+ * one sequential memcpy of the surface into a reused thread buffer first, then the loops read cached memory.
+ * Not for linear 3D sources (the slice blend reads past the staged slice) or surfaces past 64 MiB.
+ * G4P_NOXFERSTAGE=1: read in place, as before.
+ */
+static const uint8_t *apple_stage_source(const struct pvr_transfer_cmd_surface *surf, const uint8_t *p)
+{
+   static __thread uint8_t *buf;
+   static __thread uint64_t cap;
+   const uint64_t n = apple_last_extent;
+   if (!p || !n || n > (64ull << 20) || (surf->depth > 1 && surf->mem_layout == PVR_MEMLAYOUT_LINEAR) ||
+       getenv("G4P_NOXFERSTAGE"))
+      return p;
+   if (n > cap) {
+      uint8_t *nb = realloc(buf, n);
+      if (!nb)
+         return p;
+      buf = nb;
+      cap = n;
+   }
+   memcpy(buf, p, n);
+   return buf;
 }
 
 /*
@@ -6207,7 +6238,72 @@ static void apple_tex3d_probe(const struct pvr_transfer_cmd_surface *surf, uint8
    }
 }
 
+/*
+ * apple-g4p (2026-12-03): the destination staged in cached memory as well: the per-texel loops wrote the uncached
+ * mapping 4 bytes at a time in twiddled order (one bus transaction each; tools/glperf upload ~57 MB/s). The surface
+ * is read in first (sequentially) unless the transfer covers all of it, the loops write the staged copy, and it goes
+ * back with one memcpy when the transfer was done. Same exclusions as the source staging; G4P_NOXFERSTAGE=1: off.
+ */
+struct apple_dst_stage {
+   uint8_t *real, *buf;
+   uint64_t n;
+};
+
+static uint8_t *apple_stage_dest(struct apple_dst_stage *st, const struct pvr_transfer_cmd *cmd, uint8_t *p)
+{
+   static __thread uint8_t *buf;
+   static __thread uint64_t cap;
+   const struct pvr_transfer_cmd_surface *surf = &cmd->dst;
+   const uint64_t n = apple_last_extent;
+   st->real = NULL;
+   if (!p || !n || n > (64ull << 20) || (surf->depth > 1 && surf->mem_layout == PVR_MEMLAYOUT_LINEAR) ||
+       surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED || getenv("G4P_NOXFERSTAGE"))
+      return p;
+   if (n > cap) {
+      uint8_t *nb = realloc(buf, n);
+      if (!nb)
+         return p;
+      buf = nb;
+      cap = n;
+   }
+   /* a transfer over the whole 2D surface (scissor from 0, 0 to its size, power-of-two padding included for
+    * twiddled) overwrites every texel: no read-in */
+   const bool tw = surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED;
+   const uint32_t fw = tw ? util_next_power_of_two(MAX2(surf->width, 1)) : surf->width;
+   const uint32_t fh = tw ? util_next_power_of_two(MAX2(surf->height, 1)) : surf->height;
+   const bool full = cmd->scissor.offset.x <= 0 && cmd->scissor.offset.y <= 0 &&
+                     cmd->scissor.offset.x + (int64_t)cmd->scissor.extent.width >= fw &&
+                     cmd->scissor.offset.y + (int64_t)cmd->scissor.extent.height >= fh &&
+                     (tw ? fw == surf->width && fh == surf->height : surf->stride == surf->width) &&
+                     MAX2(surf->sample_count, 1) == 1 && !surf->apple_slot;
+   if (!full)
+      memcpy(buf, p, n);
+   st->real = p;
+   st->buf = buf;
+   st->n = n;
+   return buf;
+}
+
+static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pvr_transfer_cmd *cmd,
+                                      struct apple_dst_stage *st);
+
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
+{
+   struct apple_dst_stage st = { 0 };
+   const int64_t t0 = getenv("G4P_XFERTIME") ? os_time_get_nano() : 0;
+   const bool done = apple_cpu_transfer_staged(device, cmd, &st);
+   if (st.real && done)
+      memcpy(st.real, st.buf, st.n);
+   if (t0) /* G4P_XFERTIME=1: each CPU transfer's time and size */
+      mesa_loge("g4p xfer time: %.3f ms, %ux%u -> %ux%u, flags %#x, %u sources, staged %" PRIu64 " B",
+                (os_time_get_nano() - t0) / 1e6, cmd->source_count ? cmd->sources[0].surface.width : 0,
+                cmd->source_count ? cmd->sources[0].surface.height : 0, cmd->dst.width, cmd->dst.height, cmd->flags,
+                cmd->source_count, st.n);
+   return done;
+}
+
+static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pvr_transfer_cmd *cmd,
+                                      struct apple_dst_stage *st)
 {
    if (getenv("G4P_SYNCDBG"))
       mesa_loge("g4p xfer: device %p flags %#x sources %u scissor %d,%d %ux%u", (void *)device, cmd->flags,
@@ -6215,7 +6311,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
                 cmd->scissor.extent.height);
    struct pvr_winsys *ws = device->ws;
    uint32_t dbpp = 0, sbpp = 0;
-   uint8_t *dst = apple_surface_ptr(ws, &cmd->dst, &dbpp);
+   uint8_t *dst = apple_stage_dest(st, cmd, apple_surface_ptr(ws, &cmd->dst, &dbpp));
    const uint32_t dslot = cmd->dst.apple_slot ? cmd->dst.apple_slot : dbpp; /* common/pvr_apple_wide.h */
    const enum pipe_format dpf = vk_format_to_pipe_format(cmd->dst.vk_format);
    const struct util_format_description *dd = util_format_description(dpf);
@@ -6295,7 +6391,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
    if (cmd->source_count != 1)
       return false;
    const struct pvr_transfer_cmd_source *src = &cmd->sources[0];
-   const uint8_t *sp = apple_surface_ptr(ws, &src->surface, &sbpp);
+   const uint8_t *sp = apple_stage_source(&src->surface, apple_surface_ptr(ws, &src->surface, &sbpp));
    const uint32_t sslot = src->surface.apple_slot ? src->surface.apple_slot : sbpp;
    const enum pipe_format spf = vk_format_to_pipe_format(src->surface.vk_format);
    if (!sp || sbpp > 16)
@@ -6379,6 +6475,31 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
       const int32_t dy1 = MIN2(dr->offset.y + (int32_t)dr->extent.height, y1);
       if (!dr->extent.width || !dr->extent.height)
          continue;
+      /*
+       * 2026-12-03: a 1:1 copy of the same format (no scaling, no flip, single-sampled): integer coordinates, a row
+       * memcpy when both ends are linear, else one address each and the texel's bytes (the general loop below took
+       * ~65 ns a texel in float coordinates: tools/glperf upload / readback ~57 MB/s). G4P_NOXFER1TO1=1: general loop.
+       */
+      if (same && !lz && ss == 1 && ds == 1 && sr->extent.width == dr->extent.width &&
+          sr->extent.height == dr->extent.height && !src->mappings[m].flip_x && !src->mappings[m].flip_y &&
+          !getenv("G4P_NOXFER1TO1")) {
+         const int32_t ox = sr->offset.x - dr->offset.x, oy = sr->offset.y - dr->offset.y;
+         const bool rows = src->surface.mem_layout == PVR_MEMLAYOUT_LINEAR &&
+                           cmd->dst.mem_layout == PVR_MEMLAYOUT_LINEAR && sslot == sbpp && dslot == dbpp;
+         for (int32_t dy = dy0; dy < dy1; dy++) {
+            const int32_t sy = CLAMP(dy + oy, 0, sh - 1);
+            if (rows && dx0 + ox >= 0 && dx1 + ox <= sw) {
+               memcpy(dst + apple_texel(&cmd->dst, dx0, dy) * dslot, sp + apple_texel(&src->surface, dx0 + ox, sy) * sslot,
+                      (size_t)(dx1 - dx0) * dbpp);
+               continue;
+            }
+            for (int32_t dx = dx0; dx < dx1; dx++) {
+               const int32_t sx = CLAMP(dx + ox, 0, sw - 1);
+               memcpy(dst + apple_texel(&cmd->dst, dx, dy) * dslot, sp + apple_texel(&src->surface, sx, sy) * sslot, dbpp);
+            }
+         }
+         continue;
+      }
       for (int32_t dy = dy0; dy < dy1; dy++) {
          float v = (dy - dr->offset.y + 0.5f) / dr->extent.height;
          if (src->mappings[m].flip_y)
