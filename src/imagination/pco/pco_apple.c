@@ -44,6 +44,9 @@ struct apple_enc {
    unsigned cs_scratch; /* compute: scratch registers are live within one group only; reset to this per group */
    bool cs_frame;       /* compute: the program starts with iOS's frame (mask register cs_scratch - 1) */
    bool in_loop;        /* encoding a loop body (ifs that only break are breaks) */
+   bool skip_cndsm;     /* encoding the body of an if that also breaks (enc_cf_list): its cndsm is the break after */
+   unsigned cf_borrow;  /* G4P_CFBORROW: the borrowed pair of a control-flow compare (fs_cmp_scratch), 0 = none */
+   unsigned cf_home;    /* its first home (the saved values) */
    unsigned fs_mask;    /* fragment: the register whose high half holds the mask (9.47), 0 = none */
    unsigned fs_depth;   /* fragment: mask pushes open (0: the next push takes an immediate source) */
    unsigned grp_scratch; /* vertex / fragment: the first per-group scratch register (after the ring) */
@@ -65,7 +68,7 @@ struct apple_enc {
    unsigned vin_home;      /* vertex: where input PCO_APPLE_VIN_KEEP lives once relocated (0: not relocated) */
    unsigned reload_taken;  /* reload registers r0..r2 taken as scratch in it (homes in use, 9.63) */
    /* 2026-11-28: registers borrowed as scratch for one group (saved above the homes, restored after it) */
-   unsigned borrow_n, borrow_reg[4], borrow_home[4]; /* 8 gave a8diff mismatches in compute (2026-11-28) */
+   unsigned borrow_n, borrow_reg[6], borrow_home[6]; /* 8 gave a8diff mismatches in compute (2026-11-28): borrow_max */
    unsigned disc_src;
    bool in_sel; /* encoding a select group (enc_movc_group) */
    bool disc_const_ok; /* the discard condition is a constant (9.69: discard.basic_always kept its pixels) */
@@ -432,6 +435,26 @@ static bool group_uses_reg(struct apple_enc *e, const pco_igrp *g, unsigned r)
 
 static unsigned high_scratch(struct apple_enc *e);
 
+/*
+ * 2026-12-02: where this group's scratch starts: compute groups restart at cs_scratch (below grp_scratch), so a
+ * register handed out earlier in the group (ld's address pair at r30) was borrowed again (Vulkan ssbo.layout: "ld
+ * scratch: base r30 four r31"). G4P_GRPLOOLD=1: grp_scratch as before.
+ */
+static unsigned grp_lo(struct apple_enc *e)
+{
+   return e->cs && !getenv("G4P_GRPLOOLD") ? MIN2(e->cs_scratch, e->grp_scratch) : e->grp_scratch;
+}
+
+/*
+ * 2026-12-02: how many registers one group may borrow: 4 in compute (8 gave a8diff mismatches there, 2026-11-28), 6 in
+ * vertex / fragment programs: a multi-word load needs two pairs and its step (5; GLES3 texture.units.*.5 with 30
+ * temporaries: "scratch registers (35)"). G4P_BORROW4=1: 4 everywhere.
+ */
+static unsigned borrow_max(struct apple_enc *e)
+{
+   return e->cs || getenv("G4P_BORROW4") ? 4 : 6;
+}
+
 static unsigned borrow_scratch(struct apple_enc *e)
 {
    /*
@@ -440,13 +463,13 @@ static unsigned borrow_scratch(struct apple_enc *e)
     * reads (enc_alu2 read a home above r31 as the register 32 lower); GLES3.1 ssbo.layout open cases 6 -> Pass,
     * 857 compute / SSBO sample cases none lost
     */
-   if ((e->cs && getenv("G4P_NOCSBORROW")) || !e->cur_igrp || e->borrow_n >= ARRAY_SIZE(e->borrow_reg) ||
+   if ((e->cs && getenv("G4P_NOCSBORROW")) || !e->cur_igrp || e->borrow_n >= borrow_max(e) ||
        getenv("G4P_NOBORROW"))
       return ~0U;
    for (unsigned r = APPLE_MAX_REG + 1; r-- > 0;) {
       /* 2026-11-28: nor a scratch register this group already has (r >= grp_scratch, below nscratch) */
       bool skip = group_uses_reg(e, e->cur_igrp, r) || (e->pos_reg && (r == e->pos_reg || r == e->pos_reg + 1)) ||
-                  (e->fs_mask && r == e->fs_mask) || (r >= e->grp_scratch && r < e->nscratch) ||
+                  (e->fs_mask && r == e->fs_mask) || (r >= grp_lo(e) && r < e->nscratch) ||
                   (e->cs && r < 5) || /* compute: r0..r4 are the stores' / reload scratch */
                   /*
                    * 2026-12-01: nor any register of the group-scratch range: callers hand out scratch below
@@ -634,14 +657,14 @@ static unsigned scratch_pair(struct apple_enc *e)
       e->max_temp = MAX2(e->max_temp, p + 2);
       return p;
    }
-   if ((e->cs && getenv("G4P_NOCSBORROW")) || !e->cur_igrp || e->borrow_n + 2 > ARRAY_SIZE(e->borrow_reg) ||
+   if ((e->cs && getenv("G4P_NOCSBORROW")) || !e->cur_igrp || e->borrow_n + 2 > borrow_max(e) ||
        getenv("G4P_NOBORROW"))
       return ~0U;
    for (unsigned r = APPLE_MAX_REG; r-- > 0;) {
       bool skip = false;
       for (unsigned q = r; q <= r + 1 && !skip; q++) {
          skip = group_uses_reg(e, e->cur_igrp, q) || (e->pos_reg && (q == e->pos_reg || q == e->pos_reg + 1)) ||
-                (e->fs_mask && q == e->fs_mask) || (q >= e->grp_scratch && q < e->nscratch) || (e->cs && q < 5) ||
+                (e->fs_mask && q == e->fs_mask) || (q >= grp_lo(e) && q < e->nscratch) || (e->cs && q < 5) ||
                 (!e->cs && q >= e->grp_scratch && !getenv("G4P_BORROWOLD")); /* 2026-12-01: as borrow_scratch */
          for (unsigned b = 0; b < e->borrow_n && !skip; b++)
             skip = e->borrow_reg[b] == q;
@@ -687,8 +710,14 @@ static unsigned reload_scratch(struct apple_enc *e)
       if (e->in_sel && getenv("G4P_CSLOWNOSEL"))
          return ~0U;
       const unsigned lowmask = getenv("G4P_CSLOWMASK") ? strtoul(getenv("G4P_CSLOWMASK"), NULL, 0) : 0x1e;
+      /*
+       * 2026-12-02: nor a register the group itself reads or writes (Vulkan ssbo.layout: a 16-word load into r0..r15
+       * from r1:r2 was handed r1 as its address step). G4P_CSLOWOLD=1: as before.
+       */
+      const bool low_check = !getenv("G4P_CSLOWOLD");
       for (unsigned r = 0; r < 5; r++)
-         if (((lowmask >> r) & 1) && !((e->reload_taken >> (16 + r)) & 1)) {
+         if (((lowmask >> r) & 1) && !((e->reload_taken >> (16 + r)) & 1) &&
+             !(low_check && group_uses_reg(e, e->cur_igrp, r))) {
             e->reload_taken |= 1u << (16 + r);
             return r;
          }
@@ -981,7 +1010,19 @@ static bool cs_group_owns_low(const pco_igrp *g)
 
 static unsigned new_scratch(struct apple_enc *e)
 {
-   const unsigned r = e->nscratch++;
+   unsigned r = e->nscratch++;
+
+   /*
+    * 2026-12-02: not a register this group borrowed (scratch_pair borrows without moving nscratch: a 16-word load's
+    * address pair borrowed r30..r31, then its step constant got r31: "ld scratch: base r30 four r31").
+    * G4P_GRPLOOLD=1: as before.
+    */
+   for (unsigned b = 0; b < e->borrow_n && !getenv("G4P_GRPLOOLD"); b++) {
+      if (e->borrow_reg[b] == r) {
+         r = e->nscratch++;
+         b = ~0U; /* rescan */
+      }
+   }
 
    /* 9.69: compute, past r31: r0..r4 (reload_scratch) in a group that does not store (GLES3.1 builtin precision) */
    if (r > APPLE_MAX_REG && e->cs && e->cur_igrp && !cs_group_owns_low(e->cur_igrp) && !getenv("G4P_NOCSLOWSC")) {
@@ -3799,10 +3840,44 @@ static bool if_is_break(pco_if *pif)
    return sm;
 }
 
+/*
+ * 2026-12-02: an if whose then-body does some work and ends in the break (cndsm last, no else, blocks only): GLES3
+ * shaders.discard.dynamic_loop_* (`if (c) { discard-flag = 0; break; }`: "cndsm (73)"). Encoded as the if with the
+ * body (the cndsm skipped), then the break on the same condition. G4P_NOBRKBODY=1: refused as before.
+ */
+static bool if_is_body_break(pco_if *pif)
+{
+   const pco_instr *last = NULL;
+
+   if (getenv("G4P_NOBRKBODY") || !list_is_empty(&pif->else_body))
+      return false;
+   list_for_each_entry (pco_cf_node, node, &pif->then_body, link) {
+      if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+         return false;
+      pco_foreach_igrp_in_block (igrp, pco_cf_node_as_block(node)) {
+         for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++) {
+            const pco_instr *instr = igrp->instrs[ph];
+            if (!instr || instr->op == PCO_OP_NOP)
+               continue;
+            /* nothing after the break, and no other control (a second break, an end, a branch) */
+            if (last && last->op == PCO_OP_CNDSM)
+               return false;
+            /* PCO_OP_PHASE_CTRL is phase 0: a control group by its ALU type */
+            if (igrp->hdr.alutype == PCO_ALUTYPE_CONTROL && instr->op != PCO_OP_CNDSM)
+               return false;
+            last = instr;
+         }
+      }
+   }
+   return last && last->op == PCO_OP_CNDSM && pco_instr_get_mod(last, PCO_OP_MOD_CND) != PCO_CND_ALWAYS;
+}
+
 static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned scratch, unsigned depth);
 static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth);
 static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch);
 static unsigned fs_cmp_scratch(struct apple_enc *e);
+static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c);
+static void fs_cmp_restore(struct apple_enc *e);
 
 /*
  * An if (9.42): p = 0 < cond (u32 compare 61b6 into a scratch register: p is the compare's truth); `21c8 m m 46d1`
@@ -3857,11 +3932,12 @@ static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsign
       unsupported(e, "fragment if", depth);
       return;
    }
-   const unsigned sc = fs_cmp_scratch(e);
+   const unsigned sc = fs_cmp_scratch_c(e, c);
    if (sc == ~0U)
       return;
    enc_mov_imm(e, reg_word(e, sc), 0);
    EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008); /* p = 0 < c */
+   fs_cmp_restore(e);
    fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
    e->fs_depth++;
    unsigned skip = enc_skip(e);
@@ -3913,16 +3989,57 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
 
 /* a loop break (9.44): the lanes with cond != 0 leave the loop: p = 0 < cond, `21c8 m m a6d7` */
 /* fragment: a scratch pair (constant zero, compare result) at the ring / scratch start */
-static unsigned fs_cmp_scratch(struct apple_enc *e)
+/*
+ * 2026-12-02 (experiment, G4P_CFBORROW=1): no pair left below r32 (Vulkan robustness2 fragment programs, graphicsfuzz:
+ * "fragment control-flow scratch (31 / 32)"): a pair the program holds values in, saved above the homes, used for
+ * the compare, and restored right after it, before the mask op (which reads the predicate, not the pair), so lanes a
+ * break or an if switches off keep their values. Not the condition, the mask half, the pixel position or the
+ * coverage. Unproven: that the restoring moves leave the compare's predicate alone (no A8 test yet).
+ */
+static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
 {
    const unsigned sc = e->ring_blocks ? e->ring_base : e->nscratch;
 
+   e->cf_borrow = 0;
    if (sc + 2 > APPLE_MAX_REG + 1) {
+      if (getenv("G4P_CFBORROW")) {
+         for (unsigned r = APPLE_MAX_REG - 1; r >= 1; r--) {
+            bool skip = false;
+            for (unsigned q = r; q <= r + 1 && !skip; q++)
+               skip = q == c || (e->fs_mask && q == e->fs_mask) ||
+                      (e->pos_reg && (q == e->pos_reg || q == e->pos_reg + 1)) ||
+                      (e->cov_reg && (q == e->cov_reg || q == e->cov_reg + 1));
+            if (skip)
+               continue;
+            const unsigned h = high_scratch(e) + 1;
+            e->max_temp = MAX2(e->max_temp, h + 2);
+            enc_alu2(e, reg_word(e, h), r, r, ALU_OR);
+            enc_alu2(e, reg_word(e, h + 1), r + 1, r + 1, ALU_OR);
+            e->cf_borrow = r;
+            e->cf_home = h;
+            return r;
+         }
+      }
       unsupported(e, "fragment control-flow scratch", sc);
       return ~0U;
    }
    e->max_temp = MAX2(e->max_temp, sc + 2);
    return sc;
+}
+
+static unsigned fs_cmp_scratch(struct apple_enc *e)
+{
+   return fs_cmp_scratch_c(e, ~0U);
+}
+
+/* after the compare, before the mask op: the borrowed pair back (G4P_CFBORROW) */
+static void fs_cmp_restore(struct apple_enc *e)
+{
+   if (!e->cf_borrow)
+      return;
+   enc_home_read(e, reg_word(e, e->cf_borrow), e->cf_home);
+   enc_home_read(e, reg_word(e, e->cf_borrow + 1), e->cf_home + 1);
+   e->cf_borrow = 0;
 }
 
 static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
@@ -3933,13 +4050,14 @@ static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
    if (e->failed)
       return;
    if (!e->cs) { /* fragment and vertex programs: the mask on a half register (9.47, 9.50) */
-      const unsigned sc = fs_cmp_scratch(e);
+      const unsigned sc = c > APPLE_MAX_REG ? ~0U : fs_cmp_scratch_c(e, c);
       if (c > APPLE_MAX_REG || sc == ~0U) {
          unsupported(e, "fragment break", c);
          return;
       }
       enc_mov_imm(e, reg_word(e, sc), 0);
       EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008);
+      fs_cmp_restore(e);
       fs_mask_op(e, 0xa6d7, false, false);
       return;
    }
@@ -3971,6 +4089,7 @@ static void enc_break_all(struct apple_enc *e)
       enc_mov_imm(e, reg_word(e, sc + 1), 1);
       EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8), 0x61b6,
            0x0008);
+      fs_cmp_restore(e);
       fs_mask_op(e, 0xa6d7, false, false);
       return;
    }
@@ -4018,6 +4137,7 @@ static void enc_loop_fs(struct apple_enc *e, pco_loop *lp, unsigned scratch, uns
       enc_mov_imm(e, reg_word(e, sc), 0);
       enc_mov_imm(e, reg_word(e, sc + 1), 1);
       EMIT(e, e->fs ? 0x0199 : 0x3199, reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8), 0x61b6, 0x0008);
+      fs_cmp_restore(e);
       fs_mask_op(e, 0x46d1, true, false);
    }
    e->fs_depth++;
@@ -4123,6 +4243,8 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
              * shaders.switch.*_fall_through_*): every active lane leaves the loop (G4P_NOBRKALL=1: refused)
              */
             const pco_instr *ci = igrp->instrs[PCO_OP_PHASE_CTRL];
+            if (e->skip_cndsm && ci && ci->op == PCO_OP_CNDSM)
+               continue;
             if (e->in_loop && ci && ci->op == PCO_OP_CNDSM && pco_instr_get_mod(ci, PCO_OP_MOD_CND) == PCO_CND_ALWAYS &&
                 !getenv("G4P_NOBRKALL")) {
                enc_break_all(e);
@@ -4138,10 +4260,18 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
       }
       case PCO_CF_NODE_TYPE_IF: {
          pco_if *pif = pco_cf_node_as_if(node);
-         if (e->in_loop && if_is_break(pif))
+         if (e->in_loop && if_is_break(pif)) {
             enc_break(e, pif, scratch);
-         else
+         } else if (e->in_loop && !e->skip_cndsm && if_is_body_break(pif)) {
+            e->skip_cndsm = true;
             enc_if(e, pif, scratch, depth);
+            e->skip_cndsm = false;
+            if (e->failed)
+               return;
+            enc_break(e, pif, scratch);
+         } else {
+            enc_if(e, pif, scratch, depth);
+         }
          break;
       }
       case PCO_CF_NODE_TYPE_LOOP:
