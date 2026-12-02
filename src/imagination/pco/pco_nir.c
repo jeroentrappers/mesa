@@ -2355,6 +2355,33 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
 }
 
 /*
+ * apple-g4p (iOS phase-B capture 2026-12-02, B3): fragment 3D / cube samples with a bias (G4P_SMPBIAS=1, per-lane
+ * 09d8 inferred) or gradients (G4P_SMPGRAD=1, 01f8 captured), and 2D gradients (G4P_SMPGRAD2D=1, 01b8 inferred) left
+ * as they are for the A8's own forms (pco_apple.c); otherwise made a level below, as before. No offsets (the native
+ * forms have no lookup word) and no compares.
+ */
+static bool apple_smp_native_lod(nir_builder *b, nir_tex_instr *tex)
+{
+   if (b->shader->info.stage != MESA_SHADER_FRAGMENT || tex->is_shadow || tex->is_array ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+      return false;
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+      return (tex->op == nir_texop_txb && getenv("G4P_SMPBIAS")) || (tex->op == nir_texop_txd && getenv("G4P_SMPGRAD"));
+   return tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->op == nir_texop_txd && getenv("G4P_SMPGRAD2D");
+}
+
+/*
+ * cube gradients made a level (lower_txd_cube_map), except the A8's native cube gradient samples (APPLE_NATIVE,
+ * apple_smp_native_lod(): G4P_SMPGRAD=1)
+ */
+static bool apple_lower_txd_cube_cb(const nir_tex_instr *tex, UNUSED const void *data)
+{
+   return tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && !(tex->backend_flags & APPLE_NATIVE);
+}
+
+/*
  * apple-g4p (9.69): cube texture ops as 2D-array ones: the A8's linear cube views are 2D-array stride states of six
  * faces per cube (pvr_arch_tex_state.c), sampled as one tall image (pco_nir_tex.c). The direction picks the face and
  * its (s, t) as GL's cube map selection does (major axis; layer = cube * 6 + face). No filtering across faces; size
@@ -2367,6 +2394,10 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
       return false;
+   if (!getenv("G4P_NONATIVECUBE") && apple_smp_native_lod(b, tex)) {
+      tex->backend_flags |= APPLE_NATIVE;
+      return false;
+   }
    /*
     * 2026-11-28 (G4P_NATIVECUBE=1, with twiddled cube images: G4P_TWIDDLE=1 G4P_TWIDDLEALL=1): fragment cube samples
     * at the implicit level stay cube samples, the A8's own (iOS capture 2026-11-27: `591a .. 01c8 .. 8000`, the raw
@@ -2498,7 +2529,7 @@ static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void 
    /* 2D arrays need the override path (default; G4P_NOTAO=1: off); plain 2D takes the explicit-level sample already */
    /* 9.69: 3D too (textureGrad / textureProjGrad of 3D textures, before the 3D rewrite: its level form) */
    const bool is3d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array && !getenv("G4P_NOTXD3D");
-   if (tex->op != nir_texop_txd || (tex->is_array && getenv("G4P_NOTAO")) ||
+   if (tex->op != nir_texop_txd || (tex->is_array && getenv("G4P_NOTAO")) || apple_smp_native_lod(b, tex) ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !is3d) ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
@@ -2660,7 +2691,9 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
     * 2026-12-01: 3D gradient samples (any stage) and fragment bias samples as native explicit-level ones: the level
     * from the gradients (or the derivatives) scaled by the size, log2 of the larger length (+ the bias)
     */
-   if (!getenv("G4P_NONATIVE3D") && n3new &&
+   /* (G4P_SMPBIAS / G4P_SMPGRAD: the A8's own bias / gradient forms instead, apple_smp_native_lod()) */
+   const bool nlod = apple_smp_native_lod(b, tex);
+   if (!getenv("G4P_NONATIVE3D") && n3new && !nlod &&
        (tex->op == nir_texop_txd || (tex->op == nir_texop_txb && b->shader->info.stage == MESA_SHADER_FRAGMENT)) &&
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0) {
       const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -2700,8 +2733,8 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
          return true;
       }
    }
-   if (!getenv("G4P_NONATIVE3D") &&
-       ((b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+   if (!getenv("G4P_NONATIVE3D") && ((n3new && nlod) ||
+       (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
          (tex->op == nir_texop_tex || (n3new && (tex->op == nir_texop_txl || tex->op == nir_texop_txb)))) ||
         (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
       tex->backend_flags |= APPLE_NATIVE;
@@ -3521,7 +3554,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir,
             nir_lower_tex,
             &(nir_lower_tex_options){
-               .lower_txd_cube_map = true,
+               .lower_txd_cb = apple_lower_txd_cube_cb,
                .lower_tg4_offsets = true,
             });
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);

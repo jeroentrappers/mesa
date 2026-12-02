@@ -1872,10 +1872,29 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * fragment only (the captured form), on a twiddled CUBE state (pvr_arch_tex_state.c)
        */
       const bool cube = pco_instr_get_mod(instr, PCO_OP_MOD_SCHEDSWAP);
+      /*
+       * iOS phase-B capture 2026-12-02 (B3, fragment texture3d / texturecube): W3 bit 6 is the three-coordinate
+       * form for 3D and cube alike; bits 5:4 the level mode (0x10 bias, 0x20 explicit level, 0x30 gradients); bit 11
+       * the value per lane in the register after the coordinates (without it: a shared dword, the tail's low bits,
+       * 0x8010). Captured: 01c8 implicit, 01e8 / 09e8 level (shared / per pixel), 01d8 bias (shared), 01f8 gradients
+       * with the vector (x, y, z, dPdx.x, dPdy.x, dPdx.y, dPdy.y, dPdx.z, dPdy.z): the gradients interleaved as pco
+       * emits them (the captured gradient3d((0.25, 0, 0), (0, 0.25, 0)) sat in r3..r8 as 0.25 0 0 0.25 0 0).
+       *   G4P_SMPBIAS=1: fragment 3D / cube bias as the per-lane 09d8 (inferred: 01d8 + bit 11, as 2D's 0998).
+       *   G4P_SMPBIAS2D=1: fragment 2D bias as the per-lane 0998 (the address override's bias form without W1 bit
+       *   15; the plain 0188 drops the bias: GLES3 mipmap.2d.bias).
+       *   G4P_SMPGRAD=1: fragment 3D / cube textureGrad as 01f8 (captured). G4P_SMPGRAD2D=1: 2D as 01b8 (inferred,
+       *   vector u, v, dPdx.x, dPdy.x, dPdx.y, dPdy.y). Off: the gradients become a level (pco_nir.c), as before.
+       */
+      const bool fs_stage = e->shader->stage == MESA_SHADER_FRAGMENT;
+      const bool xbias = fs_stage && lod == PCO_LOD_MODE_BIAS && !tao && !arr &&
+                         (cube ? !!getenv("G4P_SMPBIAS") : !!getenv("G4P_SMPBIAS2D"));
+      const bool xgrad = fs_stage && lod == PCO_LOD_MODE_GRADIENTS && !tao && !arr &&
+                         (cube ? !!getenv("G4P_SMPGRAD") : !!getenv("G4P_SMPGRAD2D"));
       if (cube && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX) ||
                    (e->shader->stage == MESA_SHADER_FRAGMENT && lod != PCO_LOD_MODE_NORMAL &&
-                    !(lod == PCO_LOD_MODE_REPLACE && !getenv("G4P_NOFSCUBELOD"))) ||
-                   (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_REPLACE) || tao || arr || dim != PCO_DIM_3D)) {
+                    !(lod == PCO_LOD_MODE_REPLACE && !getenv("G4P_NOFSCUBELOD")) && !xbias && !xgrad) ||
+                   (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_REPLACE && !xbias && !xgrad) || tao || arr ||
+                   dim != PCO_DIM_3D)) {
          if (getenv("G4P_SMPDBG"))
             mesa_loge("smp cube refused: stage %d dim %u lod %u tao %d arr %d", e->shader->stage, dim, lod, tao, arr);
          return false;
@@ -1894,7 +1913,8 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           smp % 4 || smp > (getenv("G4P_SMP44") ? 44u : 60u) || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
           (!pco_ref_is_null(group_src(igrp, instr->src[4])) && lod != PCO_LOD_MODE_BIAS) ||
           (dim != PCO_DIM_2D && dim != PCO_DIM_3D) ||
-          (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE) ||
+          (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE && !xgrad) ||
+          (xgrad && coords + (cube || dim == PCO_DIM_3D ? 9 : 6) > APPLE_MAX_REG + 1) ||
           pco_instr_get_mod(instr, PCO_OP_MOD_PROJ) ||
           pco_instr_get_mod(instr, PCO_OP_MOD_INTEGER) || pco_instr_get_mod(instr, PCO_OP_MOD_F16)) {
          if (getenv("G4P_WSIDBG"))
@@ -1906,7 +1926,9 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          return false;
       }
       e->max_temp = MAX2(e->max_temp, MAX2(r + 4, coords + 3));
-      unsigned cr = coords;
+      if (xgrad)
+         e->max_temp = MAX2(e->max_temp, coords + (cube || dim == PCO_DIM_3D ? 9 : 6));
+      unsigned cr = coords, crn = 3; /* crn: the scratch registers a copied vector takes (the result after them) */
       /*
        * Apple's forms (brkosebay's sample_g4p(), from AGXMetalA8 captures): vertex samples `3d1a … 05a8 … 801c`
        * (Apple's constant level); a fragment sample at an explicit level W3 `09a8` with the level in the register
@@ -1964,7 +1986,22 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          e->max_temp = MAX2(e->max_temp, sc + 4);
          cr = sc;
       }
-      if ((xlod || vlod) && dim == PCO_DIM_3D && !cube) {
+      /*
+       * a 2D gradient sample on a 2D view of a 3D slice (Zink's GL 2D textures: u, v, slice, then the gradients padded
+       * to three, dPdx.x, dPdy.x, dPdx.y, dPdy.y, 0, 0): u, v and the four gradients copied together
+       */
+      if (xgrad && dim == PCO_DIM_3D && !cube) {
+         const unsigned sc = e->nscratch;
+         if (sc + 6 > APPLE_MAX_REG + 1 || coords + 7 > APPLE_MAX_REG + 1)
+            return false;
+         for (unsigned c = 0; c < 6; c++)
+            enc_alu2(e, reg_word(e, sc + c), coords + c + (c >= 2), coords + c + (c >= 2), ALU_OR);
+         e->max_temp = MAX2(e->max_temp, sc + 6);
+         cr = sc;
+         crn = 6;
+      }
+      /* (a 2D view of a 3D slice, u, v, slice, bias: the bias moved next to u, v as the level is) */
+      if ((xlod || vlod || xbias) && dim == PCO_DIM_3D && !cube) {
          const unsigned sc = e->nscratch;
          if (sc + 3 > APPLE_MAX_REG + 1)
             return false;
@@ -1980,7 +2017,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       unsigned sd = r, save = 0;
       if (k < 4) {
-         sd = cr == e->nscratch ? e->nscratch + 3 : e->nscratch;
+         sd = cr == e->nscratch ? e->nscratch + crn : e->nscratch;
          if (sd + 4 > APPLE_MAX_REG + 1) {
             /*
              * no four scratch registers below r32 (vertex programs with the scratch at r29, GLES3 texturegrad /
@@ -2012,7 +2049,8 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             * 2026-11-28: a multisample fetch (pco .sno: the lookup word after u, v holds the sample << 16, as Rogue's):
             * W3 bit 0 (iOS's 4x end of tile: 0188 -> 0189 with r2 = sample << 16, re/MSAA-A8.md section 3)
             */
-           (uint16_t)((vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188) | (cube ? 0x0040 : 0) |
+           (uint16_t)((vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits || xbias ? 0x0998 : xgrad ? 0x01b8 : 0x0188) |
+                      (cube ? 0x0040 : 0) |
                       (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx ? 0x0001 : 0) |
                       /*
                        * 2026-12-01: Apple's multisample read (`texture2d_ms.read`, iOS cap1130, confirmed in the
