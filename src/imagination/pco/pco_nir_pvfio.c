@@ -728,6 +728,8 @@ bool pco_nir_lower_sample_mask_out(nir_shader *shader)
    return true;
 }
 
+static bool shader_demotes(nir_shader *shader);
+
 static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 {
    nir_shader *shader = b->shader;
@@ -768,6 +770,9 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    nir_def *undef = nir_undef(b, 1, 32);
 
    nir_def *discard_cond = nir_is_helper_invocation(b, 1);
+   /* 2026-12-02: Apple A8 (G4P_DEPTHF): the discard feedback only in programs that discard */
+   if (state->fs->apple && !shader_demotes(shader))
+      discard_cond = NULL;
 
    /* Drop depth writes and discard cond if early fragment tests. */
    if (shader->info.fs.early_fragment_tests) {
@@ -1073,9 +1078,13 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /* TODO: Move this check and others to outside the pass to align with
     * rest of the codebase.
     */
-   /* Apple A8: discard feedback (9.48); depth feedback is not done yet */
+   /*
+    * Apple A8: discard feedback (9.48); depth feedback is not done yet. 2026-12-02 (experiment, G4P_DEPTHF=1): depth
+    * feedback too (pco_apple.c enc_depthf_group), without it gl_FragDepth is dropped
+    */
    if (!shader->info.internal &&
-       (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader))))
+       (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader)) ||
+        (state.depth_feedback_src && getenv("G4P_DEPTHF"))))
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)

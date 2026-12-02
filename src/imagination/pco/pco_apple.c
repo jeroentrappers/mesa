@@ -2670,6 +2670,30 @@ static bool enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
 }
 
 /*
+ * 2026-12-02 (experiment, G4P_DEPTHF=1): fragment depth feedback (gl_FragDepth). Not seen in an A8 capture; the A8's
+ * discard is `6004` (bytes 04 60, r0 implied), Apple's A9 discard with a source `04 61 h 00` and its depth feedback
+ * `04 21 h 00` (h = the source's half index: brkosebay's g5p_usc_depth_feedback / g5p_usc_discard, MIT). Taken here
+ * as the same word on the A8: `2104 00h`. With a discard in the same program: refused (one feedback only).
+ */
+static bool enc_depthf_group(struct apple_enc *e, pco_igrp *igrp)
+{
+   const pco_instr *be = igrp->instrs[PCO_OP_PHASE_BACKEND];
+   if (!e->fs || !be || be->op != PCO_OP_DEPTHF)
+      return false;
+   /* the depth arrives routed through the group's s0 (`s0 = rN, is0 = s0 ... depthf drc0, w0`) */
+   unsigned r = hw_reg(e, group_src(igrp, be->src[1]));
+   if (r == ~0U)
+      r = hw_reg(e, igrp->srcs.s[0]);
+   if (!getenv("G4P_DEPTHF") || r > APPLE_MAX_REG || e->disc_src != ~0U || e->disc_const_ok ||
+       pco_instr_get_exec_cnd(be) != PCO_EXEC_CND_E1_ZX) {
+      unsupported(e, "depthf", PCO_OP_DEPTHF);
+      return true;
+   }
+   EMIT(e, 0x2104, (uint16_t)(2 * r));
+   return true;
+}
+
+/*
  * 9.69: a group of two moves (p0: mbyp ft0 = s0; p1: mbyp ft1 = s3; w0, w1 routed from is4 / is5, default ft0 / ft1):
  * both moves, each into its own destination, both sources read before either write (a swap: the second source
  * through a scratch register). The generic move path used w0 for both and dropped the second as a move onto itself
@@ -3097,7 +3121,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          unsupported(e, "shared atomic", igrp->instrs[PCO_OP_PHASE_0] ? igrp->instrs[PCO_OP_PHASE_0]->op : 0);
       return;
    }
-   if (enc_discard_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp) || enc_dual_move_group(e, igrp))
+   if (enc_discard_group(e, igrp) || enc_depthf_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp) || enc_dual_move_group(e, igrp))
       return;
    if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && getenv("G4P_WSIDBG"))
       mesa_loge("pco/apple: select not encoded: fs %d fs_mask %u nscratch %u grp_scratch %u dst %04x", e->fs,
