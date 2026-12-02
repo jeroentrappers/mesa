@@ -72,7 +72,9 @@ struct apple_enc {
    unsigned idx_val[2]; /* compute: the register holding index register 0 / 1's value, +1 (0: none; 9.69) */
    bool tile_loaded;    /* fragment: the tile's colour is in the output registers (211c 2900 0200, 9.60) */
    bool fs_noout;       /* fragment: the program writes no colour output (all writes masked, depth only) */
-   unsigned pos_reg;    /* fragment: the pixel position x (y in the next), loaded in the prologue; 0 = unused */   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
+   unsigned pos_reg;    /* fragment: the pixel position x (y in the next), loaded in the prologue; 0 = unused */
+   unsigned cov_reg;    /* fragment (G4P_FSSTGUARD=5): the coverage, read in the prologue (two registers); 0 = unused */
+   unsigned fsst_mask;  /* the open store guard's mask register (its high half), 0: fs_mask */   /* fragment: the register tested into p0 for the discard feedback (~0: none) */
    bool cs;           /* compute: fixed register layout (CS_*) */
    bool fs;           /* fragment: every register in bank 1 (FS_TEMPS) */
    bool failed;
@@ -488,35 +490,92 @@ static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r);
  *   2: the compare, then a push `86d1` (the A8 iOS idiom after this compare) around our store
  *   3: the compare, then Apple's two-word store (no push)
  *   4: the compare, a push `86d1`, Apple's two-word store
- *   5: no compare: the coverage read `8104 half` + wait (Orchard's A10 notes: Apple's [[sample_mask]] input), then our
- *      proven fragment if (u32 compare 0 < coverage `61b6`, push `46d1`) around our store, three borrowed registers
+ *   5: no compare: the coverage read `8104 half` + wait (Orchard's A10 notes: Apple's [[sample_mask]] input) once in
+ *      the prologue into two reserved registers, then our proven fragment if (u32 compare 0 < coverage `61b6`, push
+ *      `46d1`) around each store. Phone (2026-12-01, the per-store form, now 7): fixes the executor's tile-buffer
+ *      stores (transpose.lowp_fragment.mat2x4 Pass, nothing written outside the target), but three shaders with
+ *      homes hung the render: the read into r31 / r28 overwrote r32 (a home) / r29 (the store's address), so the
+ *      read writes two registers (taken as such: the register after the coverage is reserved too).
+ *   7: 5's first form: the read before each store into a borrowed register (hangs, kept for comparison)
  *   6: the A8 iOS compute idiom verbatim: the compare with 0121, a push `86d1`, our store
  * Unset: no change. None of these words has run in an A8 fragment program before (5: only the 8104 read is new).
  */
+#define FSST_DEFAULT 5u
 static void fs_mask_op(struct apple_enc *e, uint16_t op, bool imm_src, bool last);
 static unsigned fsst_variant(struct apple_enc *e)
 {
    const char *g = getenv("G4P_FSSTGUARD");
-   if (!e->fs || !apple_fsst1() || !g)
+   if (!e->fs || !apple_fsst1())
       return 0;
-   const unsigned v = (unsigned)atoi(g);
-   return v <= 6 ? v : 0;
+   /* FSST_DEFAULT: the variant without the variable (5 since 2026-12-02: measured on the phone); G4P_FSSTGUARD=0: none */
+   const unsigned v = g ? (unsigned)atoi(g) : FSST_DEFAULT;
+   return v <= 7 ? v : 0;
 }
 
 static unsigned borrow_scratch(struct apple_enc *e);
+static unsigned scratch_pair(struct apple_enc *e);
+static bool shader_has_fs_store(pco_shader *shader)
+{
+   pco_foreach_func_in_shader (f, shader)
+      pco_foreach_block_in_func (blk, f)
+         pco_foreach_igrp_in_block (g, blk)
+            for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++)
+               if (g->instrs[p] && g->instrs[p]->op == PCO_OP_ST)
+                  return true;
+   return false;
+}
+
 static bool fsst_guard_begin(struct apple_enc *e)
 {
    const unsigned v = fsst_variant(e);
    if (!v)
       return false;
    if (v == 5) {
-      /* the rasterizer's coverage (A10 [[sample_mask]] input: `8104 half` and a wait), p = 0 < coverage, a fragment if */
+      /*
+       * the coverage the prologue read into cov_reg (`8104` there, once): p = 0 < coverage, then our fragment if.
+       * cov_reg + 1 is ours too (the read is taken to write two registers, see the prologue): zero there, and the
+       * compare's destination.
+       */
+      if (!e->fs_mask || e->fs_depth > 6)
+         return false;
+      unsigned c = e->cov_reg;
+      if (!c) {
+         /* no room for it in the prologue: read before this store, into a pair of this group (scratch or borrowed) */
+         c = scratch_pair(e);
+         if (c == ~0U || c + 1 > APPLE_MAX_REG) {
+            if (getenv("G4P_WSIDBG"))
+               mesa_loge("pco/apple: G4P_FSSTGUARD=5: no register pair for the coverage, store unguarded");
+            return false;
+         }
+         EMIT(e, 0x8104, (uint16_t)(2 * c), 0x004d);
+      }
+      enc_mov_imm(e, reg_word(e, c + 1), 0);
+      EMIT(e, 0x0199, reg_word(e, c + 1), (uint16_t)((c + 1) << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008); /* p = 0 < cov */
+      /*
+       * the mask: outside any if, in the high half of c + 1 (ours until the pop): the program's own mask register
+       * can sit above r31 (r36 in the executor's 28-temporary fragment shaders), where the pop's source field
+       * (0x0100 | 4 m + 2, bit 7 the last-read flag) reads another register: the three hangs of 2026-12-01.
+       * Inside an if, the program's mask (nested), below r32 only.
+       */
+      if (e->fs_depth == 0 && !getenv("G4P_FSSTGUARDOLDMASK")) {
+         e->fsst_mask = c + 1;
+         EMIT(e, 0x01c8, (uint16_t)(0x0100 | (2 * (c + 1) + 1)), 0x0101, 0x0120, 0x46d1);
+      } else {
+         if (e->fs_mask > APPLE_MAX_REG && !getenv("G4P_FSSTGUARDOLDMASK"))
+            return false;
+         fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
+      }
+      e->fs_depth++;
+      return true;
+   }
+   if (v == 7) {
+      /* the first form of 5 (2026-12-01): `8104` into a borrowed register before each store, three borrowed */
       if (!e->fs_mask || e->fs_depth > 6)
          return false;
       const unsigned cov = borrow_scratch(e), zero = borrow_scratch(e), t = borrow_scratch(e);
       if (cov == ~0U || zero == ~0U || t == ~0U) {
          if (getenv("G4P_WSIDBG"))
-            mesa_loge("pco/apple: G4P_FSSTGUARD=5: no registers to borrow, store unguarded");
+            mesa_loge("pco/apple: G4P_FSSTGUARD=7: no registers to borrow, store unguarded");
          return false;
       }
       EMIT(e, 0x8104, (uint16_t)(2 * cov));
@@ -540,6 +599,12 @@ static void fsst_guard_end(struct apple_enc *e, bool guard)
    if (!guard)
       return;
    e->fs_depth--;
+   if (e->fsst_mask) {
+      const unsigned h = 2 * e->fsst_mask + 1;
+      EMIT(e, 0x01c8, (uint16_t)(0x0100 | h), (uint16_t)(0x0100 | 2 * h | 0x80), 0x46d2); /* the last read of it */
+      e->fsst_mask = 0;
+      return;
+   }
    fs_mask_op(e, 0x46d2, false, e->fs_depth == 0);
 }
 
@@ -4452,6 +4517,12 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          e.nscratch += 2;
          e.max_temp = MAX2(e.max_temp, e.nscratch);
       }
+      /* G4P_FSSTGUARD=5: the coverage for the stores' guard, two registers (when they fit below r32) */
+      if (fsst_variant(&e) == 5 && shader_has_fs_store(shader) && e.nscratch + 2 <= APPLE_MAX_REG + 1) {
+         e.cov_reg = e.nscratch;
+         e.nscratch += 2;
+         e.max_temp = MAX2(e.max_temp, e.nscratch);
+      }
    }
    if (shader->stage == MESA_SHADER_VERTEX) {
       /* the mask's register (its high half), as in fragment programs (iOS vs-if, 9.50): ifs, loops and selects */
@@ -4530,7 +4601,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       enc_alu2(&e, reg_word(&e, e.pos_reg), e.pos_reg, t, ALU_FMUL);
       enc_alu2(&e, reg_word(&e, e.pos_reg + 1), e.pos_reg + 1, t, ALU_FMUL);
    }
-   if (shader->stage == MESA_SHADER_FRAGMENT && !e.pos_reg && enc_varying_passthrough(&e, shader)) {
+   if (e.cov_reg)
+      EMIT(&e, 0x8104, (uint16_t)(2 * e.cov_reg), 0x004d); /* the coverage (G4P_FSSTGUARD=5), wait */
+   if (shader->stage == MESA_SHADER_FRAGMENT && !e.pos_reg && !e.cov_reg && enc_varying_passthrough(&e, shader)) {
       /* done */
    } else if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT && !e.cs) {
       e.failed = true; /* other stages: not yet (quietly) */
