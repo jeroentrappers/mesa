@@ -6835,7 +6835,13 @@ static void pvr_compute_update_kernel_apple(
    struct pvr_suballoc_bo *shader_bo = pipeline->shader_state.shader_bo;
    const pvr_dev_addr_t shader_addr =
       PVR_DEV_ADDR_OFFSET(shader_bo->dev_addr, cs_data->common.entry_offset);
-   const unsigned temps = MAX2(cs_data->common.temps, 8);
+   /*
+    * 2026-12-02 (cs-v5, probes for the barrier): G4P_CSTEMPSMIN=n allocates at least n temporaries per instance (a
+    * residency test: the iOS barrier kernels use 8, ours 20+; if a workgroup's second task only starts once the first
+    * has finished, the cross-task probe shows it, and more temporaries should make it more likely)
+    */
+   const unsigned temps = MAX2(MAX2(cs_data->common.temps, 8),
+                               getenv("G4P_CSTEMPSMIN") ? (unsigned)atoi(getenv("G4P_CSTEMPSMIN")) : 0u);
    struct pvr_pds_usc_task_control doutu;
    struct pvr_pds_upload upload;
    uint32_t prog[12] = { 0xc2c00003, 0xf0024001, 0xd3000000, 0xf0034001, 0xfc000002, 0xd3000000, 0, 0 };
@@ -6926,7 +6932,13 @@ static void pvr_compute_update_kernel_apple(
       .local_size = { work_size <= ROGUE_MAX_INSTANCES_PER_TASK ? work_size
                                                                 : ALIGN_POT(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
                       1, 1 },
-      .max_instances = MIN2(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
+      /*
+       * cs-v5 probe: G4P_K8MAXINST=n (1..32) overrides KERNEL8 max_instances (iOS's barrier kernels: 8, the pipeline's
+       * +1692 word 0x40000000; ours: size mod 32, 0 = 32, which the A10 notes found decides threadgroup aliasing).
+       * Hang risk (8.56: groups of 32 with 1..16 hung): only in the cross-task probe step that names it.
+       */
+      .max_instances = getenv("G4P_K8MAXINST") ? CLAMP(atoi(getenv("G4P_K8MAXINST")), 1, 32)
+                                               : MIN2(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
    };
 
    pvr_compute_generate_control_stream(&sub_cmd->control_stream, sub_cmd, &info);

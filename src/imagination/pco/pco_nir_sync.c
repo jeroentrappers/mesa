@@ -18,6 +18,7 @@
 #include "pco_builder.h"
 #include "pco_internal.h"
 #include "pco_usclib.h"
+#include "util/log.h"
 #include "util/macros.h"
 
 #include <assert.h>
@@ -189,6 +190,20 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
    const char *tgb = getenv("G4P_TGBARRIER");
    ctx.apple_hw = ctx.apple && tgb && strcmp(tgb, "spin") && shader->info.stage == MESA_SHADER_COMPUTE;
    ctx.apple = ctx.apple && tgb && !strcmp(tgb, "spin");
+   /*
+    * 2026-12-02 (cs-v4): the barrier word is threadgroup memory, not a separate store: the phone probe (cs-v3
+    * bartrace*) read and wrote the shader's own t[0] through `1516 .. 4000` and t[2] through `.. 4004` (16-bit units,
+    * as 1514 / 1515). Apple keeps its threadgroup buffers above a reserved area (their base is a uniform, U2 in the
+    * c30 kernels) and the kick's 64-bit zero DOUTW lands in that area. Ours put t[0] there: the user store set the
+    * count (bar64: t[0] = 1 = T) and the second task slept for ever. The words are reserved here, before the shared
+    * variables get their offsets (nir_lower_vars_to_explicit_types, pco_lower_nir), so they come first. Programs whose
+    * shared memory is laid out already keep the refusal.
+    */
+   if (ctx.apple_hw && shader->info.shared_size) {
+      mesa_logw("pco/apple: barrier: shared memory laid out before the barrier lowering (%u bytes): not encoded",
+                shader->info.shared_size);
+      ctx.apple_hw = false;
+   }
    if (ctx.apple_hw) {
       bool uses_wgid = false;
       nir_foreach_function_impl (impl, shader) {
@@ -217,6 +232,12 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
    data->common.uses.barriers |= progress;
    if (ctx.apple_hw && (!progress || data->cs.apple_tgbar_tasks <= 1))
       data->cs.apple_tgbar_kick = 0; /* no barrier past one task left: the usual kick */
+   /*
+    * the reserved words (cs-v4): kick form 1 zeroes dwords 0..1 (the barrier word is dword 0), form 2 writes the
+    * workgroup ID into dword 0 and zeroes dwords 2..3 (the barrier word is dword 2). G4P_TGBARNORESV=1: none (cs-v3)
+    */
+   if (ctx.apple_hw && data->cs.apple_tgbar_kick && !getenv("G4P_TGBARNORESV"))
+      shader->info.shared_size += data->cs.apple_tgbar_kick == 2 ? 16 : 8;
 
    return progress;
 }

@@ -3143,6 +3143,68 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
 
 
 
+/*
+ * apple-g4p (2026-12-02): VK_KHR_zero_initialize_workgroup_memory (shared variables with a null initializer) on the
+ * A8. pco keeps shared memory in coefficient registers, which Rogue's PDS kick zeroes (pdsc_compute.c zero_start /
+ * zero_count, pvr_compute_update_kernel); the A8 keeps it in threadgroup memory and its kick
+ * (pvr_compute_update_kernel_apple) clears nothing, so such a program read what the previous workgroup / program
+ * left there. Before a8060df9d71 every dynamically indexed access went to the constant offset (one word, by chance
+ * zero), which hid it: zero_initialize_workgroup_memory specialize_workgroup.3_2_8 / composites.10 failed once the
+ * index was honoured (shm_keep_idx). Here the program clears it itself first, as nir_zero_initialize_shared_memory
+ * does (hk, radv, nvk ...): one word per lane per round.
+ * Up to one task (32 lanes, which run together): the workgroup's lanes split the words, no barrier needed. Past one
+ * task with a workgroup barrier available (G4P_TGBARRIER): split, then a barrier. Past one task without (the default
+ * barrier is refused by the A8 encoder): every task clears all the words with its own 32 lanes, so a task never reads
+ * a word another task has yet to clear (a task's own later stores can still meet another task's clearing: only a
+ * barrier orders tasks). The size is known only once the shared variables are laid out (pco_lower_nir, below): the
+ * loop bound is a placeholder constant patched there. G4P_NOSHMZERO=1: not cleared (as before).
+ */
+#define APPLE_SHM_ZERO_PLACEHOLDER 0xa8a8a8a8u
+
+static unsigned apple_zero_shared_begin(nir_shader *nir, nir_load_const_instr *bounds[3])
+{
+   const unsigned wg = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
+   const bool split = wg <= ROGUE_MAX_INSTANCES_PER_TASK || (getenv("G4P_TGBARRIER") && !getenv("G4P_SHMZERONOBAR"));
+   const unsigned lanes = split ? wg : ROGUE_MAX_INSTANCES_PER_TASK;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *li = nir_load_local_invocation_index(&b);
+   if (!split)
+      li = nir_iand_imm(&b, li, ROGUE_MAX_INSTANCES_PER_TASK - 1);
+   /* rounds (one word per lane each) and the size: patched (the loop's break is on the round count, the size check
+    * a separate if, so an unrolled loop is a row of ifs, not one nested in the other: the encoder allows 7 levels) */
+   nir_def *size = nir_imm_int(&b, APPLE_SHM_ZERO_PLACEHOLDER);
+   nir_def *rounds = nir_imm_int(&b, APPLE_SHM_ZERO_PLACEHOLDER);
+   nir_variable *it = nir_local_variable_create(impl, glsl_uint_type(), "apple_zero_shared");
+   nir_store_var(&b, it, nir_imm_int(&b, 0), 0x1);
+   nir_push_loop(&b);
+   {
+      nir_def *k = nir_load_var(&b, it);
+      nir_break_if(&b, nir_uge(&b, k, rounds));
+      nir_def *off = nir_iadd(&b, nir_imul_imm(&b, li, 4), nir_imul_imm(&b, k, 4 * lanes));
+      /* cs-v5: and not below the barrier's reserved words (patched with the size, apple_zero_bound[2]) */
+      if (getenv("G4P_TGBARRIER")) {
+         nir_def *resv = nir_imm_int(&b, APPLE_SHM_ZERO_PLACEHOLDER - 1); /* distinct from the other placeholders */
+         bounds[2] = nir_def_as_load_const(resv);
+         nir_push_if(&b, nir_iand(&b, nir_ult(&b, off, size), nir_uge(&b, off, resv)));
+      } else {
+         nir_push_if(&b, nir_ult(&b, off, size));
+      }
+      nir_store_shared(&b, nir_imm_int(&b, 0), off, .align_mul = 4, .write_mask = 0x1);
+      nir_pop_if(&b, NULL);
+      nir_store_var(&b, it, nir_iadd_imm(&b, k, 1), 0x1);
+   }
+   nir_pop_loop(&b, NULL);
+   if (wg > ROGUE_MAX_INSTANCES_PER_TASK && split)
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL, nir_var_mem_shared);
+   nir_progress(true, impl, nir_metadata_none);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   bounds[0] = nir_def_as_load_const(size);
+   bounds[1] = nir_def_as_load_const(rounds);
+   return lanes;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    if (ctx->apple_usc && !getenv("G4P_NOTXBUFBOUND")) {
@@ -3168,6 +3230,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_opt_barrier_modes);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
+   nir_load_const_instr *apple_zero_bound[3] = { NULL, NULL, NULL };
+   unsigned apple_zero_lanes = 0;
+   if (ctx->apple_usc && !internal && nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.zero_initialize_shared_memory && !getenv("G4P_NOSHMZERO"))
+      apple_zero_lanes = apple_zero_shared_begin(nir, apple_zero_bound);
    NIR_PASS(_, nir, pco_nir_lower_barriers, data, ctx->apple_usc && !nir->info.internal);
 
    NIR_PASS(_, nir, nir_lower_memory_model);
@@ -3216,6 +3283,23 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_lower_explicit_io,
             nir_var_mem_push_const | nir_var_mem_shared,
             nir_address_format_32bit_offset);
+   if (apple_zero_lanes) { /* the clearing loop's bounds: every shared byte, in whole words (apple_zero_shared_begin) */
+      assert(apple_zero_bound[0]->value[0].u32 == APPLE_SHM_ZERO_PLACEHOLDER &&
+             apple_zero_bound[1]->value[0].u32 == APPLE_SHM_ZERO_PLACEHOLDER);
+      nir->info.shared_size = align(nir->info.shared_size, 4);
+      apple_zero_bound[0]->value[0].u32 = nir->info.shared_size;
+      /*
+       * cs-v5: the barrier's reserved words (pco_nir_sync.c, Apple's barrier) are the kick's to zero, not the
+       * program's: a task's clearing loop may run after another task arrived on them (if the tasks share the
+       * memory). Their bytes are skipped (the store goes to off, and off < reserve are left alone).
+       */
+      apple_zero_bound[1]->value[0].u32 = DIV_ROUND_UP(nir->info.shared_size, 4 * apple_zero_lanes);
+      if (apple_zero_bound[2]) {
+         assert(apple_zero_bound[2]->value[0].u32 == APPLE_SHM_ZERO_PLACEHOLDER - 1);
+         apple_zero_bound[2]->value[0].u32 =
+            data->cs.apple_tgbar_kick && !getenv("G4P_TGBARNORESV") ? (data->cs.apple_tgbar_kick == 2 ? 16 : 8) : 0;
+      }
+   }
    NIR_PASS(_,
             nir,
             nir_lower_io_to_scalar,

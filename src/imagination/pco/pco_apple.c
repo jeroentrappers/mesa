@@ -2461,10 +2461,16 @@ static void enc_jump_back(struct apple_enc *e, unsigned start);
  * half; xtra-cs-tgaddr: 2 * index + base), so ours touches twice the memory Apple's does (the same words for every
  * access of a program, so results agree while the allocation holds). G4P_SHMX2=1: Apple's scale (index * 2);
  * G4P_SHMDW=1: the index itself (probe).
+ * 2026-12-02: Apple's scale is the default. The byte scale ran past the allocation (the threadgroup memory the kick
+ * sizes from the shared words, usc_common_size): on the phone a 32-word probe (t[l] = 5 l + 1; barrier;
+ * o[l] = t[(l + 19) % 32]) read garbage for the words t[24..31] by default, all 32 right with G4P_SHMX2=1, and
+ * memory_model write_after_read ... payload_local.image.guard_nonlocal.workgroup hung by default, passed with it.
+ * Every threadgroup access (load, store, the LL / SC atomics) takes its address from here. G4P_SHMX4=1: the byte
+ * scale as before.
  */
 static unsigned shm_doublings(void)
 {
-   return getenv("G4P_SHMDW") ? 0 : getenv("G4P_SHMX2") ? 1 : 2;
+   return getenv("G4P_SHMDW") ? 0 : getenv("G4P_SHMX4") ? 2 : 1;
 }
 
 /* whether a shader holds a shared-memory atomic group (pco's iadd32 / xchg / cmpxchg / min / max / logical .atomic) */
@@ -2755,6 +2761,10 @@ static bool enc_tgbarrier(struct apple_enc *e)
       EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
       EMIT(e, 0x004d);
       enc_alu2(e, REG(px), CS_LID, CS_LID, ALU_OR);
+      if (!getenv("G4P_TGBARNORESV")) { /* cs-v4: the shader's t[] starts after the reserved words (pco_nir_sync.c) */
+         enc_mov_imm(e, REG(py), form == 2 ? 4 : 2);
+         enc_alu2(e, REG(px), px, py, ALU_IADD);
+      }
       for (unsigned k = 0; k < shm_doublings(); k++)
          enc_alu2(e, REG(px), px, px, ALU_IADD);
       EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * ps), (uint16_t)(0x8000 | 2 * px), 0x004d);
