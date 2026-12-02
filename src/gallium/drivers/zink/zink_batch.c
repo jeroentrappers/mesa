@@ -806,14 +806,14 @@ submit_queue(void *data, void *gdata, int thread_index)
 
    VkResult result;
    if (bs->has_work) {
-      VRAM_ALLOC_LOOP(result,
-         VKSCR(EndCommandBuffer)(bs->cmdbuf),
-         if (result != VK_SUCCESS) {
-            mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
-            bs->is_device_lost = true;
-            goto end;
-         }
-      );
+      /* Once, not in VRAM_ALLOC_LOOP: a failed vkEndCommandBuffer leaves the command buffer invalid (the error
+       * is its recording's), and ending it again is invalid usage that the Vulkan runtime asserts on. */
+      result = VKSCR(EndCommandBuffer)(bs->cmdbuf);
+      if (result != VK_SUCCESS) {
+         mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
+         bs->is_device_lost = true;
+         goto end;
+      }
    }
    if (bs->has_reordered_work) {
       VkMemoryBarrier mb;
@@ -826,24 +826,24 @@ submit_queue(void *data, void *gdata, int thread_index)
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  0, 1, &mb, 0, NULL, 0, NULL);
-      VRAM_ALLOC_LOOP(result,
-         VKSCR(EndCommandBuffer)(bs->reordered_cmdbuf),
-         if (result != VK_SUCCESS) {
-            mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
-            bs->is_device_lost = true;
-            goto end;
-         }
-      );
+      /* Once, not in VRAM_ALLOC_LOOP: a failed vkEndCommandBuffer leaves the command buffer invalid (the error
+       * is its recording's), and ending it again is invalid usage that the Vulkan runtime asserts on. */
+      result = VKSCR(EndCommandBuffer)(bs->reordered_cmdbuf);
+      if (result != VK_SUCCESS) {
+         mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
+         bs->is_device_lost = true;
+         goto end;
+      }
    }
    if (bs->has_unsync) {
-      VRAM_ALLOC_LOOP(result,
-         VKSCR(EndCommandBuffer)(bs->unsynchronized_cmdbuf),
-         if (result != VK_SUCCESS) {
-            mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
-            bs->is_device_lost = true;
-            goto end;
-         }
-      );
+      /* Once, not in VRAM_ALLOC_LOOP: a failed vkEndCommandBuffer leaves the command buffer invalid (the error
+       * is its recording's), and ending it again is invalid usage that the Vulkan runtime asserts on. */
+      result = VKSCR(EndCommandBuffer)(bs->unsynchronized_cmdbuf);
+      if (result != VK_SUCCESS) {
+         mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
+         bs->is_device_lost = true;
+         goto end;
+      }
    }
 
    simple_mtx_lock(screen->queue_lock);

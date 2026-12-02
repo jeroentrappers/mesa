@@ -1519,6 +1519,9 @@ void pvr_DestroyDevice(VkDevice _device,
                        const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   /* vkDestroyDevice(VK_NULL_HANDLE) is valid and does nothing (robustness2 does it after a failed device) */
+   if (!device)
+      return;
    if (getenv("G4P_SYNCDBG"))
       mesa_loge("g4p sync: device destroyed %p", (void *)device);
 
