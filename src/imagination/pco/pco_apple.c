@@ -2015,10 +2015,12 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
            (uint16_t)((vlod ? 0x0da8 : vtx ? 0x05a8 : xlod ? 0x09a8 : arrbits ? 0x0998 : 0x0188) | (cube ? 0x0040 : 0) |
                       (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx ? 0x0001 : 0) |
                       /*
-                       * 2026-12-01 (experiment, G4P_MS018D=1): Apple's multisample read (`texture2d_ms.read`, iOS
-                       * cap1130) is mode 018d, W3 bit 2 over the end of tile's 0189, same vector (u, v, sample << 16)
+                       * 2026-12-01: Apple's multisample read (`texture2d_ms.read`, iOS cap1130, confirmed in the
+                       * 2026-12-02 phase-B capture) is mode 018d, W3 bit 2 over the end of tile's 0189, same vector
+                       * (u, v, sample << 16). Default since 2026-12-02 (GLES3.1 multisample cases 19 -> 20 / 31, none
+                       * lost); G4P_NOMS018D=1: 0189 as before.
                        */
-                      (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx && getenv("G4P_MS018D") ? 0x0004 : 0)),
+                      (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx && !getenv("G4P_NOMS018D") ? 0x0004 : 0)),
            (uint16_t)(0x0100 | 2 * cr), vlod ? 0x8000 : vtx ? 0x801c : 0x8000, 0x004d);
       for (unsigned c = 0; sd != r && c < k; c++)
          enc_alu2(e, reg_word(e, r + c), sd + c, sd + c, ALU_OR);
