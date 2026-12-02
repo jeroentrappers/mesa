@@ -138,6 +138,7 @@ static VkResult pvr_alloc_mrt(const struct pvr_device_info *dev_info,
                               bool apple_pack8)
 {
    struct usc_mrt_resource *resource = &setup->mrt_resources[rt];
+   resource->apple_packed = false;
 
    /* apple-g4p (2026-11-28): a packed RGBA8 / BGRA8 target of an over-full multi-target render: one register */
    const uint32_t pixel_size =
@@ -152,6 +153,7 @@ static VkResult pvr_alloc_mrt(const struct pvr_device_info *dev_info,
       resource->type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
       resource->reg.output_reg = output_reg;
       resource->reg.offset = 0;
+      resource->apple_packed = apple_pack8 && pvr_apple_mrt_pack8_fmt(vk_format_to_pipe_format(format));
 
       alloc->output_regs_count =
          MAX2(alloc->output_regs_count, resource->reg.output_reg + pixel_size);

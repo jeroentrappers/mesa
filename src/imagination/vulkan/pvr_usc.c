@@ -1033,6 +1033,38 @@ static inline VkFormat pvr_uscgen_format_for_accum(VkFormat vk_format)
    UNREACHABLE("");
 }
 
+/*
+ * apple-g4p (2026-12-02): a load into a packed target of a pack8 render (usc_mrt_resource::apple_packed: one register,
+ * the shader's raw RGBA8-like word) writes that word, not an f16 pair. G4P_NOLOADPACK8=1: f16 pairs, as before.
+ */
+static bool apple_load_packed(const struct usc_mrt_resource *r)
+{
+   return pvr_apple_f16_outputs && r->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && r->apple_packed &&
+          !getenv("G4P_NOLOADPACK8");
+}
+
+/* the packed word of a colour, as pco_nir_pvfio.c packs a pack8 target: channels in memory order, sRGB encoded */
+static nir_def *apple_pack8_word(nir_builder *b, nir_def *c, enum pipe_format pf)
+{
+   const struct util_format_description *d = util_format_description(pf);
+   nir_def *acc = nir_imm_int(b, 0);
+   unsigned shift = 0;
+   for (unsigned i = 0; i < d->nr_channels; i++) {
+      unsigned u = 0;
+      while (u < 4 && d->swizzle[u] != i)
+         u++;
+      nir_def *ch = u < 4 && u < c->num_components ? nir_channel(b, c, u) : nir_imm_float(b, 1.0f);
+      if (util_format_is_srgb(pf) && u < 3)
+         ch = nir_format_linear_to_srgb(b, ch);
+      const unsigned bits = d->channel[i].size;
+      const float max = (float)((1u << bits) - 1);
+      nir_def *q = nir_f2u32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, ch), max), 0.5f)));
+      acc = nir_iadd(b, acc, shift ? nir_imul_imm(b, q, 1u << shift) : q);
+      shift += bits;
+   }
+   return acc;
+}
+
 pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
 {
    unsigned rt_mask = load_op->clears_loads_state.rt_clear_mask |
@@ -1064,6 +1096,10 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
        */
       if (pvr_apple_f16_outputs && !is_clear && !vk_format_is_int(vk_format) && !vk_format_is_uint(vk_format))
          accum_size_dwords = MAX2(accum_size_dwords, 2);
+      /* 2026-12-02: a packed target of a pack8 render (usc_mrt_resource::apple_packed): one raw word */
+      const bool apple_packed_load = !is_clear && apple_load_packed(&mrt_setup->mrt_resources[rt_idx]);
+      if (apple_packed_load)
+         accum_size_dwords = 1;
 
       const glsl_type *type;
       if (is_clear) {
@@ -1098,6 +1134,9 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          default:
             UNREACHABLE("");
          }
+      } else if (apple_packed_load) {
+         data.fs.output_formats[FRAG_RESULT_DATA0 + rt_idx] = PIPE_FORMAT_R32_UINT;
+         type = glsl_uint_type();
       } else {
          data.fs.output_formats[FRAG_RESULT_DATA0 + rt_idx] =
             vk_format_to_pipe_format(
@@ -1220,12 +1259,22 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
 
       shared_regs = ALIGN_POT(shared_regs, 4);
 
+      /*
+       * apple-g4p (2026-12-02): every load's sampler words are the same (pvr_setup_texture_state_words: nearest,
+       * clamp to edge), and the A8 encoder takes sampler state only up to shared 60: the third / fourth loaded
+       * target's sampler (sh68 with four targets) refused the load program, the render's stand-in wrote garbage
+       * (renderpasses unused_clear_attachments with four targets). Every load reads the first target's sampler; the
+       * constants keep their layout. G4P_LOADSMPEACH=1: each its own, as before.
+       */
+      int first_smp = -1;
       u_foreach_bit (rt_idx, load_op->clears_loads_state.rt_load_mask) {
          nir_def *tex_state = nir_load_preamble(&b, 4, 32, .base = shared_regs);
          nir_def *tex_meta = nir_load_preamble(&b, PCO_IMAGE_META_COUNT, 32, .base = (shared_regs + ROGUE_NUM_TEXSTATE_DWORDS));
          shared_regs += sizeof(struct pvr_image_descriptor) / sizeof(uint32_t);
 
-         nir_def *smp_state = nir_load_preamble(&b, 4, 32, .base = shared_regs);
+         if (first_smp < 0 || !pvr_apple_f16_outputs || getenv("G4P_LOADSMPEACH"))
+            first_smp = shared_regs;
+         nir_def *smp_state = nir_load_preamble(&b, 4, 32, .base = first_smp);
          shared_regs +=
             sizeof(struct pvr_sampler_descriptor) / sizeof(uint32_t);
 
@@ -1290,6 +1339,9 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             .addr_hi = addr_override ? nir_channel(&b, addr_override, 1) : NULL,
          };
 
+         if (apple_load_packed(&mrt_setup->mrt_resources[rt_idx]))
+            params.dest_type = nir_type_float32; /* a UNORM / sRGB attachment, packed below */
+
          if (load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(rt_idx)) {
             params.sampler_dim = GLSL_SAMPLER_DIM_3D;
             params.coords = nir_pad_vector(&b, params.coords, 3);
@@ -1325,6 +1377,12 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
                }
                smp_data = u;
             }
+         }
+
+         if (apple_load_packed(&mrt_setup->mrt_resources[rt_idx])) {
+            smp_data = apple_pack8_word(&b, &smp->def,
+                                        vk_format_to_pipe_format(load_op->clears_loads_state.dest_vk_format[rt_idx]));
+            params.dest_type = nir_type_uint32;
          }
 
          nir_store_output(&b,

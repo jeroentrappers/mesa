@@ -1553,6 +1553,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       }
       /* 2026-11-28: RGBA8 / BGRA8 targets as the shader's packed raw word when the f16 pairs do not fit
        * (common/pvr_apple_mrt.h, the same decision as the compiler's): RGBA8UI's word, one register */
+      bool t0_packed = false;
       if (mrtn && mt_regs > 4) {
          enum pipe_format fl[4];
          for (unsigned k = 0; k < nt; k++)
@@ -1561,6 +1562,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             mt_regs = 0;
             for (unsigned k = 0; k < nt; k++) {
                if (pvr_apple_mrt_pack8_fmt(fl[k])) {
+                  t0_packed |= k == 0;
                   mt[k].word = 0 << 16 | 8;
                   mt[k].regs = 1;
                   mt[k].slot = 0;
@@ -1617,8 +1619,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       pb[18] = (uint32_t)addr;
       pb[19] = (uint32_t)(addr >> 32);
       /* bits 4..5: the first target's first output register too (2026-12-02, g4pvk 4 x R32F with G4P_PB20) */
+      /*
+       * 2026-12-02: a packed target 0 (pack8) stores the shader's raw word as the other packed targets do (its f16-pair
+       * word stored zeros: CTS renderpass1 unused_clear_attachments with four RGBA8 targets). G4P_T0PACKOLD=1: the
+       * f16-pair word, as before.
+       */
+      const uint32_t t0_word = mrtn && t0_packed && !getenv("G4P_T0PACKOLD") ? mt[0].word : fmt_word;
       pb[20] = getenv("G4P_PB20") ? (uint32_t)strtoul(getenv("G4P_PB20"), NULL, 0)
-                                  : fmt_word | (mrtn ? mt[0].reg << 4 : 0);
+                                  : t0_word | (mrtn ? mt[0].reg << 4 : 0);
       if (getenv("G4P_PB21"))
          pb[21] = (uint32_t)strtoul(getenv("G4P_PB21"), NULL, 0);
       for (unsigned k = 1; mrtn && k < nt; k++) {

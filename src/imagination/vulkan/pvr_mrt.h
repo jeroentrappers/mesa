@@ -53,6 +53,13 @@ struct usc_mrt_resource {
    /* Intermediate pixel size (in bytes). */
    uint32_t intermediate_size;
 
+   /*
+    * apple-g4p (2026-12-02): an RGBA8 / BGRA8 target of a pack8 render (common/pvr_apple_mrt.h) in an output
+    * register: the shader's packed raw word, one register, not an f16 pair; the load program and the attachment
+    * clears write that form too
+    */
+   bool apple_packed;
+
    union {
       /* If type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG. */
       struct {

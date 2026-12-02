@@ -67,6 +67,9 @@ struct pvr_renderpass_resource {
    /* Resource type allocated for render target. */
    enum usc_mrt_resource_type type;
 
+   /* apple-g4p (2026-12-02): usc_mrt_resource::apple_packed */
+   bool apple_packed;
+
    union {
       /* If type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG. */
       struct {
@@ -675,6 +678,7 @@ pvr_surface_alloc_color_storage(const struct pvr_device_info *dev_info,
 {
    /* Number of dwords to allocate for the attachment. */
    const uint32_t pixel_size = pvr_ctx_pixel_size(ctx, attachment->vk_format);
+   resource->apple_packed = false;
 
    /* Try allocating pixel output registers. */
    const int32_t output_reg =
@@ -683,6 +687,8 @@ pvr_surface_alloc_color_storage(const struct pvr_device_info *dev_info,
       resource->type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
       resource->reg.output_reg = (uint32_t)output_reg;
       resource->reg.offset = 0U;
+      resource->apple_packed =
+         ctx->apple_pack8 && pvr_apple_mrt_pack8_fmt(vk_format_to_pipe_format(attachment->vk_format));
    } else {
       uint32_t i;
 
@@ -1418,6 +1424,7 @@ pvr_set_surface_resource(struct pvr_render_int_attachment *int_attach,
                          struct pvr_renderpass_resource *resource)
 {
    int_attach->resource.type = resource->type;
+   int_attach->resource.apple_packed = resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && resource->apple_packed;
 
    switch (resource->type) {
    case USC_MRT_RESOURCE_TYPE_OUTPUT_REG:
@@ -1753,7 +1760,7 @@ pvr_is_subpass_space_available(const struct pvr_device_info *dev_info,
    /* Allocate space to store our results. */
    if (subpass->color_count > 0U) {
       sp_dsts->color =
-         vk_alloc(ctx->allocator,
+         vk_zalloc(ctx->allocator,
                   sizeof(sp_dsts->color[0U]) * subpass->color_count,
                   8,
                   VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
@@ -1767,6 +1774,8 @@ pvr_is_subpass_space_available(const struct pvr_device_info *dev_info,
 
    sp_dsts->existing_zrep.type = USC_MRT_RESOURCE_TYPE_INVALID;
    sp_dsts->incoming_zrep.type = USC_MRT_RESOURCE_TYPE_INVALID;
+   sp_dsts->existing_zrep.apple_packed = false;
+   sp_dsts->incoming_zrep.apple_packed = false;
 
    if (pvr_apple_f16_outputs) {
       enum pipe_format fl[4];

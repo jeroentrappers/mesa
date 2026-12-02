@@ -2193,6 +2193,9 @@ static VkResult pvr_clear_color_attachment_static(
       const unsigned ar = apple_f16_clear_color(format, (VkClearColorValue){ 0 }, tmp);
       if (ar)
          out_reg_count = ar;
+      /* 2026-12-02: a packed target of a pack8 render: its raw word, one register (the caller packs it) */
+      if (pvr_apple_f16_outputs && mrt_resource->apple_packed && !uses_tile_buffer && !getenv("G4P_NOCLEARPACK8"))
+         out_reg_count = 1;
    }
 
    if (uses_tile_buffer) {
@@ -2687,6 +2690,18 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                 attachment->clearValue.color,
                                 packed_clear_color);
          apple_f16_clear_color(format, attachment->clearValue.color, packed_clear_color);
+         /*
+          * apple-g4p (2026-12-02): a packed target of a pack8 render (usc_mrt_resource::apple_packed): the format's
+          * packed word in one register, as the shaders write it (renderpasses unused_clear_attachments with four
+          * RGBA8 targets: the f16 pair of the fourth did not fit and was skipped). G4P_NOCLEARPACK8=1: as before.
+          */
+         if (pvr_apple_f16_outputs && mrt_resource->apple_packed &&
+             mrt_resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && !getenv("G4P_NOCLEARPACK8")) {
+            uint32_t w = 0;
+            util_format_pack_rgba(vk_format_to_pipe_format(format), &w, attachment->clearValue.color.float32, 1);
+            memset(packed_clear_color, 0, sizeof(packed_clear_color));
+            packed_clear_color[0] = w;
+         }
 
          result = pvr_clear_color_attachment_static(cmd_buffer,
                                                     mrt_resource,
@@ -2986,6 +3001,20 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
     * 2026-11-30: a render begun without clear values (no attachment with a clear load op: clear_values NULL, the
     * store below segfaulted; CTS renderpass attachment / amber clears, Crash): not this path
     */
+   /*
+    * 2026-12-02: a render-pass object begun with no clear values (every attachment loaded): the values this clear
+    * needs in an array of our own (freed with the others, pvr_cmd_buffer_clear_values_free); before, the clear was
+    * skipped (CTS renderpass1 unused_clear_attachments: the attachments kept their earlier contents).
+    * G4P_NOCLEARVALUESALLOC=1: skipped, as before.
+    */
+   if (!pass_info->clear_values && !state->current_sub_cmd->is_dynamic_render && pass_info->pass &&
+       pass_info->pass->attachment_count && !getenv("G4P_NOCLEARVALUESALLOC")) {
+      pass_info->clear_values = vk_zalloc(&cmd_buffer->vk.pool->alloc,
+                                          pass_info->pass->attachment_count * sizeof(*pass_info->clear_values), 8,
+                                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (pass_info->clear_values)
+         pass_info->clear_value_count = pass_info->pass->attachment_count;
+   }
    if (!pass_info->clear_values)
       return false;
    for (uint32_t k = 0; k < attachmentCount; k++) {
