@@ -3127,7 +3127,14 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
    if (getenv("G4P_WSIDBG"))
       mesa_loge("g4p: split clear? saved rendering %d, level %d, flags %#x, %u attachments, %u rects",
                 state->apple_ri.valid, cmd_buffer->vk.level, state->apple_ri.info.flags, attachmentCount, rectCount);
-   if (!state->apple_ri.valid || getenv("G4P_NOSPLITCLEAR") || cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+   /*
+    * 2026-12-02: a secondary that began the rendering itself (apple_ri is only set by vkCmdBeginRendering in this
+    * command buffer) splits as a primary: its renders, fills and barriers are sub-commands the primary takes over
+    * (CTS dynamic_rendering complete_secondary_cmd_buff unused_clear_attachments with depth / stencil).
+    * G4P_NOSECCLEAR=1: primaries only, as before.
+    */
+   if (!state->apple_ri.valid || getenv("G4P_NOSPLITCLEAR") ||
+       (cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY && getenv("G4P_NOSECCLEAR")) ||
        (state->apple_ri.info.flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
       return false;
 
@@ -3219,6 +3226,72 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-02): a clear in a secondary continuing its primary's dynamic rendering, before anything is
+ * drawn in it: kept in the secondary (pvr_cmd_buffer::apple_sec_clears) and done in the primary when executed, ahead
+ * of the secondary's commands (pvr_apple_sec_clears_execute). Neither A8 path applies in the secondary: the render
+ * and its load ops belong to the primary (clear as load op), and the split needs the rendering begun here. The
+ * geometry clear drawn instead had no effect on the phone (CTS dynamic_rendering partial_secondary_cmd_buff
+ * unused_clear_attachments). A clear after draws in the secondary keeps the old way. G4P_NOSECCLEAR=1: as before.
+ */
+static bool pvr_apple_sec_clear_defer(struct pvr_cmd_buffer *cmd_buffer, uint32_t attachmentCount,
+                                      const VkClearAttachment *pAttachments, uint32_t rectCount,
+                                      const VkClearRect *pRects)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   if (!cmd_buffer->device->ws->features.apple_usc || getenv("G4P_NOSECCLEAR") ||
+       cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+       !(cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) || state->apple_ri.valid ||
+       !state->current_sub_cmd->is_dynamic_render || !state->current_sub_cmd->gfx.empty_cmd ||
+       list_first_entry(&cmd_buffer->sub_cmds, struct pvr_sub_cmd, link) != state->current_sub_cmd ||
+       !attachmentCount || !rectCount)
+      return false;
+
+   const size_t size = sizeof(struct pvr_apple_sec_clear) + attachmentCount * sizeof(*pAttachments) +
+                       rectCount * sizeof(*pRects);
+   uint8_t *p = util_dynarray_grow_bytes(&cmd_buffer->apple_sec_clears, 1, size);
+   if (!p)
+      return false;
+   const struct pvr_apple_sec_clear hdr = { attachmentCount, rectCount };
+   memcpy(p, &hdr, sizeof(hdr));
+   p += sizeof(hdr);
+   memcpy(p, pAttachments, attachmentCount * sizeof(*pAttachments));
+   p += attachmentCount * sizeof(*pAttachments);
+   memcpy(p, pRects, rectCount * sizeof(*pRects));
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: secondary clear kept for the primary: %u attachments, %u rects", attachmentCount, rectCount);
+   return true;
+}
+
+/*
+ * the secondary's kept clears in the primary (CmdExecuteCommands, inside the primary's render, before the
+ * secondary's commands): the primary's clear, which makes it the render's clear load op when nothing is drawn yet
+ * and the clear is full screen, otherwise a render split (dynamic rendering of a primary)
+ */
+void pvr_rogue_apple_sec_clears_execute(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_cmd_buffer *sec_cmd_buffer)
+{
+   const uint8_t *p = util_dynarray_begin(&sec_cmd_buffer->apple_sec_clears);
+   const uint8_t *end = util_dynarray_end(&sec_cmd_buffer->apple_sec_clears);
+
+   while (p + sizeof(struct pvr_apple_sec_clear) <= end) {
+      struct pvr_apple_sec_clear hdr;
+      memcpy(&hdr, p, sizeof(hdr));
+      p += sizeof(hdr);
+      const VkClearAttachment *att = (const VkClearAttachment *)p;
+      p += hdr.attachment_count * sizeof(*att);
+      const VkClearRect *rects = (const VkClearRect *)p;
+      p += hdr.rect_count * sizeof(*rects);
+      if (getenv("G4P_WSIDBG"))
+         mesa_loge("g4p: secondary clear in the primary: %u attachments, %u rects", hdr.attachment_count,
+                   hdr.rect_count);
+      if (!cmd_buffer->state.current_sub_cmd || cmd_buffer->state.current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+         break;
+      pvr_rogue_CmdClearAttachments(pvr_cmd_buffer_to_handle(cmd_buffer), hdr.attachment_count, att,
+                                    hdr.rect_count, rects);
+   }
+}
+
 void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                                    uint32_t attachmentCount,
                                    const VkClearAttachment *pAttachments,
@@ -3234,6 +3307,8 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
    if (getenv("G4P_WSIDBG"))
       mesa_loge("g4p: ClearAttachments: %u attachments, %u rects, first %ux%u", attachmentCount, rectCount,
                 rectCount ? pRects[0].rect.extent.width : 0, rectCount ? pRects[0].rect.extent.height : 0);
+   if (pvr_apple_sec_clear_defer(cmd_buffer, attachmentCount, pAttachments, rectCount, pRects))
+      return;
    /*
     * apple-g4p (9.69): no layered rendering on the A8 yet (clears of layers > 0 hung the GPU under the CTS): layer 0
     * only, other layers skipped with a warning. G4P_LAYERS=1 keeps them.

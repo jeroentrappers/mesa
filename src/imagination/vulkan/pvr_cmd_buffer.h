@@ -692,6 +692,13 @@ struct pvr_cmd_buffer {
     */
    struct list_head deferred_clears;
 
+   /*
+    * apple-g4p (2026-12-02): attachment clears of a secondary continuing its primary's dynamic rendering, recorded
+    * before anything is drawn in it, done in the primary when the secondary is executed (rogue/pvr_blit.c
+    * pvr_apple_sec_clear_defer): each a struct pvr_apple_sec_clear, then its VkClearAttachment and VkClearRect arrays
+    */
+   struct util_dynarray apple_sec_clears;
+
    /* List of pvr_bo structs associated with this cmd buffer. */
    struct list_head bo_list;
 
@@ -699,6 +706,10 @@ struct pvr_cmd_buffer {
 
    /* U-trace integration */
    struct u_trace trace;
+};
+
+struct pvr_apple_sec_clear {
+   uint32_t attachment_count, rect_count;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_cmd_buffer,
@@ -766,6 +777,10 @@ pvr_get_descriptors_state(struct pvr_cmd_buffer *cmd_buffer,
 }
 
 #ifdef PVR_PER_ARCH
+
+void PVR_PER_ARCH(apple_sec_clears_execute)(struct pvr_cmd_buffer *cmd_buffer,
+                                            const struct pvr_cmd_buffer *sec_cmd_buffer);
+#   define pvr_arch_apple_sec_clears_execute PVR_PER_ARCH(apple_sec_clears_execute)
 
 VkResult PVR_PER_ARCH(cmd_buffer_add_transfer_cmd)(
    struct pvr_cmd_buffer *cmd_buffer,
