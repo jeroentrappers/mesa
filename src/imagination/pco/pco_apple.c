@@ -59,6 +59,7 @@ struct apple_enc {
     */
    uint16_t home_mem[PCO_APPLE_HOME_INDICES];
    unsigned mem_slots, mem_base;
+   unsigned mem_regmax; /* 2026-12-02: memory homes: the program's registers stay below this (0: no ceiling) */
    unsigned home_skip;     /* experiment: homes start this far above r32 (G4P_HOMESKIP) */
    unsigned vin_total;     /* vertex: the shader's input registers when some are relocated above r31, else 0 */
    unsigned vin_home;      /* vertex: where input PCO_APPLE_VIN_KEEP lives once relocated (0: not relocated) */
@@ -4552,8 +4553,19 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        * 2026-12-01: the home registers left above the scratch, less the two for the invocation's spill address and
        * six for borrowed registers (saved above the homes, high_scratch); the rest of the homes in memory
        */
+      /*
+       * 2026-12-02: within r0..r63 by default. Every compute program verified on the phone stays below r64 (GLES3.1
+       * compute list: highest 64 registers, opaque_type_indexing samplercubeshadow); the four robustness2 programs
+       * that hung (DEVICE_LOST) were the only ones past it (81 homes from r39, the spill address in r120:r121,
+       * borrowed registers to r127), while 18 memory words with the address in r34 passed. Whether r64+ is not
+       * addressable by the 0x80 bit of the destination byte (Apple's corpus sets that bit on ~14% of its
+       * destinations, the disassembler reads it as a flag) or the instance allocation is limited is open.
+       * G4P_MEMREGS=n: the register ceiling (128 = the 2026-12-01 layout).
+       */
+      const unsigned regmax = MIN2(getenv("G4P_MEMREGS") ? (unsigned)atoi(getenv("G4P_MEMREGS")) : 64u, 128u);
+      e.mem_regmax = regmax;
       const pco_range *si = &shader->data.common.spill_info;
-      unsigned cap = 32 + e.home_skip + 2 + 6 < 128 ? 128 - (32 + e.home_skip + 2 + 6) : 0;
+      unsigned cap = 32 + e.home_skip + 2 + 6 < regmax ? regmax - (32 + e.home_skip + 2 + 6) : 0;
       if (getenv("G4P_MEMHOMECAP"))
          cap = MIN2(cap, (unsigned)atoi(getenv("G4P_MEMHOMECAP")));
       if (si->count < 2 || si->start + 1 >= 256 || !apple_map_homes(&e, shader, cap, true)) {
@@ -4565,8 +4577,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          e.nhomes += 2;
          e.max_temp = MAX2(e.max_temp, e.mem_base + 2);
          if (getenv("G4P_WSIDBG") || getenv("G4P_REGDBG"))
-            mesa_loge("pco/apple: compute: %u home registers from r%u, %u words in memory per invocation (address in r%u)",
-                      e.nhomes - 2, 32 + e.home_skip, e.mem_slots, e.mem_base);
+            mesa_loge("pco/apple: compute: %u home registers from r%u, %u words in memory per invocation (address in r%u, "
+                      "ceiling r%u)", e.nhomes - 2, 32 + e.home_skip, e.mem_slots, e.mem_base, regmax - 1);
       }
    }
    if (getenv("G4P_REGDBG"))
@@ -4718,6 +4730,16 @@ stand_in:
       }
       shader->data.common.temps = MAX2(shader->data.common.temps, 8);
       return;
+   }
+   /*
+    * 2026-12-02: a program with memory homes that still ended above its register ceiling (borrowed or scratch
+    * registers past the reserve) is refused rather than run (the robustness2 hang)
+    */
+   if (e.cs && e.mem_slots && e.mem_regmax && e.max_temp > e.mem_regmax) {
+      mesa_loge("pco/apple: compute with memory homes uses %u registers, over the ceiling of %u (G4P_MEMREGS)",
+                e.max_temp, e.mem_regmax);
+      e.failed = true;
+      goto stand_in;
    }
    /* the registers the program uses, for the USC allocation */
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);

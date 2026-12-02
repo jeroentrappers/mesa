@@ -307,6 +307,7 @@ struct pvr_winsys_compute_submit_info {
    struct pvr_winsys_compute_submit_flags {
       bool prevent_all_overlap : 1;
       bool use_single_core : 1;
+      bool apple_long_job : 1; /* apple-g4p: the job may run long (memory spills): the longest deadline */
    } flags;
 };
 

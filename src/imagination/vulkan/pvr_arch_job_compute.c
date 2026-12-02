@@ -210,6 +210,7 @@ static void pvr_compute_job_ws_submit_info_init(
    pvr_submit_info_stream_init(ctx, sub_cmd, submit_info);
    pvr_submit_info_ext_stream_init(ctx, submit_info);
    pvr_submit_info_flags_init(dev_info, sub_cmd, &submit_info->flags);
+   submit_info->flags.apple_long_job = sub_cmd->apple_long_job;
 }
 
 VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,

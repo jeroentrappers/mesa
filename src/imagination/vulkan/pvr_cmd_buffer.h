@@ -249,6 +249,13 @@ struct pvr_sub_cmd_compute {
     */
    bool uses_atomic_ops;
 
+   /*
+    * apple-g4p (2026-12-02): a dispatch of a shader with homes in memory: every spill / reload waits for memory, so
+    * such jobs run long (robustness2 dontunroll: ~800k memory accesses an invocation); the job gets the kernel's
+    * longest deadline (winsys g4p)
+    */
+   bool apple_long_job;
+
    bool uses_barrier;
 
    bool pds_sw_barrier_requires_clearing;

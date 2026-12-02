@@ -2355,6 +2355,8 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
    const bool dump = dbg && strstr(dbg, "cdm");
    /* job image (g4p_boot.c C8): header {magic, version 1, flags, timeout_ms}, one STREAM record {2, 0, len} */
    uint32_t img[4 + 3 + G4P_CDM_STREAM_MAX / 4] = { 0x4a503447, 1, 0, 1000, 2, 0, 0 };
+   if (info->flags.apple_long_job) /* 2026-12-02: chunks of a long stream too (their submits come before the sizing below) */
+      img[3] = 10000;
    uint32_t *out = img + 7;
    unsigned n = 0, nk = 0, drop = dbg && strstr(dbg, "cdmdrop=") ? strtoul(strstr(dbg, "cdmdrop=") + 8, NULL, 0) : 0;
    struct stream_cursor c;
@@ -2498,6 +2500,14 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
     * lost the device. Workgroups in linked parts of the stream are not counted.
     */
    img[3] = (uint32_t)MIN2(1000 + wgs / 64, 10000);
+   /*
+    * 2026-12-02: memory spills (pvr_cmd_dispatch apple_long_job): the kernel's cap, 10 s. G4P_CSTIMEOUT=ms: every
+    * compute job's deadline (100..10000)
+    */
+   if (info->flags.apple_long_job)
+      img[3] = 10000;
+   if (getenv("G4P_CSTIMEOUT"))
+      img[3] = (uint32_t)CLAMP(atoi(getenv("G4P_CSTIMEOUT")), 100, 10000);
    if (dump)
       mesa_loge("g4p: cdm %" PRIu64 " workgroups, timeout %u ms", wgs, img[3]);
 

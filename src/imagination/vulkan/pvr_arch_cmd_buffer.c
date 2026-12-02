@@ -6430,6 +6430,9 @@ static VkResult pvr_setup_descriptor_mappings(
                   return vk_error(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
                }
                total_spill_mem_size = bytes;
+               if (getenv("G4P_WSIDBG"))
+                  mesa_loge("apple-g4p: compute spill buffer %" PRIu64 " groups x %u bytes (%u registers a thread)", groups,
+                            data->common.apple_spill_group_bytes, data->common.temps);
             }
             struct pvr_suballoc_bo *spill_buffer_bo;
             result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
@@ -7538,6 +7541,7 @@ static void pvr_cmd_dispatch(
       goto end_cmd_dispatch;
    }
    if (cs_data->common.apple_spill_group_bytes) {
+      sub_cmd->apple_long_job = true;
       state->apple_cs_groups = (uint64_t)workgroup_size[0] * workgroup_size[1] * workgroup_size[2];
       state->dirty.compute_desc_dirty = true;
    }
