@@ -1344,6 +1344,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc) {
          /* apple-g4p (9.69): not allocatable: the shader is not encoded (its pipeline is not created), no abort */
          mesa_loge("pco/apple: register allocation failed (nothing left to spill)");
+         if (!pco_apple_refusal[0])
+            snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "register allocation (nothing left to spill)");
          func->parent_shader->data.common.apple_stub = true;
          ctx->state = PCO_RA_CTX_STATE_DONE;
          ralloc_free(ra_regs);
@@ -1358,6 +1360,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           ctx->spill_rounds >= (unsigned)atoi(getenv("G4P_SPILLROUNDS"))) {
          mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
                    ctx->spilled_temps);
+         if (!pco_apple_refusal[0])
+            snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "register allocation (spill rounds)");
          func->parent_shader->data.common.apple_stub = true;
          ctx->state = PCO_RA_CTX_STATE_DONE;
          ralloc_free(ra_regs);

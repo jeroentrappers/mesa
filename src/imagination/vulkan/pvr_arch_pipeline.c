@@ -30,6 +30,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "compiler/shader_enums.h"
@@ -54,6 +57,7 @@
 #include "pvr_sampler.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
+#include "poly/pvr_poly.h"
 
 #include "util/log.h"
 #include "util/macros.h"
@@ -3380,6 +3384,251 @@ static bool pvr_build_fs_passthrough(bool no_fragment_shader,
    return is_arch_rogue && no_fragment_shader;
 }
 
+
+/*
+ * apple-g4p (2026-12-02): geometry shader / tessellation emulation (src/poly, poly/pvr_poly.c), measurement only (M1
+ * of re/GPU-GS-TESS-PLAN.md): every program is compiled and A8-encoded as the driver would (pco, the encoder's retry
+ * with fewer temporaries) and one line logged per program:
+ *    g4p polycheck: <kind> <name>: encoded | refused (<first refusal>) | crash (signal n), temps / spills / bytes
+ * Each program is compiled in a forked child: poly's passes and pco assert or abort on forms nobody has lowered yet,
+ * and a measurement must not take the application down. Nothing is uploaded or dispatched.
+ */
+static void pvr_poly_compile_report(struct pvr_device *device,
+                                    const VkGraphicsPipelineCreateInfo *ci,
+                                    const struct vk_graphics_pipeline_state *state,
+                                    struct vk_pipeline_layout *layout,
+                                    nir_shader *nir,
+                                    const char *kind,
+                                    const char *name)
+{
+   pco_ctx *pco_ctx = device->pdevice->pco_ctx;
+   void *mem_ctx = ralloc_context(NULL);
+   pco_data data = { 0 };
+   pco_shader *s;
+   unsigned retries = 0;
+
+   ralloc_steal(mem_ctx, nir);
+   pvr_early_init_shader_data(&data, nir, ci, device);
+   pco_preprocess_nir(pco_ctx, nir, &data);
+   pvr_preprocess_shader_data(&data, nir, ci, layout, state, NULL);
+   if (layout->set_count) {
+      const struct lower_ycbcr_state ycbcr_state = {
+         .set_layout_count = layout->set_count,
+         .set_layouts = layout->set_layouts,
+      };
+      NIR_PASS(_, nir, nir_pvr_lower_ycbcr_tex, lookup_ycbcr_conversion, &ycbcr_state);
+   }
+   /* G4P_POLYNIR=1: the program as pco takes it (and as it leaves pco_postprocess_nir) */
+   if (getenv("G4P_POLYNIR")) {
+      fprintf(stderr, "g4p polycheck: %s %s NIR:\n", kind, name);
+      nir_print_shader(nir, stderr);
+   }
+   pco_lower_nir(pco_ctx, nir, &data);
+   pco_postprocess_nir(pco_ctx, nir, &data);
+   if (getenv("G4P_POLYNIR"))
+      nir_print_shader(nir, stderr);
+   pvr_postprocess_shader_data(&data, nir, ci, layout, NULL);
+
+   pco_apple_refusal[0] = 0;
+   s = pco_trans_nir(pco_ctx, nir, &data, mem_ctx);
+   if (!s) {
+      mesa_loge("g4p polycheck: %s %s: not translated", kind, name);
+      ralloc_free(mem_ctx);
+      return;
+   }
+   pco_process_ir(pco_ctx, s);
+   pco_encode_ir(pco_ctx, s);
+   char first[sizeof(pco_apple_refusal)];
+   memcpy(first, pco_apple_refusal, sizeof(first));
+   for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(s)->common.apple_stub &&
+                          !pco_shader_data(s)->common.apple_form_refusal &&
+                          pco_shader_data(s)->common.apple_spill_rounds <= pvr_apple_retry_rounds() && cut <= 8 &&
+                          !getenv("G4P_NORETRY");
+        cut += 4) {
+      pco_apple_temp_cut = cut;
+      pco_apple_refusal[0] = 0;
+      ralloc_free(s);
+      s = pco_trans_nir(pco_ctx, nir, &data, mem_ctx);
+      if (s) {
+         pco_process_ir(pco_ctx, s);
+         pco_encode_ir(pco_ctx, s);
+      }
+      pco_apple_temp_cut = 0;
+      retries++;
+      if (!s) {
+         mesa_loge("g4p polycheck: %s %s: not translated (retry)", kind, name);
+         ralloc_free(mem_ctx);
+         return;
+      }
+   }
+
+   const pco_data *d = pco_shader_data(s);
+   if (d->common.apple_stub)
+      mesa_loge("g4p polycheck: %s %s: refused (%s) last (%s), temps %u, spilled %u, spill rounds %u, retries %u", kind,
+                name, first[0] ? first : "?", pco_apple_refusal[0] ? pco_apple_refusal : "?", d->common.temps,
+                d->common.spilled_temps, d->common.apple_spill_rounds, retries);
+   else
+      mesa_loge("g4p polycheck: %s %s: encoded, temps %u, spilled %u, spill rounds %u, retries %u, %u bytes", kind, name,
+                d->common.temps, d->common.spilled_temps, d->common.apple_spill_rounds, retries,
+                pco_shader_binary_size(s));
+   ralloc_free(mem_ctx);
+}
+
+/* runs @fn(@arg, k) in a child; the child writes the program's kind and name to @fd first */
+typedef bool (*pvr_poly_child_fn)(void *arg, unsigned k, int fd);
+
+static void pvr_poly_fork_each(void *arg, pvr_poly_child_fn fn, const char *what)
+{
+   for (unsigned k = 0; k < 64; k++) {
+      int fds[2];
+      char buf[160] = { 0 };
+
+      fflush(stdout);
+      fflush(stderr);
+      if (pipe(fds))
+         return;
+      pid_t pid = fork();
+      if (pid < 0) {
+         close(fds[0]);
+         close(fds[1]);
+         return;
+      }
+      if (!pid) {
+         close(fds[0]);
+         bool more = fn(arg, k, fds[1]);
+         fflush(stdout);
+         fflush(stderr);
+         _exit(more ? 0 : 3);
+      }
+      close(fds[1]);
+      ssize_t n = 0, r;
+      while (n < (ssize_t)sizeof(buf) - 1 && (r = read(fds[0], buf + n, sizeof(buf) - 1 - n)) > 0)
+         n += r;
+      close(fds[0]);
+      int status = 0;
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+         ;
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 3)
+         return; /* no program k */
+      if (WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status))) {
+         mesa_loge("g4p polycheck: %s: crash (%s %d)", buf[0] ? buf : what,
+                   WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+         if (!buf[0])
+            return; /* before the program was built: the next ones would crash the same way */
+      }
+   }
+}
+
+static bool pvr_poly_kernel_child(void *arg, unsigned k, int fd)
+{
+   struct pvr_device *device = arg;
+   struct vk_pipeline_layout layout = { 0 };
+   const char *name;
+
+   if (k >= pvr_poly_kernel_count())
+      return false;
+   nir_shader *nir = pvr_poly_build_kernel(k, &name);
+   dprintf(fd, "kernel %s", name);
+   close(fd);
+   if (!nir) {
+      mesa_loge("g4p polycheck: kernel %s: not built (pvr_poly.cl)", name);
+      return true;
+   }
+   pvr_poly_compile_report(device, NULL, NULL, &layout, nir, "kernel", name);
+   return true;
+}
+
+/* G4P_POLYCHECK=1: compile and encode every driver kernel of the emulation, once a process (device creation) */
+void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device)
+{
+   static bool done;
+
+   if (done || !getenv("G4P_POLYCHECK"))
+      return;
+   done = true;
+   pvr_poly_fork_each(device, pvr_poly_kernel_child, "kernel");
+}
+
+struct pvr_poly_pipeline_args {
+   struct pvr_device *device;
+   const VkGraphicsPipelineCreateInfo *ci;
+   const struct vk_graphics_pipeline_state *state;
+   struct vk_pipeline_layout *layout;
+   const struct pvr_graphics_pipeline *gfx_pipeline;
+   const char *name;
+};
+
+static bool pvr_poly_pipeline_child(void *arg, unsigned k, int fd)
+{
+   struct pvr_poly_pipeline_args *a = arg;
+   nir_shader *stages[MESA_SHADER_STAGES] = { 0 };
+   struct pvr_poly_variant v[PVR_POLY_MAX_VARIANTS];
+   void *mem_ctx = ralloc_context(NULL);
+
+   for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
+      size_t stage_index = a->gfx_pipeline->stage_indices[stage];
+
+      if (stage_index == ~0 || stage == MESA_SHADER_FRAGMENT)
+         continue;
+      if (vk_pipeline_shader_stage_to_nir(&a->device->vk, a->gfx_pipeline->base.pipeline_flags,
+                                          &a->ci->pStages[stage_index], pco_spirv_options(), pco_nir_options(),
+                                          mem_ctx, &stages[stage]) != VK_SUCCESS)
+         return false;
+   }
+
+   unsigned n = pvr_poly_build_variants(stages, a->state, v);
+   if (k >= n)
+      return false;
+
+   dprintf(fd, "%s %s", v[k].kind, a->name);
+   close(fd);
+
+   /* the variants run without the API's vertex input: the VS as compute fetches from memory, the others have none */
+   VkPipelineVertexInputStateCreateInfo no_vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+   VkGraphicsPipelineCreateInfo ci = *a->ci;
+   ci.pVertexInputState = &no_vi;
+   pvr_poly_compile_report(a->device, &ci, a->state, a->layout, v[k].nir, v[k].kind, a->name);
+   return true;
+}
+
+/*
+ * G4P_POLYPIPE=1: a pipeline with a geometry or tessellation stage: its emulation variants are compiled, encoded and
+ * logged (pvr_poly_compile_report), then the pipeline is not created (VK_ERROR_FEATURE_NOT_PRESENT): M1.
+ */
+static VkResult pvr_poly_pipeline_check(struct pvr_device *device,
+                                        const VkGraphicsPipelineCreateInfo *pCreateInfo,
+                                        const struct pvr_graphics_pipeline *gfx_pipeline,
+                                        const struct vk_graphics_pipeline_state *state)
+{
+   static unsigned seq;
+   char name[32];
+   struct vk_pipeline_layout layout = *gfx_pipeline->base.layout;
+   struct pvr_descriptor_set_layout sets[MESA_VK_MAX_DESCRIPTOR_SETS];
+
+   /* the variants run as compute / vertex shaders: the sets are visible to every stage */
+   for (unsigned i = 0; i < layout.set_count; i++) {
+      if (!layout.set_layouts[i])
+         continue;
+      sets[i] = *vk_to_pvr_descriptor_set_layout(layout.set_layouts[i]);
+      sets[i].stage_flags = ~0u;
+      layout.set_layouts[i] = &sets[i].vk;
+   }
+   for (unsigned i = 0; i < layout.push_range_count; i++)
+      layout.push_ranges[i].stageFlags = VK_SHADER_STAGE_ALL;
+
+   snprintf(name, sizeof(name), "pipeline%u", seq++);
+   struct pvr_poly_pipeline_args a = {
+      .device = device,
+      .ci = pCreateInfo,
+      .state = state,
+      .layout = &layout,
+      .gfx_pipeline = gfx_pipeline,
+      .name = name,
+   };
+   pvr_poly_fork_each(&a, pvr_poly_pipeline_child, name);
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
 /* Compiles and uploads shaders and PDS programs. */
 static VkResult
 pvr_graphics_pipeline_compile(struct pvr_device *const device,
@@ -3399,6 +3648,12 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    struct pvr_fragment_shader_state *fragment_state =
       &gfx_pipeline->shader_state.fragment;
    struct usc_mrt_setup mrt_setup = { 0 };
+
+   /* apple-g4p (2026-12-02): G4P_POLYPIPE=1: geometry / tessellation pipelines are measured, not created (M1) */
+   if (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 ||
+       gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 ||
+       gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0)
+      return pvr_poly_pipeline_check(device, pCreateInfo, gfx_pipeline, state);
 
    if (!pCreateInfo->renderPass) {
       const struct vk_render_pass_state *rp = state->rp;
@@ -3963,6 +4218,15 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       case VK_SHADER_STAGE_FRAGMENT_BIT:
          gfx_pipeline->stage_indices[gl_stage] = i;
          break;
+      /* apple-g4p (2026-12-02): advertised with G4P_POLYPIPE=1 only (pvr_poly_pipeline_check) */
+      case VK_SHADER_STAGE_GEOMETRY_BIT:
+      case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
+      case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
+         if (getenv("G4P_POLYPIPE")) {
+            gfx_pipeline->stage_indices[gl_stage] = i;
+            break;
+         }
+         FALLTHROUGH;
       default:
          UNREACHABLE("Unsupported stage.");
       }

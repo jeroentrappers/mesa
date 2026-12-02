@@ -53,6 +53,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 /* apple-g4p: temporaries taken off the register-allocation limits (thread-local), for the encoder's retry */
 extern __thread unsigned pco_apple_temp_cut;
+extern __thread char pco_apple_refusal[96];
 
 pco_data *pco_shader_data(pco_shader *shader);
 

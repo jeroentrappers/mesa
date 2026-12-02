@@ -3616,6 +3616,23 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 }
 
+/* unpack_64_2x32_split_x / _y (pack_64_2x32_split(lo, hi)) -> lo / hi (pco_postprocess_nir) */
+static bool apple_fold_unpack_pack(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->op != nir_op_unpack_64_2x32_split_x && alu->op != nir_op_unpack_64_2x32_split_y)
+      return false;
+   nir_def *src = alu->src[0].src.ssa;
+   if (nir_def_instr_type(src) != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *pk = nir_instr_as_alu(nir_def_instr(src));
+   if (pk->op != nir_op_pack_64_2x32_split)
+      return false;
+   const unsigned i = alu->op == nir_op_unpack_64_2x32_split_x ? 0 : 1;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_mov_alu(b, pk->src[i], 1));
+   return true;
+}
+
 static bool
 lower_phi_with_undefs(nir_builder *b, nir_phi_instr *phi, UNUSED void *cb_data)
 {
@@ -3744,6 +3761,23 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);
 
    pco_nir_opt(ctx, nir, data, false);
+
+   /*
+    * apple-g4p (2026-12-02): the last round lowers 64-bit integer ops (nir_lower_int64 / nir_lower_pack) without the
+    * algebraic folds after them: unpack_64_2x32_split_x / _y of a pack_64_2x32_split were left, and the pack is not
+    * translatable (64-bit address arithmetic: poly's helpers, pvr_poly.c, aborted in trans_alu). Folded here; a
+    * program without such pairs or 64-bit phis is unchanged.
+    */
+   bool apple_folded = false;
+   /* 64-bit phis (registers: pack_64_2x32_split stored to them) as two 32-bit ones, their packs folded below */
+   NIR_PASS(apple_folded, nir, nir_lower_64bit_phis);
+   NIR_PASS(apple_folded, nir, nir_shader_alu_pass, apple_fold_unpack_pack, nir_metadata_control_flow, NULL);
+   if (apple_folded) {
+      NIR_PASS(_, nir, nir_opt_constant_folding); /* unpacks of 64-bit constants (phi sources) */
+      NIR_PASS(_, nir, nir_shader_alu_pass, apple_fold_unpack_pack, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
 

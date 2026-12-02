@@ -29,6 +29,35 @@ pvr_drirc = custom_target(
   ],
 )
 
+# apple-g4p (2026-12-02): the driver kernels of geometry shader / tessellation emulation (src/poly), NIR builder
+# helpers made by vtn_bindgen2 as pco's usclib; compiled at run time (poly/pvr_poly.c)
+pvr_poly_shader_files = files('poly/pvr_poly.cl')
+
+pvr_poly_spv = custom_target(
+  'pvr_poly.spv',
+  input : pvr_poly_shader_files,
+  output : 'pvr_poly.spv',
+  command : [
+    prog_mesa_clc,
+    '-o', '@OUTPUT@', '--depfile', '@DEPFILE@',
+    pvr_poly_shader_files, '--',
+    '-I' + join_paths(meson.project_source_root(), 'include'),
+    '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+    '-I' + join_paths(meson.project_source_root(), 'src'),
+    # no shader asserts: pco has no printf / abort (pvr_poly.cl)
+    '-DNDEBUG',
+    cl_args,
+  ],
+  depfile : 'pvr_poly_cl.h.d',
+)
+
+pvr_poly_nir = custom_target(
+  'pvr_poly_cl.h',
+  input : pvr_poly_spv,
+  output : ['pvr_poly_cl.cpp', 'pvr_poly_cl.h'],
+  command : [prog_vtn_bindgen2, pvr_poly_spv, '@OUTPUT0@', '@OUTPUT1@'],
+)
+
 pvr_files = files(
   'winsys/powervr/pvr_drm.c',
   'winsys/powervr/pvr_drm_bo.c',
@@ -50,6 +79,7 @@ pvr_files = files(
   'pvr_instance.c',
   'pvr_nir_lower_ycbcr.c',
   'pvr_physical_device.c',
+  'poly/pvr_poly.c',
   'pvr_transfer_frag_store.c',
   'pvr_query.c',
   'pvr_robustness.c',
@@ -76,6 +106,7 @@ pvr_deps = [
   idep_vulkan_runtime,
   idep_vulkan_util,
   idep_vulkan_wsi,
+  idep_libpoly,
 ]
 
 pvr_flags = [
@@ -156,6 +187,7 @@ foreach arch : ['rogue']
     'powervr_@0@'.format(arch),
     per_arch_files,
     include_directories : [
+      inc_poly,
       pvr_includes,
       inc_imagination,
       inc_include,
@@ -179,8 +211,9 @@ endforeach
 
 libvulkan_powervr_mesa = shared_library(
   'vulkan_powervr_mesa',
-  [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h],
+  [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h, pvr_poly_nir],
   include_directories : [
+    inc_poly,
     pvr_includes,
     inc_imagination,
     inc_include,
@@ -195,6 +228,7 @@ libvulkan_powervr_mesa = shared_library(
     libpowervr_pdsc_precomp,
     libpowervr_uscgen,
     libvulkan_wsi,
+    libpoly_nir,
   ],
   dependencies : [
     pvr_deps,

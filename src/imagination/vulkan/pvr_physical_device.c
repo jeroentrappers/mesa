@@ -600,6 +600,16 @@ static void pvr_physical_device_get_supported_features(
       /* VK_KHR_internally_synchronized_queues */
       .internallySynchronizedQueues = true,
    };
+
+   /*
+    * apple-g4p (2026-12-02): G4P_POLYPIPE=1 advertises geometry shaders and tessellation for the poly (compute
+    * emulation) bring-up: pipeline creation compiles and A8-encodes every emulation variant, logs them and then
+    * fails (pvr_arch_pipeline.c pvr_poly_pipeline_check). Not by default.
+    */
+   if (getenv("G4P_POLYPIPE")) {
+      features->geometryShader = true;
+      features->tessellationShader = true;
+   }
 }
 
 static uint32_t get_api_version(void)
@@ -1058,6 +1068,23 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_STORAGE_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = PVR_MAX_DYNAMIC_BUFFERS,
    };
+
+   /* apple-g4p (2026-12-02): G4P_POLYPIPE=1: the Vulkan minimum limits of geometry shaders and tessellation */
+   if (getenv("G4P_POLYPIPE")) {
+      properties->maxTessellationGenerationLevel = 64U;
+      properties->maxTessellationPatchSize = 32U;
+      properties->maxTessellationControlPerVertexInputComponents = 64U;
+      properties->maxTessellationControlPerVertexOutputComponents = 64U;
+      properties->maxTessellationControlPerPatchOutputComponents = 120U;
+      properties->maxTessellationControlTotalOutputComponents = 2048U;
+      properties->maxTessellationEvaluationInputComponents = 64U;
+      properties->maxTessellationEvaluationOutputComponents = 64U;
+      properties->maxGeometryShaderInvocations = 32U;
+      properties->maxGeometryInputComponents = 64U;
+      properties->maxGeometryOutputComponents = 64U;
+      properties->maxGeometryOutputVertices = 256U;
+      properties->maxGeometryTotalOutputComponents = 1024U;
+   }
 
    if (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) {
       snprintf(properties->deviceName,

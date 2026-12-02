@@ -279,6 +279,11 @@ VkResult PVR_PER_ARCH(pds_compute_shader_create_and_upload)(
 #   define pvr_arch_pds_compute_shader_create_and_upload \
       PVR_PER_ARCH(pds_compute_shader_create_and_upload)
 
+/* apple-g4p (2026-12-02): G4P_POLYCHECK=1, pvr_arch_pipeline.c */
+void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device);
+
+#   define pvr_arch_poly_check_kernels PVR_PER_ARCH(poly_check_kernels)
+
 #endif /* PVR_PER_ARCH */
 
 #endif /* PVR_DEVICE_H */

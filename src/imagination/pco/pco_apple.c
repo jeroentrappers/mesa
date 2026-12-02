@@ -133,8 +133,13 @@ static void emit(struct apple_enc *e, const uint16_t *w, unsigned n)
 
 static pco_igrp *cur_igrp; /* the group being encoded, for unsupported() */
 
+/* apple-g4p (2026-12-02): the first refusal of a compile, for G4P_POLYCHECK / G4P_POLYPIPE (the caller clears it) */
+__thread char pco_apple_refusal[96];
+
 static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
 {
+   if (!e->failed && !pco_apple_refusal[0])
+      snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "%s (%u)", what, arg);
    /* Mesa's internal shaders (clears, copies, ...) are not all encodable yet: only the application's are errors */
    if (!e->failed && !e->shader->is_internal) {
       mesa_loge("pco/apple: %s (%u) not encodable yet: %s shader '%s' left in Rogue encoding (does not run on the A8)",
