@@ -2876,6 +2876,27 @@ void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
 }
 
 /*
+ * apple-g4p (2026-12-02): a render's clear load op on a layered framebuffer (the A8 renders layer 0 only): layer 0 by
+ * the background clear (as for one layer), the other layers as deferred transfer fills, instead of a geometry clear
+ * at the start of the render (CTS image_clearing clear_color_attachment.multiple_layers / cube_layers hit the 2 s
+ * GPU timeout before the geometry clear was fixed). Returns false when the deferred clear could not be added.
+ */
+bool pvr_clear_attachments_render_init_layers(struct pvr_cmd_buffer *cmd_buffer,
+                                              const VkClearAttachment *attachment,
+                                              const VkClearRect *rect)
+{
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: render-init clear of layers %u+%u: layer 0 by background, the rest deferred",
+                rect->baseArrayLayer, rect->layerCount);
+   VkResult result = pvr_add_deferred_rta_clear(cmd_buffer, attachment, rect, true);
+   if (result != VK_SUCCESS) {
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+      return false;
+   }
+   return true;
+}
+
+/*
  * apple-g4p (re/GPU-BRINGUP.md 9.58): the attachment-clear draw uses Mesa's Rogue-encoded static clear programs,
  * which hang the A8. A full-screen colour clear before anything is drawn in this render (Zink's glClear at the
  * start of a frame) becomes the render's clear load op instead: the clear colour is stored and the attachment

@@ -3762,9 +3762,13 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
    /* If this is single-layer fullscreen, we already do the clears in
     * pvr_sub_cmd_gfx_job_init().
     */
-   if (pvr_is_render_area_tile_aligned(cmd_buffer, iview) && layers == 1) {
+   const bool tile_aligned = pvr_is_render_area_tile_aligned(cmd_buffer, iview);
+   if (tile_aligned && layers == 1) {
       return;
    }
+   /* apple-g4p (2026-12-02): G4P_RIDEFER=1: layered clear load ops by background + deferred fills (pvr_blit.c) */
+   const bool apple_defer = cmd_buffer->device->ws->features.apple_usc && tile_aligned && layers > 1 &&
+                            getenv("G4P_RIDEFER");
 
    image_aspect = vk_format_aspects(vk_format);
    assert((image_aspect & ~dsc_aspect_flags) == 0);
@@ -3798,6 +3802,12 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
       };
 
       assert(iview_idx < info->clear_value_count);
+
+      if (apple_defer) {
+         /* layer 0 stays with the background clear: the index-list bit is not set */
+         pvr_clear_attachments_render_init_layers(cmd_buffer, &clear_attachment, &rect);
+         return;
+      }
 
       pvr_clear_attachments_render_init(cmd_buffer, &clear_attachment, &rect);
 
