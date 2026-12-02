@@ -956,6 +956,13 @@ static bool apple_img_span(const struct pvr_image *img,
     * fell back to hung the A8: GLES3.1 copy_image ..._to_texture3d, "render did not finish")
     */
    const bool is3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+   /*
+    * G4P_CPUXFER=1 (2026-12-02, debugging): no compute word copies, every copy / blit / clear on the CPU transfer path
+    * (on the laptop's no-op drm-shim the compute jobs do not run, the CPU path does: copy / blit / clear results
+    * there become meaningful for linear images too)
+    */
+   if (getenv("G4P_CPUXFER"))
+      return false;
    if (img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 ||
        vk_format_is_compressed(img->vk.format) || vk_format_is_depth_or_stencil(img->vk.format) ||
        (off.z && !is3d) || (is3d && getenv("G4P_NO3DCOPY")))
@@ -1645,13 +1652,22 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
    uint32_t packed = 0;
 
    if (!cmd_buffer->device->ws->features.apple_usc || vk_format_get_blocksize(img->vk.format) != 4 ||
-       img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 || vk_format_is_compressed(img->vk.format) ||
+       getenv("G4P_CPUXFER") /* apple_img_span */ || img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 || vk_format_is_compressed(img->vk.format) ||
        vk_format_is_depth_or_stencil(img->vk.format) || img->vk.image_type == VK_IMAGE_TYPE_3D)
       return false;
-   if (util_format_is_pure_integer(pf))
+   if (util_format_is_pure_integer(pf)) {
       util_format_pack_rgba(pf, &packed, color->uint32, 1);
-   else
+   } else if (util_format_is_scaled(pf) && !getenv("G4P_SCALEDCLEARF")) {
+      /* USCALED / SSCALED: integer clear values, as the CPU fill (pvr_arch_job_transfer.c apple_cpu_transfer) */
+      const struct util_format_description *d = util_format_description(pf);
+      const bool sgn = d->channel[util_format_get_first_non_void_channel(pf)].type == UTIL_FORMAT_TYPE_SIGNED;
+      float c[4];
+      for (unsigned i = 0; i < 4; i++)
+         c[i] = sgn ? (float)color->int32[i] : (float)color->uint32[i];
+      util_format_pack_rgba(pf, &packed, c, 1);
+   } else {
       util_format_pack_rgba(pf, &packed, color->float32, 1);
+   }
    *result = VK_SUCCESS;
    const uint32_t levels = vk_image_subresource_level_count(&img->vk, range);
    const uint32_t layers = vk_image_subresource_layer_count(&img->vk, range);
@@ -1766,7 +1782,7 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
     * apple-g4p: the transfer queue's fragment programs are not encodable for the A8 yet; word-aligned buffer copies
     * and fills run as compute jobs instead
     */
-   if (cmd_buffer->device->ws->features.apple_usc &&
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_CPUXFER") /* apple_img_span */ &&
        !((src_addr.addr + src_offset) & 3) && !((dst_addr.addr + dst_offset) & 3) && !(size & 3)) {
       return pvr_arch_apple_buffer_op(cmd_buffer,
                                       is_fill ? PVR_DEV_ADDR_INVALID

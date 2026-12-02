@@ -6225,6 +6225,16 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
          for (unsigned i = 0; i < 4; i++)
             c[i] = cmd->clear_color[i].ui;
          util_format_pack_rgba(dpf, texel, c, 1);
+      } else if (util_format_is_scaled(dpf) && !getenv("G4P_SCALEDCLEARF")) {
+         /*
+          * 2026-12-02: USCALED / SSCALED clear values come as integers (the CTS gives them in uint32 / int32, its
+          * channel class for scaled is integer, and checks the stored integers); G4P_SCALEDCLEARF=1: as floats
+          */
+         const bool sgn = dd->channel[util_format_get_first_non_void_channel(dpf)].type == UTIL_FORMAT_TYPE_SIGNED;
+         float c[4];
+         for (unsigned i = 0; i < 4; i++)
+            c[i] = sgn ? (float)cmd->clear_color[i].i : (float)cmd->clear_color[i].ui;
+         util_format_pack_rgba(dpf, texel, c, 1);
       } else {
          float c[4];
          for (unsigned i = 0; i < 4; i++)

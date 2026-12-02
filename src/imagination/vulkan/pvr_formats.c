@@ -246,10 +246,71 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    return NULL;
 }
 
+/*
+ * apple-g4p (2026-12-02): transfer-only formats. Every A8 copy / blit / clear that the compute word copies
+ * (rogue/pvr_blit.c apple_copy_layers, apple_clear_color_range) do not take runs on the CPU per texel through
+ * util_format (pvr_arch_job_transfer.c apple_cpu_transfer), any texel size up to 16 bytes, linear or twiddled. So a
+ * colour format the texture / PBE state cannot hold (no pvr_format_table entry, or one without texture / render
+ * binds: the swizzled 4/5/6-bit packs, the 3-byte RGB8 / BGR8, BGRA8 snorm / int, A2R10G10B10 int, USCALED /
+ * SSCALED...) can still be a transfer source / destination and blit source / destination (as lavapipe offers its
+ * formats: util_format packs and unpacks them). Single plane, 1x1 blocks, channels of at most 32 bits (no R64),
+ * core formats only (no YCbCr / 10X6 packs), no depth / stencil (the A8 depth path is D32F only).
+ * G4P_NOXFERFMT=1: not offered (as before).
+ */
+static bool pvr_apple_xfer_only_format(const struct pvr_physical_device *pdevice, VkFormat vk_format)
+{
+   if (!pdevice->ws->features.apple_usc || getenv("G4P_NOXFERFMT"))
+      return false;
+   if (vk_format <= VK_FORMAT_UNDEFINED || vk_format >= VK_FORMAT_G8B8G8R8_422_UNORM ||
+       vk_format_is_depth_or_stencil(vk_format) || vk_format_is_compressed(vk_format) ||
+       vk_format_get_ycbcr_info(vk_format) || vk_format_get_plane_count(vk_format) != 1)
+      return false;
+   const enum pipe_format pf = vk_format_to_pipe_format(vk_format);
+   if (pf == PIPE_FORMAT_NONE)
+      return false;
+   const struct util_format_description *d = util_format_description(pf);
+   if (!d || d->block.width != 1 || d->block.height != 1 || d->block.depth != 1 || d->block.bits % 8 ||
+       d->block.bits > 128 || (d->colorspace != UTIL_FORMAT_COLORSPACE_RGB && d->colorspace != UTIL_FORMAT_COLORSPACE_SRGB))
+      return false;
+   for (unsigned c = 0; c < d->nr_channels; c++)
+      if (d->channel[c].size > 32)
+         return false;
+   const struct util_format_pack_description *pk = util_format_pack_description(pf);
+   const struct util_format_unpack_description *up = util_format_unpack_description(pf);
+   if (!pk || !up || !up->unpack_rgba)
+      return false;
+   if (util_format_is_pure_uint(pf))
+      return pk->pack_rgba_uint != NULL;
+   if (util_format_is_pure_sint(pf))
+      return pk->pack_rgba_sint != NULL;
+   return pk->pack_rgba_float != NULL;
+}
+
+static VkFormatFeatureFlags2
+pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
+                                  VkFormat vk_format,
+                                  VkImageTiling vk_tiling);
+
 static VkFormatFeatureFlags2
 pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                                VkFormat vk_format,
                                VkImageTiling vk_tiling)
+{
+   const VkFormatFeatureFlags2 flags = pvr_get_image_format_features2_hw(pdevice, vk_format, vk_tiling);
+   if (flags || !pvr_apple_xfer_only_format(pdevice, vk_format))
+      return flags;
+   /* transfer-only (above): the CPU path filters linearly what is not integer */
+   VkFormatFeatureFlags2 xfer = VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                                VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
+   if (!vk_format_is_int(vk_format))
+      xfer |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+   return xfer;
+}
+
+static VkFormatFeatureFlags2
+pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
+                                  VkFormat vk_format,
+                                  VkImageTiling vk_tiling)
 {
    VkFormatFeatureFlags2 flags = 0;
 
@@ -497,6 +558,15 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
    const struct util_format_description *desc;
    VkFormatFeatureFlags2 flags = 0;
 
+   /*
+    * apple-g4p (2026-12-02): every USCALED / SSCALED format as a vertex format: the vertex shader unpacks the integer
+    * channels in arithmetic (pco_nir_pvfio.c apple_unpack_int_channels: bit extract, u2f / i2f), as it does for the
+    * table's R8G8_SSCALED and 10:10:10:2 scaled entries. G4P_NOSCALEDVTX=1 or G4P_NOXFERFMT=1: the table's only.
+    */
+   if (pdevice->ws->features.apple_usc && vk_format_is_scaled(vk_format) && vk_format < VK_FORMAT_G8B8G8R8_422_UNORM &&
+       !getenv("G4P_NOSCALEDVTX") && !getenv("G4P_NOXFERFMT"))
+      return VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
    if (!pvr_format)
       return 0;
@@ -588,8 +658,9 @@ static void pvr_get_drm_format_modifier_properties_list(
     * they differ.
     */
    VkDrmFormatModifierPropertiesListEXT *p = (void *)ext;
+   /* apple-g4p: transfer-only formats (pvr_apple_xfer_only_format) offer no modifier */
    const VkFormatFeatureFlags2 linear_features =
-      pvr_get_image_format_features2(pdevice, vk_format, VK_IMAGE_TILING_LINEAR);
+      pvr_get_image_format_features2_hw(pdevice, vk_format, VK_IMAGE_TILING_LINEAR);
 
    /* We support LINEAR only yet */
    if (!linear_features) {
@@ -720,7 +791,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    VkImageTiling tiling = info->tiling;
    VkResult result;
 
-   if (!pvr_format) {
+   if (!pvr_format && !pvr_apple_xfer_only_format(pdevice, info->format)) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
    }
@@ -766,6 +837,11 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
          result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
          goto err_unsupported_format;
       }
+      /* apple-g4p: no modifier for transfer-only formats (pvr_get_drm_format_modifier_properties_list) */
+      if (!pvr_get_image_format_features2_hw(pdevice, info->format, tiling)) {
+         result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         goto err_unsupported_format;
+      }
    }
 
    tiling_features2 =
@@ -782,7 +858,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       if (usage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
           !vk_format_is_depth_or_stencil(info->format) &&
-          !(pvr_format->bind & PVR_BIND_RENDER_TARGET)) {
+          (!pvr_format || !(pvr_format->bind & PVR_BIND_RENDER_TARGET))) {
 
          result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
          goto err_unsupported_format;
