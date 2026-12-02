@@ -53,6 +53,11 @@ struct pco_barrier_ctx {
  */
 static void apple_barrier(nir_builder *b, unsigned wg_size, unsigned counter_offset, unsigned sequence_offset)
 {
+   /*
+    * cs-v7: G4P_TGBARSPINMAX=n bounds the arrival loop and the wait at n rounds each (a probe of this barrier that
+    * cannot hang: past the bound the program goes on, its results wrong); 0 / unset: unbounded as before
+    */
+   const unsigned cap = getenv("G4P_TGBARSPINMAX") ? (unsigned)strtoul(getenv("G4P_TGBARSPINMAX"), NULL, 0) : 0;
    const enum gl_access_qualifier acc = ACCESS_COHERENT | ACCESS_VOLATILE;
    nir_def *cnt = nir_imm_int(b, counter_offset), *seqo = nir_imm_int(b, sequence_offset);
    nir_def *seq = nir_load_shared(b, 1, 32, seqo, .align_mul = 4, .access = acc);
@@ -73,8 +78,16 @@ static void apple_barrier(nir_builder *b, unsigned wg_size, unsigned counter_off
        */
       nir_def *gid = nir_channel(b, nir_load_workgroup_id(b), 0);
       nir_def *tag = nir_ior_imm(b, nir_ishl_imm(b, nir_iand_imm(b, gid, 0x7fff), 16), 0x80000000u);
+      nir_variable *casit = cap ? nir_local_variable_create(b->impl, glsl_uint_type(), "apple_bar_cas") : NULL;
+      if (cap)
+         nir_store_var(b, casit, nir_imm_int(b, 0), 0x1);
       nir_push_loop(b);
       {
+         if (cap) { /* cs-v7: bounded (G4P_TGBARSPINMAX): a probe run cannot hang */
+            nir_def *k = nir_load_var(b, casit);
+            nir_break_if(b, nir_uge_imm(b, k, cap));
+            nir_store_var(b, casit, nir_iadd_imm(b, k, 1), 0x1);
+         }
          nir_def *w = nir_load_shared(b, 1, 32, cnt, .align_mul = 4, .access = acc);
          nir_def *base = nir_bcsel(b, nir_ieq(b, nir_iand_imm(b, w, 0xffff0000u), tag), w, tag);
          nir_def *r = nir_shared_atomic_swap(b, 32, cnt, w, nir_iadd_imm(b, base, 1),
@@ -93,8 +106,16 @@ static void apple_barrier(nir_builder *b, unsigned wg_size, unsigned counter_off
       }
       nir_pop_loop(b, NULL);
    }
+   nir_variable *spinit = cap ? nir_local_variable_create(b->impl, glsl_uint_type(), "apple_bar_spin") : NULL;
+   if (cap)
+      nir_store_var(b, spinit, nir_imm_int(b, 0), 0x1);
    nir_push_loop(b);
    {
+      if (cap) {
+         nir_def *k = nir_load_var(b, spinit);
+         nir_break_if(b, nir_uge_imm(b, k, cap));
+         nir_store_var(b, spinit, nir_iadd_imm(b, k, 1), 0x1);
+      }
       nir_def *now = nir_load_shared(b, 1, 32, seqo, .align_mul = 4, .access = acc);
       nir_break_if(b, nir_ine(b, now, seq));
    }
@@ -133,7 +154,12 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       ctx->cnt_seq_offset = info->shared_size;
       /* Reserve 2x 32-bit coeffs for the barrier and sequence counters. */
       info->shared_size += 2 * sizeof(uint32_t);
-      info->zero_initialize_shared_memory = true;
+      /*
+       * cs-v7: not for the A8 spin barrier (ctx->apple): its counter is tagged and needs no clearing, and a clearing
+       * loop (pco_nir.c apple_zero_shared_begin) racing with another task's arrival could lose it
+       */
+      if (!ctx->apple || getenv("G4P_TGBARSPINZERO"))
+         info->zero_initialize_shared_memory = true;
    }
 
    unsigned counter_offset = ctx->cnt_seq_offset;
@@ -230,6 +256,8 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
                                               &ctx);
 
    data->common.uses.barriers |= progress;
+   if (progress && ctx.apple && getenv("G4P_TGBARSPINMAX"))
+      NIR_PASS(_, shader, nir_lower_vars_to_ssa); /* the bound counters (apple_barrier) */
    if (ctx.apple_hw && (!progress || data->cs.apple_tgbar_tasks <= 1))
       data->cs.apple_tgbar_kick = 0; /* no barrier past one task left: the usual kick */
    /*
