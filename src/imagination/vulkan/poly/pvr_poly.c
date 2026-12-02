@@ -26,6 +26,7 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "util/macros.h"
 #include "vk_graphics_state.h"
+#include "vk_util.h"
 
 /*
  * Driver kernels
@@ -431,9 +432,16 @@ static void pvr_poly_lower_io(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
 
-   if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY)
+   /*
+    * apple-g4p (2026-12-02, M4): not the GS's inputs: poly reads them from memory at a computed address
+    * (poly_load_per_vertex_input), an indirect vertex index included; as if-else trees, every gl_in[i] of a loop
+    * repeated its input assembly and address arithmetic per possible index (the triangle fan rast VS)
+    */
+   if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_shader_in | nir_var_shader_out,
                UINT32_MAX);
+   else if (nir->info.stage == MESA_SHADER_GEOMETRY)
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_shader_out, UINT32_MAX);
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {
       nir_foreach_shader_in_variable (var, nir)
@@ -621,8 +629,12 @@ static bool pvr_poly_lower_global(nir_builder *b, nir_intrinsic_instr *intr, UNU
          return true;
       }
       const bool wide = bits == 64;
+      /* apple-g4p (2026-12-02, M4): constant loads stay reorderable, so CSE merges poly's repeated input reads */
+      const enum gl_access_qualifier acc =
+         nir_intrinsic_access(intr) |
+         (intr->intrinsic == nir_intrinsic_load_global_constant ? ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE : 0);
       nir_def *v = nir_load_global_2x32(b, wide ? 2 * nc : nc, wide ? 32 : bits, addr,
-                                        .access = nir_intrinsic_access(intr),
+                                        .access = acc,
                                         .align_mul = nir_intrinsic_align_mul(intr),
                                         .align_offset = nir_intrinsic_align_offset(intr));
       if (wide) {
@@ -692,6 +704,116 @@ static bool pvr_poly_lower_global(nir_builder *b, nir_intrinsic_instr *intr, UNU
 void pvr_poly_lower_memory(nir_shader *nir)
 {
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, pvr_poly_lower_global, nir_metadata_control_flow, NULL);
+}
+
+/*
+ * apple-g4p (2026-12-02, M4): what the pipeline knows of a draw as constants in the GS variants, the draw passing the
+ * same values: the input topology and the provoking vertex when not dynamic, the VS output mask (poly_vertex_params
+ * .outputs, a VS before the GS). poly reads all three at run time: its input assembly selects the vertex IDs of every
+ * topology of the class and each input read takes a popcount of the mask (no bit_count on the A8: a dozen ALU ops per
+ * read). The rast VS of a triangle fan GS (dEQP-VK.geometry.input.basic_primitive.triangle_fan) spilled 393 temps past
+ * the 96 homes above r31. Both the intrinsics and the parameter buffer loads poly's lower_id leaves in the rast VS
+ * (the buffer + the field's offset) fold.
+ */
+struct pvr_poly_static_state {
+   int topology; /* mesa_prim, -1: dynamic */
+   int provoking_last; /* -1: dynamic */
+   bool vs_outputs_known;
+   uint64_t vs_outputs;
+};
+
+/* a load of the @param buffer (poly's load_*_param_buffer_poly) at byte @offset */
+static bool pvr_poly_is_param_load(nir_intrinsic_instr *intr, nir_intrinsic_op param, unsigned offset, unsigned bits)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_constant && intr->intrinsic != nir_intrinsic_load_global)
+      return false;
+   if (intr->def.num_components != 1 || intr->def.bit_size != bits)
+      return false;
+   nir_instr *ai = nir_def_instr(intr->src[0].ssa);
+   if (ai->type != nir_instr_type_alu || nir_instr_as_alu(ai)->op != nir_op_iadd)
+      return false;
+   nir_alu_instr *add = nir_instr_as_alu(ai);
+   for (unsigned s = 0; s < 2; s++) {
+      nir_instr *base = nir_def_instr(add->src[s].src.ssa);
+      if (base->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(base)->intrinsic != param)
+         continue;
+      if (!nir_src_is_const(add->src[!s].src) || add->src[!s].swizzle[0] != 0)
+         continue;
+      return nir_src_as_uint(add->src[!s].src) == offset;
+   }
+   return false;
+}
+
+static bool pvr_poly_fold_static(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct pvr_poly_static_state *s = data;
+   nir_def *r;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   if (s->topology >= 0 &&
+       (intr->intrinsic == nir_intrinsic_load_input_topology_poly ||
+        pvr_poly_is_param_load(intr, nir_intrinsic_load_geometry_param_buffer_poly,
+                               offsetof(struct poly_geometry_params, input_topology), 32))) {
+      r = nir_imm_intN_t(b, s->topology, intr->def.bit_size);
+   } else if (s->provoking_last >= 0 && intr->intrinsic == nir_intrinsic_load_provoking_last) {
+      r = intr->def.bit_size == 1 ? nir_imm_bool(b, s->provoking_last)
+                                  : nir_imm_intN_t(b, s->provoking_last, intr->def.bit_size);
+   } else if (s->vs_outputs_known &&
+              pvr_poly_is_param_load(intr, nir_intrinsic_load_vertex_param_buffer_poly,
+                                     offsetof(struct poly_vertex_params, outputs), 64)) {
+      r = nir_imm_int64(b, s->vs_outputs);
+   } else {
+      return false;
+   }
+   nir_def_replace(&intr->def, r);
+   return true;
+}
+
+static void pvr_poly_fold_static_state(nir_shader *nir, const struct pvr_poly_static_state *s)
+{
+   bool progress = false;
+
+   if (s->topology < 0 && s->provoking_last < 0 && !s->vs_outputs_known)
+      return;
+   NIR_PASS(progress, nir, nir_shader_intrinsics_pass, pvr_poly_fold_static, nir_metadata_control_flow, (void *)s);
+   if (progress) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+}
+
+/*
+ * apple-g4p (2026-12-02, M4): GS invocations in the rast VS. poly runs them as a loop of the GS body
+ * (lower_gs_instancing) and the rast VS repeats it per output vertex; on the A8 a vertex program has no memory to
+ * spill to and its loop state (the selected outputs, the vertex counters, the loop's induction phis) took the homes
+ * above r31 past r127 (dEQP-VK.geometry.layered.*.invocation_per_layer, 107 temps spilled for 12 invocations).
+ * Unrolled, the counters are constants and the control flow goes: the top-level loops with an exact trip count of the
+ * invocation count are marked for pco's nir_opt_loop_unroll when the unrolled size stays under a cap.
+ */
+#define PVR_POLY_UNROLL_CAP 6144
+
+static void pvr_poly_mark_invocation_loops(nir_shader *nir, unsigned invocations)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   if (invocations <= 1)
+      return;
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_all, false);
+   foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+      if (node->type != nir_cf_node_loop)
+         continue;
+      nir_loop *loop = nir_cf_node_as_loop(node);
+      const nir_loop_info *li = loop->info;
+      if (!li || !li->exact_trip_count_known || li->max_trip_count != invocations ||
+          (uint64_t)li->instr_cost * invocations > PVR_POLY_UNROLL_CAP)
+         continue;
+      loop->control = nir_loop_control_unroll;
+   }
 }
 
 static void pvr_poly_finish(nir_shader *nir)
@@ -886,6 +1008,71 @@ static bool pvr_poly_rast_store_to_var(nir_builder *b, nir_intrinsic_instr *intr
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-02, M4): layered GS output. The A8 has no render target arrays (no gs_rta_support): a render
+ * draws one layer. A rast VS writing gl_Layer moves the vertices of primitives for other layers out of the clip volume
+ * (x = -2w: every vertex outside the same plane, the primitive is rejected), the layer drawn being PVR_POLY_PC_LAYER
+ * (0 until a render per layer exists: layer 0 then holds its own primitives only, not every layer's). gl_Layer is a
+ * per-primitive value written alike for each vertex of a primitive (the provoking one's counts), so each vertex's own
+ * value decides. The stores are poly's unconditional ones at the end of the program (store_output intrinsics).
+ */
+static bool pvr_poly_cull_other_layers(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *layer = NULL, *pos[4] = { NULL };
+   unsigned npos = 0;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output || !nir_src_is_const(intr->src[1]))
+            continue;
+         const gl_varying_slot loc = nir_intrinsic_io_semantics(intr).location + nir_src_as_uint(intr->src[1]);
+         if (loc == VARYING_SLOT_LAYER) {
+            if (layer)
+               return false; /* more than one store: not poly's form */
+            layer = intr;
+         } else if (loc == VARYING_SLOT_POS) {
+            if (npos == ARRAY_SIZE(pos))
+               return false;
+            pos[npos++] = intr;
+         }
+      }
+   }
+   if (!layer || !npos || layer->src[0].ssa->num_components != 1 || nir_intrinsic_component(layer) != 0)
+      return false;
+   for (unsigned i = 0; i < npos; i++) {
+      if (pos[i]->instr.block != layer->instr.block || pos[i]->src[0].ssa->bit_size != 32)
+         return false;
+   }
+
+   nir_builder b = nir_builder_create(impl);
+   b.cursor = nir_after_instr(&layer->instr);
+   nir_def *same = nir_ieq(&b, layer->src[0].ssa, pvr_poly_load_pc(&b, 32, PVR_POLY_PC_LAYER));
+   for (unsigned i = 0; i < npos; i++) {
+      nir_intrinsic_instr *st = pos[i];
+      const unsigned comp0 = nir_intrinsic_component(st);
+      nir_def *v = st->src[0].ssa;
+      nir_def *c[4];
+
+      /* after the layer's store, so both values are there */
+      nir_instr_move(b.cursor, &st->instr);
+      b.cursor = nir_before_instr(&st->instr);
+      for (unsigned k = 0; k < v->num_components; k++) {
+         const unsigned comp = comp0 + k;
+         nir_def *out = comp == 0 ? nir_imm_float(&b, -2.0f) : comp == 3 ? nir_imm_float(&b, 1.0f)
+                                                                        : nir_imm_float(&b, 0.0f);
+         c[k] = nir_bcsel(&b, same, nir_channel(&b, v, k), out);
+      }
+      nir_src_rewrite(&st->src[0], nir_vec(&b, c, v->num_components));
+      b.cursor = nir_after_instr(&st->instr);
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
 static bool pvr_poly_impl_empty(nir_shader *nir)
 {
    nir_foreach_block (block, nir_shader_get_entrypoint(nir)) {
@@ -905,6 +1092,12 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    nir_shader *tes = stages[MESA_SHADER_TESS_EVAL];
    nir_shader *gs = stages[MESA_SHADER_GEOMETRY];
    unsigned n = 0;
+   struct pvr_poly_static_state st = { -1, -1, false, 0 };
+
+   if (state && state->ia && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY))
+      st.topology = vk_topology_to_mesa(state->ia->primitive_topology);
+   if (state && state->rs && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX))
+      st.provoking_last = state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
 
    /* the VS as compute (before a TCS or a GS): vertex fetch, input assembly, outputs to memory */
    if (vs && (tcs || gs)) {
@@ -917,6 +1110,10 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
       NIR_PASS(_, vs, nir_opt_cse);
       NIR_PASS(_, vs, poly_nir_lower_sw_vs);
       nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
+      if (gs && !tes) {
+         st.vs_outputs_known = true;
+         st.vs_outputs = vs->info.outputs_written;
+      }
       if (info) {
          /* the mask poly_nir_lower_vs_before_gs lays the output buffer out by (poly_vertex_params.outputs) */
          info->vs_outputs = vs->info.outputs_written;
@@ -969,10 +1166,13 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          }
       }
 
+      const unsigned invocations = gs->info.gs.invocations;
+
       pvr_poly_lower_io(gs);
       NIR_PASS(_, gs, poly_nir_lower_gs, &count, &rast, &pre, &gs_info);
 
       pvr_poly_make_compute(gs, 1);
+      pvr_poly_fold_static_state(gs, &st);
       pvr_poly_finish(gs);
       out[n++] = (struct pvr_poly_variant){ "gs-main", gs };
       if (info) {
@@ -984,10 +1184,12 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
 
       if (count) {
          pvr_poly_make_compute(count, 1);
+         pvr_poly_fold_static_state(count, &st);
          pvr_poly_finish(count);
          out[n++] = (struct pvr_poly_variant){ "gs-count", count };
       }
       if (pre) {
+         pvr_poly_fold_static_state(pre, &st);
          pvr_poly_finish(pre);
          out[n++] = (struct pvr_poly_variant){ "gs-pre", pre };
       }
@@ -997,7 +1199,14 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
 
          pvr_poly_move_primitive_id_output(rast, slot);
          NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);
+         pvr_poly_fold_static_state(rast, &st);
          pvr_poly_finish(rast);
+         pvr_poly_mark_invocation_loops(rast, invocations);
+         {
+            const bool layered = pvr_poly_cull_other_layers(rast);
+            if (info)
+               info->rast_layered = layered;
+         }
          if (rv) {
             /* M3: the rast VS as the pipeline's vertex shader (pvr_arch_pipeline.c, G4P_POLYGS=1) */
             rv->prim_id_slot = writes_prim_id ? slot : VARYING_SLOT_MAX;

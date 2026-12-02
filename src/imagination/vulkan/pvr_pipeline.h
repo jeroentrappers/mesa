@@ -141,6 +141,7 @@ struct pvr_apple_poly_pipeline {
    uint64_t vs_outputs;             /* poly_vertex_params.outputs */
    uint8_t vbo_slot[PVR_MAX_VERTEX_INPUT_BINDINGS]; /* binding -> PVR_POLY_PC_VBO slot + 1 */
    uint32_t vbo_slots;
+   bool rast_layered; /* the rast VS writes gl_Layer (draws layer PVR_POLY_PC_LAYER only, M4) */
 };
 
 struct pvr_graphics_pipeline {

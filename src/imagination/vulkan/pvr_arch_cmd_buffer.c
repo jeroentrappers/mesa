@@ -10650,6 +10650,9 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       mesa_logw_once("apple-g4p: geometry shader draws with primitive restart: restart is not unrolled yet");
    if (state->xfb_state.apple_active)
       mesa_logw_once("apple-g4p: transform feedback with a geometry shader is not emulated yet");
+   /* M4: a layered GS draws layer 0's primitives only (PVR_POLY_PC_LAYER 0): no render per layer yet */
+   if (p->rast_layered && state->render_pass_info.rstate && state->render_pass_info.rstate->layers > 1)
+      mesa_logw_once("apple-g4p: geometry shader output to layers other than 0 is not drawn yet");
 
    const enum mesa_prim prim = pvr_apple_mesa_prim(dyn->ia.primitive_topology);
    const enum poly_gs_shape shape = (enum poly_gs_shape)p->gs_shape;

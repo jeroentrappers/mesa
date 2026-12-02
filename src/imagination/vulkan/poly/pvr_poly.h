@@ -37,6 +37,8 @@ struct vk_graphics_pipeline_state;
 #define PVR_POLY_PC_BASE_INSTANCE (PVR_POLY_PC_OFFSET + 56)
 #define PVR_POLY_PC_DRAW_ID (PVR_POLY_PC_OFFSET + 60)
 #define PVR_POLY_PC_VBO (PVR_POLY_PC_OFFSET + 64) /* 64-bit vertex buffer addresses, the used bindings in order */
+/* apple-g4p (2026-12-02, M4): the framebuffer layer this render draws (layered GS output: the rast VS culls the rest) */
+#define PVR_POLY_PC_LAYER (PVR_POLY_PC_VBO + 8 * PVR_MAX_VERTEX_INPUT_BINDINGS)
 #define PVR_POLY_PC_END (PVR_POLY_PC_OFFSET + PVR_APPLE_POLY_PC_SIZE)
 
 #define PVR_POLY_MAX_VARIANTS 8
@@ -55,6 +57,7 @@ struct pvr_poly_build_info {
    uint8_t vbo_slot[PVR_MAX_VERTEX_INPUT_BINDINGS];
    unsigned vbo_slots;
    unsigned rast_outputs_unmatched; /* rast VS outputs without a plain GS output variable (given vec4 ones) */
+   bool rast_layered; /* the rast VS writes gl_Layer: it culls primitives of layers other than PVR_POLY_PC_LAYER */
 };
 
 struct pvr_poly_variant {

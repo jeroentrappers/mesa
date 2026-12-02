@@ -3847,6 +3847,7 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    p->vs_outputs = info.vs_outputs;
    memcpy(p->vbo_slot, info.vbo_slot, sizeof(p->vbo_slot));
    p->vbo_slots = info.vbo_slots;
+   p->rast_layered = info.rast_layered;
 
    result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, vs, "vs-compute", &p->vs);
    if (result != VK_SUCCESS)
@@ -3871,11 +3872,11 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
 
    if (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG"))
       mesa_loge("g4p poly: pipeline %p: GS mode %u shape %u max_indices %u count_words %u%s%s, VS outputs %#" PRIx64
-                ", %u vertex buffers, primitive ID slot %d, %u rast outputs as vec4",
+                ", %u vertex buffers, primitive ID slot %d, %u rast outputs as vec4%s",
                 (void *)gfx_pipeline, info.gs.mode, info.gs.shape, info.gs.max_indices, info.gs.count_words,
                 info.gs.xfb ? ", xfb (not emulated)" : "", info.gs_main_empty ? ", main empty" : "",
                 info.vs_outputs, info.vbo_slots, info.prim_id_slot == VARYING_SLOT_MAX ? -1 : (int)info.prim_id_slot,
-                info.rast_outputs_unmatched);
+                info.rast_outputs_unmatched, info.rast_layered ? ", layered (draws layer 0)" : "");
    return VK_SUCCESS;
 }
 
