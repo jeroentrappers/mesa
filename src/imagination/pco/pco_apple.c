@@ -1483,6 +1483,30 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          EMIT(e, 0x004d);
          return true;
       }
+      /*
+       * 2026-12-02 (G4P_VSATOM=1, untested on the device): vertex programs (the TES as VS / GS rast VS of the
+       * geometry / tessellation emulation, application SSBO atomics). Vertex loads and stores take the compute words
+       * (W0 2510, destination 0x0500 | 2 d, bank 3), so the compute atomic as is, the address / value copied to three
+       * scratch registers named by the address field (0x6000 | 2 a, as the fragment probe above): r0..r2 are not the
+       * encoder's in vertex programs.
+       */
+      if (e->shader->stage == MESA_SHADER_VERTEX && getenv("G4P_VSATOM") && aop != PCO_ATOM_OP_CMPXCHG &&
+          aop <= PCO_ATOM_OP_XOR && d <= APPLE_MAX_REG && lo + 2 <= APPLE_MAX_REG && !ref_has_mods(ad)) {
+         const unsigned a3 = e->nscratch;
+         if (a3 + 3 > APPLE_MAX_REG + 1)
+            return false;
+         e->max_temp = MAX2(e->max_temp, MAX2(a3 + 3, d + 1));
+         for (unsigned c = 0; c < 3; c++)
+            enc_alu2(e, reg_word(e, a3 + c), lo + c, lo + c, ALU_OR);
+         if (aop)
+            EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * d), (uint16_t)(0x6100 | 2 * a3), (uint16_t)(aop << 9));
+         else
+            EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * d), (uint16_t)(0x6000 | 2 * a3));
+         EMIT(e, 0x004d);
+         if (d < 64)
+            e->kmask &= ~(1ull << d);
+         return true;
+      }
       if (!e->cs || getenv("G4P_NOATOMIC") || aop == PCO_ATOM_OP_CMPXCHG || aop > PCO_ATOM_OP_XOR || d == ~0U ||
           d > APPLE_MAX_REG || lo == ~0U || lo + 2 > APPLE_MAX_REG || ref_has_mods(ad))
          return false;

@@ -54,6 +54,8 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 /* apple-g4p: temporaries taken off the register-allocation limits (thread-local), for the encoder's retry */
 extern __thread unsigned pco_apple_temp_cut;
 extern __thread char pco_apple_refusal[96];
+/* apple-g4p (2026-12-02): compute programs spill vectors too (thread-local; the poly emulation's programs) */
+extern __thread bool pco_apple_vecspill_cs;
 
 pco_data *pco_shader_data(pco_shader *shader);
 

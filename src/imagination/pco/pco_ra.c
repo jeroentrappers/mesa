@@ -391,6 +391,13 @@ static void setup_spill_base(pco_shader *shader,
  */
 __thread unsigned pco_apple_temp_cut;
 
+/*
+ * apple-g4p (2026-12-02): vector spilling for compute programs as well, for the compiles that set it (the
+ * geometry / tessellation emulation's kernels and variants, pvr_arch_pipeline.c: their vectors are pointers and
+ * poly's structs); other compute programs keep G4P_VECSPILL_CS=1.
+ */
+__thread bool pco_apple_vecspill_cs;
+
 /* apple-g4p: the reload registers r0..r2 an instruction already uses as a destination */
 static unsigned apple_reload_busy_dst(pco_instr *instr)
 {
@@ -1303,8 +1310,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             : 26;
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
           (ctx->vspill_done || ctx->allocable_temps >= apple_grow_max) && !getenv("G4P_NOVECSPILL") &&
-          /* vertex / fragment only (verified there); G4P_VECSPILL_CS=1: compute too */
-          (func->parent_shader->stage != MESA_SHADER_COMPUTE || getenv("G4P_VECSPILL_CS"))) {
+          /* vertex / fragment only (verified there); G4P_VECSPILL_CS=1 or pco_apple_vecspill_cs: compute too */
+          (func->parent_shader->stage != MESA_SHADER_COMPUTE || pco_apple_vecspill_cs || getenv("G4P_VECSPILL_CS"))) {
          /*
           * apple-g4p (2026-12-02): nothing scalar left to spill at the cap: a vector (spill_vec_home). Candidates are
           * vectors that are not part of a bigger one (overrides) and not made by vector spilling; the cost is the

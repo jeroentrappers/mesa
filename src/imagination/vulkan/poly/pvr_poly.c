@@ -463,6 +463,80 @@ static void pvr_poly_make_compute(nir_shader *nir, unsigned wg)
       exec_node_remove(&var->node);
 }
 
+/*
+ * apple-g4p (2026-12-02): gl_PrimitiveID between the rasterised vertex stage (the GS rast VS, the TES as VS) and the
+ * FS. pvr gives vertex outputs and fragment inputs a slot only in VAR0..VAR31 (pvr_alloc_vs_varyings /
+ * pvr_alloc_fs_varyings; nir_lower_sysvals_to_varyings makes the FS's gl_PrimitiveID a VARYING_SLOT_PRIMITIVE_ID
+ * input), so both sides move it to the first VAR slot the pre-rasterisation stage leaves free, flat: the slot is
+ * computed from the GS's (TES's) outputs_written on both sides.
+ */
+gl_varying_slot pvr_poly_primitive_id_slot(uint64_t outputs_written)
+{
+   uint32_t used = (uint32_t)(outputs_written >> VARYING_SLOT_VAR0);
+
+   return used == ~0u ? VARYING_SLOT_MAX : VARYING_SLOT_VAR0 + ffs(~used) - 1;
+}
+
+static bool pvr_poly_move_primitive_id_io(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const gl_varying_slot *slot = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output && intr->intrinsic != nir_intrinsic_load_input &&
+       intr->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location != VARYING_SLOT_PRIMITIVE_ID)
+      return false;
+   sem.location = *slot;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   return true;
+}
+
+/* the rasterised vertex stage's VARYING_SLOT_PRIMITIVE_ID output (io intrinsics and variable) to @slot, flat */
+static void pvr_poly_move_primitive_id_output(nir_shader *nir, gl_varying_slot slot)
+{
+   if (!(nir->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) || slot == VARYING_SLOT_MAX)
+      return;
+   nir_foreach_shader_out_variable (var, nir) {
+      if (var->data.location == VARYING_SLOT_PRIMITIVE_ID) {
+         var->data.location = slot;
+         var->data.interpolation = INTERP_MODE_FLAT;
+      }
+   }
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, pvr_poly_move_primitive_id_io, nir_metadata_all, &slot);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
+/*
+ * The FS side (variables, before pco_preprocess_nir): gl_PrimitiveID (an input variable or the system value) as a
+ * flat input at @slot = pvr_poly_primitive_id_slot(outputs_written of the GS, or of the TES without a GS).
+ */
+static bool pvr_poly_fs_primitive_id_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_primitive_id)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_var(b, data));
+   return true;
+}
+
+void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot)
+{
+   nir_variable *var = nir_find_variable_with_location(fs, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID);
+
+   if (slot == VARYING_SLOT_MAX)
+      return;
+   if (!var && !BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID))
+      return;
+   if (!var)
+      var = nir_create_variable_with_location(fs, nir_var_shader_in, VARYING_SLOT_PRIMITIVE_ID, glsl_uint_type());
+   var->data.location = slot;
+   var->data.interpolation = INTERP_MODE_FLAT;
+   NIR_PASS(_, fs, nir_lower_system_values);
+   NIR_PASS(_, fs, nir_shader_intrinsics_pass, pvr_poly_fs_primitive_id_sysval, nir_metadata_control_flow, var);
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+}
+
 unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                                  const struct vk_graphics_pipeline_state *state,
                                  struct pvr_poly_variant out[PVR_POLY_MAX_VARIANTS])
@@ -510,6 +584,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          out[n++] = (struct pvr_poly_variant){ "tes-compute", tes };
       } else {
          NIR_PASS(_, tes, poly_nir_lower_tes, true);
+         pvr_poly_move_primitive_id_output(tes, pvr_poly_primitive_id_slot(tes->info.outputs_written));
          pvr_poly_finish(tes);
          out[n++] = (struct pvr_poly_variant){ "tes-vs", tes };
       }
@@ -536,6 +611,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          out[n++] = (struct pvr_poly_variant){ "gs-pre", pre };
       }
       if (rast) {
+         pvr_poly_move_primitive_id_output(rast, pvr_poly_primitive_id_slot(rast->info.outputs_written));
          NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);
          pvr_poly_finish(rast);
          out[n++] = (struct pvr_poly_variant){ "gs-rast-vs", rast };

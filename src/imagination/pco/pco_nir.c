@@ -761,6 +761,40 @@ static bool apple_lower_subgroups1(nir_builder *b, nir_intrinsic_instr *intr, UN
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-02): pco allocates 32-bit registers only (pco_ra_func: only_32bit) and widens 8 / 16-bit
+ * constants to 32 bits (trans_const); poly's GS wrapper counts invocations in a uint16_t (poly_nir_lower_gs), which
+ * left 16-bit phis and integer ALU ops that back-propagation (mov 16 <- 32) and RA asserted on. Integer ALU ops and
+ * phis narrower than 32 bits run in 32 bits; conversions stay (u2u16 truncates, u2u32 zero-extends as before).
+ */
+static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type == nir_instr_type_phi) {
+      const nir_phi_instr *phi = nir_instr_as_phi(instr);
+      return phi->def.bit_size > 1 && phi->def.bit_size < 32 ? 32 : 0;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (info->is_conversion || nir_op_is_vec_or_mov(alu->op))
+      return 0;
+
+   unsigned bits = alu->def.bit_size;
+   nir_alu_type t = info->output_type;
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (nir_src_bit_size(alu->src[i].src) > 1 && nir_src_bit_size(alu->src[i].src) < 32) {
+         bits = nir_src_bit_size(alu->src[i].src);
+         t = info->input_types[i];
+      }
+   }
+   if (bits <= 1 || bits >= 32)
+      return 0;
+   t = nir_alu_type_get_base_type(t);
+   return t == nir_type_int || t == nir_type_uint ? 32 : 0;
+}
+
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -894,6 +928,8 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp,
             UINT32_MAX);
+
+   NIR_PASS(_, nir, nir_lower_bit_size, apple_widen_small_int_cb, NULL);
 
    pco_nir_opt(ctx, nir, data, true);
    NIR_PASS(_, nir, nir_opt_idiv_const, 32);
@@ -2063,8 +2099,18 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
        * 9.69: a left shift by a register has no A8 form (only by constants): x * 2^n, 2^n as the f32 bits
        * (n + 127) << 23 converted to an integer (exact for n = 0..31)
        */
-      if (nir_src_is_const(alu->src[1].src))
-         return false;
+      if (nir_src_is_const(alu->src[1].src)) {
+         /*
+          * 2026-12-02: a constant amount of 32 or more (NIR shifts take the amount mod 32): the 64-bit shifts
+          * nir_lower_int64 makes after the last algebraic round (poly's tessellator / indirect kernels) left
+          * ishl x, 32, and the A8's constant form stops at 31 (refused: shift (54))
+          */
+         const uint32_t k = nir_alu_src_as_uint(alu->src[1]);
+         if (k < 32)
+            return false;
+         r = (k & 31) ? nir_ishl_imm(b, a, k & 31) : a;
+         break;
+      }
       nir_def *n = nir_iand_imm(b, nir_ssa_for_alu_src(b, alu, 1), 31);
       nir_def *p = nir_f2u32(b, nir_ishl_imm(b, nir_iadd_imm(b, n, 127), 23));
       r = nir_imul(b, a, p);

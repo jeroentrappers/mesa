@@ -3429,6 +3429,8 @@ static void pvr_poly_compile_report(struct pvr_device *device,
       nir_print_shader(nir, stderr);
    pvr_postprocess_shader_data(&data, nir, ci, layout, NULL);
 
+   /* apple-g4p (2026-12-02): vectors spill in the emulation's compute programs too; G4P_POLY_NOVECSPILL=1: not */
+   pco_apple_vecspill_cs = !getenv("G4P_POLY_NOVECSPILL");
    pco_apple_refusal[0] = 0;
    s = pco_trans_nir(pco_ctx, nir, &data, mem_ctx);
    if (!s) {
@@ -3471,6 +3473,7 @@ static void pvr_poly_compile_report(struct pvr_device *device,
       mesa_loge("g4p polycheck: %s %s: encoded, temps %u, spilled %u, spill rounds %u, retries %u, %u bytes", kind, name,
                 d->common.temps, d->common.spilled_temps, d->common.apple_spill_rounds, retries,
                 pco_shader_binary_size(s));
+   pco_apple_vecspill_cs = false;
    ralloc_free(mem_ctx);
 }
 
