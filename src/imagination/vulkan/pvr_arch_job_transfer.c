@@ -6101,6 +6101,28 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
    return o | extra;
 }
 
+/* 2026-12-02: 3D sources whose slices the CPU blit can address from the pointer apple_surface_ptr() gave */
+static bool apple_texel_z_ok(const struct pvr_transfer_cmd_surface *surf)
+{
+   return (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_3DSLICES") && !getenv("G4P_NONATIVE3D")) ||
+          (surf->mem_layout == PVR_MEMLAYOUT_LINEAR && surf->apple_z_set);
+}
+
+/*
+ * 2026-12-02: texel (x, y) of slice z (z < 0: the surface's own slice) from the pointer apple_surface_ptr() gave: the
+ * level's base for the measured 3D order, the z_position slice for linear 3D surfaces
+ */
+static const uint8_t *apple_texel_z(const struct pvr_transfer_cmd_surface *surf, const uint8_t *p, uint32_t x,
+                                    uint32_t y, int32_t z, uint32_t slot)
+{
+   if (z < 0)
+      return p + apple_texel(surf, x, y) * slot;
+   if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
+      return p + apple_texel3(surf, x, y, (uint32_t)z) * slot;
+   const int64_t dz = (int64_t)z - (int64_t)floorf(surf->apple_z);
+   return p + dz * (int64_t)surf->height * surf->stride * slot + apple_texel(surf, x, y) * slot;
+}
+
 static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf, uint32_t *bpp)
 {
    const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_NONATIVE3D");
@@ -6316,6 +6338,17 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
    const unsigned ss = MAX2(src->surface.sample_count, 1), ds = MAX2(cmd->dst.sample_count, 1);
    const bool linear = src->filter == PVR_FILTER_LINEAR && !depth && !integer && ss == 1;
    const int32_t sw = src->surface.width, sh = src->surface.height;
+   /*
+    * 2026-12-02: a linear blit from a 3D source also filters between its slices: z_position is the source slice
+    * range's midpoint for this destination slice (pvr_blit.c), so the two nearest slices are blended by its fraction
+    * (CTS blit_image 3d *_linear: the slice at floor(z) alone failed). G4P_NOBLITZ=1: the one slice, as before.
+    */
+   const int32_t sd = (int32_t)MAX2(src->surface.depth, 1);
+   const bool lz = linear && sd > 1 && apple_texel_z_ok(&src->surface) && !getenv("G4P_NOBLITZ");
+   const float gz = (src->surface.apple_z_set ? src->surface.apple_z : src->surface.z_position) - 0.5f;
+   const int32_t iz = (int32_t)floorf(gz);
+   const float wz = lz ? gz - iz : 0.0f;
+   const int32_t zl[2] = { CLAMP(iz, 0, sd - 1), CLAMP(iz + 1, 0, sd - 1) };
 
    for (uint32_t m = 0; m < src->mapping_count; m++) {
       const VkRect2D *sr = &src->mappings[m].src_rect, *dr = &src->mappings[m].dst_rect;
@@ -6375,13 +6408,16 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
             const int32_t ix = (int32_t)floorf(gx), iy = (int32_t)floorf(gy);
             const float wx = gx - ix, wy = gy - iy;
             float acc[4] = { 0, 0, 0, 0 };
-            for (unsigned k = 0; k < 4; k++) {
-               const int32_t sx = CLAMP(ix + (int32_t)(k & 1), 0, sw - 1), sy = CLAMP(iy + (int32_t)(k >> 1), 0, sh - 1);
-               const float w = (k & 1 ? wx : 1.0f - wx) * (k >> 1 ? wy : 1.0f - wy);
-               float c[4];
-               util_format_unpack_rgba(spf, c, sp + apple_texel(&src->surface, sx, sy) * sslot, 1);
-               for (unsigned i = 0; i < 4; i++)
-                  acc[i] += w * c[i];
+            for (unsigned l = 0; l < (lz ? 2u : 1u); l++) {
+               const float wl = !lz ? 1.0f : l ? wz : 1.0f - wz;
+               for (unsigned k = 0; k < 4; k++) {
+                  const int32_t sx = CLAMP(ix + (int32_t)(k & 1), 0, sw - 1), sy = CLAMP(iy + (int32_t)(k >> 1), 0, sh - 1);
+                  const float w = wl * (k & 1 ? wx : 1.0f - wx) * (k >> 1 ? wy : 1.0f - wy);
+                  float c[4];
+                  util_format_unpack_rgba(spf, c, apple_texel_z(&src->surface, sp, sx, sy, lz ? zl[l] : -1, sslot), 1);
+                  for (unsigned i = 0; i < 4; i++)
+                     acc[i] += w * c[i];
+               }
             }
             util_format_pack_rgba(dpf, dp, acc, 1);
          }

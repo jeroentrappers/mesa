@@ -540,6 +540,8 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
             if (src_surface.mem_layout != PVR_MEMLAYOUT_3DTWIDDLED) {
                src_surface.dev_addr.addr =
                   src_z_base + src_info.depthPitch * (uint64_t)(uint32_t)floorf(MAX2(src_z, 0.0f));
+               src_surface.apple_z = MAX2(src_z, 0.0f);
+               src_surface.apple_z_set = true;
             }
 
             /* TODO: See if we can allocate all the transfer cmds in one go. */

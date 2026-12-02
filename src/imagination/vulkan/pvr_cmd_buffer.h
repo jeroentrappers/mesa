@@ -56,6 +56,13 @@ struct pvr_transfer_cmd_surface {
    /* Z position in a 3D tecture. 0.0f <= z_position <= depth. */
    float z_position;
 
+   /*
+    * apple-g4p (2026-12-02): a linear 3D blit source's z (the address points at slice floor(apple_z)), for the CPU
+    * blit's filtering between slices; apple_z_set: valid
+    */
+   float apple_z;
+   bool apple_z_set;
+
    /* Stride in texels. */
    uint32_t stride;
 
