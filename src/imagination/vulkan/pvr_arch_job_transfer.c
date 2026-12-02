@@ -6146,6 +6146,9 @@ static const uint8_t *apple_texel_z(const struct pvr_transfer_cmd_surface *surf,
    return p + dz * (int64_t)surf->height * surf->stride * slot + apple_texel(surf, x, y) * slot;
 }
 
+/* G4P_XFERTIME: phase times of the current CPU transfer (ns) */
+static __thread int64_t apple_t_src, apple_t_dstin;
+
 /* the extent (bytes from the returned pointer) the last apple_surface_ptr() call checked */
 static __thread uint64_t apple_last_extent;
 
@@ -6216,7 +6219,9 @@ static const uint8_t *apple_stage_source(const struct pvr_transfer_cmd_surface *
       buf = nb;
       cap = n;
    }
+   const int64_t t0 = os_time_get_nano();
    memcpy(buf, p, n);
+   apple_t_src += os_time_get_nano() - t0;
    return buf;
 }
 
@@ -6276,8 +6281,11 @@ static uint8_t *apple_stage_dest(struct apple_dst_stage *st, const struct pvr_tr
                      cmd->scissor.offset.y + (int64_t)cmd->scissor.extent.height >= fh &&
                      (tw ? fw == surf->width && fh == surf->height : surf->stride == surf->width) &&
                      MAX2(surf->sample_count, 1) == 1 && !surf->apple_slot;
-   if (!full)
+   if (!full) {
+      const int64_t t0 = os_time_get_nano();
       memcpy(buf, p, n);
+      apple_t_dstin += os_time_get_nano() - t0;
+   }
    st->real = p;
    st->buf = buf;
    st->n = n;
@@ -6287,16 +6295,78 @@ static uint8_t *apple_stage_dest(struct apple_dst_stage *st, const struct pvr_tr
 static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pvr_transfer_cmd *cmd,
                                       struct apple_dst_stage *st);
 
+/*
+ * 2026-12-03: apple_texel() with its per-surface work done once (the 1:1 copy loop spent ~51 ns a texel recomputing
+ * power-of-two sizes and logarithms for both surfaces): linear and 2D-twiddled surfaces only (3D keeps apple_texel)
+ */
+struct apple_addr {
+   bool tw, xy;
+   uint32_t stride, m;
+   unsigned lm, lw, lh;
+};
+
+static bool apple_addr_init(struct apple_addr *a, const struct pvr_transfer_cmd_surface *surf)
+{
+   memset(a, 0, sizeof(*a));
+   if (surf->mem_layout == PVR_MEMLAYOUT_LINEAR) {
+      if (MAX2(surf->sample_count, 1) != 1)
+         return false;
+      a->stride = surf->stride;
+      return true;
+   }
+   if (surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED)
+      return false;
+   const uint32_t w = util_next_power_of_two(MAX2(surf->width, 1)), h = util_next_power_of_two(MAX2(surf->height, 1));
+   a->tw = true;
+   a->lw = util_logbase2(w);
+   a->lh = util_logbase2(h);
+   a->lm = MIN2(a->lw, a->lh);
+   a->m = a->lm >= 16 ? 0xffffu : (1u << a->lm) - 1;
+   a->xy = apple_env_once("G4P_TWXY", &apple_env_twxy);
+   return true;
+}
+
+/* the part of texel (x, y)'s index that depends on y only (twiddled: y's spread bits and the larger-height extra) */
+static inline uint64_t apple_addr_row(const struct apple_addr *a, uint32_t y)
+{
+   if (!a->tw)
+      return (uint64_t)y * a->stride;
+   const uint64_t extra = a->lw > a->lh ? 0 : (uint64_t)(y >> a->lm) << (2 * a->lm);
+   return (a->xy ? apple_spread16(y & a->m) << 1 : apple_spread16(y & a->m)) | extra;
+}
+
+static inline uint64_t apple_addr_col(const struct apple_addr *a, uint32_t x)
+{
+   if (!a->tw)
+      return x;
+   const uint64_t extra = a->lw > a->lh ? (uint64_t)(x >> a->lm) << (2 * a->lm) : 0;
+   return (a->xy ? apple_spread16(x & a->m) : apple_spread16(x & a->m) << 1) | extra;
+}
+
+static inline void apple_copy_texel(uint8_t *d, const uint8_t *s, unsigned n)
+{
+   switch (n) {
+   case 4: { uint32_t v; memcpy(&v, s, 4); memcpy(d, &v, 4); break; }
+   case 8: { uint64_t v; memcpy(&v, s, 8); memcpy(d, &v, 8); break; }
+   case 16: { uint64_t v[2]; memcpy(v, s, 16); memcpy(d, v, 16); break; }
+   default: memcpy(d, s, n); break;
+   }
+}
+
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
    struct apple_dst_stage st = { 0 };
    const int64_t t0 = getenv("G4P_XFERTIME") ? os_time_get_nano() : 0;
+   apple_t_src = apple_t_dstin = 0;
    const bool done = apple_cpu_transfer_staged(device, cmd, &st);
+   const int64_t t1 = t0 ? os_time_get_nano() : 0;
    if (st.real && done)
       memcpy(st.real, st.buf, st.n);
-   if (t0) /* G4P_XFERTIME=1: each CPU transfer's time and size */
-      mesa_loge("g4p xfer time: %.3f ms, %ux%u -> %ux%u, flags %#x, %u sources, staged %" PRIu64 " B",
-                (os_time_get_nano() - t0) / 1e6, cmd->source_count ? cmd->sources[0].surface.width : 0,
+   if (t0) /* G4P_XFERTIME=1: each CPU transfer's time (source staging / destination read-in / write-back) and size */
+      mesa_loge("g4p xfer time: %.3f ms (src %.2f, dst in %.2f, loop %.2f, out %.2f), %ux%u -> %ux%u, flags %#x, "
+                "%u sources, staged %" PRIu64 " B",
+                (os_time_get_nano() - t0) / 1e6, apple_t_src / 1e6, apple_t_dstin / 1e6,
+                (t1 - t0 - apple_t_src - apple_t_dstin) / 1e6, (os_time_get_nano() - t1) / 1e6, cmd->source_count ? cmd->sources[0].surface.width : 0,
                 cmd->source_count ? cmd->sources[0].surface.height : 0, cmd->dst.width, cmd->dst.height, cmd->flags,
                 cmd->source_count, st.n);
    return done;
@@ -6501,6 +6571,16 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
             if (rows && dx0 + ox >= 0 && dx1 + ox <= sw) {
                memcpy(dst + apple_texel(&cmd->dst, dx0, dy) * dslot, sp + apple_texel(&src->surface, dx0 + ox, sy) * sslot,
                       (size_t)(dx1 - dx0) * dbpp);
+               continue;
+            }
+            struct apple_addr da, sa;
+            if (!getenv("G4P_NOXFERADDR") && apple_addr_init(&da, &cmd->dst) && apple_addr_init(&sa, &src->surface)) {
+               const uint64_t drow = apple_addr_row(&da, dy), srow = apple_addr_row(&sa, sy);
+               for (int32_t dx = dx0; dx < dx1; dx++) {
+                  const int32_t sx = CLAMP(dx + ox, 0, sw - 1);
+                  apple_copy_texel(dst + (drow + apple_addr_col(&da, dx)) * dslot,
+                                   sp + (srow + apple_addr_col(&sa, sx)) * sslot, dbpp);
+               }
                continue;
             }
             for (int32_t dx = dx0; dx < dx1; dx++) {
