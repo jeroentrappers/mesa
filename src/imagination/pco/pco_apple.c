@@ -466,6 +466,92 @@ static unsigned borrow_scratch(struct apple_enc *e)
 
 static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r);
 
+/*
+ * 2026-12-01, experimental (G4P_FSSTGUARD=n): a fragment store only from the lanes the primitive covers. The
+ * tile-buffer stores of the GLES shader executor's points (one pixel each) also run in the other three lanes of the
+ * pixel's 2x2 quad and write the point's data into those pixels' slots (phone, G4P_TBDBG scan of
+ * precision.transpose.lowp_fragment.mat2x4: 20 pixels written below the 8192 x 3 target, every written 2x2 quad
+ * one value). Our store `2110 d 8100|p 4020` (cf065b45ec7) writes from every lane.
+ * Apple's A9 and A10 compilers store from a fragment function as the compare `0182 0101 0120 0129 0110 a1bd 00b0`
+ * then the two-word store `(size << 11 | 0x0370 | 1) (pair << 10 | 0x80 | data << 1)` (mesa-orchard
+ * g5p_usc_fs_store_predicate / g5p_usc_fs_store and g9p's fragment store, MIT: "its compare first, without which the
+ * store writes nothing"). The A8's own iOS compute code has the same compare with 0121 for 0129, followed by a mask
+ * push `86d1` (tgmem, mem.barrier_dev: `0182 0101 0120 0121 0110 a1bd 00b0`, `01c8 0101 0102 86d1`).
+ *   1: the compare, then a push `46d1` around our store (phone: changes which lanes store, does not fix)
+ *   2: the compare, then a push `86d1` (the A8 iOS idiom after this compare) around our store
+ *   3: the compare, then Apple's two-word store (no push)
+ *   4: the compare, a push `86d1`, Apple's two-word store
+ *   5: no compare: the coverage read `8104 half` + wait (Orchard's A10 notes: Apple's [[sample_mask]] input), then our
+ *      proven fragment if (u32 compare 0 < coverage `61b6`, push `46d1`) around our store, three borrowed registers
+ *   6: the A8 iOS compute idiom verbatim: the compare with 0121, a push `86d1`, our store
+ * Unset: no change. None of these words has run in an A8 fragment program before (5: only the 8104 read is new).
+ */
+static void fs_mask_op(struct apple_enc *e, uint16_t op, bool imm_src, bool last);
+static unsigned fsst_variant(struct apple_enc *e)
+{
+   const char *g = getenv("G4P_FSSTGUARD");
+   if (!e->fs || !apple_fsst1() || !g)
+      return 0;
+   const unsigned v = (unsigned)atoi(g);
+   return v <= 6 ? v : 0;
+}
+
+static unsigned borrow_scratch(struct apple_enc *e);
+static bool fsst_guard_begin(struct apple_enc *e)
+{
+   const unsigned v = fsst_variant(e);
+   if (!v)
+      return false;
+   if (v == 5) {
+      /* the rasterizer's coverage (A10 [[sample_mask]] input: `8104 half` and a wait), p = 0 < coverage, a fragment if */
+      if (!e->fs_mask || e->fs_depth > 6)
+         return false;
+      const unsigned cov = borrow_scratch(e), zero = borrow_scratch(e), t = borrow_scratch(e);
+      if (cov == ~0U || zero == ~0U || t == ~0U) {
+         if (getenv("G4P_WSIDBG"))
+            mesa_loge("pco/apple: G4P_FSSTGUARD=5: no registers to borrow, store unguarded");
+         return false;
+      }
+      EMIT(e, 0x8104, (uint16_t)(2 * cov));
+      EMIT(e, 0x004d);
+      enc_mov_imm(e, reg_word(e, zero), 0);
+      EMIT(e, 0x0199, reg_word(e, t), (uint16_t)(zero << 2 | (0x01 | cov << 2) << 8), 0x61b6, 0x0008); /* p = 0 < cov */
+      fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
+      e->fs_depth++;
+      return true;
+   }
+   EMIT(e, 0x0182, 0x0101, 0x0120, v == 6 ? 0x0121 : 0x0129, 0x0110, 0xa1bd, 0x00b0);
+   if (v == 3 || !e->fs_mask || e->fs_depth > 6)
+      return false;
+   fs_mask_op(e, v == 1 ? 0x46d1 : 0x86d1, e->fs_depth == 0, false);
+   e->fs_depth++;
+   return true;
+}
+
+static void fsst_guard_end(struct apple_enc *e, bool guard)
+{
+   if (!guard)
+      return;
+   e->fs_depth--;
+   fs_mask_op(e, 0x46d2, false, e->fs_depth == 0);
+}
+
+/* G4P_FSSTGUARD=3 / 4: Apple's two-word fragment store of one dword (data <= r31, an even address pair <= r62) */
+static bool fsst_apple_form(struct apple_enc *e, unsigned data, unsigned pair)
+{
+   const unsigned v = fsst_variant(e);
+   if (v != 3 && v != 4)
+      return false;
+   if (data > APPLE_MAX_REG || (pair & 1) || pair > 62) {
+      if (getenv("G4P_WSIDBG"))
+         mesa_loge("pco/apple: Apple fragment store form: data r%u pair r%u out of its fields, the 2110 form", data,
+                   pair);
+      return false;
+   }
+   EMIT(e, (uint16_t)(4u << 11 | 0x0370 | 1), (uint16_t)(pair << 10 | 0x80 | data << 1));
+   return true;
+}
+
 /* two adjacent registers below r32: scratch if two are left, else borrowed (both saved and restored) */
 static unsigned scratch_pair(struct apple_enc *e)
 {
@@ -1328,9 +1414,12 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             }
             if (c)
                enc_alu2(e, REG(p), p, four, ALU_IADD);
-            EMIT(e, e->fs && apple_fsst1() ? 0x2110 : 0x2510, (uint16_t)((e->fs && apple_fsst1() ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
+            const bool guard = fsst_guard_begin(e);
+            if (!fsst_apple_form(e, data, p))
+               EMIT(e, e->fs && apple_fsst1() ? 0x2110 : 0x2510, (uint16_t)((e->fs && apple_fsst1() ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
             if (e->fs && apple_fsst1() && !getenv("G4P_FSSTNOWAIT"))
                EMIT(e, 0x004d); /* the store done before anything else (a 3D job hung without, 2026-11-28) */
+            fsst_guard_end(e, guard);
          }
          return !e->failed;
       }
@@ -1371,9 +1460,12 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                enc_alu2(e, REG(t), base, four, ALU_IADD);
                a = t;
             }
-            EMIT(e, e->fs && apple_fsst1() ? 0x2110 : 0x2510, (uint16_t)((e->fs && apple_fsst1() ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
+            const bool guard = fsst_guard_begin(e);
+            if (!fsst_apple_form(e, data, a))
+               EMIT(e, e->fs && apple_fsst1() ? 0x2110 : 0x2510, (uint16_t)((e->fs && apple_fsst1() ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
             if (e->fs && apple_fsst1() && !getenv("G4P_FSSTNOWAIT"))
                EMIT(e, 0x004d);
+            fsst_guard_end(e, guard);
          }
          return !e->failed;
       }

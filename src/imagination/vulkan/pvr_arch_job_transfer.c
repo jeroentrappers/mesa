@@ -6567,6 +6567,41 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
          }
          mesa_loge("g4p tb scan %u: %" PRIu64 " dwords written (target %ux%u, offset %u), last at dword %" PRIu64, i, nw,
                    c->width, c->height, c->offset_dw, last);
+         /*
+          * written pixels outside the target (decoded with the layout in use) and 2x2 quads whose four pixels hold
+          * the same words: a store from lanes the primitive does not cover (helper / quad lanes) writes the
+          * neighbours' slots with its own data
+          */
+         {
+            uint64_t outside = 0, quads = 0, same = 0;
+            for (uint64_t pi = 0; pi < tb_bytes / 32; pi++) {
+               const uint32_t *pw = w + pi * 8 + c->offset_dw;
+               if (pw[0] == 0xa5a5a5a5u && pw[1] == 0xa5a5a5a5u && pw[2] == 0xa5a5a5a5u && pw[3] == 0xa5a5a5a5u)
+                  continue;
+               const unsigned x = getenv("G4P_TBPITCH512") ? (unsigned)(pi & 511)
+                                                           : (unsigned)((pi & 511) + 512 * ((pi >> 9) / 32));
+               const unsigned y = getenv("G4P_TBPITCH512") ? (unsigned)(pi >> 9) : (unsigned)((pi >> 9) % 32);
+               if (x >= c->width || y >= c->height) {
+                  if (outside < 8)
+                     mesa_loge("g4p tb scan %u: written outside the target: pixel (%u, %u) words %08x %08x %08x %08x", i,
+                               x, y, pw[0], pw[1], pw[2], pw[3]);
+                  outside++;
+               }
+            }
+            for (uint32_t y = 0; y + 1 < c->height; y += 2)
+               for (uint32_t x = 0; x + 1 < c->width; x += 2) {
+                  const uint32_t *q[4];
+                  for (unsigned k = 0; k < 4; k++)
+                     q[k] = w + apple_tb_pixel(x + (k & 1), y + (k >> 1)) * 8 + c->offset_dw;
+                  if (q[0][0] == 0xa5a5a5a5u)
+                     continue;
+                  quads++;
+                  same += !memcmp(q[0], q[1], 16) && !memcmp(q[0], q[2], 16) && !memcmp(q[0], q[3], 16);
+               }
+            mesa_loge("g4p tb scan %u: %" PRIu64 " pixels written outside the %ux%u target; %" PRIu64 " of %" PRIu64
+                      " written 2x2 quads hold one value in all four pixels", i, outside, c->width, c->height, same,
+                      quads);
+         }
          for (uint64_t k = 0; k < MIN2(nw, 8); k++) {
             const uint64_t px = first[k] / 8;
             mesa_loge("g4p tb scan %u: dword %" PRIu64 " = %08x: pixel index %" PRIu64 " comp %u; y<<9|x: (%u, %u); "
