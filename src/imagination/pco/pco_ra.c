@@ -1579,7 +1579,13 @@ bool pco_ra(pco_shader *shader)
 
    shader->data.common.spilled_temps = ctx.spilled_temps;
    shader->data.common.apple_spill_rounds = ctx.spill_rounds;
-   if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES)
+   /* 2026-12-01: compute homes that do not fit the registers go to memory (pco_apple.c apple_map_homes) */
+   if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES && shader->stage == MESA_SHADER_COMPUTE &&
+       (getenv("G4P_MEMHOMES") || getenv("G4P_MEMHOMECAP"))) {
+      if (getenv("G4P_WSIDBG"))
+         mesa_loge("pco/apple: %u temps spilled (stage %d): homes past the registers above r31 go to memory",
+                   ctx.spilled_temps, shader->stage);
+   } else if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES)
       mesa_loge("pco/apple: %u temps spilled (stage %d): more than %u registers above r31", ctx.spilled_temps,
                 shader->stage, PCO_APPLE_MAX_HOMES);
    else if (shader->ctx->apple_usc && ctx.spilled_temps && getenv("G4P_WSIDBG"))

@@ -603,6 +603,8 @@ struct pvr_cmd_buffer_state {
 
    uint32_t pds_fragment_descriptor_data_offset;
    uint32_t pds_compute_descriptor_data_offset;
+   /* apple-g4p (2026-12-01): the dispatch's workgroup count, for the compute spill buffer (pco apple_spill_group_bytes) */
+   uint64_t apple_cs_groups;
 };
 
 /* Do not change this. This is the format used for the depth_bias_array

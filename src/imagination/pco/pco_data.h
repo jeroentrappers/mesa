@@ -254,6 +254,11 @@ typedef struct _pco_common_data {
    bool apple_desc_mem; /* apple-g4p: descriptor sets may stay in memory (pco_descriptor_set_data.apple_addr) */
    bool apple_stub; /* apple-g4p: not encodable, a minimal A8 program stands in (9.69) */
    unsigned apple_spill_rounds; /* apple-g4p: register-allocation rounds that spilled (pco_ra.c) */
+   /*
+    * apple-g4p (2026-12-01): compute homes that did not fit r32..r127 live in memory (pco_apple.c apple_map_homes):
+    * bytes per workgroup of the spill buffer the dispatch provides at spill_info (0: none)
+    */
+   unsigned apple_spill_group_bytes;
    bool apple_form_refusal; /* apple-g4p: refused for an instruction form fewer temporaries cannot fix (no retry) */
    unsigned apple_pc_skip; /* apple-g4p: push-constant dwords not DMA'd (compute: the workgroup count alone) */
    void *apple_wg_ids; /* apple-g4p: compile-time only, the rebuilt workgroup IDs (pco_nir.c) */

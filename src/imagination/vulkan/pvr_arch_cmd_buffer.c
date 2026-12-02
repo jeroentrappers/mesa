@@ -6416,6 +6416,21 @@ static VkResult pvr_setup_descriptor_mappings(
 
             size_t total_spill_mem_size =
                spill_block_size * rogue_get_total_instance_count(dev_info);
+            /*
+             * apple-g4p (2026-12-01): a compute shader with homes in memory (pco_apple.c apple_map_homes) addresses
+             * its words by workgroup index and local index: group bytes per workgroup of this dispatch
+             * (pvr_cmd_dispatch sets the count and remaps the descriptors for each dispatch of such a pipeline)
+             */
+            if (stage == PVR_STAGE_ALLOCATION_COMPUTE && data->common.apple_spill_group_bytes) {
+               const uint64_t groups = MAX2(cmd_buffer->state.apple_cs_groups, 1);
+               const uint64_t bytes = groups * data->common.apple_spill_group_bytes;
+               if (bytes > PVR_APPLE_SPILL_MAX_BYTES) {
+                  mesa_loge("apple-g4p: compute spill buffer of %" PRIu64 " groups x %u bytes is over the %u MiB cap",
+                            groups, data->common.apple_spill_group_bytes, PVR_APPLE_SPILL_MAX_BYTES >> 20);
+                  return vk_error(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               }
+               total_spill_mem_size = bytes;
+            }
             struct pvr_suballoc_bo *spill_buffer_bo;
             result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
                                                         NULL,
@@ -7514,6 +7529,18 @@ static void pvr_cmd_dispatch(
    result = pvr_flush_push_descriptors(cmd_buffer, &state->compute_desc_state);
    if (result != VK_SUCCESS)
       return;
+   /*
+    * apple-g4p (2026-12-01): a pipeline with homes in memory gets a spill buffer sized for this dispatch's workgroups
+    * (the spill info shared registers, pvr_setup_descriptor_mappings): mapped again for each dispatch
+    */
+   if (cs_data->common.apple_spill_group_bytes && indirect_addr.addr) {
+      mesa_logw_once("apple-g4p: a GPU-side indirect dispatch of a compute shader with homes in memory is skipped");
+      goto end_cmd_dispatch;
+   }
+   if (cs_data->common.apple_spill_group_bytes) {
+      state->apple_cs_groups = (uint64_t)workgroup_size[0] * workgroup_size[1] * workgroup_size[2];
+      state->dirty.compute_desc_dirty = true;
+   }
    if (state->dirty.compute_desc_dirty ||
        state->dirty.compute_pipeline_binding) {
       result = pvr_setup_descriptor_mappings(
