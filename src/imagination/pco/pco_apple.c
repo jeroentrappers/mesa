@@ -2690,10 +2690,11 @@ static bool enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
 }
 
 /*
- * 2026-12-02 (experiment, G4P_DEPTHF=1): fragment depth feedback (gl_FragDepth). Not seen in an A8 capture; the A8's
+ * 2026-12-02: fragment depth feedback (gl_FragDepth; G4P_NODEPTHF=1: off). Not seen in an A8 capture; the A8's
  * discard is `6004` (bytes 04 60, r0 implied), Apple's A9 discard with a source `04 61 h 00` and its depth feedback
  * `04 21 h 00` (h = the source's half index: brkosebay's g5p_usc_depth_feedback / g5p_usc_discard, MIT). Taken here
- * as the same word on the A8: `2104 00h`. With a discard in the same program: refused (one feedback only).
+ * as the same word on the A8: `2104 00h`. With a discard in the same program: refused (one feedback only). On the phone
+ * (2026-12-02) GLES3 shaders.fragdepth 3 -> 15 / 17 (left: compare.const, write.const).
  */
 static bool enc_depthf_group(struct apple_enc *e, pco_igrp *igrp)
 {
@@ -2704,7 +2705,7 @@ static bool enc_depthf_group(struct apple_enc *e, pco_igrp *igrp)
    unsigned r = hw_reg(e, group_src(igrp, be->src[1]));
    if (r == ~0U)
       r = hw_reg(e, igrp->srcs.s[0]);
-   if (!getenv("G4P_DEPTHF") || r > APPLE_MAX_REG || e->disc_src != ~0U || e->disc_const_ok ||
+   if (getenv("G4P_NODEPTHF") || r > APPLE_MAX_REG || e->disc_src != ~0U || e->disc_const_ok ||
        pco_instr_get_exec_cnd(be) != PCO_EXEC_CND_E1_ZX) {
       unsupported(e, "depthf", PCO_OP_DEPTHF);
       return true;

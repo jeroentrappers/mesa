@@ -1079,12 +1079,12 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
     * rest of the codebase.
     */
    /*
-    * Apple A8: discard feedback (9.48); depth feedback is not done yet. 2026-12-02 (experiment, G4P_DEPTHF=1): depth
-    * feedback too (pco_apple.c enc_depthf_group), without it gl_FragDepth is dropped
+    * Apple A8: discard feedback (9.48) and depth feedback (pco_apple.c enc_depthf_group; on the phone 2026-12-02: GLES3
+    * shaders.fragdepth 3 -> 15 / 17). G4P_NODEPTHF=1: gl_FragDepth dropped as before
     */
    if (!shader->info.internal &&
        (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader)) ||
-        (state.depth_feedback_src && getenv("G4P_DEPTHF"))))
+        (state.depth_feedback_src && !getenv("G4P_NODEPTHF"))))
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)
