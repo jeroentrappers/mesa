@@ -6467,6 +6467,16 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    const int32_t iz = (int32_t)floorf(gz);
    const float wz = lz ? gz - iz : 0.0f;
    const int32_t zl[2] = { CLAMP(iz, 0, sd - 1), CLAMP(iz + 1, 0, sd - 1) };
+   /* 2026-12-03: same-format 8-bit UNORM (every channel, no sRGB) blits filter bytes; G4P_NOBLIT8=1: general path */
+   bool unorm8 = linear && same && !lz && sbpp <= 16 && !getenv("G4P_NOBLIT8");
+   {
+      const struct util_format_description *sd8 = util_format_description(spf);
+      unorm8 = unorm8 && sd8 && sd8->layout == UTIL_FORMAT_LAYOUT_PLAIN && sd8->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
+               sd8->block.bits == 8u * sd8->nr_channels;
+      for (unsigned i = 0; unorm8 && i < sd8->nr_channels; i++)
+         unorm8 = sd8->channel[i].type == UTIL_FORMAT_TYPE_UNSIGNED && sd8->channel[i].normalized &&
+                  sd8->channel[i].size == 8;
+   }
 
    for (uint32_t m = 0; m < src->mapping_count; m++) {
       const VkRect2D *sr = &src->mappings[m].src_rect, *dr = &src->mappings[m].dst_rect;
@@ -6550,6 +6560,21 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
             const float gx = fx - 0.5f, gy = fy - 0.5f;
             const int32_t ix = (int32_t)floorf(gx), iy = (int32_t)floorf(gy);
             const float wx = gx - ix, wy = gy - iy;
+            if (unorm8) {
+               /* 2026-12-03: 8-bit UNORM, same format: the bytes filtered directly (unpack / filter / pack per tap
+                * was ~97 ms per 1024 -> 512 blit), rounded as util_format packs */
+               float b[16] = { 0 };
+               for (unsigned k = 0; k < 4; k++) {
+                  const int32_t sx = CLAMP(ix + (int32_t)(k & 1), 0, sw - 1), sy = CLAMP(iy + (int32_t)(k >> 1), 0, sh - 1);
+                  const float w = (k & 1 ? wx : 1.0f - wx) * (k >> 1 ? wy : 1.0f - wy);
+                  const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sslot;
+                  for (unsigned i = 0; i < sbpp; i++)
+                     b[i] += w * t[i];
+               }
+               for (unsigned i = 0; i < dbpp; i++)
+                  dp[i] = (uint8_t)CLAMP(b[i] + 0.5f, 0.0f, 255.0f);
+               continue;
+            }
             float acc[4] = { 0, 0, 0, 0 };
             for (unsigned l = 0; l < (lz ? 2u : 1u); l++) {
                const float wl = !lz ? 1.0f : l ? wz : 1.0f - wz;
