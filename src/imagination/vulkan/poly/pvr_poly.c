@@ -21,6 +21,9 @@
 #include "poly/geometry.h"
 #include "poly/nir/poly_nir.h"
 #include "pvr_poly_cl.h"
+#include "pvr_poly_tess_spv.h"
+#include "compiler/glsl_types.h"
+#include "compiler/spirv/nir_spirv.h"
 #include "util/macros.h"
 #include "vk_graphics_state.h"
 
@@ -33,6 +36,8 @@ struct pvr_poly_kernel {
    unsigned num_args;
    uint8_t arg_bits[12];
    void (*build)(nir_builder *b, nir_def **a);
+   /* or: a function of pvr_poly_tess.cl, from SPIR-V at run time with its private arrays as scratch */
+   const char *spirv_fn;
 };
 
 static void build_gs_setup_indirect(nir_builder *b, nir_def **a)
@@ -70,22 +75,6 @@ static void build_tess_isoline(nir_builder *b, nir_def **a)
    pvr_poly_tess_isoline(b, a[0], a[1]);
 }
 
-#ifdef PVR_POLY_TESS_TRI_QUAD
-static void build_tess_tri(nir_builder *b, nir_def **a)
-{
-   pvr_poly_tess_tri(b, a[0], a[1]);
-}
-
-static void build_tess_quad(nir_builder *b, nir_def **a)
-{
-   pvr_poly_tess_quad(b, a[0], a[1]);
-}
-#else
-/* not built (pvr_poly.cl): G4P_POLYCHECK logs them as such */
-#define build_tess_tri NULL
-#define build_tess_quad NULL
-#endif
-
 /* argument bit sizes in pvr_poly.cl's order */
 static const struct pvr_poly_kernel pvr_poly_kernels[] = {
    { "gs_setup_indirect", 12, { 64, 64, 64, 64, 32, 32, 64, 64, 32, 32, 32, 32 }, build_gs_setup_indirect },
@@ -95,13 +84,18 @@ static const struct pvr_poly_kernel pvr_poly_kernels[] = {
    { "prefix_sum_tess", 4, { 64, 64, 64, 32 }, build_prefix_sum_tess },
    { "tess_setup_indirect", 9, { 64, 64, 64, 64, 64, 32, 32, 64, 64 }, build_tess_setup_indirect },
    { "tess_isoline", 2, { 64, 32 }, build_tess_isoline },
-   { "tess_tri", 2, { 64, 32 }, build_tess_tri },
-   { "tess_quad", 2, { 64, 32 }, build_tess_quad },
+   { "tess_tri", 2, { 64, 32 }, NULL, "pvr_poly_tess_tri" },
+   { "tess_quad", 2, { 64, 32 }, NULL, "pvr_poly_tess_quad" },
 };
 
 unsigned pvr_poly_kernel_count(void)
 {
    return ARRAY_SIZE(pvr_poly_kernels);
+}
+
+const char *pvr_poly_kernel_name(unsigned index)
+{
+   return pvr_poly_kernels[index].name;
 }
 
 static nir_def *pvr_poly_load_pc(nir_builder *b, unsigned bit_size, unsigned offset)
@@ -113,13 +107,259 @@ static nir_def *pvr_poly_load_pc(nir_builder *b, unsigned bit_size, unsigned off
 
 static bool pvr_poly_lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data);
 
+/*
+ * apple-g4p (2026-12-02): pvr_poly_tess.cl's SPIR-V as a NIR library (after src/asahi/clc/asahi_clc.c compile()): as
+ * vtn_bindgen2, but private (function_temp) variables stay variables, to become scratch in the kernel
+ * (pvr_poly_lower_scratch) instead of if / else trees (nir_lower_scratch_to_var).
+ */
+static const struct spirv_to_nir_options pvr_poly_spirv_options = {
+   .environment = NIR_SPIRV_OPENCL,
+   .shared_addr_format = nir_address_format_62bit_generic,
+   .global_addr_format = nir_address_format_62bit_generic,
+   .temp_addr_format = nir_address_format_62bit_generic,
+   .constant_addr_format = nir_address_format_64bit_global,
+   .create_library = true,
+};
+
+static void pvr_poly_optimize(nir_shader *nir, bool to_ssa)
+{
+   bool progress;
+
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_split_var_copies);
+      NIR_PASS(progress, nir, nir_lower_var_copies);
+      if (to_ssa)
+         NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_cse);
+      nir_opt_peephole_select_options peephole_select_options = { .limit = 64, .expensive_alu_ok = true };
+      NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+      NIR_PASS(progress, nir, nir_opt_phi_precision);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_deref);
+      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+      NIR_PASS(progress, nir, nir_opt_undef);
+      NIR_PASS(progress, nir, nir_opt_shrink_vectors, true);
+      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+   } while (progress);
+}
+
+static nir_shader *pvr_poly_tess_library(void)
+{
+   nir_shader *nir = spirv_to_nir(pvr_poly_tess_spv, ARRAY_SIZE(pvr_poly_tess_spv), NULL, MESA_SHADER_KERNEL,
+                                  "library", &pvr_poly_spirv_options, pco_nir_options());
+   if (!nir)
+      return NULL;
+
+   nir_fixup_is_exported(nir);
+   NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_lower_calls_to_builtins);
+   nir_lower_compute_system_values_options cs = { .global_id_is_32bit = true };
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &cs);
+
+   /* local constant initializers right before inlining, so that they initialize at the top of their function */
+   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_lower_returns);
+   NIR_PASS(_, nir, nir_inline_functions);
+   nir_remove_non_exported(nir);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_deref);
+   nir_lower_constant_to_temp(nir);
+   NIR_PASS(_, nir, nir_lower_variable_initializers, ~0);
+   NIR_PASS(_, nir, nir_lower_vec3_to_vec4,
+            nir_var_shader_temp | nir_var_function_temp | nir_var_mem_shared | nir_var_mem_global |
+               nir_var_mem_constant);
+   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+            nir_var_uniform | nir_var_shader_temp | nir_var_function_temp | nir_var_mem_shared | nir_var_mem_global,
+            glsl_get_cl_type_size_align);
+   NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   pvr_poly_optimize(nir, false);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_all, NULL);
+   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+            nir_var_shader_temp | nir_var_function_temp | nir_var_mem_shared | nir_var_mem_global |
+               nir_var_mem_constant,
+            glsl_get_cl_type_size_align);
+   NIR_PASS(_, nir, nir_lower_memcpy);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_constant, nir_address_format_64bit_global);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform, nir_address_format_32bit_offset_as_64bit);
+   /* derefs stay until the kernel is linked (function parameters); variables to SSA there */
+   NIR_PASS(_, nir, nir_lower_convert_alu_types, NULL);
+   NIR_PASS(_, nir, nir_opt_if, 0);
+   pvr_poly_optimize(nir, false);
+   return nir;
+}
+
+struct pvr_poly_scratch {
+   unsigned size_B; /* per invocation */
+   unsigned pc;     /* push constant offset of the 64-bit base */
+   nir_def *addr;   /* the invocation's slot, (low, high) */
+};
+
+/*
+ * Scratch in a global buffer: one slot of size_B per invocation, the invocation's slot is its workgroup's
+ * (workgroups of one invocation, the dispatch's x dimension only: the tessellator grids are (patches, 1, 1)). The
+ * buffer must not cross a 4 GiB boundary: offsets add to the low word only (64-bit adds with carry for every access
+ * left tess_tri unallocatable).
+ */
+static nir_def *pvr_poly_scratch_addr(nir_builder *b, struct pvr_poly_scratch *s, nir_def *offset)
+{
+   return nir_vec2(b, nir_iadd(b, nir_channel(b, s->addr, 0), offset), nir_channel(b, s->addr, 1));
+}
+
+static bool pvr_poly_lower_scratch_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct pvr_poly_scratch *s = data;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_load_scratch) {
+      const unsigned nc = intr->def.num_components, bits = intr->def.bit_size;
+      nir_def *offset = intr->src[0].ssa;
+      nir_def *v;
+
+      if (bits < 32) {
+         /* each component from its dword, shifted */
+         nir_def *c[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned i = 0; i < nc; i++) {
+            nir_def *o = nir_iadd_imm(b, offset, i * bits / 8);
+            nir_def *w = nir_load_global_2x32(b, 1, 32, pvr_poly_scratch_addr(b, s, nir_iand_imm(b, o, ~3u)),
+                                              .align_mul = 4);
+            c[i] = nir_u2uN(b, nir_ushr(b, w, nir_imul_imm(b, nir_iand_imm(b, o, 3), 8)), bits);
+         }
+         v = nir_vec(b, c, nc);
+      } else {
+         const bool wide = bits == 64;
+         v = nir_load_global_2x32(b, wide ? 2 * nc : nc, 32, pvr_poly_scratch_addr(b, s, offset),
+                                  .align_mul = nir_intrinsic_align_mul(intr),
+                                  .align_offset = nir_intrinsic_align_offset(intr));
+         if (wide) {
+            nir_def *c[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned i = 0; i < nc; i++)
+               c[i] = nir_pack_64_2x32_split(b, nir_channel(b, v, 2 * i), nir_channel(b, v, 2 * i + 1));
+            v = nir_vec(b, c, nc);
+         }
+      }
+      nir_def_replace(&intr->def, v);
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_store_scratch) {
+      nir_def *val = intr->src[0].ssa;
+      nir_def *offset = intr->src[1].ssa;
+      unsigned wm = nir_intrinsic_write_mask(intr);
+
+      if (val->bit_size < 32) {
+         /* read-modify-write of each component's dword (one invocation per slot: not atomic) */
+         for (unsigned i = 0; i < val->num_components; i++) {
+            if (!(wm & BITFIELD_BIT(i)))
+               continue;
+            nir_def *o = nir_iadd_imm(b, offset, i * val->bit_size / 8);
+            nir_def *a = pvr_poly_scratch_addr(b, s, nir_iand_imm(b, o, ~3u));
+            nir_def *sh = nir_imul_imm(b, nir_iand_imm(b, o, 3), 8);
+            nir_def *mask = nir_ishl(b, nir_imm_int(b, (int)BITFIELD_MASK(val->bit_size)), sh);
+            nir_def *w = nir_load_global_2x32(b, 1, 32, a, .align_mul = 4);
+            w = nir_ior(b, nir_iand(b, w, nir_inot(b, mask)), nir_ishl(b, nir_u2u32(b, nir_channel(b, val, i)), sh));
+            nir_store_global_2x32(b, w, a, .write_mask = 1, .align_mul = 4);
+         }
+         nir_instr_remove(&intr->instr);
+         return true;
+      }
+      if (val->bit_size == 64) {
+         nir_def *c[NIR_MAX_VEC_COMPONENTS];
+         unsigned wm2 = 0;
+         for (unsigned i = 0; i < val->num_components; i++) {
+            nir_def *h = nir_unpack_64_2x32(b, nir_channel(b, val, i));
+            c[2 * i] = nir_channel(b, h, 0);
+            c[2 * i + 1] = nir_channel(b, h, 1);
+            if (wm & BITFIELD_BIT(i))
+               wm2 |= 3u << (2 * i);
+         }
+         val = nir_vec(b, c, 2 * val->num_components);
+         wm = wm2;
+      }
+      nir_store_global_2x32(b, val, pvr_poly_scratch_addr(b, s, offset), .write_mask = wm,
+                            .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr));
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   return false;
+}
+
+/* the private variables of a linked kernel to global memory, through scratch offsets */
+static void pvr_poly_lower_scratch(nir_shader *nir, struct pvr_poly_scratch *s)
+{
+   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_function_temp | nir_var_shader_temp,
+            glsl_get_cl_type_size_align);
+   /* 64-bit derefs (pvr_poly_spirv_options.temp_addr_format), 32-bit scratch offsets */
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_function_temp | nir_var_shader_temp,
+            nir_address_format_32bit_offset_as_64bit);
+   s->size_B = ALIGN_POT(nir->scratch_size, 16);
+   nir->scratch_size = 0;
+   if (!s->size_B)
+      return;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *base = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, s->pc), .base = 0, .range = s->pc + 8);
+   nir_def *slot = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   s->addr = nir_vec2(&b, nir_iadd(&b, nir_channel(&b, base, 0), nir_imul_imm(&b, slot, s->size_B)),
+                      nir_channel(&b, base, 1));
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, pvr_poly_lower_scratch_access, nir_metadata_control_flow, s);
+}
+
+/* kernel @k from pvr_poly_tess.cl: a call of its function with @args, the library linked in and inlined */
+static bool pvr_poly_build_spirv(nir_builder *b, const struct pvr_poly_kernel *k, nir_def **args,
+                                 struct pvr_poly_scratch *scratch)
+{
+   nir_shader *lib = pvr_poly_tess_library();
+   if (!lib)
+      return false;
+   nir_function *libfunc = nir_shader_get_function_for_name(lib, k->spirv_fn);
+   if (!libfunc || libfunc->num_params != k->num_args) {
+      ralloc_free(lib);
+      return false;
+   }
+   nir_function *func = nir_function_clone(b->shader, libfunc);
+   func->is_entrypoint = false;
+   nir_build_call(b, func, k->num_args, args);
+
+   nir_shader *nir = b->shader;
+   nir_link_shader_functions(nir, lib);
+   NIR_PASS(_, nir, nir_inline_functions);
+   nir_remove_non_entrypoints(nir);
+   ralloc_free(lib);
+   NIR_PASS(_, nir, nir_opt_deref);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_derefs);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
+   /* what nir_lower_vars_to_ssa leaves goes to memory before optimizing (no stores forwarded into long-lived values) */
+   pvr_poly_lower_scratch(nir, scratch);
+   pvr_poly_optimize(nir, true);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared | nir_var_mem_global, nir_address_format_62bit_generic);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_algebraic);
+   NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, nir_opt_dce);
+   return true;
+}
+
 /* a compute shader of one invocation per workgroup around kernel @index (an application-like shader for pco) */
-nir_shader *pvr_poly_build_kernel(unsigned index, const char **name)
+nir_shader *pvr_poly_build_kernel(unsigned index, const char **name, struct pvr_poly_kernel_info *info)
 {
    const struct pvr_poly_kernel *k = &pvr_poly_kernels[index];
 
    *name = k->name;
-   if (!k->build)
+   if (info)
+      memset(info, 0, sizeof(*info));
+   if (!k->build && !k->spirv_fn)
       return NULL;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, pco_nir_options(), "pvr_poly_%s", k->name);
    nir_def *args[12];
@@ -136,7 +376,24 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const char **name)
       offset += k->arg_bits[i] / 8;
    }
 
-   k->build(&b, args);
+   if (k->build) {
+      k->build(&b, args);
+   } else {
+      /* the scratch base after the arguments */
+      struct pvr_poly_scratch scratch = { .pc = ALIGN_POT(offset, 8) };
+      if (!pvr_poly_build_spirv(&b, k, args, &scratch)) {
+         ralloc_free(b.shader);
+         return NULL;
+      }
+      if (scratch.size_B)
+         offset = scratch.pc + 8;
+      if (info) {
+         info->scratch_B = scratch.size_B;
+         info->scratch_pc = scratch.size_B ? scratch.pc : 0;
+      }
+   }
+   if (info)
+      info->push_B = offset;
    bool compute = true;
    NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, pvr_poly_lower_sysvals, nir_metadata_control_flow, &compute);
    pvr_poly_lower_memory(b.shader);

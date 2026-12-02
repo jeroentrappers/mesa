@@ -58,6 +58,34 @@ pvr_poly_nir = custom_target(
   command : [prog_vtn_bindgen2, pvr_poly_spv, '@OUTPUT0@', '@OUTPUT1@'],
 )
 
+# apple-g4p (2026-12-02): the triangle / quad tessellators keep their private arrays as scratch, which vtn_bindgen2
+# cannot: embedded as SPIR-V, turned into NIR at run time (poly/pvr_poly.c)
+pvr_poly_tess_shader_files = files('poly/pvr_poly_tess.cl')
+
+pvr_poly_tess_spv = custom_target(
+  'pvr_poly_tess.spv',
+  input : pvr_poly_tess_shader_files,
+  output : 'pvr_poly_tess.spv',
+  command : [
+    prog_mesa_clc,
+    '-o', '@OUTPUT@', '--depfile', '@DEPFILE@',
+    pvr_poly_tess_shader_files, '--',
+    '-I' + join_paths(meson.project_source_root(), 'include'),
+    '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+    '-I' + join_paths(meson.project_source_root(), 'src'),
+    '-DNDEBUG',
+    cl_args,
+  ],
+  depfile : 'pvr_poly_tess_spv.h.d',
+)
+
+pvr_poly_tess_spv_h = custom_target(
+  'pvr_poly_tess_spv.h',
+  input : ['poly/pvr_poly_embed_spv.py', pvr_poly_tess_spv],
+  output : 'pvr_poly_tess_spv.h',
+  command : [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@', 'pvr_poly_tess_spv'],
+)
+
 pvr_files = files(
   'winsys/powervr/pvr_drm.c',
   'winsys/powervr/pvr_drm_bo.c',
@@ -211,7 +239,7 @@ endforeach
 
 libvulkan_powervr_mesa = shared_library(
   'vulkan_powervr_mesa',
-  [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h, pvr_poly_nir],
+  [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h, pvr_poly_nir, pvr_poly_tess_spv_h],
   include_directories : [
     inc_poly,
     pvr_includes,

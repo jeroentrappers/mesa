@@ -222,23 +222,4 @@ pvr_poly_tess_isoline(constant struct poly_tess_params *p, uint32_t mode__2)
    poly_tess_isoline_process(p, cl_group_id.x, mode__2);
 }
 
-/*
- * Not built: vtn_bindgen2 inlines the tessellator's private CHWTessellator state and turns its arrays at dynamic
- * indices into if / else trees (nir_lower_scratch_to_var; pco does the same on the A8, which has no scratch path yet:
- * pco_nir.c G4P_SCRATCH): pvr_poly_tess_tri became 79 MB of serialized NIR and pvr_poly_tess_quad overflowed
- * nir_serialize's object IDs (2026-12-02). They need scratch memory (or a build path that keeps it): M6.
- * PVR_POLY_TESS_TRI_QUAD builds them anyway.
- */
-#ifdef PVR_POLY_TESS_TRI_QUAD
-void
-pvr_poly_tess_tri(constant struct poly_tess_params *p, uint32_t mode__2)
-{
-   poly_tess_tri_process(p, cl_group_id.x, mode__2);
-}
-
-void
-pvr_poly_tess_quad(constant struct poly_tess_params *p, uint32_t mode__2)
-{
-   poly_tess_quad_process(p, cl_group_id.x, mode__2);
-}
-#endif
+/* pvr_poly_tess_tri / pvr_poly_tess_quad: pvr_poly_tess.cl (their private arrays stay in memory) */

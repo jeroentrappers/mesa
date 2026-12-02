@@ -3535,13 +3535,23 @@ static bool pvr_poly_kernel_child(void *arg, unsigned k, int fd)
 
    if (k >= pvr_poly_kernel_count())
       return false;
-   nir_shader *nir = pvr_poly_build_kernel(k, &name);
+   struct pvr_poly_kernel_info info;
+   /* G4P_POLYCHECK_ONLY=name: that kernel only */
+   const char *only = getenv("G4P_POLYCHECK_ONLY");
+   if (only && only[0] && strcmp(only, pvr_poly_kernel_name(k))) {
+      close(fd);
+      return true;
+   }
+   nir_shader *nir = pvr_poly_build_kernel(k, &name, &info);
    dprintf(fd, "kernel %s", name);
    close(fd);
    if (!nir) {
       mesa_loge("g4p polycheck: kernel %s: not built (pvr_poly.cl)", name);
       return true;
    }
+   if (info.scratch_B)
+      mesa_loge("g4p polycheck: kernel %s: scratch %u bytes per workgroup, base at push constant %u, %u push bytes",
+                name, info.scratch_B, info.scratch_pc, info.push_B);
    pvr_poly_compile_report(device, NULL, NULL, &layout, nir, "kernel", name);
    return true;
 }

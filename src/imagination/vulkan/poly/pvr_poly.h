@@ -64,7 +64,20 @@ struct pvr_poly_variant {
 
 void pvr_poly_lower_memory(nir_shader *nir);
 unsigned pvr_poly_kernel_count(void);
-nir_shader *pvr_poly_build_kernel(unsigned index, const char **name);
+const char *pvr_poly_kernel_name(unsigned index);
+
+/*
+ * apple-g4p (2026-12-02): what a dispatch of a driver kernel provides: push constants from 0 (push_B bytes); a
+ * kernel with private arrays in memory (tess_tri / tess_quad) takes the 64-bit address of a global buffer of
+ * scratch_B bytes per workgroup (the grid's x dimension) at push constant scratch_pc, not crossing a 4 GiB boundary
+ */
+struct pvr_poly_kernel_info {
+   unsigned push_B;
+   unsigned scratch_B; /* 0: no scratch */
+   unsigned scratch_pc;
+};
+
+nir_shader *pvr_poly_build_kernel(unsigned index, const char **name, struct pvr_poly_kernel_info *info);
 
 gl_varying_slot pvr_poly_primitive_id_slot(uint64_t outputs_written);
 void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot);

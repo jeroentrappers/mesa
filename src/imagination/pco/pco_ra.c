@@ -536,6 +536,114 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bo
 }
 
 /*
+ * apple-g4p (2026-12-02): a NIR register (vreg: phis out of SSA) to a home, as spill_home: every write through a
+ * reload register then to the home, every read from the home into a reload register. vregs had no spill cost, so a
+ * program whose loops keep more of them live than the registers hold did not allocate (poly's tess_tri / tess_quad:
+ * 161 vregs, "nothing left to spill"). Only the emulation's compute programs (pco_apple_vecspill_cs): pco_ra_func.
+ */
+static bool apple_vreg_spill_fits(pco_func *func, unsigned v)
+{
+   pco_foreach_instr_in_func (instr, func) {
+      bool src = false, dst = false;
+      pco_foreach_instr_src_vreg (psrc, instr)
+         src |= psrc->val == v;
+      pco_foreach_instr_dest_vreg (pdest, instr)
+         dst |= pdest->val == v;
+      if (!src && !dst)
+         continue;
+      if (util_bitcount(apple_reload_busy(instr)) + src + dst > 3)
+         return false;
+   }
+   return true;
+}
+
+static void spill_vreg_home(unsigned v, pco_func *func, pco_ra_ctx *ctx)
+{
+   const unsigned n = ctx->spilled_temps++;
+   const pco_ref home = pco_ref_hwreg(PCO_APPLE_HOME_BASE + n, PCO_REG_CLASS_TEMP);
+
+   pco_foreach_instr_in_func_safe (instr, func) {
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+
+      /* the read first: the reload register then counts as busy for the write */
+      bool load_done = false;
+      pco_ref r = pco_ref_null();
+      pco_foreach_instr_src_vreg (psrc, instr) {
+         if (psrc->val != v)
+            continue;
+         if (!load_done) {
+            const unsigned busy = apple_reload_busy(instr);
+            unsigned k = 0;
+            while (k < 3 && (busy & (1u << k)))
+               k++;
+            if (k == 3)
+               mesa_loge("pco/apple: no free reload register for a spilled vreg read (%u, op %s)", v,
+                         pco_op_info[instr->op].str);
+            r = pco_ref_hwreg(k % 3, PCO_REG_CLASS_TEMP);
+            pco_mbyp(&b, r, home);
+            load_done = true;
+         }
+         pco_ref nr = r;
+         pco_ref_xfer_mods(&nr, psrc, false);
+         *psrc = nr;
+      }
+
+      pco_foreach_instr_dest_vreg (pdest, instr) {
+         if (pdest->val != v)
+            continue;
+         unsigned dbusy = apple_reload_busy(instr);
+         if (dbusy == 7 && apple_dst_after_srcs(instr))
+            dbusy = apple_reload_busy_dst(instr);
+         unsigned dk = n % 3;
+         for (unsigned t = 0; t < 3 && (dbusy & (1u << dk)); t++)
+            dk = (dk + 1) % 3;
+         if (dbusy & (1u << dk))
+            mesa_loge("pco/apple: no free reload register for a spilled vreg write (%u, op %s)", v,
+                      pco_op_info[instr->op].str);
+         pco_ref d = pco_ref_hwreg(dk, PCO_REG_CLASS_TEMP);
+         *pdest = d;
+         pco_instr *next_instr = pco_next_instr(instr);
+         b.cursor = next_instr && next_instr->op == PCO_OP_WDF ? pco_cursor_after_instr(next_instr)
+                                                               : pco_cursor_after_instr(instr);
+         pco_mbyp(&b, home, d);
+         break;
+      }
+   }
+   pco_index(func->parent_shader, false);
+}
+
+/* the most read vreg that fits to a home (spill_vreg_home); false: none, or not the emulation's compute programs */
+static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_graph *ra_graph, unsigned num_ssas,
+                                 unsigned num_vregs)
+{
+   if (!func->parent_shader->ctx->apple_usc || ctx->temp_alloc_offset != 3 || !pco_apple_vecspill_cs ||
+       func->parent_shader->stage != MESA_SHADER_COMPUTE || !num_vregs)
+      return false;
+   unsigned *vuses = rzalloc_array_size(NULL, sizeof(*vuses), num_vregs);
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_vreg (psrc, instr)
+         ++vuses[psrc->val];
+   }
+   for (unsigned u = 0; u < num_ssas; ++u)
+      ra_set_node_spill_cost(ra_graph, u, 0.0f);
+   for (unsigned u = 0; u < num_vregs; ++u)
+      ra_set_node_spill_cost(ra_graph, num_ssas + u, (float)vuses[u]);
+   ralloc_free(vuses);
+   for (unsigned tries = 0; tries < 64; tries++) {
+      const unsigned node = ra_get_best_spill_node(ra_graph);
+      if (node == ~0u || node < num_ssas || node >= num_ssas + num_vregs)
+         break;
+      if (apple_vreg_spill_fits(func, node - num_ssas)) {
+         ctx->spill_rounds++;
+         spill_vreg_home(node - num_ssas, func, ctx);
+         return true;
+      }
+      ra_set_node_spill_cost(ra_graph, node, 0.0f);
+   }
+   return false;
+}
+
+/*
  * apple-g4p (2026-12-02): vector spilling. A vector the allocator needs contiguous registers for cannot use the
  * three reload registers, so it is split around its homes instead: after the definition every component goes to its
  * own home (comp + mbyp: the comp shares the vector's registers), before each use a new vector is assembled from the
@@ -1261,6 +1369,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ctx->state = PCO_RA_CTX_STATE_SPILLING;
       }
 
+      /*
+       * apple-g4p (2026-12-02): past the homes the registers hold, the emulation's compute programs spill their vregs
+       * first: each lives across loops and branches, where spilling SSA values instead took thousands of homes
+       * (tess_tri: 2111, near the 1900 home indices; 273 so). Below that as before (vregs first from the start lost
+       * tess_isoline's encoding). G4P_VREGLAST=1: vregs only when nothing else is left.
+       */
+      if (!getenv("G4P_VREGLAST") && ctx->spilled_temps >= PCO_APPLE_MAX_HOMES &&
+          apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs)) {
+         ralloc_free(ra_regs);
+         return false;
+      }
+
       unsigned *uses = rzalloc_array_size(ra_regs, sizeof(*uses), num_ssas);
       pco_foreach_instr_in_func (instr, func) {
          pco_foreach_instr_src_ssa (psrc, instr) {
@@ -1347,6 +1467,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ctx->apple_grown += 2;
          ralloc_free(ra_regs);
          return true;
+      }
+      if (spill_index == ~0 && apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs)) {
+         ralloc_free(ra_regs);
+         return false;
       }
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc) {
          /* apple-g4p (9.69): not allocatable: the shader is not encoded (its pipeline is not created), no abort */
