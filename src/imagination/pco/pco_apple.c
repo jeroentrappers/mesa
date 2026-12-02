@@ -856,6 +856,8 @@ static uint16_t dst_word(struct apple_enc *e, pco_ref ref)
 }
 
 /* d = s: immediate, shared register or register move */
+static unsigned new_scratch(struct apple_enc *e);
+
 static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
 {
    uint32_t val;
@@ -865,6 +867,24 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
       return false;
    if (is_samp_num(e, src) && (dst & 0xff) / 2 <= APPLE_MAX_REG) {
       enc_samp_num(e, dst);
+      return true;
+   }
+   /*
+    * 2026-12-02 (experiment, G4P_FACE=1): the facing (pco's sr44 FACE_ORIENT, read as "counter-clockwise" by
+    * lower_front_face). Apple's A9 reads two specials with one move form, the shaded sample (index 12, our
+    * enc_samp_num words exactly) and the primitive's facing (index 24: brkosebay g5p_usc_ms_own_sample's note, MIT):
+    * `0198 d 0131 0110 0154 0038`. Which facing is 1 is unknown: G4P_FACEINV=1 flips it (x ^ 1).
+    */
+   if (e->fs && getenv("G4P_FACE") && pco_ref_get_reg_class(src) == PCO_REG_CLASS_SPEC &&
+       pco_ref_get_reg_index(src) == PCO_SR_FACE_ORIENT && (dst & 0xff) / 2 <= APPLE_MAX_REG) {
+      EMIT(e, 0x0198, dst, 0x0131, 0x0110, 0x0154, 0x0038);
+      if (getenv("G4P_FACEINV")) {
+         const unsigned one = new_scratch(e);
+         if (e->failed)
+            return false;
+         enc_mov_imm(e, reg_word(e, one), 1);
+         enc_alu2(e, dst, (dst & 0xff) / 2, one, ALU_XOR);
+      }
       return true;
    }
    if (r != ~0U) {
