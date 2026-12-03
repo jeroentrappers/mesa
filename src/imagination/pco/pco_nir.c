@@ -3336,6 +3336,36 @@ static unsigned apple_zero_shared_begin(nir_shader *nir, nir_load_const_instr *b
    return lanes;
 }
 
+/*
+ * apple-g4p (2026-12-03): a fragment colour store whose write mask has holes (x_zw: a channel that was undefined, e.g.
+ * a varying component the linker dropped because a geometry shader never writes it, trimmed by the optimiser:
+ * dEQP-VK.clipping.user_defined.clip_distance.vert_geom.*) gets 0 in the holes. Otherwise the outputs are
+ * re-vectorised around the hole into two stores (component 0, then 2), and nir_lower_blend, which takes one store
+ * per target at component 0, failed validation. Runs while the colour still has its single final store_deref.
+ */
+static bool apple_fill_fs_output_holes(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   if (!var || var->data.mode != nir_var_shader_out || var->data.location < FRAG_RESULT_DATA0)
+      return false;
+   const unsigned mask = nir_intrinsic_write_mask(intr);
+   const unsigned top = util_last_bit(mask);
+   if (!mask || mask == BITFIELD_MASK(top))
+      return false; /* no hole below the highest written channel */
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *val = intr->src[1].ssa;
+   nir_def *zero = nir_imm_zero(b, 1, val->bit_size);
+   nir_def *chans[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < val->num_components; c++)
+      chans[c] = c < top && !(mask & BITFIELD_BIT(c)) ? zero : nir_channel(b, val, c);
+   nir_src_rewrite(&intr->src[1], nir_vec(b, chans, val->num_components));
+   nir_intrinsic_set_write_mask(intr, BITFIELD_MASK(top));
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    if (ctx->apple_usc && !getenv("G4P_NOTXBUFBOUND")) {
@@ -3345,6 +3375,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
 
    bool internal = nir->info.internal;
+
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOFSHOLES"))
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_fill_fs_output_holes, nir_metadata_control_flow, NULL);
 
    /* internal (driver) shaders too: only ops the A8 has no form for are rewritten */
    if (ctx->apple_usc)
