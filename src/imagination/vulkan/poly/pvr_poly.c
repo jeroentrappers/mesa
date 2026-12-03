@@ -923,6 +923,83 @@ void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot)
    nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
 }
 
+static bool pvr_poly_fs_layer_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_layer_id)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = nir_load_var(b, data);
+   nir_def_replace(&intr->def, intr->def.bit_size == 32 ? v : nir_u2uN(b, v, intr->def.bit_size));
+   return true;
+}
+
+/*
+ * apple-g4p (2026-12-03): the FS's gl_Layer. The A8 has no render target arrays (pco's RENDER_TGT_ID special register
+ * has no A8 form; pco_nir.c folds load_layer_id to 0), so a layered GS draws one layer a render (layered replay,
+ * PVR_POLY_PC_LAYER). The rast VS (output variables, after pvr_poly_rast_store_to_var) stores its gl_Layer value
+ * a second time to a free VAR slot as a flat int, and the FS (variables, before pco_preprocess_nir) reads that
+ * input instead of the system value: linked and allocated as any flat varying (pvr_alloc_vs/fs_varyings). A rast VS
+ * without a gl_Layer store leaves the FS's 0 (the spec's value then). Returns the slot, VARYING_SLOT_MAX if none.
+ */
+static bool pvr_poly_reads_layer_id(nir_shader *fs)
+{
+   nir_foreach_block (block, nir_shader_get_entrypoint(fs)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_layer_id)
+            return true;
+      }
+   }
+   return false;
+}
+
+gl_varying_slot pvr_poly_link_fs_layer(nir_shader *rast, nir_shader *fs)
+{
+   /* a scan, not nir_shader_gather_info: an FS without gl_Layer is left exactly as it was */
+   if (!nir_find_variable_with_location(fs, nir_var_system_value, SYSTEM_VALUE_LAYER_ID) &&
+       !BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_LAYER_ID) && !pvr_poly_reads_layer_id(fs))
+      return VARYING_SLOT_MAX;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(rast);
+   nir_intrinsic_instr *store = NULL;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
+         if (!var || var->data.mode != nir_var_shader_out || var->data.location != VARYING_SLOT_LAYER)
+            continue;
+         if (store || intr->src[1].ssa->num_components != 1 || !(nir_intrinsic_write_mask(intr) & 1))
+            return VARYING_SLOT_MAX; /* not poly's single scalar store: the FS keeps 0 */
+         store = intr;
+      }
+   }
+   if (!store)
+      return VARYING_SLOT_MAX;
+
+   const gl_varying_slot slot = pvr_poly_primitive_id_slot(rast->info.outputs_written | fs->info.inputs_read);
+   if (slot == VARYING_SLOT_MAX)
+      return VARYING_SLOT_MAX;
+
+   nir_variable *out = nir_variable_create(rast, nir_var_shader_out, glsl_int_type(), "poly_layer");
+   out->data.location = slot;
+   out->data.interpolation = INTERP_MODE_FLAT;
+   nir_builder b = nir_builder_at(nir_after_instr(&store->instr));
+   nir_def *val = store->src[1].ssa;
+   nir_store_var(&b, out, val->bit_size == 32 ? val : nir_u2u32(&b, val), 1);
+   nir_shader_gather_info(rast, impl);
+
+   nir_variable *in = nir_create_variable_with_location(fs, nir_var_shader_in, slot, glsl_int_type());
+   in->data.interpolation = INTERP_MODE_FLAT;
+   NIR_PASS(_, fs, nir_lower_system_values);
+   NIR_PASS(_, fs, nir_shader_intrinsics_pass, pvr_poly_fs_layer_sysval, nir_metadata_control_flow, in);
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+   return slot;
+}
+
 /*
  * apple-g4p (2026-12-02, M3): the rast VS's outputs (store_output intrinsics, poly's form) back to stores of output
  * variables, the form the graphics pipeline takes a vertex shader in (pco_link_nir links varyings by variable,

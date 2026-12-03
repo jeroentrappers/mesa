@@ -32,6 +32,7 @@
 #include "pvr_queue.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -276,7 +277,8 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
                                   struct pvr_queue *queue,
                                   struct pvr_cmd_buffer *cmd_buffer,
                                   struct pvr_sub_cmd_gfx *sub_cmd,
-                                  uint32_t view_index)
+                                  uint32_t view_index,
+                                  uint32_t apple_layer)
 {
    pvr_dev_addr_t original_ctrl_stream_addr = { 0 };
    struct pvr_render_job *job = &sub_cmd->job;
@@ -284,8 +286,9 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
    struct vk_sync *frag_signal_sync = NULL;
    VkResult result;
 
+   /* apple-g4p (G4P_LAYERREPLAY=1): apple_layer is the framebuffer layer of a per-layer render (else 0) */
    job->ds.addr = PVR_DEV_ADDR_OFFSET(job->ds.addr, job->ds.layer_size *
-      (view_index + job->ds.base_array_layer));
+      (view_index + apple_layer + job->ds.base_array_layer));
    job->view_state.view_index = view_index;
 
    result = vk_sync_create(&device->vk,
@@ -314,7 +317,19 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
     * because the render target cache gets cleared on terminating submits, which
     * could result in missing primitives.
     */
-   if (pvr_sub_cmd_gfx_requires_split_submit(sub_cmd)) {
+   /*
+    * apple-g4p (2026-12-03): the A8 winsys runs every submit as a whole render (TA and 3D, run_frag and
+    * geometry_terminate are not looked at), so the split below renders the background a second time over the first
+    * submit's result (a clear load op clears the drawn layer 0 again; a load reloads it with an empty stream). Not
+    * split: a per-layer render (layered replay), a layered render with geometry shader draws (they draw layer 0
+    * only: geometry.layered render_to_default_layer), any layered render with G4P_NOLAYERSPLIT=1. Other layered
+    * renders keep the split: without it vkCmdClearAttachments of their layers above 0 is lost
+    * (partial_clear_color_attachment.cube_layers).
+    */
+   const bool apple_nosplit = sub_cmd->apple_layers ||
+                              (device->ws->features.apple_usc &&
+                               ((pvr_apple_layer_replay() && sub_cmd->apple_poly_draws) || getenv("G4P_NOLAYERSPLIT")));
+   if (pvr_sub_cmd_gfx_requires_split_submit(sub_cmd) && !apple_nosplit) {
       /* If fragment work shouldn't be run there's no need for a split,
        * and if geometry_terminate is false this kick can't have a fragment
        * stage without another terminating geometry kick.
@@ -385,12 +400,87 @@ err_destroy_geom_sync:
    return result;
 }
 
+/*
+ * apple-g4p (2026-12-03, G4P_LAYERREPLAY=1): a render of a layered framebuffer submitted once per layer
+ * (pvr_apple_layer_jobs_init in pvr_arch_cmd_buffer.c): each layer's targets, end-of-tile program and background in
+ * the job's view 0 fields, the layer in every layered draw's PVR_POLY_PC_LAYER word. The A8's jobs are synchronous
+ * (the winsys waits for each render), so the words can be rewritten for the next layer's render.
+ */
+static VkResult pvr_apple_process_layers(struct pvr_device *device,
+                                         struct pvr_queue *queue,
+                                         struct pvr_cmd_buffer *cmd_buffer,
+                                         struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   struct pvr_render_job *job = &sub_cmd->job;
+   const struct pvr_apple_layer_job *lj = util_dynarray_begin(&sub_cmd->apple_layer_jobs);
+   const uint32_t layers =
+      MIN2(sub_cmd->apple_layers, util_dynarray_num_elements(&sub_cmd->apple_layer_jobs, struct pvr_apple_layer_job));
+   const pvr_dev_addr_t ds_addr = job->ds.addr;
+   struct pvr_apple_layer_job saved;
+   VkResult result = VK_SUCCESS;
+
+   memcpy(saved.pbe_cs_words[0], job->pbe_cs_words0, sizeof(saved.pbe_cs_words[0]));
+   memcpy(&saved.pbe_cs_words[1], job->pbe_cs_wordsn, sizeof(job->pbe_cs_wordsn));
+   saved.pds_pixel_event_data_offset = job->view_state.view[0].pds_pixel_event_data_offset;
+   memcpy(saved.pbe_reg_words, job->pbe_reg_words, sizeof(saved.pbe_reg_words));
+   memcpy(saved.pds_bgnd_reg_values, job->view_state.view[0].pds_bgnd_reg_values, sizeof(saved.pds_bgnd_reg_values));
+   memcpy(saved.pr_pds_bgnd_reg_values, job->view_state.view[0].pr_pds_bgnd_reg_values,
+          sizeof(saved.pr_pds_bgnd_reg_values));
+
+   for (uint32_t layer = 0; layer < layers && result == VK_SUCCESS; layer++) {
+      const struct pvr_apple_layer_job *l = &lj[layer];
+
+      memcpy(job->pbe_cs_words0, l->pbe_cs_words[0], sizeof(job->pbe_cs_words0));
+      memcpy(job->pbe_cs_wordsn, &l->pbe_cs_words[1], sizeof(job->pbe_cs_wordsn));
+      job->view_state.view[0].pds_pixel_event_data_offset = l->pds_pixel_event_data_offset;
+      memcpy(job->pbe_reg_words, l->pbe_reg_words, sizeof(job->pbe_reg_words));
+      /* the partial render's PBE words: the render's, or the SPM scratch store's (requires_frag_pr: unchanged) */
+      if (sub_cmd->apple_layer_pr_pbe)
+         memcpy(job->pr_pbe_reg_words, l->pbe_reg_words, sizeof(job->pr_pbe_reg_words));
+      memcpy(job->view_state.view[0].pds_bgnd_reg_values, l->pds_bgnd_reg_values, sizeof(l->pds_bgnd_reg_values));
+      memcpy(job->view_state.view[0].pr_pds_bgnd_reg_values, l->pr_pds_bgnd_reg_values,
+             sizeof(l->pr_pds_bgnd_reg_values));
+      util_dynarray_foreach (&sub_cmd->apple_layer_words, uint32_t *, w)
+         **w = layer;
+      __sync_synchronize();
+
+      if (getenv("G4P_WSIDBG") || getenv("G4P_LAYERDBG"))
+         mesa_loge("g4p layers: submit layer %u / %u: target %08x %08x, background %016" PRIx64 " %016" PRIx64
+                   ", depth %#" PRIx64,
+                   layer, layers, job->pbe_cs_words0[0], job->pbe_cs_words0[1],
+                   job->view_state.view[0].pds_bgnd_reg_values[0], job->view_state.view[0].pds_bgnd_reg_values[1],
+                   job->has_depth_attachment || job->has_stencil_attachment
+                      ? PVR_DEV_ADDR_OFFSET(ds_addr, job->ds.layer_size * (layer + job->ds.base_array_layer)).addr
+                      : 0);
+
+      result = pvr_process_graphics_cmd_for_view(device, queue, cmd_buffer, sub_cmd, 0, layer);
+      job->ds.addr = ds_addr;
+   }
+
+   util_dynarray_foreach (&sub_cmd->apple_layer_words, uint32_t *, w)
+      **w = 0;
+   memcpy(job->pbe_cs_words0, saved.pbe_cs_words[0], sizeof(job->pbe_cs_words0));
+   memcpy(job->pbe_cs_wordsn, &saved.pbe_cs_words[1], sizeof(job->pbe_cs_wordsn));
+   job->view_state.view[0].pds_pixel_event_data_offset = saved.pds_pixel_event_data_offset;
+   memcpy(job->pbe_reg_words, saved.pbe_reg_words, sizeof(job->pbe_reg_words));
+   if (sub_cmd->apple_layer_pr_pbe)
+      memcpy(job->pr_pbe_reg_words, saved.pbe_reg_words, sizeof(job->pr_pbe_reg_words));
+   memcpy(job->view_state.view[0].pds_bgnd_reg_values, saved.pds_bgnd_reg_values, sizeof(saved.pds_bgnd_reg_values));
+   memcpy(job->view_state.view[0].pr_pds_bgnd_reg_values, saved.pr_pds_bgnd_reg_values,
+          sizeof(saved.pr_pds_bgnd_reg_values));
+
+   return result;
+}
+
 static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
                                          struct pvr_queue *queue,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
 {
    const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
+
+   if (sub_cmd->apple_layers > 1)
+      return pvr_apple_process_layers(device, queue, cmd_buffer, sub_cmd);
 
    u_foreach_bit (view_idx, sub_cmd->view_mask) {
       VkResult result;
@@ -399,7 +489,8 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
                                                  queue,
                                                  cmd_buffer,
                                                  sub_cmd,
-                                                 view_idx);
+                                                 view_idx,
+                                                 0);
       sub_cmd->job.ds.addr = ds_addr;
 
       if (result != VK_SUCCESS)

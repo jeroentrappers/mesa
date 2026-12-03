@@ -146,6 +146,8 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
+         util_dynarray_fini(&sub_cmd->gfx.apple_layer_words);
+         util_dynarray_fini(&sub_cmd->gfx.apple_layer_jobs);
          pvr_csb_finish(&sub_cmd->gfx.control_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
@@ -1235,12 +1237,19 @@ static void pvr_setup_pbe_state(
       surface_params.addr = PVR_DEV_ADDR_OFFSET(
          image->vma->dev_addr, pvr_image_subresource_offset(image, plane, iview->vk.base_mip_level, index));
    } else {
+      /*
+       * apple-g4p (G4P_LAYERREPLAY=1): a layer of a 3D image's 2D-array view is a z slice (the PBE's slice below),
+       * not an image layer: layer_size * view_index went past the image (geometry.layered.3d)
+       */
+      const bool apple_slice = image->vk.image_type == VK_IMAGE_TYPE_3D && view_index &&
+                               container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc &&
+                               pvr_apple_layer_replay();
       /* FIXME: Should we have an inline function to return the address of a mip
        * level?
        */
       surface_params.addr = PVR_DEV_ADDR_OFFSET(
          image->vma->dev_addr,
-         plane->layer_size * view_index +
+         (apple_slice ? 0 : plane->layer_size * view_index) +
             plane->mip_levels[iview->vk.base_mip_level].offset);
       if (!iview->vk.storage.z_slice_offset) {
          surface_params.addr =
@@ -1314,6 +1323,9 @@ static void pvr_setup_pbe_state(
                                !getenv("G4P_ZSLICE")
                             ? 0
                             : iview->vk.storage.z_slice_offset;
+   if (image->memlayout != PVR_MEMLAYOUT_LINEAR && image->vk.image_type == VK_IMAGE_TYPE_3D && view_index &&
+       container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc && pvr_apple_layer_replay())
+      render_params.slice += view_index; /* G4P_LAYERREPLAY=1: the layer's z slice (above) */
    if (getenv("G4P_PBEDBG")) /* debug (9.69): the target's subresource and address */
       mesa_loge("g4p pbe: image %s %ux%ux%u levels %u layers %u bo %#" PRIx64 "+%#" PRIx64 " view type %d level %u "
                 "layer %u z_slice_offset %u view_index %u -> addr %#" PRIx64 " stride %u depth %u size %ux%u",
@@ -1795,6 +1807,167 @@ static VkResult pvr_render_targets_dataset_init(
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render);
 
+/*
+ * apple-g4p (2026-12-03, G4P_LAYERREPLAY=1): layered rendering by one render per framebuffer layer. The A8 has no
+ * render target arrays (no gs_rta_support): a render draws one layer. A render of a layered framebuffer with draws of
+ * layered geometry shader pipelines (their rast VS culls the primitives of other layers than PVR_POLY_PC_LAYER) is
+ * submitted once per layer by pvr_arch_queue.c, as multiview submits once per view: here each layer's targets (PBE
+ * state words with the layer's address, and its end-of-tile program), and its background, the load op's constants
+ * for the layer (a load samples the layer: pvr_setup_texture_state_words' view offset; a clear has the same values).
+ * The deferred transfer clears of layers past 0 made at the start of the render are dropped: every layer's render
+ * clears itself as layer 0's does. Not for: multiview, SPM barrier renders, tile-buffer targets, subpass load ops,
+ * loads of 3D images, suspended renders. Draws of other pipelines in the same render (no gl_Layer: layer 0) are drawn
+ * into every layer (warned); attachment clears inside the render stay deferred transfers after it (not ordered with
+ * the layered draws).
+ */
+static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info,
+                                          struct pvr_cmd_buffer *cmd_buffer,
+                                          struct pvr_sub_cmd_gfx *sub_cmd,
+                                          const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   struct pvr_render_pass_info *render_pass_info = &cmd_buffer->state.render_pass_info;
+   struct pvr_render_job *job = &sub_cmd->job;
+   const struct pvr_render_state *rstate = render_pass_info->rstate;
+   const bool dbg = getenv("G4P_WSIDBG") || getenv("G4P_LAYERDBG");
+   const char *why = NULL;
+
+   sub_cmd->apple_layers = 0;
+   if (!pvr_apple_layer_replay() || !cmd_buffer->device->ws->features.apple_usc || !rstate || rstate->layers <= 1 ||
+       !sub_cmd->apple_layered_draws)
+      return VK_SUCCESS;
+
+   if (hw_render->view_mask != 1 || sub_cmd->multiview_enabled)
+      why = "multiview";
+   else if (sub_cmd->barrier_store || sub_cmd->barrier_load)
+      why = "SPM barrier render";
+   else if (job->apple_tbcopy_count)
+      why = "tile-buffer targets";
+   else if (!job->run_frag || !job->geometry_terminate)
+      why = "suspended render";
+   for (uint32_t i = 0; !why && hw_render->subpasses && i < hw_render->subpass_count; i++) {
+      if (hw_render->subpasses[i].load_op)
+         why = "subpass load op";
+   }
+   /* a load samples the layer at a layer offset (pvr_setup_texture_state_words): not a 3D image's z slice */
+   for (uint32_t i = 0; !why && job->apple_load_usc && render_pass_info->attachments && i < hw_render->color_init_count;
+        i++) {
+      const struct pvr_image_view *iv = render_pass_info->attachments[hw_render->color_init[i].index];
+      if (iv && iv->vk.image->image_type == VK_IMAGE_TYPE_3D)
+         why = "load of a 3D image";
+   }
+   if (why) {
+      mesa_logw_once("apple-g4p: layered geometry shader output drawn into layer 0 only (%s)", why);
+      return VK_SUCCESS;
+   }
+
+   const uint32_t layers = MIN2(rstate->layers, 256U);
+   util_dynarray_clear(&sub_cmd->apple_layer_jobs);
+   if (!util_dynarray_resize(&sub_cmd->apple_layer_jobs, struct pvr_apple_layer_job, layers))
+      return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+   struct pvr_apple_layer_job *lj = util_dynarray_begin(&sub_cmd->apple_layer_jobs);
+
+   const unsigned pixel_output_width = pvr_get_pixel_output_width(hw_render, dev_info);
+   const struct pvr_load_op_state *load_op_state = hw_render->load_op_state;
+
+   for (uint32_t layer = 0; layer < layers; layer++) {
+      struct pvr_apple_layer_job *l = &lj[layer];
+
+      memset(l, 0, sizeof(*l));
+      if (layer == 0) {
+         /* layer 0's render is the one set up above */
+         memcpy(l->pbe_cs_words[0], job->pbe_cs_words0, sizeof(l->pbe_cs_words[0]));
+         for (unsigned k = 1; k < 4; k++)
+            memcpy(l->pbe_cs_words[k], job->pbe_cs_wordsn[k - 1], sizeof(l->pbe_cs_words[k]));
+         l->pds_pixel_event_data_offset = job->view_state.view[0].pds_pixel_event_data_offset;
+         memcpy(l->pbe_reg_words, job->pbe_reg_words, sizeof(l->pbe_reg_words));
+         memcpy(l->pds_bgnd_reg_values, job->view_state.view[0].pds_bgnd_reg_values, sizeof(l->pds_bgnd_reg_values));
+         memcpy(l->pr_pds_bgnd_reg_values, job->view_state.view[0].pr_pds_bgnd_reg_values,
+                sizeof(l->pr_pds_bgnd_reg_values));
+      } else {
+         struct pvr_emit_state emit_state = { 0 };
+         struct pvr_pds_upload pds_pixel_event_program;
+         VkResult result;
+
+         memset(emit_state.tile_buffer_ids, ~0, sizeof(emit_state.tile_buffer_ids));
+         pvr_setup_emit_state(dev_info, hw_render, render_pass_info, layer, &emit_state);
+         if (emit_state.emit_count != job->pbe_emit_count && hw_render->eot_surface_count) {
+            mesa_logw_once("apple-g4p: layer %u: %u targets, layer 0 %u: layered output drawn into layer 0 only", layer,
+                           emit_state.emit_count, job->pbe_emit_count);
+            util_dynarray_clear(&sub_cmd->apple_layer_jobs);
+            return VK_SUCCESS;
+         }
+
+         result = pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(cmd_buffer,
+                                                                              emit_state.emit_count,
+                                                                              emit_state.pbe_cs_words[0],
+                                                                              emit_state.tile_buffer_ids,
+                                                                              emit_state.layer_size,
+                                                                              pixel_output_width,
+                                                                              &pds_pixel_event_program);
+         if (result != VK_SUCCESS)
+            return result;
+         l->pds_pixel_event_data_offset = pds_pixel_event_program.data_offset;
+         for (unsigned k = 0; k < MIN2(emit_state.emit_count, 4); k++)
+            memcpy(l->pbe_cs_words[k], emit_state.pbe_cs_words[k], sizeof(l->pbe_cs_words[k]));
+         memcpy(l->pbe_reg_words, emit_state.pbe_reg_words, sizeof(l->pbe_reg_words));
+
+         /*
+          * the background: the load op's constants for this layer (a background never left empty when layer 0 has
+          * one: a render without valid background data read address 0, 9.69)
+          */
+         if (load_op_state && load_op_state->load_op_count) {
+            result = pvr_load_op_state_data_create_and_upload_for_view(cmd_buffer,
+                                                                       &load_op_state->load_ops[0],
+                                                                       layer,
+                                                                       l->pds_bgnd_reg_values);
+            if (result != VK_SUCCESS)
+               return result;
+            result = pvr_load_op_state_data_create_and_upload_for_view(cmd_buffer,
+                                                                       &load_op_state->load_ops[0],
+                                                                       layer,
+                                                                       l->pr_pds_bgnd_reg_values);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+      }
+
+      if (dbg)
+         mesa_loge("g4p layers: render layer %u / %u: target %08x %08x reg1 %016" PRIx64 " (%u targets), end of tile %#x, "
+                   "background %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "%s",
+                   layer, layers, l->pbe_cs_words[0][0], l->pbe_cs_words[0][1], l->pbe_reg_words[0][1], job->pbe_emit_count,
+                   l->pds_pixel_event_data_offset, l->pds_bgnd_reg_values[0], l->pds_bgnd_reg_values[1],
+                   l->pds_bgnd_reg_values[2], job->apple_load_usc ? ", load" : "");
+   }
+
+   if (sub_cmd->apple_draws > sub_cmd->apple_layered_draws)
+      mesa_logw_once("apple-g4p: draws without gl_Layer in a layered geometry shader render are drawn into every layer");
+
+   /* the start-of-render deferred clears of layers past 0: each layer's render clears itself */
+   if (sub_cmd->apple_ri_count) {
+      uint32_t idx = 0, dropped = 0;
+      list_for_each_entry_safe (struct pvr_transfer_cmd, transfer_cmd, &cmd_buffer->deferred_clears, link) {
+         if (idx >= sub_cmd->apple_ri_skip && idx < sub_cmd->apple_ri_skip + sub_cmd->apple_ri_count) {
+            list_del(&transfer_cmd->link);
+            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+            dropped++;
+         }
+         idx++;
+      }
+      if (dbg)
+         mesa_loge("g4p layers: %u start-of-render deferred layer clears dropped", dropped);
+      sub_cmd->apple_ri_count = 0;
+   }
+
+   sub_cmd->apple_layers = layers;
+   sub_cmd->apple_layer_pr_pbe = !hw_render->requires_frag_pr;
+   if (dbg)
+      mesa_loge("g4p layers: render of %u layers, %u layered draws (%u words), %u other draws", layers,
+                sub_cmd->apple_layered_draws,
+                (unsigned)util_dynarray_num_elements(&sub_cmd->apple_layer_words, uint32_t *),
+                sub_cmd->apple_draws - sub_cmd->apple_layered_draws);
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -2220,6 +2393,13 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
 
    /* TODO: Enable pixel merging when it's safe to do. */
    job->disable_pixel_merging = true;
+
+   /* apple-g4p (G4P_LAYERREPLAY=1): one render per framebuffer layer */
+   if (sub_cmd->apple_layered_draws) {
+      result = pvr_apple_layer_jobs_init(dev_info, cmd_buffer, sub_cmd, hw_render);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    return VK_SUCCESS;
 }
@@ -3114,6 +3294,8 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
       sub_cmd->gfx.sec_query_indices = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.unbound_deferred_clears = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.apple_layer_words = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.apple_layer_jobs = UTIL_DYNARRAY_INIT;
       break;
 
    case PVR_SUB_CMD_TYPE_QUERY:
@@ -3886,6 +4068,16 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
     */
    uint32_t index_list_clear_mask = 0;
 
+   /*
+    * apple-g4p (G4P_LAYERREPLAY=1): the deferred clears of layers past 0 added below; if the render is submitted once
+    * per layer, each layer's render clears itself and these are dropped (pvr_apple_layer_jobs_init): as transfers after
+    * the render they would clear the drawn layers again
+    */
+   struct pvr_sub_cmd *const ri_sub = cmd_buffer->state.current_sub_cmd;
+   const bool ri_track = pvr_apple_layer_replay() && ri_sub && ri_sub->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+                         cmd_buffer->device->ws->features.apple_usc;
+   const uint32_t ri_before = ri_track ? list_length(&cmd_buffer->deferred_clears) : 0;
+
    for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
       pvr_perform_start_of_render_attachment_clear(cmd_buffer,
                                                    info->rstate->layers,
@@ -3916,6 +4108,11 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
                                                    true,
                                                    &ds_index_list,
                                                    resume_render);
+   }
+
+   if (ri_track && cmd_buffer->state.current_sub_cmd == ri_sub) {
+      ri_sub->gfx.apple_ri_skip = ri_before;
+      ri_sub->gfx.apple_ri_count = list_length(&cmd_buffer->deferred_clears) - ri_before;
    }
 }
 
@@ -5233,7 +5430,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
          n += pRenderingInfo->pColorAttachments[i].imageView != VK_NULL_HANDLE;
       /* 2026-11-30: layerCount is ignored with a view mask (multiview: one render per view); G4P_NOMULTIVIEW=1 refuses */
-      if (pRenderingInfo->layerCount > 1 && !getenv("G4P_LAYERS") &&
+      /* G4P_LAYERREPLAY=1: layered dynamic rendering too (one render per layer with layered geometry shaders) */
+      if (pRenderingInfo->layerCount > 1 && !getenv("G4P_LAYERS") && !pvr_apple_layer_replay() &&
           (!pRenderingInfo->viewMask || getenv("G4P_NOMULTIVIEW"))) {
          mesa_loge("apple-g4p: rendering %u layers not supported yet", pRenderingInfo->layerCount);
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
@@ -7532,6 +7730,7 @@ static VkResult pvr_cmd_upload_push_consts(struct pvr_cmd_buffer *cmd_buffer,
       return result;
 
    push_consts->dev_addr = suballoc_bo->dev_addr;
+   push_consts->apple_map = pvr_bo_suballoc_get_map_addr(suballoc_bo);
    push_consts->dirty = false;
    if (getenv("G4P_XFBDBG") && stage == PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY)
       mesa_loge("g4p: vs push constants uploaded: %u bytes at %#" PRIx64 ", dwords 36/37 %08x %08x",
@@ -9706,6 +9905,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
    sub_cmd = &state->current_sub_cmd->gfx;
    sub_cmd->empty_cmd = false;
+   sub_cmd->apple_draws++; /* apple-g4p: G4P_LAYERREPLAY's count of draws in the render */
 
    /* Determine pipeline depth/stencil usage. If a pipeline uses depth or
     * stencil testing, those attachments are using their loaded values, and
@@ -10650,8 +10850,12 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       mesa_logw_once("apple-g4p: geometry shader draws with primitive restart: restart is not unrolled yet");
    if (state->xfb_state.apple_active)
       mesa_logw_once("apple-g4p: transform feedback with a geometry shader is not emulated yet");
-   /* M4: a layered GS draws layer 0's primitives only (PVR_POLY_PC_LAYER 0): no render per layer yet */
-   if (p->rast_layered && state->render_pass_info.rstate && state->render_pass_info.rstate->layers > 1)
+   /*
+    * M4: a layered GS draws layer 0's primitives only (PVR_POLY_PC_LAYER 0) unless G4P_LAYERREPLAY=1 renders once
+    * per layer (below, pvr_arch_queue.c)
+    */
+   const bool layered = p->rast_layered && state->render_pass_info.rstate && state->render_pass_info.rstate->layers > 1;
+   if (layered && !pvr_apple_layer_replay())
       mesa_logw_once("apple-g4p: geometry shader output to layers other than 0 is not drawn yet");
 
    const enum mesa_prim prim = pvr_apple_mesa_prim(dyn->ia.primitive_topology);
@@ -10789,6 +10993,21 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
+   /*
+    * G4P_LAYERREPLAY=1: the push constants this draw reads were uploaded by the validation (dirty above): their
+    * PVR_POLY_PC_LAYER word is set to each layer before its render is submitted
+    */
+   if (result == VK_SUCCESS)
+      state->current_sub_cmd->gfx.apple_poly_draws++;
+   if (result == VK_SUCCESS && layered && pvr_apple_layer_replay()) {
+      const struct pvr_push_constants *vpc = &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
+      struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
+      if (vpc->apple_map && vpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
+         uint32_t *w = (uint32_t *)((uint8_t *)vpc->apple_map + PVR_POLY_PC_LAYER);
+         util_dynarray_append(&gsub->apple_layer_words, w);
+         gsub->apple_layered_draws++;
+      }
+   }
    if (result == VK_SUCCESS)
       pvr_apple_poly_emit_index_list(cmd_buffer, &state->current_sub_cmd->gfx, rast_topo,
                                      hw_indexed ? PVR_DEV_ADDR(gp.output_index_buffer + 4ull * gp.draw.first_index)

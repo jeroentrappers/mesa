@@ -3862,6 +3862,13 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    nir_shaders[MESA_SHADER_GEOMETRY] = NULL;
    if (nir_shaders[MESA_SHADER_FRAGMENT] && info.prim_id_slot != VARYING_SLOT_MAX)
       pvr_poly_lower_fs_primitive_id(nir_shaders[MESA_SHADER_FRAGMENT], info.prim_id_slot);
+   /* apple-g4p (2026-12-03): the FS's gl_Layer as a flat varying from the rast VS's gl_Layer (0 before) */
+   if (nir_shaders[MESA_SHADER_FRAGMENT]) {
+      const gl_varying_slot layer_slot = pvr_poly_link_fs_layer(rast, nir_shaders[MESA_SHADER_FRAGMENT]);
+      if (layer_slot != VARYING_SLOT_MAX && (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG")))
+         mesa_loge("g4p poly: pipeline %p: FS gl_Layer from the rast VS at slot %d", (void *)gfx_pipeline,
+                   (int)layer_slot);
+   }
    /* G4P_POLYNIR=1: the rast VS and the FS as the graphics pipeline takes them */
    if (getenv("G4P_POLYNIR")) {
       fprintf(stderr, "g4p poly: pipeline %p rast VS / FS NIR:\n", (void *)gfx_pipeline);

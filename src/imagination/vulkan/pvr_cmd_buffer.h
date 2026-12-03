@@ -14,6 +14,8 @@
 #ifndef PVR_CMD_BUFFER_H
 #define PVR_CMD_BUFFER_H
 
+#include <stdlib.h>
+
 #include "vk_command_buffer.h"
 
 #include "pvr_common.h"
@@ -245,7 +247,41 @@ struct pvr_sub_cmd_gfx {
     * the geometry shader emulation's dispatches of this render's draws (pvr_apple_poly_draw); NULL: none
     */
    struct pvr_sub_cmd *apple_poly_pre;
+
+   /*
+    * apple-g4p (2026-12-03, G4P_LAYERREPLAY=1): layered rendering without render target arrays. A render of a
+    * layered framebuffer with draws of layered (gl_Layer) geometry shader pipelines is submitted once per layer
+    * (pvr_arch_queue.c): each with its layer's targets, background (load op constants) and depth / stencil address,
+    * and the layer in the rast VS's PVR_POLY_PC_LAYER word (written on the CPU before each submit: jobs are
+    * synchronous on the A8).
+    */
+   uint32_t apple_layers;        /* renders submitted (one per layer); 0: one render, as before */
+   uint32_t apple_draws;         /* draws recorded into this render */
+   uint32_t apple_layered_draws; /* of them, rasterisation draws of layered geometry shader pipelines */
+   uint32_t apple_poly_draws;    /* of them, rasterisation draws of any geometry shader pipeline (split submit) */
+   struct util_dynarray apple_layer_words;    /* uint32_t *: the CPU addresses of their PVR_POLY_PC_LAYER words */
+   struct util_dynarray apple_layer_jobs;     /* struct pvr_apple_layer_job, one per layer */
+   uint32_t apple_ri_skip, apple_ri_count;    /* the start-of-render deferred layer clears (cmd_buffer->deferred_clears) */
+   bool apple_layer_pr_pbe; /* the partial render stores with the render's PBE words (no requires_frag_pr) */
 };
+
+/* apple-g4p (2026-12-03, G4P_LAYERREPLAY=1): what differs between the per-layer renders of one render job */
+struct pvr_apple_layer_job {
+   uint32_t pbe_cs_words[4][ROGUE_NUM_PBESTATE_STATE_WORDS]; /* the targets (emits 0..3) */
+   uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS][ROGUE_NUM_PBESTATE_REG_WORDS]; /* a 3D target's z slice */
+   uint32_t pds_pixel_event_data_offset;
+   uint64_t pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
+   uint64_t pr_pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
+};
+
+/* apple-g4p (2026-12-03): default since phone runs (geometry.layered 0 -> 48 / 56); G4P_NOLAYERREPLAY=1: off */
+static inline bool pvr_apple_layer_replay(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = getenv("G4P_NOLAYERREPLAY") == NULL;
+   return on;
+}
 
 struct pvr_sub_cmd_compute {
    /* Control stream builder object. */
@@ -466,6 +502,7 @@ struct pvr_push_constants {
    unsigned bytes_updated;
    pvr_dev_addr_t dev_addr;
    bool dirty;
+   void *apple_map; /* apple-g4p (2026-12-03): the CPU address of the last upload (dev_addr) */
 };
 
 struct pvr_xfb_binding {

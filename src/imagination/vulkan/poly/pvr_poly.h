@@ -84,6 +84,7 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const char **name, struct pvr_
 
 gl_varying_slot pvr_poly_primitive_id_slot(uint64_t outputs_written);
 void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot);
+gl_varying_slot pvr_poly_link_fs_layer(nir_shader *rast, nir_shader *fs);
 
 unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                                  const struct vk_graphics_pipeline_state *state,
