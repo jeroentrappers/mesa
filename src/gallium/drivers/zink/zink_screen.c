@@ -1208,7 +1208,12 @@ zink_init_screen_caps(struct zink_screen *screen)
    if ((zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
         zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP) &&
        screen->info.props.limits.maxVertexOutputComponents == 64){
-      assert(screen->info.feats.features.geometryShader == VK_FALSE);
+      /*
+       * The Apple A8 (Imagination driver) emulates geometry shaders with compute, with the same 64-component
+       * limit on the geometry stage's inputs and outputs: 16 varyings stay valid there.
+       */
+      assert(zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
+             screen->info.feats.features.geometryShader == VK_FALSE);
       assert(screen->info.feats.features.tessellationShader == VK_FALSE);
       caps->max_varyings = 16;
    }
