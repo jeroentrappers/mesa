@@ -3861,12 +3861,15 @@ static inline VkResult pvr_render_targets_datasets_create(
       if (render_target->valid_mask & BITFIELD_BIT(view_idx))
          continue;
 
-      result = pvr_arch_render_target_dataset_create(device,
-                                                     rstate->width,
-                                                     rstate->height,
-                                                     hw_render->sample_count,
-                                                     layers,
-                                                     &rt_dataset);
+      /* apple-g4p (2026-12-03): a pooled dataset of this size first (pvr_rt_dataset.c pvr_rt_pool_get) */
+      rt_dataset = pvr_rt_pool_get(device, rstate->width, rstate->height, hw_render->sample_count, layers);
+      result = rt_dataset ? VK_SUCCESS
+                          : pvr_arch_render_target_dataset_create(device,
+                                                                  rstate->width,
+                                                                  rstate->height,
+                                                                  hw_render->sample_count,
+                                                                  layers,
+                                                                  &rt_dataset);
       if (result != VK_SUCCESS) {
          pvr_render_targets_datasets_destroy(render_target);
          pthread_mutex_unlock(&render_target->mutex);

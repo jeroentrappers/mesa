@@ -879,6 +879,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    result = pvr_bo_store_create(device);
    if (result != VK_SUCCESS)
       goto err_vk_device_finish;
+   pvr_rt_pool_init(device); /* apple-g4p (2026-12-03): pooled render target datasets (pvr_rt_dataset.c) */
 
    pvr_bo_suballocator_init(&device->suballoc_general,
                             device->heaps.general_heap,
@@ -1112,6 +1113,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballoc_free(device->nop_program.pds.pvr_bo);
    pvr_bo_suballoc_free(device->nop_program.usc);
    pvr_device_finish_pdsc_precomp_programs(device);
+   pvr_rt_pool_finish(device); /* apple-g4p (2026-12-03): before the global free list they grow from */
    pvr_free_list_destroy(device->global_free_list);
    pvr_finish_null_pages(device);
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);

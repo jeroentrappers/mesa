@@ -70,6 +70,13 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset);
 
 void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset);
 
+/* apple-g4p (2026-12-03): the device's pool of unused render target datasets (G4P_NORTCACHE=1: none) */
+void pvr_rt_pool_init(struct pvr_device *device);
+void pvr_rt_pool_finish(struct pvr_device *device);
+struct pvr_rt_dataset *pvr_rt_pool_get(struct pvr_device *device, uint32_t width, uint32_t height, uint32_t samples,
+                                       uint32_t layers);
+void pvr_rt_pool_put(struct pvr_rt_dataset *rt_dataset);
+
 static inline void
 pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
 {
@@ -77,7 +84,7 @@ pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
       struct pvr_rt_dataset *rt_dataset = render_target->rt_dataset[valid_idx];
 
       if (rt_dataset && render_target->valid_mask & BITFIELD_BIT(valid_idx))
-         pvr_render_target_dataset_destroy(rt_dataset);
+         pvr_rt_pool_put(rt_dataset); /* apple-g4p (2026-12-03): kept for reuse, or destroyed */
 
       render_target->rt_dataset[valid_idx] = NULL;
       render_target->valid_mask &= ~BITFIELD_BIT(valid_idx);
