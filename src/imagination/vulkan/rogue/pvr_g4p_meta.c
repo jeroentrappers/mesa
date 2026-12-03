@@ -449,6 +449,16 @@ bool pvr_g4p_meta_blit(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2
       why = "integer signedness change";
       goto cpu;
    }
+   /*
+    * phone (2026-12-03): integer sources read row 0 of the source for every row (vk_meta's 2D-array view: the
+    * address-override sample at an explicit level, then pco's integer fixup; floats and user shaders are right):
+    * GLES3 / 3.1 integer read-backs (glReadPixels RGBA_INTEGER blits into RGBA32UI / SI), 230 cases. G4P_GPUXFER_INTBLIT=1:
+    * on the GPU anyway (debugging)
+    */
+   if (vk_format_is_int(src->vk.format) && !getenv("G4P_GPUXFER_INTBLIT")) {
+      why = "integer source (rows read wrong on the A8 through the meta blit)";
+      goto cpu;
+   }
    if (r->srcOffsets[0].z != 0 || r->srcOffsets[1].z != 1 || r->dstOffsets[0].z != 0 || r->dstOffsets[1].z != 1) {
       why = "z range";
       goto cpu;
