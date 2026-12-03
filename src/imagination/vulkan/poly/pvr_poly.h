@@ -39,6 +39,11 @@ struct vk_graphics_pipeline_state;
 #define PVR_POLY_PC_VBO (PVR_POLY_PC_OFFSET + 64) /* 64-bit vertex buffer addresses, the used bindings in order */
 /* apple-g4p (2026-12-02, M4): the framebuffer layer this render draws (layered GS output: the rast VS culls the rest) */
 #define PVR_POLY_PC_LAYER (PVR_POLY_PC_VBO + 8 * PVR_MAX_VERTEX_INPUT_BINDINGS)
+/*
+ * apple-g4p (2026-12-03): the vertex buffer strides, 32 bits per used binding in the PVR_POLY_PC_VBO order: the
+ * draw's (Zink sets them as dynamic state, so the pipeline's are 0)
+ */
+#define PVR_POLY_PC_VBO_STRIDE (PVR_POLY_PC_LAYER + 8)
 #define PVR_POLY_PC_END (PVR_POLY_PC_OFFSET + PVR_APPLE_POLY_PC_SIZE)
 
 #define PVR_POLY_MAX_VARIANTS 8

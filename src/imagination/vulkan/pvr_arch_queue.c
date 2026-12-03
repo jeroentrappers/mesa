@@ -962,6 +962,7 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          assert(sub_cmd->gfx.job.view_state.rt_datasets);
          result =
             pvr_process_graphics_cmd(device, queue, cmd_buffer, &sub_cmd->gfx);
+         pvr_apple_poly_dump_after_submit(); /* G4P_POLYDUMP=1 */
          break;
       }
 

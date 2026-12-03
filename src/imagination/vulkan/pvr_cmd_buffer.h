@@ -1014,4 +1014,7 @@ VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer);
 
 #endif /* PVR_PER_ARCH */
 
+/* apple-g4p debug (G4P_POLYDUMP=1, pvr_arch_cmd_buffer.c) */
+void pvr_apple_poly_dump_after_submit(void);
+
 #endif /* PVR_CMD_BUFFER_H */

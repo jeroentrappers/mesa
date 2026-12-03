@@ -10826,6 +10826,49 @@ static uint64_t pvr_apple_poly_alloc(struct pvr_cmd_buffer *cmd_buffer, uint64_t
    return bo->dev_addr.addr;
 }
 
+
+/*
+ * apple-g4p debug (G4P_POLYDUMP=1): the VS-as-compute output buffers of the draws recorded since the last graphics
+ * submit, printed by the queue after it (the A8's jobs are synchronous: the buffers are final then)
+ */
+static struct {
+   const uint32_t *map;
+   uint64_t addr;
+   uint32_t bytes;
+} pvr_apple_poly_dumps[8];
+static unsigned pvr_apple_poly_ndumps;
+
+void pvr_apple_poly_dump_after_submit(void)
+{
+   for (unsigned i = 0; i < pvr_apple_poly_ndumps; i++) {
+      const uint32_t *m = pvr_apple_poly_dumps[i].map;
+      const unsigned words = MIN2(pvr_apple_poly_dumps[i].bytes / 4, 32u);
+      char line[512];
+      int len = 0;
+
+      for (unsigned w = 0; w < words && len < (int)sizeof(line) - 12; w++)
+         len += snprintf(line + len, sizeof(line) - len, "%s%08x", w % 8 ? " " : " | ", m[w]);
+      mesa_loge("g4p polydump: vertex outputs at %#" PRIx64 " (%u B):%s", pvr_apple_poly_dumps[i].addr,
+                pvr_apple_poly_dumps[i].bytes, line);
+   }
+   pvr_apple_poly_ndumps = 0;
+}
+
+/* G4P_POLYDUMP=1: the buffer's CPU view, printed after the next graphics submit */
+static uint64_t pvr_apple_poly_alloc_dumped(struct pvr_cmd_buffer *cmd_buffer, uint64_t size)
+{
+   struct pvr_suballoc_bo *bo;
+
+   if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, size, &bo) != VK_SUCCESS)
+      return 0;
+   if (getenv("G4P_POLYDUMP") && pvr_apple_poly_ndumps < ARRAY_SIZE(pvr_apple_poly_dumps)) {
+      pvr_apple_poly_dumps[pvr_apple_poly_ndumps].map = pvr_bo_suballoc_get_map_addr(bo);
+      pvr_apple_poly_dumps[pvr_apple_poly_ndumps].addr = bo->dev_addr.addr;
+      pvr_apple_poly_dumps[pvr_apple_poly_ndumps++].bytes = size;
+   }
+   return bo->dev_addr.addr;
+}
+
 /* per-draw buffers above this are not allocated: the draw is dropped (logged) */
 #define PVR_APPLE_POLY_MAX_BUFFER (64ull << 20)
 
@@ -10920,7 +10963,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
                 vb_size, idx_bytes, PVR_APPLE_POLY_MAX_BUFFER);
       return true;
    }
-   vp.output_buffer = vb_size ? pvr_apple_poly_alloc(cmd_buffer, vb_size) : ro_sink;
+   vp.output_buffer = vb_size ? pvr_apple_poly_alloc_dumped(cmd_buffer, vb_size) : ro_sink;
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       gp.output_index_buffer = pvr_apple_poly_alloc(cmd_buffer, idx_bytes);
       gp.draw.first_index = 0;
@@ -10962,6 +11005,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       const struct pvr_vertex_binding *vb = &state->vertex_bindings[b];
       POLY_PC64(PVR_POLY_PC_VBO + 8 * (p->vbo_slot[b] - 1),
                 vb->buffer ? vb->buffer->dev_addr.addr + vb->offset : ro_sink);
+      POLY_PC32(PVR_POLY_PC_VBO_STRIDE + 4 * (p->vbo_slot[b] - 1), dyn->vi_binding_strides[b]);
    }
 #undef POLY_PC64
 #undef POLY_PC32

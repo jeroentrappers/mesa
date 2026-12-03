@@ -25,8 +25,11 @@
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "util/macros.h"
+#include "vk_format.h"
 #include "vk_graphics_state.h"
 #include "vk_util.h"
+#include "nir/nir_format_convert.h"
+#include "util/format/u_format.h"
 
 /*
  * Driver kernels
@@ -470,10 +473,31 @@ struct pvr_poly_vbo_state {
 
 /*
  * A minimal shader-side vertex fetch for the VS as compute: each attribute's 32-bit components from its binding's
- * address (push constants) + vertex (or instance) index x stride + offset, as stored; no format conversion yet (M2:
- * as agx_nir_lower_vbo / pan_nir_lower_vs_inputs). The indices are the API's (poly_nir_lower_sw_vs then applies the
- * index buffer).
+ * address (push constants) + vertex (or instance) index x stride + offset, as stored; the stride is the draw's
+ * (push constants as well: dynamic state, as Zink uses, leaves the pipeline's at 0), converted from the attribute's
+ * format as the vertex fetch hardware would (nir_format_unpack_rgba: normalised / integer / half channels, missing
+ * components (0, 0, 0, 1)); formats that are not plain stay raw 32-bit words. The indices are the API's
+ * (poly_nir_lower_sw_vs then applies the index buffer).
  */
+static nir_def *pvr_poly_fetch_format(nir_builder *b, nir_def *addr, enum pipe_format fmt)
+{
+   const struct util_format_description *desc = util_format_description(fmt);
+   nir_def *packed;
+
+   if (desc->block.bits <= 32) {
+      /* any byte alignment: the two dwords around the attribute, shifted down */
+      nir_def *lo32 = nir_unpack_64_2x32_split_x(b, addr);
+      nir_def *sh = nir_imul_imm(b, nir_iand_imm(b, lo32, 3), 8);
+      nir_def *base = nir_iand_imm(b, addr, ~3ull);
+      nir_def *w = nir_load_global(b, 2, 32, base, .align_mul = 4);
+      nir_def *q = nir_ushr(b, nir_pack_64_2x32(b, w), sh);
+      packed = nir_unpack_64_2x32_split_x(b, q);
+   } else {
+      packed = nir_load_global(b, desc->block.bits / 32, 32, addr, .align_mul = 4);
+   }
+   return nir_format_unpack_rgba(b, packed, fmt);
+}
+
 static bool pvr_poly_lower_vs_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct pvr_poly_vbo_state *s = data;
@@ -484,12 +508,14 @@ static bool pvr_poly_lower_vs_input(nir_builder *b, nir_intrinsic_instr *intr, v
    const unsigned loc = nir_intrinsic_io_semantics(intr).location - VERT_ATTRIB_GENERIC0;
    unsigned binding = loc, offset = 0, stride = 16;
    bool per_instance = false;
+   enum pipe_format fmt = PIPE_FORMAT_NONE;
 
    if (s->vi && (s->vi->attributes_valid & BITFIELD_BIT(loc))) {
       binding = s->vi->attributes[loc].binding;
       offset = s->vi->attributes[loc].offset;
       stride = s->vi->bindings[binding].stride;
       per_instance = s->vi->bindings[binding].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+      fmt = vk_format_to_pipe_format(s->vi->attributes[loc].format);
    }
    binding = MIN2(binding, PVR_MAX_VERTEX_INPUT_BINDINGS - 1);
    if (!s->slot[binding])
@@ -499,11 +525,29 @@ static bool pvr_poly_lower_vs_input(nir_builder *b, nir_intrinsic_instr *intr, v
    nir_def *base = pvr_poly_load_pc(b, 64, PVR_POLY_PC_VBO + 8 * (s->slot[binding] - 1));
    /* apple-g4p (2026-12-02, M3): instance-rate attributes by the instance index (+ firstInstance) */
    nir_def *idx = per_instance ? nir_iadd(b, nir_load_instance_id(b), nir_load_base_instance(b)) : nir_load_vertex_id(b);
-   nir_def *byte = nir_iadd_imm(b, nir_imul_imm(b, idx, stride),
-                                offset + 4 * nir_intrinsic_component(intr));
-   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, byte));
-   nir_def *v = nir_load_global(b, intr->def.num_components, 32, addr, .align_mul = 4);
-   nir_def_replace(&intr->def, nir_u2uN(b, v, intr->def.bit_size));
+   (void)stride; /* the draw's stride, not the pipeline's (0 when dynamic) */
+   nir_def *stride_pc = pvr_poly_load_pc(b, 32, PVR_POLY_PC_VBO_STRIDE + 4 * (s->slot[binding] - 1));
+   const unsigned comp = nir_intrinsic_component(intr);
+   const unsigned nc = intr->def.num_components;
+   const bool plain = fmt != PIPE_FORMAT_NONE && !getenv("G4P_POLY_RAWVBO") &&
+                      (util_format_description(fmt)->layout == UTIL_FORMAT_LAYOUT_PLAIN ||
+                       fmt == PIPE_FORMAT_R11G11B10_FLOAT || fmt == PIPE_FORMAT_R9G9B9E5_FLOAT) &&
+                      comp + nc <= 4;
+   nir_def *v;
+
+   if (plain) {
+      nir_def *byte = nir_iadd_imm(b, nir_imul(b, idx, stride_pc), offset);
+      nir_def *rgba = pvr_poly_fetch_format(b, nir_iadd(b, base, nir_u2u64(b, byte)), fmt);
+      v = nir_channels(b, rgba, BITFIELD_RANGE(comp, nc));
+   } else {
+      nir_def *byte = nir_iadd_imm(b, nir_imul(b, idx, stride_pc), offset + 4 * comp);
+      v = nir_load_global(b, nc, 32, nir_iadd(b, base, nir_u2u64(b, byte)), .align_mul = 4);
+   }
+   if (intr->def.bit_size == 16 && nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) == nir_type_float)
+      v = nir_f2f16(b, v);
+   else
+      v = nir_u2uN(b, v, intr->def.bit_size);
+   nir_def_replace(&intr->def, v);
    return true;
 }
 

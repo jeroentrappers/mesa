@@ -52,10 +52,10 @@
 /*
  * apple-g4p (2026-12-02): the per-draw block of geometry shader emulation (vulkan/poly/pvr_poly.h PVR_POLY_PC_*) after
  * the transform feedback block: 64 bytes of system values, then a 64-bit address per vertex buffer binding, then
- * the layer the render draws (M4, 8 bytes)
+ * the layer the render draws (M4, 8 bytes), then a 32-bit stride per vertex buffer binding
  */
 #define PVR_APPLE_POLY_PC_OFFSET (PVR_APPLE_XFB_OFFSET + PVR_APPLE_XFB_SIZE)
-#define PVR_APPLE_POLY_PC_SIZE (64 + 8 * PVR_MAX_VERTEX_INPUT_BINDINGS + 8)
+#define PVR_APPLE_POLY_PC_SIZE (64 + 8 * PVR_MAX_VERTEX_INPUT_BINDINGS + 8 + 4 * PVR_MAX_VERTEX_INPUT_BINDINGS)
 
 #define PVR_LINE_WIDTH_MIN (1.0f / 16.0f)
 #define PVR_LINE_WIDTH_MAX 16.0f
