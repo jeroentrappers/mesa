@@ -19,6 +19,7 @@
 
 #include "pvr_common.h"
 #include "pvr_csb.h"
+#include "pvr_g4p_meta.h"
 #include "pvr_pds.h"
 #include "util/shader_stats.h"
 
@@ -253,8 +254,15 @@ pvr_stage_mask(VkPipelineStageFlags2 stage_mask)
                      VK_PIPELINE_STAGE_2_COPY_BIT |
                      VK_PIPELINE_STAGE_2_BLIT_BIT |
                      VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-                     VK_PIPELINE_STAGE_2_CLEAR_BIT))
+                     VK_PIPELINE_STAGE_2_CLEAR_BIT)) {
       stages |= PVR_PIPELINE_STAGE_TRANSFER_BIT;
+      /*
+       * apple-g4p (2026-12-03): G4P_GPUXFER=1: transfers may be vk_meta renders and dispatches
+       * (rogue/pvr_g4p_meta.c), so the transfer stages are every job type
+       */
+      if (pvr_g4p_gpuxfer())
+         stages |= PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS | PVR_PIPELINE_STAGE_COMPUTE_BIT;
+   }
 
    if (stage_mask & (VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT))
       stages |= PVR_PIPELINE_STAGE_QUERY_BIT;

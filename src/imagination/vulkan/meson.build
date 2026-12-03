@@ -200,6 +200,7 @@ rogue_files = files(
   'rogue/pvr_blit.c',
   'rogue/pvr_clear.c',
   'rogue/pvr_dump_csb.c',
+  'rogue/pvr_g4p_meta.c',
 )
 
 powervr_per_arch_libs = []

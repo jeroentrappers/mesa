@@ -11,6 +11,7 @@
  */
 
 #include "pvr_device.h"
+#include "pvr_g4p_meta.h"
 
 #include "vk_log.h"
 
@@ -994,6 +995,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
 
+   /* apple-g4p (2026-12-03): G4P_GPUXFER=1: transfers through vk_meta (rogue/pvr_g4p_meta.c) */
+   if (pvr_g4p_meta_init(device) != VK_SUCCESS)
+      mesa_loge("g4p: vk_meta init failed, transfers stay on the CPU");
+
    /* apple-g4p (2026-12-02): G4P_POLYCHECK=1: compile / encode the poly driver kernels, log each (once a process) */
    if (getenv("G4P_POLYCHECK"))
       pvr_arch_poly_check_kernels(device);
@@ -1091,6 +1096,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    simple_mtx_unlock(&device->rs_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 
+   pvr_g4p_meta_finish(device);
    pvr_device_dummy_rt_finish(device);
    pvr_arch_border_color_table_finish(device);
    pvr_robustness_buffer_finish(device);

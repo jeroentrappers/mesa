@@ -48,6 +48,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_framebuffer.h"
 #include "pvr_free_list.h"
+#include "pvr_g4p_meta.h"
 #include "pvr_hw_pass.h"
 #include "pvr_image.h"
 #include "pvr_macros.h"
@@ -770,6 +771,17 @@ VkResult pvr_CreateBuffer(VkDevice _device,
    *pBuffer = pvr_buffer_to_handle(buffer);
 
    return VK_SUCCESS;
+}
+
+__thread unsigned pvr_g4p_stub_skips;
+
+/* apple-g4p (2026-12-03): G4P_GPUXFER=1: A8 transfers as GPU work (rogue/pvr_g4p_meta.c), read once */
+bool pvr_g4p_gpuxfer(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = getenv("G4P_GPUXFER") != NULL && strcmp(getenv("G4P_GPUXFER"), "0") != 0;
+   return on;
 }
 
 VkDeviceAddress

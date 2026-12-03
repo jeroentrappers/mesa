@@ -4486,6 +4486,9 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
 
    /* Load static state into base dynamic state holder. */
    vk_dynamic_graphics_state_fill(dynamic_state, &state);
+   /* apple-g4p (2026-12-03): vk_meta's rectangles come as two triangles each (vk_meta_draw_rects(), rogue/pvr_g4p_meta.c) */
+   if (dynamic_state->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA)
+      dynamic_state->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
    /* The value of ms.rasterization_samples is undefined when
     * rasterizer_discard_enable is set, but we need a specific value.

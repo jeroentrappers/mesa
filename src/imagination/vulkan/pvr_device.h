@@ -18,11 +18,13 @@
 
 #include "vk_device.h"
 #include "vk_device_memory.h"
+#include "vk_meta.h"
 #include "vk_physical_device.h"
 
 #include "wsi_common.h"
 
 #include "util/mesa-blake3.h"
+#include "util/u_dynarray.h"
 
 #include "ds/pvr_driver_ds.h"
 #include "pdsc/pdsc.h"
@@ -185,6 +187,14 @@ struct pvr_device {
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
+
+   /* apple-g4p (2026-12-03): transfers as vk_meta renders / dispatches (G4P_GPUXFER=1, rogue/pvr_g4p_meta.c) */
+   struct vk_meta_device g4p_meta;
+   bool g4p_meta_ready;
+   /* the meta variants probed (rogue/pvr_g4p_meta.c g4p_meta_probe): refused ones stay on the CPU */
+   simple_mtx_t g4p_meta_mtx;
+   struct util_dynarray g4p_meta_variants;
+   VkCommandPool g4p_meta_probe_pool;
 };
 
 struct pvr_device_memory {

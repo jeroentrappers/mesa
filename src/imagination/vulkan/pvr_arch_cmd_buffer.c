@@ -21,6 +21,7 @@
  * SOFTWARE.
  */
 
+#include "pvr_g4p_meta.h"
 #include "pvr_cmd_buffer.h"
 
 #include <assert.h>
@@ -7838,6 +7839,7 @@ static void pvr_cmd_dispatch(
     */
    if (cmd_buffer->device->ws->features.apple_usc && cs_data->common.apple_stub && !getenv("G4P_STUBDRAW")) {
       mesa_logw_once("apple-g4p: dispatches with a compute shader the A8 cannot encode yet are skipped");
+      pvr_g4p_stub_skips++; /* apple-g4p (2026-12-03): seen by the vk_meta variant probe (rogue/pvr_g4p_meta.c) */
       return;
    }
 
@@ -10418,6 +10420,7 @@ static bool apple_skip_stub_draw(struct pvr_cmd_buffer *cmd_buffer)
    if (!p || !p->apple_stub)
       return false;
    mesa_logw_once("apple-g4p: draws with a pipeline the A8 cannot encode yet are skipped");
+   pvr_g4p_stub_skips++; /* apple-g4p (2026-12-03): seen by the vk_meta variant probe (rogue/pvr_g4p_meta.c) */
    return true;
 }
 

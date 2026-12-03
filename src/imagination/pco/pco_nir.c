@@ -1806,6 +1806,53 @@ static nir_def *apple_spread16(nir_builder *b, nir_def *x)
    return x;
 }
 
+/*
+ * apple-g4p (2026-12-03): vk_meta's copy shaders (pvr_g4p_meta.c, "vk-meta-*") as the A8 takes them: a 64-bit push
+ * constant (the buffer address) as two 32-bit loads (the common store holds 32-bit words, trans_load_common_store()),
+ * and global loads / stores of a 64-bit address in the 2x32 forms the encoder has (load / store_global_2x32).
+ */
+static bool apple_lower_meta_io(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_push_constant: {
+      if (intr->def.bit_size != 64)
+         return false;
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < intr->def.num_components; c++) {
+         nir_def *off = nir_iadd_imm(b, intr->src[0].ssa, 8 * c);
+         nir_def *lo = nir_load_push_constant(b, 1, 32, off, .base = nir_intrinsic_base(intr),
+                                              .range = nir_intrinsic_range(intr));
+         nir_def *hi = nir_load_push_constant(b, 1, 32, nir_iadd_imm(b, off, 4), .base = nir_intrinsic_base(intr),
+                                              .range = nir_intrinsic_range(intr));
+         comps[c] = nir_pack_64_2x32_split(b, lo, hi);
+      }
+      nir_def_replace(&intr->def, nir_vec(b, comps, intr->def.num_components));
+      return true;
+   }
+   case nir_intrinsic_load_global: {
+      if (intr->src[0].ssa->bit_size != 64)
+         return false;
+      nir_def *v = nir_load_global_2x32(b, intr->def.num_components, intr->def.bit_size,
+                                        nir_unpack_64_2x32(b, intr->src[0].ssa), .align_mul = nir_intrinsic_align_mul(intr),
+                                        .align_offset = nir_intrinsic_align_offset(intr));
+      nir_def_replace(&intr->def, v);
+      return true;
+   }
+   case nir_intrinsic_store_global: {
+      if (intr->src[1].ssa->bit_size != 64)
+         return false;
+      nir_store_global_2x32(b, intr->src[0].ssa, nir_unpack_64_2x32(b, intr->src[1].ssa),
+                            .write_mask = nir_intrinsic_write_mask(intr), .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr));
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
 static bool apple_lower_usub_sat(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
    if (alu->op != nir_op_usub_sat || alu->def.bit_size != 32)
@@ -3390,6 +3437,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_var_mem_push_const | nir_var_mem_shared,
             NULL,
             NULL);
+   if (ctx->apple_usc && nir->info.internal && nir->info.name && !strncmp(nir->info.name, "vk-meta-", 8))
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_meta_io, nir_metadata_control_flow, NULL);
 
    /*
     * apple-g4p (2026-12-01): usub_sat as a compare and a select. pco's form is uadd_sat's group (a 64-bit add of
@@ -3430,7 +3479,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->cs.global_shmem = true;
    }
 
-   if (data->common.null_descriptor) {
+   /*
+    * apple-g4p (2026-12-03): not for vk_meta's transfer shaders (rogue/pvr_g4p_meta.c): their descriptors are the
+    * driver's own views, never null, and the guard's if made them too big for the A8 fragment encoder's control-flow
+    * scratch (refused under Zink, which enables nullDescriptor: blits / copies drawn as nothing).
+    * G4P_GPUXFER_NULLGUARD=1 (debugging the variant probe): guarded as before
+    */
+   const bool apple_meta = ctx->apple_usc && nir->info.internal && nir->info.name &&
+                           !strncmp(nir->info.name, "vk-meta-", 8) && !getenv("G4P_GPUXFER_NULLGUARD");
+   if (data->common.null_descriptor && !apple_meta) {
       /*
        * apple-g4p (9.60): the guards (an if around every access, with copies) cost registers the A8 does not have
        * (32): none for textures (TODO: a dummy texture state for null image descriptors; Zink requires

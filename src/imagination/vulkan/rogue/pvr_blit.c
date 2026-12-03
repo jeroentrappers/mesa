@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+#include "pvr_g4p_meta.h"
 #include "pvr_blit.h"
 #include "pvr_buffer.h"
 #include "pvr_clear.h"
@@ -356,6 +357,9 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
             return;
          continue;
       }
+      /* apple-g4p (2026-12-03): G4P_GPUXFER=1: a vk_meta render (pvr_g4p_meta.c) */
+      if (pvr_g4p_meta_blit(cmd_buffer, pBlitImageInfo, region))
+         continue;
 
       const uint32_t layer_count =
          vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
@@ -1081,6 +1085,9 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
             break;
          continue;
       }
+      /* apple-g4p (2026-12-03): G4P_GPUXFER=1: a vk_meta render (pvr_g4p_meta.c) */
+      if (pvr_g4p_meta_copy_image(cmd_buffer, pCopyImageInfo, r))
+         continue;
 
       /* If an application has split a copy between D24S8 images into two
        * separate copy regions (one for the depth aspect and one for the
@@ -1324,6 +1331,13 @@ void pvr_rogue_CmdCopyBufferToImage2(
    PVR_TRACE_BEGIN_TRANSFER(cmd_buffer, PVR_TRANSFER_OP_COPY_BUFFER_TO_IMAGE);
 
    for (uint32_t i = 0; i < pCopyBufferToImageInfo->regionCount; i++) {
+      /*
+       * apple-g4p (2026-12-03): G4P_GPUXFER=1: twiddled images through a vk_meta render (pvr_g4p_meta.c); linear
+       * ones keep the compute word copies (apple_buffer_image_region)
+       */
+      if (dst->memlayout != PVR_MEMLAYOUT_LINEAR &&
+          pvr_g4p_meta_copy_buffer_to_image(cmd_buffer, pCopyBufferToImageInfo, &pCopyBufferToImageInfo->pRegions[i]))
+         continue;
       const VkResult result =
          pvr_copy_buffer_to_image_region(cmd_buffer,
                                          src->dev_addr,
@@ -1551,6 +1565,14 @@ void pvr_rogue_CmdCopyImageToBuffer2(
    for (uint32_t i = 0U; i < pCopyImageToBufferInfo->regionCount; i++) {
       const VkBufferImageCopy2 *region = &pCopyImageToBufferInfo->pRegions[i];
 
+      /*
+       * apple-g4p (2026-12-03): G4P_GPUXFER=1: twiddled images through a vk_meta dispatch (pvr_g4p_meta.c); linear
+       * ones keep the compute word copies (apple_buffer_image_region)
+       */
+      if (src->memlayout != PVR_MEMLAYOUT_LINEAR &&
+          pvr_g4p_meta_copy_image_to_buffer(cmd_buffer, pCopyImageToBufferInfo, region))
+         continue;
+
       const VkResult result = pvr_copy_image_to_buffer_region(cmd_buffer,
                                                               src,
                                                               dst->dev_addr,
@@ -1710,6 +1732,9 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
             return;
          continue;
       }
+      /* apple-g4p (2026-12-03): G4P_GPUXFER=1: a vk_meta render whose load op clears (pvr_g4p_meta.c) */
+      if (pvr_g4p_meta_clear_color(cmd_buffer, image, imageLayout, pColor, &pRanges[i]))
+         continue;
       const VkResult result =
          pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], 0);
       if (result != VK_SUCCESS)
