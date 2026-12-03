@@ -648,6 +648,15 @@ bool pvr_g4p_meta_copy_buffer_to_image(struct pvr_cmd_buffer *cmd_buffer, const 
    if ((why = g4p_meta_cmd_refusal(cmd_buffer)) || (why = g4p_meta_image_refusal(img)) ||
        (why = g4p_meta_buffer_image_refusal(img, r)) || (why = g4p_meta_copy_props(device, img, true, &ip)))
       goto cpu;
+   /*
+    * phone (2026-12-03): uploads of 64 / 128-bit texels (RGBA32F, RG32F, RGBA16F) lost the device now and then in
+    * long runs ("render did not finish": GLES3.1 copy_image.mixed, 8..16 of 358 cases, none alone); with them on the
+    * CPU 358 / 358 pass, and 32-bit uploads never failed. G4P_GPUXFER_WIDEB2I=1: on the GPU anyway (debugging)
+    */
+   if (vk_format_get_blocksize(img->vk.format) > 4 && !getenv("G4P_GPUXFER_WIDEB2I")) {
+      why = "texel wider than 32 bits (device lost on the A8 in long runs)";
+      goto cpu;
+   }
    const uint32_t layers = vk_image_subresource_layer_count(&img->vk, &r->imageSubresource);
    for (uint32_t l = 0; l < layers; l++) {
       if ((why = g4p_meta_dst_rect_refusal(img, r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer + l,
