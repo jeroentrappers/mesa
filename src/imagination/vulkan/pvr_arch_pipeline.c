@@ -3913,7 +3913,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
     */
    const bool apple_poly = gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 &&
                            gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] == ~0 &&
-                           gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] == ~0 && getenv("G4P_POLYGS");
+                           gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] == ~0 && pvr_apple_polygs();
    if (!apple_poly && (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 ||
                        gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 ||
                        gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0))
@@ -4523,7 +4523,7 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       case VK_SHADER_STAGE_GEOMETRY_BIT:
       case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
       case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
-         if (getenv("G4P_POLYPIPE") || (getenv("G4P_POLYGS") && vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT)) {
+         if (getenv("G4P_POLYPIPE") || (pvr_apple_polygs() && vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT)) {
             gfx_pipeline->stage_indices[gl_stage] = i;
             break;
          }

@@ -14,6 +14,8 @@
 #ifndef PVR_DEVICE_H
 #define PVR_DEVICE_H
 
+#include <stdbool.h>
+#include <stdlib.h>
 #include <xf86drm.h>
 
 #include "vk_device.h"
@@ -303,5 +305,14 @@ void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device);
 #   define pvr_arch_poly_check_kernels PVR_PER_ARCH(poly_check_kernels)
 
 #endif /* PVR_PER_ARCH */
+
+/*
+ * apple-g4p (2026-12-03): geometry shaders through poly's compute emulation, on by default since the GLES3.1 sample
+ * gained 144 passes with them (2868 -> 3012); G4P_NOPOLYGS=1 turns them off (G4P_POLYGS=1 was the opt-in).
+ */
+static inline bool pvr_apple_polygs(void)
+{
+   return !getenv("G4P_NOPOLYGS");
+}
 
 #endif /* PVR_DEVICE_H */
