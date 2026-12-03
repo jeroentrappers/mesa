@@ -10897,8 +10897,11 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
    }
    if (indexed && dyn->ia.primitive_restart_enable)
       mesa_logw_once("apple-g4p: geometry shader draws with primitive restart: restart is not unrolled yet");
-   if (state->xfb_state.apple_active)
-      mesa_logw_once("apple-g4p: transform feedback with a geometry shader is not emulated yet");
+   if (dbg)
+      mesa_loge("g4p poly draw: xfb %d (static %d) active %d", p->xfb, p->xfb_static_prims, state->xfb_state.apple_active);
+   if (state->xfb_state.apple_active && p->xfb && p->xfb_static_prims < 0)
+      mesa_logw_once("apple-g4p: transform feedback of a geometry shader whose output count is not known at compile "
+                     "time is not captured yet");
    /*
     * M4: a layered GS draws layer 0's primitives only (PVR_POLY_PC_LAYER 0) unless G4P_LAYERREPLAY=1 renders once
     * per layer (below, pvr_arch_queue.c)
@@ -10973,6 +10976,42 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       for (unsigned i = 0; i < p->gs_max_indices && i < ARRAY_SIZE(idx); i++)
          idx[i] = p->gs_topology[i] == 0xff ? ~0u : p->gs_topology[i];
       gp.output_index_buffer = pvr_apple_poly_upload(cmd_buffer, idx, idx_bytes);
+   }
+   /*
+    * apple-g4p (2026-12-03): transform feedback from the GS, counted on the CPU as the vertex shader's (apple_xfb_draw):
+    * with stream 0's primitives per input primitive known at compile time, the draw writes input primitives x that
+    * many; the primitives that fit every buffer are captured (the rast VS writes vertices below xfb_verts only, at
+    * xfb_base + vertex x stride), the rest dropped as Vulkan does. Not capturing: xfb_verts 0, nothing written.
+    */
+   if (p->xfb && state->xfb_state.apple_active && p->xfb_static_prims >= 0) {
+      struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
+      const uint64_t total = (uint64_t)gp.input_primitives * (uint64_t)p->xfb_static_prims;
+      uint64_t fit = total;
+      for (unsigned b = 0; b < 4; b++) {
+         const struct pvr_xfb_binding *bd = &xs->bindings[b];
+         const uint64_t stride = p->xfb_stride[b];
+         if (!(p->xfb_buffers & (1u << b)) || !stride)
+            continue;
+         const uint64_t cap = bd->buffer_addr.addr && bd->buffer_limit.addr > bd->buffer_addr.addr
+                                 ? bd->buffer_limit.addr - bd->buffer_addr.addr
+                                 : 0;
+         const uint64_t room = cap > xs->apple_written[b] ? cap - xs->apple_written[b] : 0;
+         fit = MIN2(fit, room / (p->xfb_vpp * stride));
+      }
+      for (unsigned b = 0; b < 4; b++) {
+         if (!(p->xfb_buffers & (1u << b)) || !p->xfb_stride[b])
+            continue;
+         gp.xfb_base[b] = xs->bindings[b].buffer_addr.addr + xs->apple_written[b];
+         xs->apple_written[b] += fit * p->xfb_vpp * p->xfb_stride[b];
+      }
+      gp.xfb_verts[0] = (uint32_t)MIN2(fit * p->xfb_vpp, UINT32_MAX);
+      xs->apple_prims += fit;
+      xs->apple_needed += total;
+      if (fit < total)
+         mesa_logw_once("apple-g4p: transform feedback overflow: primitives past the buffer end are not captured");
+      if (dbg)
+         mesa_loge("g4p poly xfb: %" PRIu64 " primitives (%d per input), %" PRIu64 " captured, base0 %#" PRIx64,
+                   total, p->xfb_static_prims, fit, (uint64_t)gp.xfb_base[0]);
    }
    const uint64_t vp_addr = pvr_apple_poly_upload(cmd_buffer, &vp, sizeof(vp));
    const uint64_t gp_addr = pvr_apple_poly_upload(cmd_buffer, &gp, sizeof(gp));

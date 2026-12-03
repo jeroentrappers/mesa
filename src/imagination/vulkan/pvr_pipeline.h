@@ -143,6 +143,10 @@ struct pvr_apple_poly_pipeline {
    uint8_t vbo_slot[PVR_MAX_VERTEX_INPUT_BINDINGS]; /* binding -> PVR_POLY_PC_VBO slot + 1 */
    uint32_t vbo_slots;
    bool rast_layered; /* the rast VS writes gl_Layer (draws layer PVR_POLY_PC_LAYER only, M4) */
+   /* transform feedback from the GS (pvr_poly_build_info): -1 = no xfb or a count not known at compile time */
+   int xfb_static_prims;
+   uint32_t xfb_vpp, xfb_buffers, xfb_stride[4];
+   bool xfb;
 };
 
 struct pvr_graphics_pipeline {

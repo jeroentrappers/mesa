@@ -1290,6 +1290,66 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
 
       const unsigned invocations = gs->info.gs.invocations;
 
+      /*
+       * apple-g4p (2026-12-03): GS transform feedback is counted on the CPU (as the vertex shader's): stream 0's
+       * primitives per input primitive, from a copy simplified as poly_nir_lower_gs does before it counts
+       */
+      if (info) {
+         info->xfb_static_prims = -1;
+         if (gs->xfb_info) {
+            nir_shader *c = nir_shader_clone(NULL, gs);
+            bool progress;
+            int prims = -1;
+            do {
+               progress = false;
+               NIR_PASS(progress, c, nir_lower_var_copies);
+               NIR_PASS(progress, c, nir_lower_variable_initializers, nir_var_shader_temp);
+               NIR_PASS(progress, c, nir_lower_vars_to_ssa);
+               NIR_PASS(progress, c, nir_opt_copy_prop);
+               NIR_PASS(progress, c, nir_opt_constant_folding);
+               NIR_PASS(progress, c, nir_opt_algebraic);
+               NIR_PASS(progress, c, nir_opt_cse);
+               NIR_PASS(progress, c, nir_opt_dead_cf);
+               NIR_PASS(progress, c, nir_opt_dce);
+               NIR_PASS(progress, c, nir_opt_loop_unroll);
+            } while (progress);
+            /*
+             * straight-line code only (after unrolling): walk the emits and EndPrimitives in order; a strip of k
+             * vertices is max(0, k - (n - 1)) primitives (points: k), the shader's end closes the last one
+             */
+            nir_function_impl *ci = nir_shader_get_entrypoint(c);
+            const unsigned n = mesa_vertices_per_prim(gs->info.gs.output_primitive);
+            if (exec_list_is_singular(&ci->body)) {
+               int k = 0;
+               prims = 0;
+               nir_foreach_block (blk, ci) {
+                  nir_foreach_instr (instr, blk) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+                     if (in->intrinsic == nir_intrinsic_emit_vertex && !nir_intrinsic_stream_id(in))
+                        k++;
+                     else if (in->intrinsic == nir_intrinsic_end_primitive && !nir_intrinsic_stream_id(in)) {
+                        prims += k >= (int)n ? k - ((int)n - 1) : 0;
+                        k = 0;
+                     }
+                  }
+               }
+               prims += k >= (int)n ? k - ((int)n - 1) : 0;
+            }
+            ralloc_free(c);
+            if (getenv("G4P_POLYDBG"))
+               mesa_loge("g4p poly: GS xfb: %d primitives per invocation (invocations %u, streams %#x)", prims,
+                         invocations, gs->info.gs.active_stream_mask);
+            /* one stream (all emits counted together), one invocation */
+            info->xfb_static_prims = invocations == 1 && !(gs->info.gs.active_stream_mask & ~1u) ? prims : -1;
+            info->xfb_vpp = mesa_vertices_per_prim(gs->info.gs.output_primitive);
+            info->xfb_buffers = gs->xfb_info->buffers_written;
+            for (unsigned i = 0; i < 4; i++)
+               info->xfb_stride[i] = gs->xfb_info->buffers[i].stride;
+         }
+      }
+
       pvr_poly_lower_io(gs);
       NIR_PASS(_, gs, poly_nir_lower_gs, &count, &rast, &pre, &gs_info);
 

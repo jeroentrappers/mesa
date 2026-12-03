@@ -63,6 +63,15 @@ struct pvr_poly_build_info {
    unsigned vbo_slots;
    unsigned rast_outputs_unmatched; /* rast VS outputs without a plain GS output variable (given vec4 ones) */
    bool rast_layered; /* the rast VS writes gl_Layer: it culls primitives of layers other than PVR_POLY_PC_LAYER */
+   /*
+    * apple-g4p (2026-12-03): transform feedback from the GS (written by the rast VS from poly_geometry_params
+    * xfb_base / xfb_verts): stream 0's primitives per input primitive when known at compile time (-1: not), the
+    * output primitive's vertices, the buffers written and their strides
+    */
+   int xfb_static_prims;
+   unsigned xfb_vpp;
+   unsigned xfb_buffers;
+   unsigned xfb_stride[4];
 };
 
 struct pvr_poly_variant {
