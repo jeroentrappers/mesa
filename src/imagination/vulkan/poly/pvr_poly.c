@@ -484,8 +484,9 @@ static nir_def *pvr_poly_fetch_format(nir_builder *b, nir_def *addr, enum pipe_f
    const struct util_format_description *desc = util_format_description(fmt);
    nir_def *packed;
 
-   if (desc->block.bits <= 32) {
-      /* any byte alignment: the two dwords around the attribute, shifted down */
+   if (desc->block.bits < 32) {
+      /* 8 / 16 / 24-bit formats, any byte alignment: the two dwords around the attribute, shifted down (32-bit
+       * channels are 4-byte aligned by the API: whole dwords, fewer registers) */
       nir_def *lo32 = nir_unpack_64_2x32_split_x(b, addr);
       nir_def *sh = nir_imul_imm(b, nir_iand_imm(b, lo32, 3), 8);
       nir_def *base = nir_iand_imm(b, addr, ~3ull);
