@@ -462,6 +462,19 @@ static bool apple_spill_fits(pco_func *func, const unsigned *picks, unsigned np)
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-04): the home store after a spilled definition keeps the definition's predicate. Unpredicated, a
+ * predicated write (pco_cf's predicated ifs: `if(!p0) mbyp r0 = ...`) stored the reload register to the home for the
+ * lanes that skipped it as well, overwriting the vreg's value there with whatever r0 held (poly's tess_tri, if I25:
+ * tessellation fractional_even triangles DeviceLost, "fixed" by the extra moves of the old if prologue)
+ */
+static void apple_home_store(pco_builder *b, pco_ref home, pco_ref r, const pco_instr *def)
+{
+   pco_instr *st = pco_mbyp(b, home, r);
+   if (pco_instr_has_exec_cnd(def) && pco_instr_has_exec_cnd(st))
+      pco_instr_set_exec_cnd(st, pco_instr_get_exec_cnd(def));
+}
+
 /* apple-g4p: a spill into a home above r31 (pco_ra's spilling state with homes) */
 static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bool reindex)
 {
@@ -494,7 +507,7 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bo
             b.cursor = pco_cursor_after_instr(next_instr);
          else
             b.cursor = pco_cursor_after_instr(instr);
-         pco_mbyp(&b, home, r);
+         apple_home_store(&b, home, r, instr);
          break;
       }
 
@@ -605,7 +618,7 @@ static void spill_vreg_home(unsigned v, pco_func *func, pco_ra_ctx *ctx)
          pco_instr *next_instr = pco_next_instr(instr);
          b.cursor = next_instr && next_instr->op == PCO_OP_WDF ? pco_cursor_after_instr(next_instr)
                                                                : pco_cursor_after_instr(instr);
-         pco_mbyp(&b, home, d);
+         apple_home_store(&b, home, d, instr);
          break;
       }
    }

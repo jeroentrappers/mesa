@@ -3916,18 +3916,32 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch);
 
 /*
  * The prologue's work (the emulator sweep 2026-11-27: 15 compute programs lost it): pco_ra puts the home reload of
- * the condition there (`mbyp w0 = r<home>`). Everything but the condition test (if_cond_reg) and the branch
+ * the condition there (`mbyp w0 = r<home>`). Everything before the condition test (if_cond_reg) but the branch
  * bookkeeping (cndst / cndef / cndend / br / nop) is encoded, before the compare that reads it.
+ *
+ * 2026-12-04: nothing after the test. What follows it is pco_ra's reload and spill around cndst (Rogue's execution
+ * mask counter, `mbyp r0 = r<home>; cndst r1; mbyp r<home> = r1`), which this encoder does not use: encoded, the
+ * reload overwrote the condition's register (r0) before the compare read it, so the then-body ran whatever the
+ * condition (the quad tessellator's centre strip: tessellation.misc_draw.fill_cover_quads_*). G4P_IFPRO=all (ifs)
+ * / G4P_BRKPRO=all (breaks): as before. (The triangle tessellator only seemed to need those moves: as memory home
+ * moves they freed r1..r2 for the compare's scratch, which otherwise borrowed live registers: cf_scratch2.)
  */
-static void enc_if_prologue(struct apple_enc *e, pco_if *pif, unsigned scratch)
+static unsigned enc_if_prologue(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned c, bool brk)
 {
+   /* G4P_IFPRO / G4P_BRKPRO=all: the groups after the test encoded too (as before 2026-12-04), for ifs / breaks */
+   const char *mode = getenv(brk ? "G4P_BRKPRO" : "G4P_IFPRO");
+   bool all = mode && !strcmp(mode, "all");
+
    list_for_each_entry (pco_cf_node, node, &pif->prologue, link) {
       if (node->type != PCO_CF_NODE_TYPE_BLOCK)
          continue;
       pco_foreach_igrp_in_block (igrp, pco_cf_node_as_block(node)) {
          bool work = false;
-         if (igrp->instrs[PCO_OP_PHASE_2_TST])
+         if (igrp->instrs[PCO_OP_PHASE_2_TST]) {
+            if (!all)
+               return c;
             continue;
+         }
          for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++) {
             const pco_instr *in = igrp->instrs[ph];
             if (in && in->op != PCO_OP_CNDST && in->op != PCO_OP_CNDEF && in->op != PCO_OP_CNDEND &&
@@ -3937,9 +3951,10 @@ static void enc_if_prologue(struct apple_enc *e, pco_if *pif, unsigned scratch)
          if (work && !getenv("G4P_NOIFPRO"))
             enc_igrp(e, igrp, scratch);
          if (e->failed)
-            return;
+            return c;
       }
    }
+   return c;
 }
 
 /* whether an if is a loop break: its then-body only masks the lanes off (cndsm), no else */
@@ -4060,11 +4075,34 @@ static unsigned apple_if_depth_max(bool cs)
    return v ? (unsigned)atoi(v) : cs ? 24 : 7;
 }
 
+/*
+ * 2026-12-04: the two scratch registers of a compute control-flow compare (enc_if / enc_break / the continue). They
+ * are taken between groups, where new_scratch() past r31 borrowed through the previous group (e->cur_igrp still
+ * set): the borrowed registers were saved but never restored (a borrow is undone at the end of enc_igrp, and the next
+ * group starts with none), so the compare's zero and result overwrote two live registers (poly's tess_tri: r31 / r30,
+ * tessellation fractional_even triangles DeviceLost). Between groups r1..r4 are the encoder's and free (9.69: not
+ * r0); a register @avoid (the condition) is skipped. G4P_CFSCOLD=1: as before.
+ */
+static void cf_scratch2(struct apple_enc *e, unsigned avoid, unsigned *a, unsigned *b)
+{
+   e->nscratch = e->cs_scratch;
+   if (getenv("G4P_CFSCOLD") || e->cs_scratch + 1 <= APPLE_MAX_REG) {
+      *a = new_scratch(e);
+      *b = new_scratch(e);
+      return;
+   }
+   unsigned got[2], n = 0;
+   for (unsigned r = 1; r < 5 && n < 2; r++)
+      if (r != avoid)
+         got[n++] = r;
+   *a = got[0];
+   *b = got[1];
+}
+
 static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
 {
-   const unsigned c = if_cond_reg(e, pif);
+   const unsigned c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif), false);
 
-   enc_if_prologue(e, pif, scratch);
    if (e->failed)
       return;
    if (!e->fs_mask || depth > apple_if_depth_max(false) || c > APPLE_MAX_REG) {
@@ -4102,17 +4140,15 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
       return;
    }
 
-   const unsigned c2 = if_cond_reg(e, pif);
-   c = c2;
-   enc_if_prologue(e, pif, scratch);
+   c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif), false);
    if (e->failed)
       return;
    if (!e->cs || !e->cs_frame || depth > apple_if_depth_max(true) || c > APPLE_MAX_REG) {
       unsupported(e, "if", depth);
       return;
    }
-   e->nscratch = e->cs_scratch;
-   const unsigned z = new_scratch(e), t = new_scratch(e);
+   unsigned z, t;
+   cf_scratch2(e, c, &z, &t);
    if (e->failed)
       return;
    enc_mov_imm(e, REG(z), 0);
@@ -4183,9 +4219,8 @@ static void fs_cmp_restore(struct apple_enc *e)
 
 static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
 {
-   const unsigned m = e->cs_scratch - 1, c = if_cond_reg(e, pif);
+   const unsigned m = e->cs_scratch - 1, c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif), true);
 
-   enc_if_prologue(e, pif, scratch);
    if (e->failed)
       return;
    if (!e->cs) { /* fragment and vertex programs: the mask on a half register (9.47, 9.50) */
@@ -4205,8 +4240,8 @@ static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
       unsupported(e, "break condition", c);
       return;
    }
-   e->nscratch = e->cs_scratch;
-   const unsigned one = new_scratch(e), t = new_scratch(e);
+   unsigned one, t;
+   cf_scratch2(e, c, &one, &t);
    if (e->failed)
       return;
    /* p = 0 < cond (the lanes that break); a6d7 drops the predicate lanes from the loop (measured: 9.44) */
@@ -4233,8 +4268,8 @@ static void enc_break_all(struct apple_enc *e)
       return;
    }
    const unsigned m = e->cs_scratch - 1;
-   e->nscratch = e->cs_scratch;
-   const unsigned zero = new_scratch(e), t = new_scratch(e);
+   unsigned zero, t;
+   cf_scratch2(e, ~0U, &zero, &t);
    if (e->failed)
       return;
    enc_mov_imm(e, REG(zero), 0);
