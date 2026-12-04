@@ -193,6 +193,14 @@ struct pvr_device {
    } pdsc_precomp_programs;
 
    simple_mtx_t rs_mtx;
+
+   /*
+    * apple-g4p (2026-12-04): poly's driver kernels (pvr_poly.cl / pvr_poly_tess.cl) as compute pipelines, compiled on
+    * first use (pvr_arch_apple_poly_kernel); NULL until then
+    */
+   simple_mtx_t apple_poly_kernel_mtx;
+   struct pvr_compute_pipeline *apple_poly_kernels[16];
+   bool apple_poly_kernel_failed[16];
    struct list_head render_states;
 
    /* Data Source for GPU tracing */
@@ -304,6 +312,15 @@ void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device);
 
 #   define pvr_arch_poly_check_kernels PVR_PER_ARCH(poly_check_kernels)
 
+/* apple-g4p (2026-12-04): a poly driver kernel by name, compiled on first use; NULL: not encodable / not built */
+struct pvr_poly_kernel_info;
+const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_device *device, const char *name,
+                                                                   struct pvr_poly_kernel_info *info);
+void PVR_PER_ARCH(apple_poly_kernels_finish)(struct pvr_device *device);
+
+#   define pvr_arch_apple_poly_kernel PVR_PER_ARCH(apple_poly_kernel)
+#   define pvr_arch_apple_poly_kernels_finish PVR_PER_ARCH(apple_poly_kernels_finish)
+
 #endif /* PVR_PER_ARCH */
 
 /*
@@ -313,6 +330,12 @@ void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device);
 static inline bool pvr_apple_polygs(void)
 {
    return !getenv("G4P_NOPOLYGS");
+}
+
+/* apple-g4p (2026-12-04, M6): tessellation through poly (VS + TCS + TES, no GS yet); G4P_POLYTESS=1 while in bring-up */
+static inline bool pvr_apple_polytess(void)
+{
+   return getenv("G4P_POLYTESS") != NULL;
 }
 
 #endif /* PVR_DEVICE_H */

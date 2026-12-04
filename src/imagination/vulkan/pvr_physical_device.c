@@ -613,6 +613,9 @@ static void pvr_physical_device_get_supported_features(
    /* apple-g4p (2026-12-02, M3): geometry shaders created for real (pvr_poly_pipeline_build); default since 12-03 */
    if (pvr_apple_polygs())
       features->geometryShader = true;
+   /* apple-g4p (2026-12-04, M6): G4P_POLYTESS=1: tessellation through poly (bring-up) */
+   if (pvr_apple_polytess())
+      features->tessellationShader = true;
 }
 
 static uint32_t get_api_version(void)
@@ -1073,7 +1076,7 @@ static bool pvr_physical_device_get_properties(
    };
 
    /* apple-g4p (2026-12-02): G4P_POLYPIPE=1 (G4P_POLYGS=1): the Vulkan minimum limits of geometry shaders and tessellation */
-   if (getenv("G4P_POLYPIPE") || pvr_apple_polygs()) {
+   if (getenv("G4P_POLYPIPE") || pvr_apple_polygs() || pvr_apple_polytess()) {
       properties->maxTessellationGenerationLevel = 64U;
       properties->maxTessellationPatchSize = 32U;
       properties->maxTessellationControlPerVertexInputComponents = 64U;

@@ -3669,7 +3669,7 @@ static void pvr_poly_pipeline_destroy(struct pvr_device *device,
 
    if (!p)
       return;
-   struct pvr_compute_pipeline *cps[] = { p->vs, p->gs };
+   struct pvr_compute_pipeline *cps[] = { p->vs, p->gs, p->tcs };
    for (unsigned i = 0; i < ARRAY_SIZE(cps); i++) {
       if (!cps[i])
          continue;
@@ -3760,9 +3760,16 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
    }
    /* not an API object: the graphics pipeline's layout (not referenced), destroyed with it */
    cp->base.type = PVR_PIPELINE_TYPE_COMPUTE;
-   cp->base.layout = gfx_pipeline->base.layout;
+   cp->base.layout = gfx_pipeline ? gfx_pipeline->base.layout : layout;
    pvr_compute_state_save(cp, cs);
 
+   if (device->ws->features.apple_usc && cp->cs_data.common.apple_stub && !gfx_pipeline) {
+      /* a driver kernel (pvr_arch_apple_poly_kernel): not usable */
+      pvr_pipeline_destroy_shader_data(&cp->cs_data, false);
+      vk_free2(&device->vk.alloc, allocator, cp);
+      ralloc_free(mem_ctx);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
    if (device->ws->features.apple_usc && cp->cs_data.common.apple_stub) {
       gfx_pipeline->apple_stub = true;
       if (getenv("G4P_WSIDBG") || getenv("G4P_POLYDBG"))
@@ -3792,6 +3799,52 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+/* the layout of the driver kernels: no descriptor sets, arguments in push constants */
+static struct vk_pipeline_layout pvr_apple_poly_kernel_layout;
+
+const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_device *device, const char *name,
+                                                                   struct pvr_poly_kernel_info *info)
+{
+   unsigned k = 0;
+   for (; k < pvr_poly_kernel_count() && strcmp(pvr_poly_kernel_name(k), name); k++)
+      ;
+   if (k >= pvr_poly_kernel_count() || k >= ARRAY_SIZE(device->apple_poly_kernels))
+      return NULL;
+
+   simple_mtx_lock(&device->apple_poly_kernel_mtx);
+   if (!device->apple_poly_kernels[k] && !device->apple_poly_kernel_failed[k]) {
+      const char *built_name;
+      struct pvr_poly_kernel_info ki;
+      nir_shader *nir = pvr_poly_build_kernel(k, &built_name, &ki);
+      if (!nir || pvr_poly_compile_compute(device, NULL, NULL, &pvr_apple_poly_kernel_layout, NULL, nir, name,
+                                           &device->apple_poly_kernels[k]) != VK_SUCCESS) {
+         device->apple_poly_kernel_failed[k] = true;
+         mesa_loge("apple-g4p: poly kernel %s not usable on the A8", name);
+      }
+   }
+   simple_mtx_unlock(&device->apple_poly_kernel_mtx);
+   if (info && device->apple_poly_kernels[k]) {
+      const char *n2;
+      nir_shader *tmp = pvr_poly_build_kernel(k, &n2, info); /* the argument layout (push bytes, scratch) */
+      ralloc_free(tmp);
+   }
+   return device->apple_poly_kernels[k];
+}
+
+void PVR_PER_ARCH(apple_poly_kernels_finish)(struct pvr_device *device)
+{
+   for (unsigned k = 0; k < ARRAY_SIZE(device->apple_poly_kernels); k++) {
+      struct pvr_compute_pipeline *cp = device->apple_poly_kernels[k];
+      if (!cp)
+         continue;
+      pvr_pds_descriptor_program_destroy(device, NULL, &cp->descriptor_state);
+      pvr_bo_suballoc_free(cp->shader_state.shader_bo);
+      pvr_pipeline_destroy_shader_data(&cp->cs_data, false);
+      vk_free2(&device->vk.alloc, NULL, cp);
+      device->apple_poly_kernels[k] = NULL;
+   }
+}
+
 /*
  * The variants of a VS + GS pipeline: the compute ones compiled into gfx_pipeline->apple_poly, the rast VS in
  * @nir_shaders' vertex slot (the GS slot emptied), the FS's gl_PrimitiveID moved to the rast VS's slot.
@@ -3807,11 +3860,13 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
 {
    nir_shader *stages[MESA_SHADER_STAGES] = {
       [MESA_SHADER_VERTEX] = nir_shaders[MESA_SHADER_VERTEX],
+      [MESA_SHADER_TESS_CTRL] = nir_shaders[MESA_SHADER_TESS_CTRL],
+      [MESA_SHADER_TESS_EVAL] = nir_shaders[MESA_SHADER_TESS_EVAL],
       [MESA_SHADER_GEOMETRY] = nir_shaders[MESA_SHADER_GEOMETRY],
    };
    struct pvr_poly_variant v[PVR_POLY_MAX_VARIANTS];
    struct pvr_poly_build_info info = { 0 };
-   nir_shader *vs = NULL, *gs = NULL, *rast = NULL;
+   nir_shader *vs = NULL, *gs = NULL, *rast = NULL, *tcs = NULL;
    VkResult result;
 
    if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI)) {
@@ -3826,10 +3881,18 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
          vs = v[k].nir;
       else if (!strcmp(v[k].kind, "gs-main"))
          gs = v[k].nir;
-      else if (!strcmp(v[k].kind, "gs-rast-vs"))
+      else if (!strcmp(v[k].kind, "gs-rast-vs") || !strcmp(v[k].kind, "tes-vs"))
          rast = v[k].nir;
+      else if (!strcmp(v[k].kind, "tcs"))
+         tcs = v[k].nir;
    }
-   if (!vs || !gs || !rast || !info.has_gs) {
+   if (info.has_tess) {
+      if (!vs || !tcs || !rast) {
+         mesa_loge("g4p poly: pipeline %p: tessellation variants missing (vs %d tcs %d tes %d)", (void *)gfx_pipeline,
+                   !!vs, !!tcs, !!rast);
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+   } else if (!vs || !gs || !rast || !info.has_gs) {
       mesa_loge("g4p poly: pipeline %p: variants missing (vs %d gs %d rast %d)", (void *)gfx_pipeline, !!vs, !!gs,
                 !!rast);
       return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -3854,10 +3917,24 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    p->xfb_buffers = info.xfb_buffers;
    memcpy(p->xfb_stride, info.xfb_stride, sizeof(p->xfb_stride));
 
+   p->tess = info.has_tess;
+   p->tcs_out_patch_size = info.tcs_out_patch_size;
+   p->tcs_stride_B = info.tcs_stride_B;
+   p->tcs_patch_constants = info.tcs_patch_constants;
+   p->tcs_per_vertex_outputs = info.tcs_per_vertex_outputs;
+   p->tess_primitive = info.tess_primitive;
+   p->tess_spacing = info.tess_spacing;
+   p->tess_ccw = info.tess_ccw;
+   p->tess_points = info.tess_points;
+
    result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, vs, "vs-compute", &p->vs);
    if (result != VK_SUCCESS)
       return result;
-   if (!info.gs_main_empty) {
+   if (info.has_tess) {
+      result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, tcs, "tcs", &p->tcs);
+      if (result != VK_SUCCESS)
+         return result;
+   } else if (!info.gs_main_empty) {
       result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, gs, "gs-main", &p->gs);
       if (result != VK_SUCCESS)
          return result;
@@ -3865,6 +3942,8 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
 
    nir_shaders[MESA_SHADER_VERTEX] = rast;
    nir_shaders[MESA_SHADER_GEOMETRY] = NULL;
+   nir_shaders[MESA_SHADER_TESS_CTRL] = NULL;
+   nir_shaders[MESA_SHADER_TESS_EVAL] = NULL;
    if (nir_shaders[MESA_SHADER_FRAGMENT] && info.prim_id_slot != VARYING_SLOT_MAX)
       pvr_poly_lower_fs_primitive_id(nir_shaders[MESA_SHADER_FRAGMENT], info.prim_id_slot);
    /* apple-g4p (2026-12-03): the FS's gl_Layer as a flat varying from the rast VS's gl_Layer (0 before) */
@@ -3917,9 +3996,13 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
     * apple-g4p (2026-12-02): G4P_POLYPIPE=1: geometry / tessellation pipelines are measured, not created (M1);
     * G4P_POLYGS=1: geometry pipelines (no tessellation) are created (M3, pvr_poly_pipeline_build)
     */
-   const bool apple_poly = gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 &&
-                           gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] == ~0 &&
-                           gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] == ~0 && pvr_apple_polygs();
+   const bool apple_tess = gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] == ~0 &&
+                           gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 &&
+                           gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0 && pvr_apple_polytess();
+   const bool apple_poly = (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 &&
+                            gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] == ~0 &&
+                            gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] == ~0 && pvr_apple_polygs()) ||
+                           apple_tess;
    if (!apple_poly && (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 ||
                        gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 ||
                        gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0))
@@ -4529,7 +4612,8 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       case VK_SHADER_STAGE_GEOMETRY_BIT:
       case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
       case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
-         if (getenv("G4P_POLYPIPE") || (pvr_apple_polygs() && vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT)) {
+         if (getenv("G4P_POLYPIPE") || (pvr_apple_polygs() && vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT) ||
+             (pvr_apple_polytess() && vk_stage != VK_SHADER_STAGE_GEOMETRY_BIT)) {
             gfx_pipeline->stage_indices[gl_stage] = i;
             break;
          }

@@ -72,6 +72,18 @@ struct pvr_poly_build_info {
    unsigned xfb_vpp;
    unsigned xfb_buffers;
    unsigned xfb_stride[4];
+   /*
+    * apple-g4p (2026-12-04, M6): tessellation (VS + TCS + TES, no GS): the TCS output layout poly_tess_params takes
+    * and the tessellator's mode (from the TES, else the TCS: Vulkan allows either)
+    */
+   bool has_tess;
+   unsigned tcs_out_patch_size;
+   unsigned tcs_stride_B;
+   unsigned tcs_patch_constants;
+   uint64_t tcs_per_vertex_outputs;
+   unsigned tess_primitive; /* enum tess_primitive_mode */
+   unsigned tess_spacing;   /* enum gl_tess_spacing */
+   bool tess_ccw, tess_points;
 };
 
 struct pvr_poly_variant {

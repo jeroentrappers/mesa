@@ -68,6 +68,7 @@
 #include "pdsc/pdsc_isa_pack.h"
 #include "pdsc/pdsc_precomp_programs.h"
 #include "poly/geometry.h"
+#include "poly/tessellator.h"
 #include "poly/pvr_poly.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
@@ -148,6 +149,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
          util_dynarray_fini(&sub_cmd->gfx.apple_layer_words);
+         util_dynarray_fini(&sub_cmd->gfx.apple_count_patches);
          util_dynarray_fini(&sub_cmd->gfx.apple_layer_jobs);
          pvr_csb_finish(&sub_cmd->gfx.control_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
@@ -3296,6 +3298,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.sec_query_indices = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.unbound_deferred_clears = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_layer_words = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.apple_count_patches = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_layer_jobs = UTIL_DYNARRAY_INIT;
       break;
 
@@ -10872,6 +10875,226 @@ static uint64_t pvr_apple_poly_alloc_dumped(struct pvr_cmd_buffer *cmd_buffer, u
 /* per-draw buffers above this are not allocated: the draw is dropped (logged) */
 #define PVR_APPLE_POLY_MAX_BUFFER (64ull << 20)
 
+/* per patch at tessellation level 64: the tessellator's indices and domain points, worst case (quads) */
+#define PVR_APPLE_TESS_PATCH_HEAP (160u << 10)
+#define PVR_APPLE_TESS_HEAP_MAX (48ull << 20)
+
+/* a poly driver kernel (pvr_poly.cl) into the pre-pass: its arguments as push constants from 0, scratch if it has */
+static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd *pre, const char *name,
+                                           const void *args, unsigned args_B, uint32_t groups)
+{
+   struct pvr_poly_kernel_info ki;
+   const struct pvr_compute_pipeline *cp = pvr_arch_apple_poly_kernel(cmd_buffer->device, name, &ki);
+   if (!cp)
+      return false;
+   struct pvr_push_constants pc = { 0 };
+   update_push_constants(&pc, 0, args_B, args);
+   if (ki.scratch_B) {
+      const uint64_t scratch = pvr_apple_poly_alloc(cmd_buffer, (uint64_t)ki.scratch_B * groups);
+      if (!scratch)
+         return false;
+      update_push_constants(&pc, ki.scratch_pc, 8, &scratch);
+   }
+   pvr_apple_poly_dispatch(cmd_buffer, pre, cp, &pc, (uint32_t[]){ groups, 1, 1 });
+   return true;
+}
+
+/*
+ * apple-g4p (2026-12-04, M6 of re/GPU-GS-TESS-PLAN.md): a tessellation draw (VS + TCS + TES) through poly, as
+ * honeykrisp's hk_launch_tess (direct draws): the VS as compute, the TCS (one workgroup per patch), the tessellator
+ * counting, the prefix sum (index buffer and draw), the tessellator writing; then the TES as the vertex shader in an
+ * indexed draw from a per-draw heap (the index buffer is its first allocation: first index 0). The index count is
+ * the GPU's: patched into the draw before the render is submitted (pvr_arch_queue.c).
+ */
+static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_apple_poly_pipeline *p,
+                                     bool indexed, uint32_t count, uint32_t instances, uint32_t first,
+                                     int32_t vertex_offset, uint32_t first_instance)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct vk_dynamic_graphics_state *const dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const bool dbg = getenv("G4P_POLYDBG");
+   const uint32_t ips = dyn->ts.patch_control_points;
+   VkResult result;
+
+   if (!ips)
+      return true;
+   const uint32_t patches = count / ips;
+   const uint64_t unrolled = (uint64_t)patches * instances;
+   if (!unrolled)
+      return true;
+   const uint64_t heap_B = MIN2(unrolled * PVR_APPLE_TESS_PATCH_HEAP, PVR_APPLE_TESS_HEAP_MAX);
+   if ((uint64_t)count * instances > 65535 || unrolled > 65535 || unrolled * PVR_APPLE_TESS_PATCH_HEAP > heap_B) {
+      mesa_loge("apple-g4p: tessellation draw dropped: %u vertices x %u instances (%" PRIu64 " patches)", count,
+                instances, unrolled);
+      return true;
+   }
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (result != VK_SUCCESS)
+      return true;
+   struct pvr_sub_cmd *pre = NULL;
+   if (pvr_apple_poly_pre(cmd_buffer, &pre) != VK_SUCCESS)
+      return true;
+
+   static const uint8_t zeros[64];
+   const uint64_t ro_sink = pvr_apple_poly_upload(cmd_buffer, zeros, sizeof(zeros));
+   const uint32_t wg[3] = { 1, 1, 1 };
+
+   /* the VS as compute: as for a geometry pipeline */
+   struct poly_vertex_params vp;
+   poly_vertex_params_init(&vp, p->vs_outputs, wg);
+   if (indexed) {
+      const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+      const uint32_t isz = vk_index_type_to_bytes(state->index_buffer_binding.type);
+      const uint64_t off = state->index_buffer_binding.offset;
+      const uint64_t avail = ib && ib->vk.size > off ? ib->vk.size - off : 0;
+      const uint32_t range_el = (uint32_t)MIN2(avail / isz, UINT32_MAX);
+
+      vp.index_size_B = isz;
+      vp.index_buffer = poly_index_buffer(ib ? ib->dev_addr.addr + off : ro_sink, range_el, first, isz, ro_sink);
+      vp.index_buffer_range_el = poly_index_buffer_range_el(range_el, first);
+   }
+   poly_vertex_params_set_draw(&vp, count, instances);
+   const uint64_t vb_size = (uint64_t)poly_tcs_in_size(count * instances, p->vs_outputs);
+   vp.output_buffer = vb_size ? pvr_apple_poly_alloc_dumped(cmd_buffer, vb_size) : ro_sink;
+
+   /* the tessellation parameters (hk_upload_tess_params) */
+   struct poly_tess_params tp = { 0 };
+   const uint64_t heap_mem = pvr_apple_poly_alloc(cmd_buffer, heap_B);
+   const struct poly_heap heap = { .base = heap_mem, .bottom = 0, .size = (uint32_t)heap_B };
+   const uint64_t heap_addr = pvr_apple_poly_upload(cmd_buffer, &heap, sizeof(heap));
+   struct pvr_suballoc_bo *blob_bo;
+   const uint64_t blob_B = unrolled * (p->tcs_stride_B + 8) + 5 * 4;
+   if (!heap_mem || !heap_addr || !ro_sink || !vp.output_buffer ||
+       pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, blob_B, &blob_bo) != VK_SUCCESS)
+      return true;
+   const uint64_t blob = blob_bo->dev_addr.addr;
+   tp.heap = heap_addr;
+   tp.patch_coord_buffer = heap_mem;
+   tp.tcs_buffer = blob;
+   tp.coord_allocs = blob + unrolled * p->tcs_stride_B;
+   tp.counts = tp.coord_allocs + unrolled * 4;
+   tp.out_draws = tp.counts + unrolled * 4;
+   tp.tcs_stride_el = p->tcs_stride_B / 4;
+   tp.input_patch_size = ips;
+   tp.output_patch_size = p->tcs_out_patch_size;
+   tp.tcs_patch_constants = p->tcs_patch_constants;
+   tp.tcs_per_vertex_outputs = p->tcs_per_vertex_outputs;
+   tp.patches_per_instance = patches;
+   tp.nr_patches = (uint32_t)unrolled;
+   tp.partitioning = p->tess_spacing == TESS_SPACING_EQUAL            ? POLY_TESS_PARTITIONING_INTEGER
+                     : p->tess_spacing == TESS_SPACING_FRACTIONAL_ODD ? POLY_TESS_PARTITIONING_FRACTIONAL_ODD
+                                                                      : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN;
+   tp.points_mode = p->tess_points;
+   tp.isolines = p->tess_primitive == TESS_PRIMITIVE_ISOLINES;
+   if (!tp.points_mode && !tp.isolines)
+      tp.ccw = p->tess_ccw ^ (dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
+   const uint64_t vp_addr = pvr_apple_poly_upload(cmd_buffer, &vp, sizeof(vp));
+   const uint64_t tp_addr = pvr_apple_poly_upload(cmd_buffer, &tp, sizeof(tp));
+   if (!vp_addr || !tp_addr)
+      return true;
+
+   uint32_t blk[PVR_APPLE_POLY_PC_SIZE / 4] = { 0 };
+#define POLY_PC64(off, v)                                                                                             \
+   do {                                                                                                               \
+      blk[((off) - PVR_POLY_PC_OFFSET) / 4] = (uint32_t)(v);                                                          \
+      blk[((off) - PVR_POLY_PC_OFFSET) / 4 + 1] = (uint32_t)((uint64_t)(v) >> 32);                                    \
+   } while (0)
+#define POLY_PC32(off, v) blk[((off) - PVR_POLY_PC_OFFSET) / 4] = (uint32_t)(v)
+   POLY_PC64(PVR_POLY_PC_VERTEX_PARAMS, vp_addr);
+   POLY_PC64(PVR_POLY_PC_TESS_PARAMS, tp_addr);
+   POLY_PC64(PVR_POLY_PC_RO_SINK, ro_sink);
+   POLY_PC32(PVR_POLY_PC_TOPOLOGY, MESA_PRIM_PATCHES);
+   POLY_PC32(PVR_POLY_PC_PROVOKING_LAST, dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+   POLY_PC32(PVR_POLY_PC_FIRST_VERTEX, indexed ? (uint32_t)vertex_offset : first);
+   POLY_PC32(PVR_POLY_PC_BASE_INSTANCE, first_instance);
+   for (unsigned b = 0; b < ARRAY_SIZE(p->vbo_slot); b++) {
+      if (!p->vbo_slot[b])
+         continue;
+      const struct pvr_vertex_binding *vb = &state->vertex_bindings[b];
+      POLY_PC64(PVR_POLY_PC_VBO + 8 * (p->vbo_slot[b] - 1),
+                vb->buffer ? vb->buffer->dev_addr.addr + vb->offset : ro_sink);
+      POLY_PC32(PVR_POLY_PC_VBO_STRIDE + 4 * (p->vbo_slot[b] - 1), dyn->vi_binding_strides[b]);
+   }
+#undef POLY_PC64
+#undef POLY_PC32
+   struct pvr_push_constants pc = state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
+   pc.dev_addr = PVR_DEV_ADDR_INVALID;
+   update_push_constants(&pc, PVR_POLY_PC_OFFSET, sizeof(blk), blk);
+   if (pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state) != VK_SUCCESS)
+      return true;
+
+   /* VS, TCS (a workgroup of the output patch size per patch), tessellate (count), prefix sum, tessellate */
+   pvr_apple_poly_dispatch(cmd_buffer, pre, p->vs, &pc, (uint32_t[]){ count, instances, 1 });
+   pvr_apple_poly_dispatch(cmd_buffer, pre, p->tcs, &pc, (uint32_t[]){ patches, instances, 1 });
+   const char *tess_kernel = tp.isolines ? "tess_isoline"
+                             : p->tess_primitive == TESS_PRIMITIVE_QUADS ? "tess_quad"
+                                                                          : "tess_tri";
+   struct {
+      uint64_t p;
+      uint32_t mode;
+   } targs = { tp_addr, POLY_TESS_MODE_COUNT };
+   struct {
+      uint64_t p, c_prims, c_invs;
+      uint32_t increment;
+   } sargs = { tp_addr, ro_sink, ro_sink, 0 };
+   if (!pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &targs, 12, (uint32_t)unrolled) ||
+       !pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, "prefix_sum_tess", &sargs, 28, 1)) {
+      mesa_logw_once("apple-g4p: tessellation draws dropped: the tessellator kernels are not usable on the A8");
+      return true;
+   }
+   targs.mode = POLY_TESS_MODE_WITH_COUNTS;
+   pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &targs, 12, (uint32_t)unrolled);
+
+   /* the draw: the TES as the vertex shader, U32 indices at the heap base, the count patched before submit */
+   const VkPrimitiveTopology rast_topo = tp.points_mode ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                                         : tp.isolines  ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                                        : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   const VkPrimitiveTopology saved_topo = dyn->ia.primitive_topology;
+   const bool saved_restart = dyn->ia.primitive_restart_enable;
+   const VkIndexType saved_itype = state->index_buffer_binding.type;
+   const struct pvr_cmd_buffer_draw_state draw_state = { .draw_indexed = true };
+
+   update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_POLY_PC_OFFSET, sizeof(blk),
+                         blk);
+   dyn->ia.primitive_topology = rast_topo;
+   dyn->ia.primitive_restart_enable = false;
+   state->index_buffer_binding.type = VK_INDEX_TYPE_UINT32;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
+   state->dirty.isp_userpass = true;
+   pvr_update_draw_state(state, &draw_state);
+
+   result = pvr_validate_draw_state(cmd_buffer);
+   if (result == VK_SUCCESS) {
+      struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
+      gsub->apple_poly_draws++;
+      pvr_apple_poly_emit_index_list(cmd_buffer, gsub, rast_topo, PVR_DEV_ADDR(heap_mem), 0, 1);
+      /* INDEX_LIST2 (the count) is the last word written for a one-instance draw */
+      const struct pvr_apple_count_patch cp = {
+         .word = (uint32_t *)gsub->control_stream.next - 1,
+         .src = (const uint32_t *)((const uint8_t *)pvr_bo_suballoc_get_map_addr(blob_bo) + (tp.out_draws - blob)),
+      };
+      util_dynarray_append(&gsub->apple_count_patches, cp);
+   }
+
+   dyn->ia.primitive_topology = saved_topo;
+   dyn->ia.primitive_restart_enable = saved_restart;
+   state->index_buffer_binding.type = saved_itype;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
+   state->dirty.isp_userpass = true;
+
+   if (dbg)
+      mesa_loge("g4p poly tess draw: %s count %u inst %u, %u-vertex patches, %" PRIu64 " patches, %s, heap %" PRIu64
+                " B at %#" PRIx64 ", tcs stride %u B%s",
+                indexed ? "indexed" : "direct", count, instances, ips, unrolled, tess_kernel, heap_B, heap_mem,
+                p->tcs_stride_B, result == VK_SUCCESS ? "" : " (not drawn)");
+   return true;
+}
+
 /* true: the bound pipeline is a geometry pipeline and the draw was handled here (drawn or dropped) */
 static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
                                 bool indexed,
@@ -10891,6 +11114,8 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       return false;
    if (!count || !instances)
       return true;
+   if (p->tess)
+      return pvr_apple_poly_tess_draw(cmd_buffer, p, indexed, count, instances, first, vertex_offset, first_instance);
    if (indexed && dyn->ia.primitive_restart_enable)
       mesa_logw_once("apple-g4p: geometry shader draws with primitive restart: restart is not unrolled yet");
    if (dbg)
@@ -11878,6 +12103,9 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       if (!sec_sub_cmd->gfx.empty_cmd)
          primary_sub_cmd->gfx.empty_cmd = false;
+
+      /* M6: the secondary's GPU-written index counts are applied with the primary's render */
+      util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_count_patches, &sec_sub_cmd->gfx.apple_count_patches);
 
       if (sec_sub_cmd->gfx.query_pool) {
          primary_sub_cmd->gfx.query_pool = sec_sub_cmd->gfx.query_pool;

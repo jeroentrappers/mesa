@@ -479,6 +479,14 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
 {
    const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
 
+   /* apple-g4p (2026-12-04, M6): index counts the render's compute pre-pass wrote (tessellation) */
+   util_dynarray_foreach (&sub_cmd->apple_count_patches, struct pvr_apple_count_patch, cp) {
+      *cp->word = *(volatile const uint32_t *)cp->src;
+      if (getenv("G4P_POLYDBG"))
+         mesa_loge("g4p poly: index count %u patched in before the render", *cp->word);
+   }
+   __sync_synchronize();
+
    if (sub_cmd->apple_layers > 1)
       return pvr_apple_process_layers(device, queue, cmd_buffer, sub_cmd);
 

@@ -147,6 +147,13 @@ struct pvr_apple_poly_pipeline {
    int xfb_static_prims;
    uint32_t xfb_vpp, xfb_buffers, xfb_stride[4];
    bool xfb;
+   /* M6 tessellation (VS + TCS + TES; gs / gs_* unused): the TCS as compute, and what poly_tess_params needs */
+   bool tess;
+   struct pvr_compute_pipeline *tcs;
+   uint32_t tcs_out_patch_size, tcs_stride_B, tcs_patch_constants;
+   uint64_t tcs_per_vertex_outputs;
+   uint32_t tess_primitive, tess_spacing;
+   bool tess_ccw, tess_points;
 };
 
 struct pvr_graphics_pipeline {

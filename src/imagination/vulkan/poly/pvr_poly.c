@@ -1252,6 +1252,20 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    if (tcs) {
       const unsigned wg = MAX2(tcs->info.tess.tcs_vertices_out, 1);
 
+      if (info && tes && !gs) {
+         nir_shader_gather_info(tcs, nir_shader_get_entrypoint(tcs));
+         info->has_tess = true;
+         info->tcs_out_patch_size = wg;
+         info->tcs_stride_B = poly_tcs_output_stride(tcs);
+         info->tcs_patch_constants = util_last_bit(tcs->info.patch_outputs_written);
+         info->tcs_per_vertex_outputs = poly_tcs_per_vertex_outputs(tcs);
+         const struct shader_info *a = &tes->info, *c = &tcs->info;
+         info->tess_primitive = a->tess._primitive_mode != TESS_PRIMITIVE_UNSPECIFIED ? a->tess._primitive_mode
+                                                                                       : c->tess._primitive_mode;
+         info->tess_spacing = a->tess.spacing != TESS_SPACING_UNSPECIFIED ? a->tess.spacing : c->tess.spacing;
+         info->tess_ccw = a->tess.ccw || c->tess.ccw;
+         info->tess_points = a->tess.point_mode || c->tess.point_mode;
+      }
       pvr_poly_lower_io(tcs);
       NIR_PASS(_, tcs, poly_nir_lower_tcs, true);
       pvr_poly_make_compute(tcs, wg);
@@ -1260,6 +1274,14 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    }
 
    if (tes) {
+      /* copies of the TES's output variables, for the TES as the rast VS (no GS) */
+      struct pvr_poly_rast_vars *trv = info && !gs ? rzalloc(tes, struct pvr_poly_rast_vars) : NULL;
+      if (trv) {
+         nir_foreach_shader_out_variable (var, tes) {
+            if (trv->n < ARRAY_SIZE(trv->gs_vars))
+               trv->gs_vars[trv->n++] = nir_variable_clone(var, tes);
+         }
+      }
       pvr_poly_lower_io(tes);
       if (gs) {
          NIR_PASS(_, tes, poly_nir_lower_tes, false);
@@ -1269,8 +1291,19 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          out[n++] = (struct pvr_poly_variant){ "tes-compute", tes };
       } else {
          NIR_PASS(_, tes, poly_nir_lower_tes, true);
-         pvr_poly_move_primitive_id_output(tes, pvr_poly_primitive_id_slot(tes->info.outputs_written));
+         const gl_varying_slot slot = pvr_poly_primitive_id_slot(tes->info.outputs_written);
+         const bool writes_prim_id = (tes->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) && slot != VARYING_SLOT_MAX;
+         pvr_poly_move_primitive_id_output(tes, slot);
+         NIR_PASS(_, tes, nir_recompute_io_bases, nir_var_shader_out);
          pvr_poly_finish(tes);
+         /* M6: the TES as the pipeline's vertex shader: its outputs back to variables, as the GS's rast VS */
+         if (trv) {
+            trv->prim_id_slot = writes_prim_id ? slot : VARYING_SLOT_MAX;
+            NIR_PASS(_, tes, nir_shader_intrinsics_pass, pvr_poly_rast_store_to_var, nir_metadata_control_flow, trv);
+            nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
+            info->prim_id_slot = trv->prim_id_slot;
+            info->rast_outputs_unmatched = trv->unmatched;
+         }
          out[n++] = (struct pvr_poly_variant){ "tes-vs", tes };
       }
    }

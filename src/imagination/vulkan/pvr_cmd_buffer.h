@@ -157,6 +157,12 @@ struct pvr_dynamic_render_info {
    struct pvr_renderpass_hwsetup_render hw_render;
 };
 
+/* apple-g4p (2026-12-04, M6): an index count the GPU writes (src, CPU view), copied into a VDM index-list word */
+struct pvr_apple_count_patch {
+   uint32_t *word;
+   const uint32_t *src;
+};
+
 struct pvr_sub_cmd_gfx {
    struct pvr_dynamic_render_info *dr_info;
    struct pvr_renderpass_hwsetup_render *hw_render;
@@ -260,6 +266,12 @@ struct pvr_sub_cmd_gfx {
    uint32_t apple_layered_draws; /* of them, rasterisation draws of layered geometry shader pipelines */
    uint32_t apple_poly_draws;    /* of them, rasterisation draws of any geometry shader pipeline (split submit) */
    struct util_dynarray apple_layer_words;    /* uint32_t *: the CPU addresses of their PVR_POLY_PC_LAYER words */
+   /*
+    * apple-g4p (2026-12-04, M6): draws whose index count the GPU writes in this render's compute pre-pass (the
+    * tessellator's out_draws): struct pvr_apple_count_patch, applied before the render is submitted (the A8's jobs are
+    * synchronous, so the pre-pass has run)
+    */
+   struct util_dynarray apple_count_patches;
    struct util_dynarray apple_layer_jobs;     /* struct pvr_apple_layer_job, one per layer */
    uint32_t apple_ri_skip, apple_ri_count;    /* the start-of-render deferred layer clears (cmd_buffer->deferred_clears) */
    bool apple_layer_pr_pbe; /* the partial render stores with the render's PBE words (no requires_frag_pr) */
