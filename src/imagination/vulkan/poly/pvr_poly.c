@@ -931,6 +931,67 @@ static void pvr_poly_fold_static_state(nir_shader *nir, const struct pvr_poly_st
  */
 #define PVR_POLY_UNROLL_CAP 6144
 
+/*
+ * apple-g4p (2026-12-04): the GS's own memory writes (SSBO / image stores and atomics, still in their ssbo / image /
+ * deref forms here) out of poly's derived programs. poly_nir_lower_gs strips side effects from the rast VS and the
+ * count program only in their global / image forms (AGX lowers SSBOs before it), so ours stayed: the rast VS ran
+ * the GS's atomics once per output vertex, the count program once more per primitive (and a vertex atomic is not
+ * encodable on the A8: tessellation.invariance's GS refused). Only gs-main keeps them, once per GS invocation. An
+ * atomic's value there is meaningless: its uses become undefined.
+ */
+static bool pvr_poly_strip_user_writes_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   bool atomic = false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      atomic = true;
+      break;
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_bindless_image_store:
+      break;
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_store_deref: {
+      nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+      if (!d || !nir_deref_mode_may_be(d, nir_var_mem_ssbo | nir_var_mem_global | nir_var_image))
+         return false;
+      atomic = intr->intrinsic != nir_intrinsic_store_deref;
+      break;
+   }
+   default:
+      return false;
+   }
+
+   if (atomic) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def, nir_undef(b, intr->def.num_components, intr->def.bit_size));
+   } else {
+      nir_instr_remove(&intr->instr);
+   }
+   return true;
+}
+
+static void pvr_poly_strip_user_writes(nir_shader *nir)
+{
+   bool progress = false;
+   NIR_PASS(progress, nir, nir_shader_intrinsics_pass, pvr_poly_strip_user_writes_instr, nir_metadata_control_flow,
+            NULL);
+   if (progress) {
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+   }
+}
+
 static void pvr_poly_mark_invocation_loops(nir_shader *nir, unsigned invocations)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -1491,6 +1552,8 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
       }
 
       if (count) {
+         if (!getenv("G4P_GSKEEPWRITES"))
+            pvr_poly_strip_user_writes(count);
          pvr_poly_make_compute(count, 1);
          pvr_poly_fold_static_state(count, &st);
          pvr_poly_finish(count);
@@ -1505,6 +1568,8 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          const gl_varying_slot slot = pvr_poly_primitive_id_slot(rast->info.outputs_written);
          const bool writes_prim_id = (rast->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) && slot != VARYING_SLOT_MAX;
 
+         if (!getenv("G4P_GSKEEPWRITES"))
+            pvr_poly_strip_user_writes(rast);
          pvr_poly_move_primitive_id_output(rast, slot);
          NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);
          pvr_poly_fold_static_state(rast, &st);
