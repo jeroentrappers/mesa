@@ -161,6 +161,7 @@ struct pvr_dynamic_render_info {
 struct pvr_apple_count_patch {
    uint32_t *word;
    const uint32_t *src;
+   int32_t bias; /* added to *src, clamped at 0 (VDMCTRL_INDEX_LIST3 holds the instance count - 1) */
 };
 
 /*

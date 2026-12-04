@@ -11036,6 +11036,9 @@ static void pvr_apple_tessgs_fixup_fn(const struct pvr_apple_tessgs_fixup *f)
    }
    poly_vertex_params_set_draw(vp, n, 1);
    gp->draw.first_index = 0;
+   /* no instances: no vertices either (the instance word's count - 1 clamps at one instance) */
+   if (!gp->draw.instance_count)
+      gp->draw.index_count = 0;
    if (getenv("G4P_POLYDBG"))
       mesa_loge("g4p poly tess+gs: %u indices -> %u input primitives, %u rast indices x %u", n, gp->input_primitives,
                 gp->draw.index_count, gp->draw.instance_count);
@@ -11070,9 +11073,12 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
 
    struct poly_geometry_params gp;
    poly_geometry_params_init(&gp, gs_in, wg);
-   /* the rast draw's instances do not depend on the count: from a one-primitive draw */
-   poly_geometry_params_set_draw(&gp, gs_in, shape, p->gs_max_indices, vpp, 1);
-   const uint32_t rast_instances = gp.draw.instance_count;
+   /*
+    * the rast draw's instances: one per input primitive for the static indexed / per-primitive shapes (GPU-side:
+    * patched before the render with the count, the placeholder 2 makes VDMCTRL_INDEX_LIST3 present), else one
+    */
+   const bool inst_per_prim = shape == POLY_GS_SHAPE_STATIC_INDEXED || shape == POLY_GS_SHAPE_STATIC_PER_PRIM;
+   const uint32_t rast_instances = inst_per_prim ? 2 : 1;
    uint64_t ib_cap = 0;
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       ib_cap = MIN2(MAX2(vb_cap / out_B / vpp * MAX2(p->gs_max_indices, 1u) * 4, 64ull << 10), PVR_APPLE_TESSGS_IB_CAP);
@@ -11162,12 +11168,20 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
       pvr_apple_poly_emit_index_list(cmd_buffer, gsub, rast_topo,
                                      hw_indexed ? PVR_DEV_ADDR(gp.output_index_buffer) : PVR_DEV_ADDR_INVALID, 1,
                                      rast_instances);
-      /* INDEX_LIST2 (the count) is the last word, or the one before INDEX_LIST3 (instances) */
+      /* INDEX_LIST2 (the count) is the last word, or the one before INDEX_LIST3 (instances - 1) */
       const struct pvr_apple_count_patch cp = {
-         .word = (uint32_t *)gsub->control_stream.next - (rast_instances > 1 ? 2 : 1),
+         .word = (uint32_t *)gsub->control_stream.next - (inst_per_prim ? 2 : 1),
          .src = gp_count,
       };
       util_dynarray_append(&gsub->apple_count_patches, cp);
+      if (inst_per_prim) {
+         const struct pvr_apple_count_patch ip = {
+            .word = (uint32_t *)gsub->control_stream.next - 1,
+            .src = (const uint32_t *)((const uint8_t *)gp_map + offsetof(struct poly_geometry_params, draw.instance_count)),
+            .bias = -1,
+         };
+         util_dynarray_append(&gsub->apple_count_patches, ip);
+      }
    }
 
    dyn->ia.primitive_topology = saved_topo;
