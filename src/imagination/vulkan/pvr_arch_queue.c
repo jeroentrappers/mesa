@@ -515,6 +515,29 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    struct vk_sync *sync;
    VkResult result;
 
+   /*
+    * apple-g4p (2026-12-04, M6): grids an earlier pre-pass wrote (tessellation + GS), into the dispatch words. A
+    * zero grid cannot be dispatched: one group runs (its writes land in the per-draw heap, the draw count is 0).
+    */
+   util_dynarray_foreach (&sub_cmd->apple_tessgs_fixups, struct pvr_apple_tessgs_fixup, f)
+      f->fn(f);
+   util_dynarray_foreach (&sub_cmd->apple_grid_patches, struct pvr_apple_grid_patch, gp) {
+      const volatile uint32_t *src = gp->src;
+      const uint32_t x = src[0], y = MAX2(src[1], 1u), z = MAX2(src[2], 1u);
+      const uint64_t groups = MAX2((uint64_t)x * y * z, 1u);
+      *gp->kernel3 = (uint32_t)MIN2(groups, 65536u) - 1u;
+      if (gp->num_wgs) {
+         gp->num_wgs[0] = MAX2(x, 1u);
+         gp->num_wgs[1] = y;
+         gp->num_wgs[2] = z;
+      }
+      if (groups > 65536u)
+         mesa_logw_once("apple-g4p: a patched grid past 65536 groups was cut");
+      if (getenv("G4P_POLYDBG"))
+         mesa_loge("g4p poly: grid %u x %u x %u patched in before the pre-pass", x, y, z);
+   }
+   __sync_synchronize();
+
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
                            0U,

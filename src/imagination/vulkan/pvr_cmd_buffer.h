@@ -163,6 +163,32 @@ struct pvr_apple_count_patch {
    const uint32_t *src;
 };
 
+/*
+ * apple-g4p (2026-12-04, M6): a dispatch whose grid the GPU writes (poly's poly_vertex_params / poly_geometry_params
+ * grid, after tessellation): before the compute sub-command is submitted (the A8's jobs are synchronous: the
+ * pre-pass that wrote it ran), the groups src[0] x src[1] go into the dispatch's CDMCTRL_KERNEL3 word and the count
+ * into the num-workgroups push constants the program reads (pco_nir.c apple_lower_num_wgs), if any
+ */
+struct pvr_apple_grid_patch {
+   uint32_t *kernel3;
+   uint32_t *num_wgs; /* NULL: the program does not read it */
+   const uint32_t *src;
+};
+
+/*
+ * apple-g4p (2026-12-04, M6): tessellation + GS: before the second pre-pass is submitted, @fn reads the index count
+ * the tessellator wrote (@out_draws, CPU view) and fills the TES's poly_vertex_params and the GS's
+ * poly_geometry_params (@tvp / @gp, CPU views) as poly_gs_setup_indirect would, within the buffers the draw
+ * allocated (@vb_cap / @ib_cap bytes; past them the draw is dropped). The grid and count patches copy from them.
+ */
+struct pvr_apple_tessgs_fixup {
+   void (*fn)(const struct pvr_apple_tessgs_fixup *f);
+   const uint32_t *out_draws;
+   void *tvp, *gp;
+   uint64_t tes_outputs, vb_cap, ib_cap;
+   uint32_t gs_in, shape, max_indices;
+};
+
 struct pvr_sub_cmd_gfx {
    struct pvr_dynamic_render_info *dr_info;
    struct pvr_renderpass_hwsetup_render *hw_render;
@@ -253,6 +279,8 @@ struct pvr_sub_cmd_gfx {
     * the geometry shader emulation's dispatches of this render's draws (pvr_apple_poly_draw); NULL: none
     */
    struct pvr_sub_cmd *apple_poly_pre;
+   /* M6: a second pre-pass after it (tessellation + GS: the TES and the GS, on grids the first one wrote) */
+   struct pvr_sub_cmd *apple_poly_pre2;
 
    /*
     * apple-g4p (2026-12-03, G4P_LAYERREPLAY=1): layered rendering without render target arrays. A render of a
@@ -320,6 +348,11 @@ struct pvr_sub_cmd_compute {
    bool uses_barrier;
 
    bool pds_sw_barrier_requires_clearing;
+
+   /* apple-g4p (2026-12-04, M6): the last dispatch's CDMCTRL_KERNEL3 word, and grids patched at submission */
+   uint32_t *apple_last_kernel3;
+   struct util_dynarray apple_grid_patches;
+   struct util_dynarray apple_tessgs_fixups; /* struct pvr_apple_tessgs_fixup, run before the grid patches */
 };
 
 struct pvr_sub_cmd_transfer {

@@ -154,6 +154,10 @@ struct pvr_apple_poly_pipeline {
    uint64_t tcs_per_vertex_outputs;
    uint32_t tess_primitive, tess_spacing;
    bool tess_ccw, tess_points;
+   /* tessellation and a GS: the TES as compute before the GS (gs / gs_* used too), its output mask */
+   bool tess_gs;
+   struct pvr_compute_pipeline *tes;
+   uint64_t tes_outputs;
 };
 
 struct pvr_graphics_pipeline {

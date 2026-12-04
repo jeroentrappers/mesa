@@ -3700,7 +3700,7 @@ static void pvr_poly_pipeline_destroy(struct pvr_device *device,
 
    if (!p)
       return;
-   struct pvr_compute_pipeline *cps[] = { p->vs, p->gs, p->tcs };
+   struct pvr_compute_pipeline *cps[] = { p->vs, p->gs, p->tcs, p->tes };
    for (unsigned i = 0; i < ARRAY_SIZE(cps); i++) {
       if (!cps[i])
          continue;
@@ -3927,7 +3927,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS",
    };
    extern char **environ;
    const char *vars[256];
@@ -4119,7 +4119,7 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    };
    struct pvr_poly_variant v[PVR_POLY_MAX_VARIANTS];
    struct pvr_poly_build_info info = { 0 };
-   nir_shader *vs = NULL, *gs = NULL, *rast = NULL, *tcs = NULL;
+   nir_shader *vs = NULL, *gs = NULL, *rast = NULL, *tcs = NULL, *tes = NULL;
    VkResult result;
 
    if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI)) {
@@ -4138,9 +4138,11 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
          rast = v[k].nir;
       else if (!strcmp(v[k].kind, "tcs"))
          tcs = v[k].nir;
+      else if (!strcmp(v[k].kind, "tes-compute"))
+         tes = v[k].nir;
    }
    if (info.has_tess) {
-      if (!vs || !tcs || !rast) {
+      if (!vs || !tcs || !rast || (info.tess_gs && (!tes || !info.has_gs))) {
          mesa_loge("g4p poly: pipeline %p: tessellation variants missing (vs %d tcs %d tes %d)", (void *)gfx_pipeline,
                    !!vs, !!tcs, !!rast);
          return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -4179,6 +4181,8 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    p->tess_spacing = info.tess_spacing;
    p->tess_ccw = info.tess_ccw;
    p->tess_points = info.tess_points;
+   p->tess_gs = info.tess_gs;
+   p->tes_outputs = info.tes_outputs;
 
    result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, vs, "vs-compute", &p->vs);
    if (result != VK_SUCCESS)
@@ -4187,7 +4191,13 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
       result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, tcs, "tcs", &p->tcs);
       if (result != VK_SUCCESS)
          return result;
-   } else if (!info.gs_main_empty) {
+   }
+   if (info.tess_gs) {
+      result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, tes, "tes-compute", &p->tes);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   if ((!info.has_tess || info.tess_gs) && !info.gs_main_empty) {
       result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, gs, "gs-main", &p->gs);
       if (result != VK_SUCCESS)
          return result;
@@ -4249,7 +4259,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
     * apple-g4p (2026-12-02): G4P_POLYPIPE=1: geometry / tessellation pipelines are measured, not created (M1);
     * G4P_POLYGS=1: geometry pipelines (no tessellation) are created (M3, pvr_poly_pipeline_build)
     */
-   const bool apple_tess = gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] == ~0 &&
+   /* 2026-12-04 (M6): with a GS too (the TES as compute before it), G4P_NOTESSGS=1: refused as before */
+   const bool apple_tess = (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] == ~0 || !getenv("G4P_NOTESSGS")) &&
                            gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 &&
                            gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0 && pvr_apple_polytess();
    const bool apple_poly = (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 &&

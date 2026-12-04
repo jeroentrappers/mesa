@@ -1358,6 +1358,43 @@ static bool pvr_poly_impl_empty(nir_shader *nir)
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-04, M6): a passthrough GS (poly_nir_passthrough_gs, as honeykrisp binds one for transform
+ * feedback) behind a TES that writes memory: the TES then runs as compute (tes-compute, the tessellation + GS path),
+ * where atomics and stores work, instead of as the rast VS (vertex-stage atomics are not encodable on the A8; the
+ * TES of tessellation.invariance.one_minus_tess_coord_component counts with one). The TES may run more than once per
+ * tessellated vertex, which Vulkan allows.
+ */
+static nir_shader *pvr_poly_passthrough_gs_for(nir_shader *tes, const nir_shader *tcs)
+{
+   nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
+   const struct shader_info *a = &tes->info, *c = tcs ? &tcs->info : &tes->info;
+   const enum tess_primitive_mode mode =
+      a->tess._primitive_mode != TESS_PRIMITIVE_UNSPECIFIED ? a->tess._primitive_mode : c->tess._primitive_mode;
+   const size_t key_size = poly_passthrough_gs_key_size(0);
+   struct poly_passthrough_gs_key *key = rzalloc_size(tes, key_size);
+
+   key->prim = a->tess.point_mode || c->tess.point_mode ? MESA_PRIM_POINTS
+               : mode == TESS_PRIMITIVE_ISOLINES        ? MESA_PRIM_LINES
+                                                        : MESA_PRIM_TRIANGLES;
+   key->outputs = tes->info.outputs_written;
+   key->clip_distance_array_size = tes->info.clip_distance_array_size;
+   key->cull_distance_array_size = tes->info.cull_distance_array_size;
+   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+      const unsigned n = i == VARYING_SLOT_TESS_LEVEL_OUTER || i == VARYING_SLOT_TESS_LEVEL_INNER ||
+                               i == VARYING_SLOT_BOUNDING_BOX1
+                            ? 4
+                            : nir_slot_num_components(i, MESA_SHADER_VERTEX);
+      key->output_components[i] = n ? n : 4;
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, tes->options, "passthrough gs");
+   poly_nir_passthrough_gs(&b, key);
+   b.shader->info.next_stage = MESA_SHADER_FRAGMENT;
+   return b.shader;
+}
+
 unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                                  const struct vk_graphics_pipeline_state *state,
                                  struct pvr_poly_variant out[PVR_POLY_MAX_VARIANTS],
@@ -1370,10 +1407,28 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    unsigned n = 0;
    struct pvr_poly_static_state st = { -1, -1, false, 0 };
 
+   if (tes && !gs && !getenv("G4P_NOTESPASSGS")) {
+      nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
+      if (tes->info.writes_memory) {
+         gs = pvr_poly_passthrough_gs_for(tes, tcs);
+         if (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG"))
+            mesa_loge("g4p poly: the TES writes memory: a passthrough GS behind it (TES as compute)");
+      }
+   }
+
    if (state && state->ia && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY))
       st.topology = vk_topology_to_mesa(state->ia->primitive_topology);
    if (state && state->rs && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX))
       st.provoking_last = state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+   /* after tessellation the GS's input is the tessellator's output primitive, not the draw's patch list */
+   if (tes && gs) {
+      const struct shader_info *a = &tes->info, *c = tcs ? &tcs->info : &tes->info;
+      const enum tess_primitive_mode mode =
+         a->tess._primitive_mode != TESS_PRIMITIVE_UNSPECIFIED ? a->tess._primitive_mode : c->tess._primitive_mode;
+      st.topology = a->tess.point_mode || c->tess.point_mode ? MESA_PRIM_POINTS
+                    : mode == TESS_PRIMITIVE_ISOLINES        ? MESA_PRIM_LINES
+                                                             : MESA_PRIM_TRIANGLES;
+   }
 
    /* the VS as compute (before a TCS or a GS): vertex fetch, input assembly, outputs to memory */
    if (vs && (tcs || gs)) {
@@ -1406,9 +1461,10 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    if (tcs) {
       const unsigned wg = MAX2(tcs->info.tess.tcs_vertices_out, 1);
 
-      if (info && tes && !gs) {
+      if (info && tes) {
          nir_shader_gather_info(tcs, nir_shader_get_entrypoint(tcs));
          info->has_tess = true;
+         info->tess_gs = gs != NULL;
          info->tcs_out_patch_size = wg;
          info->tcs_stride_B = poly_tcs_output_stride(tcs);
          info->tcs_patch_constants = util_last_bit(tcs->info.patch_outputs_written);
@@ -1438,8 +1494,15 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
       }
       pvr_poly_lower_io(tes);
       if (gs) {
+         /* poly writes gl_PrimitiveID (the patch) for the GS only when it knows a GS follows */
+         tes->info.next_stage = MESA_SHADER_GEOMETRY;
          NIR_PASS(_, tes, poly_nir_lower_tes, false);
+         /* the mask poly_nir_lower_vs_before_gs lays the GS's input buffer out by (as the VS's before a GS) */
+         nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
+         if (info)
+            info->tes_outputs = tes->info.outputs_written;
          NIR_PASS(_, tes, poly_nir_lower_vs_before_gs);
+         NIR_PASS(_, tes, nir_shader_intrinsics_pass, pvr_poly_lower_compute_vs_ids, nir_metadata_control_flow, NULL);
          pvr_poly_make_compute(tes, 1);
          pvr_poly_finish(tes);
          out[n++] = (struct pvr_poly_variant){ "tes-compute", tes };

@@ -84,6 +84,12 @@ struct pvr_poly_build_info {
    unsigned tess_primitive; /* enum tess_primitive_mode */
    unsigned tess_spacing;   /* enum gl_tess_spacing */
    bool tess_ccw, tess_points;
+   /*
+    * apple-g4p (2026-12-04, M6): tessellation and a GS: the TES runs as compute (tes-compute) before the GS, per index
+    * of the tessellator's draw; its output mask lays the GS's input buffer out (poly_vertex_params.outputs)
+    */
+   bool tess_gs;
+   uint64_t tes_outputs;
 };
 
 struct pvr_poly_variant {
