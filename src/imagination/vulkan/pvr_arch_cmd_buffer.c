@@ -6702,7 +6702,9 @@ static VkResult pvr_setup_descriptor_mappings(
              * (pvr_cmd_dispatch sets the count and remaps the descriptors for each dispatch of such a pipeline)
              */
             if (stage == PVR_STAGE_ALLOCATION_COMPUTE && data->common.apple_spill_group_bytes) {
-               const uint64_t groups = MAX2(cmd_buffer->state.apple_cs_groups, 1);
+               /* G4P_SPILLGROUPS=n (experiment): the buffer sized for at least n workgroups */
+               const uint64_t groups = MAX3(cmd_buffer->state.apple_cs_groups, 1,
+                                            getenv("G4P_SPILLGROUPS") ? (uint64_t)atoi(getenv("G4P_SPILLGROUPS")) : 0);
                const uint64_t bytes = groups * data->common.apple_spill_group_bytes;
                if (bytes > PVR_APPLE_SPILL_MAX_BYTES) {
                   mesa_loge("apple-g4p: compute spill buffer of %" PRIu64 " groups x %u bytes is over the %u MiB cap",
@@ -10922,8 +10924,10 @@ static unsigned pvr_apple_poly_ndumps;
 static struct {
    const void *map;
    uint32_t bytes;
+   uint64_t addr; /* GPU address (the dump's <seq>-addrs.txt: replay on the laptop emulator) */
    char name[16];
 } pvr_apple_tess_dumps[8];
+static uint8_t pvr_apple_tess_tp_copy[512]; /* the draw's poly_tess_params as uploaded */
 static unsigned pvr_apple_tess_ndumps, pvr_apple_tess_seq;
 
 void pvr_apple_poly_dump_after_submit(void)
@@ -10938,8 +10942,18 @@ void pvr_apple_poly_dump_after_submit(void)
          fclose(fp);
       }
    }
-   if (pvr_apple_tess_ndumps)
+   if (pvr_apple_tess_ndumps) {
+      char path[512];
+      snprintf(path, sizeof(path), "%s/%u-addrs.txt", getenv("G4P_TESSDUMP"), pvr_apple_tess_seq);
+      FILE *fp = fopen(path, "w");
+      if (fp) {
+         for (unsigned i = 0; i < pvr_apple_tess_ndumps; i++)
+            fprintf(fp, "%s %#" PRIx64 " %u\n", pvr_apple_tess_dumps[i].name, pvr_apple_tess_dumps[i].addr,
+                    pvr_apple_tess_dumps[i].bytes);
+         fclose(fp);
+      }
       pvr_apple_tess_seq++;
+   }
    pvr_apple_tess_ndumps = 0;
    for (unsigned i = 0; i < pvr_apple_poly_ndumps; i++) {
       const uint32_t *m = pvr_apple_poly_dumps[i].map;
@@ -10994,6 +11008,26 @@ static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, st
          return false;
       update_push_constants(&pc, ki.scratch_pc, 8, &scratch);
    }
+   /*
+    * 2026-12-05: a driver kernel's workgroups in batches of at most 4, the base in its group-base push constant. The
+    * quad tessellator (16 patches: tessellation.common_edge.quads_*) corrupted its pointers and stored near address 0
+    * with 8 or more workgroups of a pass in one dispatch, never with 7 or fewer; batching the writing pass alone (the
+    * one with memory homes) was not enough, the counting pass needs it too. Not the spill buffer's size, not the spill
+    * store / reload ordering (waits on every group did not help); cause open (re/GPU-GS-TESS-PLAN.md).
+    * G4P_TESSBATCH=k: batches of k (0: one dispatch as before).
+    */
+   const uint32_t batch = getenv("G4P_TESSBATCH") ? (uint32_t)atoi(getenv("G4P_TESSBATCH")) : 4u;
+   if (ki.group_base_pc && batch && groups > batch) {
+      const uint32_t k = batch;
+      for (uint32_t g = 0; g < groups; g += k) {
+         update_push_constants(&pc, ki.group_base_pc, 4, &g);
+         pvr_apple_poly_dispatch(cmd_buffer, pre, cp, &pc, (uint32_t[]){ MIN2(k, groups - g), 1, 1 });
+      }
+      return true;
+   }
+   const uint32_t zero = 0;
+   if (ki.group_base_pc)
+      update_push_constants(&pc, ki.group_base_pc, 4, &zero);
    pvr_apple_poly_dispatch(cmd_buffer, pre, cp, &pc, (uint32_t[]){ groups, 1, 1 });
    return true;
 }
@@ -11277,6 +11311,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
       } d[] = { { heap_bo, heap_B, "heap" }, { heap_struct_bo, sizeof(heap), "heapst" }, { blob_bo, blob_B, "blob" } };
       for (unsigned i = 0; i < ARRAY_SIZE(d); i++) {
          pvr_apple_tess_dumps[pvr_apple_tess_ndumps].map = pvr_bo_suballoc_get_map_addr(d[i].bo);
+         pvr_apple_tess_dumps[pvr_apple_tess_ndumps].addr = d[i].bo->dev_addr.addr;
          pvr_apple_tess_dumps[pvr_apple_tess_ndumps].bytes = (uint32_t)d[i].bytes;
          snprintf(pvr_apple_tess_dumps[pvr_apple_tess_ndumps].name, 16, "%s", d[i].name);
          pvr_apple_tess_ndumps++;
@@ -11306,6 +11341,15 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    const uint64_t tp_addr = pvr_apple_poly_upload(cmd_buffer, &tp, sizeof(tp));
    if (!vp_addr || !tp_addr)
       return true;
+   if (getenv("G4P_TESSDUMP") && pvr_apple_tess_ndumps < ARRAY_SIZE(pvr_apple_tess_dumps)) {
+      static_assert(sizeof(tp) <= sizeof(pvr_apple_tess_tp_copy), "tess params dump");
+      memcpy(pvr_apple_tess_tp_copy, &tp, sizeof(tp));
+      pvr_apple_tess_dumps[pvr_apple_tess_ndumps].map = pvr_apple_tess_tp_copy;
+      pvr_apple_tess_dumps[pvr_apple_tess_ndumps].addr = tp_addr;
+      pvr_apple_tess_dumps[pvr_apple_tess_ndumps].bytes = sizeof(tp);
+      snprintf(pvr_apple_tess_dumps[pvr_apple_tess_ndumps].name, 16, "tp");
+      pvr_apple_tess_ndumps++;
+   }
 
    uint32_t blk[PVR_APPLE_POLY_PC_SIZE / 4] = { 0 };
 #define POLY_PC64(off, v)                                                                                             \
@@ -11338,8 +11382,12 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
       return true;
 
    /* VS, TCS (a workgroup of the output patch size per patch), tessellate (count), prefix sum, tessellate */
-   pvr_apple_poly_dispatch(cmd_buffer, pre, p->vs, &pc, (uint32_t[]){ count, instances, 1 });
-   pvr_apple_poly_dispatch(cmd_buffer, pre, p->tcs, &pc, (uint32_t[]){ patches, instances, 1 });
+   /* G4P_TESSSKIP=mask (bisection): 1 VS, 2 TCS, 4 count, 8 prefix sum, 16 writing pass not dispatched */
+   const unsigned tskip = getenv("G4P_TESSSKIP") ? strtoul(getenv("G4P_TESSSKIP"), NULL, 0) : 0;
+   if (!(tskip & 1))
+      pvr_apple_poly_dispatch(cmd_buffer, pre, p->vs, &pc, (uint32_t[]){ count, instances, 1 });
+   if (!(tskip & 2))
+      pvr_apple_poly_dispatch(cmd_buffer, pre, p->tcs, &pc, (uint32_t[]){ patches, instances, 1 });
    const char *tess_kernel = tp.isolines ? "tess_isoline"
                              : p->tess_primitive == TESS_PRIMITIVE_QUADS ? "tess_quad"
                                                                           : "tess_tri";
@@ -11357,14 +11405,15 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
       .partitioning = tp.partitioning,
       .points = !!tp.points_mode,
    };
-   if (!pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &tspec, &targs, 12, (uint32_t)unrolled) ||
-       !pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, "prefix_sum_tess", NULL, &sargs, 28, 1)) {
+   if ((!(tskip & 4) && !pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &tspec, &targs, 12, (uint32_t)unrolled)) ||
+       (!(tskip & 8) && !pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, "prefix_sum_tess", NULL, &sargs, 28, 1))) {
       mesa_logw_once("apple-g4p: tessellation draws dropped: the tessellator kernels are not usable on the A8");
       return true;
    }
    targs.mode = POLY_TESS_MODE_WITH_COUNTS;
    tspec.mode = POLY_TESS_MODE_WITH_COUNTS;
-   pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &tspec, &targs, 12, (uint32_t)unrolled);
+   if (!(tskip & 16))
+      pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &tspec, &targs, 12, (uint32_t)unrolled);
 
    /* M6: with a GS, the TES and the GS run in a second pre-pass and the GS's rast VS draws */
    if (p->tess_gs) {

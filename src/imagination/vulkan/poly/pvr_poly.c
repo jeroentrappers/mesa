@@ -487,6 +487,32 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const struct pvr_poly_kernel_s
          info->scratch_pc = scratch.size_B ? scratch.pc : 0;
       }
    }
+   /*
+    * 2026-12-05: a workgroup ID base from a push constant after the others (always the layout's last word), so a
+    * kernel's workgroups can be dispatched in batches (pvr_apple_poly_kernel_dispatch: a kernel with memory homes)
+    */
+   {
+      offset = ALIGN_POT(offset, 4);
+      const unsigned base_pc = offset;
+      offset += 4;
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_foreach_block (blk, impl) {
+         nir_foreach_instr_safe (instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_workgroup_id)
+               continue;
+            nir_builder bb = nir_builder_at(nir_after_instr(instr));
+            nir_def *base = pvr_poly_load_pc(&bb, 32, base_pc);
+            nir_def *x = nir_iadd(&bb, nir_channel(&bb, &in->def, 0), base);
+            nir_def *v = nir_vector_insert_imm(&bb, &in->def, x, 0);
+            nir_def_rewrite_uses_after(&in->def, v);
+         }
+      }
+      if (info)
+         info->group_base_pc = base_pc;
+   }
    if (info)
       info->push_B = offset;
    bool compute = true;

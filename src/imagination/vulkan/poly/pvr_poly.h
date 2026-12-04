@@ -110,6 +110,7 @@ struct pvr_poly_kernel_info {
    unsigned push_B;
    unsigned scratch_B; /* 0: no scratch */
    unsigned scratch_pc;
+   unsigned group_base_pc; /* the workgroup ID base's push constant (the layout's last word) */
 };
 
 /*

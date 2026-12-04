@@ -2253,6 +2253,9 @@ static bool enc_mem_home(struct apple_enc *e, pco_igrp *igrp, unsigned ms, unsig
          e->kmask &= ~(1ull << v);
    }
    EMIT(e, 0x004d);
+   /* G4P_MHWAITALL=1 (experiment, 2026-12-05): every wait group after a memory home move (store ordering) */
+   for (unsigned g = 1; g < 8 && getenv("G4P_MHWAITALL"); g++)
+      EMIT(e, (uint16_t)(0x004d | g << 9));
    e->kmask &= ~7ull;
    e->max_temp = MAX2(e->max_temp, MAX2(e->mem_base + 2, v + 1));
    return !e->failed;
@@ -3958,9 +3961,60 @@ static unsigned enc_if_prologue(struct apple_enc *e, pco_if *pif, unsigned scrat
 }
 
 /* whether an if is a loop break: its then-body only masks the lanes off (cndsm), no else */
+/*
+ * 2026-12-04: pco_ra's reload and spill of the execution mask counter around a cndsm (`mbyp r0 = r<home>; cndsm r1,
+ * r0; mbyp r<home> = r1`, as around the if prologue's cndst): Rogue bookkeeping this encoder does not use. A move
+ * into the cndsm's counter source or out of its result is part of the break, not work: unrecognised, a break whose
+ * counter was spilled was encoded as an if with the cndsm dropped, so its lanes never left the loop (poly's quad
+ * tessellator, writing pass: tessellation.common_edge.quads_* hung, a store at VA 0xbc0). G4P_BRKEMCOLD=1: as before.
+ */
+static pco_igrp *if_then_cndsm(pco_if *pif)
+{
+   pco_igrp *sm = NULL;
+
+   list_for_each_entry (pco_cf_node, node, &pif->then_body, link) {
+      if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+         return NULL;
+      pco_foreach_igrp_in_block (igrp, pco_cf_node_as_block(node)) {
+         for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++) {
+            if (igrp->instrs[ph] && igrp->instrs[ph]->op == PCO_OP_CNDSM) {
+               if (sm)
+                  return NULL;
+               sm = igrp;
+            }
+         }
+      }
+   }
+   return sm;
+}
+
+static bool same_reg(pco_ref a, pco_ref b)
+{
+   return pco_ref_is_reg(a) && pco_ref_is_reg(b) && pco_ref_get_reg_class(a) == pco_ref_get_reg_class(b) &&
+          pco_ref_get_reg_index(a) == pco_ref_get_reg_index(b);
+}
+
+/* a group that only moves the cndsm's counter in (its source) or its result out (group registers) */
+static bool is_emc_move(const pco_igrp *g, const pco_igrp *sm)
+{
+   unsigned n = 0;
+
+   if (!sm || getenv("G4P_BRKEMCOLD"))
+      return false;
+   for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++) {
+      if (g->instrs[ph] && g->instrs[ph]->op != PCO_OP_NOP) {
+         if (g->instrs[ph]->op != PCO_OP_MBYP)
+            return false;
+         n++;
+      }
+   }
+   return n == 1 && (same_reg(g->dests.w[0], sm->srcs.s[0]) || same_reg(g->srcs.s[0], sm->dests.w[0]));
+}
+
 static bool if_is_break(pco_if *pif)
 {
    bool sm = false;
+   const pco_igrp *cndsm = if_then_cndsm(pif);
 
    if (!list_is_empty(&pif->else_body))
       return false;
@@ -3974,7 +4028,7 @@ static bool if_is_break(pco_if *pif)
                continue;
             if (instr->op == PCO_OP_CNDSM)
                sm = true;
-            else if (instr->op != PCO_OP_NOP)
+            else if (instr->op != PCO_OP_NOP && !is_emc_move(igrp, cndsm))
                return false;
          }
       }
@@ -4283,6 +4337,9 @@ static void enc_break_all(struct apple_enc *e)
  * lane is active: `0101 W1 W2`, byte offset from the jump, W1 = off[7:1] | off[8] | 0x100 | off[15:9], W2 =
  * off[23:16] | off[30:24] << 9; `21c8 m m 86d2`. pco's prologue / interlogue / epilogue (Rogue's predicate bookkeeping
  * and branches) are not encoded. Not nested in other loops or ifs.
+ *
+ * 2026-12-04: W2 is verified on the device for jumps past 64 KiB (tools/vk/bigloop.comp: a 250 KB loop body, 64 / 64
+ * against the CPU); W2 laid out like W1 (off[22:16] in bits 1-7, off[23] in bit 0) hung the same probe.
  */
 static void enc_jump_back(struct apple_enc *e, unsigned start)
 {

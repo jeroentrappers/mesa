@@ -3927,7 +3927,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST",
    };
    extern char **environ;
    const char *vars[256];
@@ -4078,6 +4078,8 @@ const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_de
       info->push_B = device->apple_poly_kernel_info[k][s].push_B;
       info->scratch_B = device->apple_poly_kernel_info[k][s].scratch_B;
       info->scratch_pc = device->apple_poly_kernel_info[k][s].scratch_pc;
+      /* the workgroup ID base is the layout's last word (pvr_poly_build_kernel) */
+      info->group_base_pc = info->push_B - 4;
    }
    return device->apple_poly_kernels[k][s];
 }
