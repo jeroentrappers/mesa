@@ -4048,6 +4048,18 @@ static void enc_skip_patch(struct apple_enc *e, unsigned at)
    w[2] = (uint16_t)(((off >> 16) & 0xff) | ((off >> 24) & 0x7f) << 9);
 }
 
+/*
+ * 2026-12-04: the deepest if / loop nesting encoded. 7 since bring-up, never probed. Compute (the mask counter in a full
+ * register): 12 and 24 nested lane-dependent if / else levels with a store in each are exact on the A8
+ * (tools/vk/ifnest.comp, ifnest24.comp: 256 / 256), so 24. Fragment and vertex programs (the mask on a half register)
+ * stay at 7 until probed. G4P_IFDEPTH=n sets both.
+ */
+static unsigned apple_if_depth_max(bool cs)
+{
+   const char *v = getenv("G4P_IFDEPTH");
+   return v ? (unsigned)atoi(v) : cs ? 24 : 7;
+}
+
 static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
 {
    const unsigned c = if_cond_reg(e, pif);
@@ -4055,7 +4067,7 @@ static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsign
    enc_if_prologue(e, pif, scratch);
    if (e->failed)
       return;
-   if (!e->fs_mask || depth > 7 || c > APPLE_MAX_REG) {
+   if (!e->fs_mask || depth > apple_if_depth_max(false) || c > APPLE_MAX_REG) {
       unsupported(e, "fragment if", depth);
       return;
    }
@@ -4095,7 +4107,7 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
    enc_if_prologue(e, pif, scratch);
    if (e->failed)
       return;
-   if (!e->cs || !e->cs_frame || depth > 7 || c > APPLE_MAX_REG) {
+   if (!e->cs || !e->cs_frame || depth > apple_if_depth_max(true) || c > APPLE_MAX_REG) {
       unsupported(e, "if", depth);
       return;
    }
@@ -4253,7 +4265,7 @@ static void enc_loop_fs(struct apple_enc *e, pco_loop *lp, unsigned scratch, uns
 {
    const bool wrap = e->fs_depth == 0;
 
-   if (!e->fs_mask || depth > 7) {
+   if (!e->fs_mask || depth > apple_if_depth_max(false)) {
       unsupported(e, "fragment loop", depth);
       return;
    }
@@ -4291,7 +4303,7 @@ static void enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsign
       enc_loop_fs(e, lp, scratch, depth);
       return;
    }
-   if (!e->cs || !e->cs_frame || depth > 7) {
+   if (!e->cs || !e->cs_frame || depth > apple_if_depth_max(true)) {
       unsupported(e, "loop", depth);
       return;
    }

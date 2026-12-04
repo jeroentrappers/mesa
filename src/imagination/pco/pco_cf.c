@@ -93,9 +93,30 @@ static inline bool body_has_non_preds(struct list_head *body)
    return last_instr->op == PCO_OP_BR;
 }
 
-static inline bool can_pred_exec(pco_if *pif)
+/* a break or continue in a body that is a single block */
+static bool body_has_jump(struct list_head *body)
+{
+   if (list_is_empty(body))
+      return false;
+   pco_block *block = pco_cf_node_as_block(pco_cf_node_head(body));
+   pco_foreach_instr_in_block (instr, block) {
+      if (instr->op == PCO_OP_BREAK || instr->op == PCO_OP_CONTINUE)
+         return true;
+   }
+   return false;
+}
+
+static inline bool can_pred_exec(pco_if *pif, pco_func *func)
 {
    if (PCO_DEBUG(NO_PRED_CF))
+      return false;
+
+   /*
+    * apple-g4p (2026-12-04): the A8 encoder takes a break as an if around it (pco_apple.c enc_break); a predicated
+    * one (cndsm.if(p0)) is not encodable: poly's tessellator kernels (tess_tri / tess_quad) were refused for it
+    */
+   if (func->parent_shader->ctx->apple_usc &&
+       (body_has_jump(&pif->then_body) || body_has_jump(&pif->else_body)))
       return false;
 
    /* Skip if there is any nesting. */
@@ -426,7 +447,7 @@ static inline bool pco_lower_cf(pco_func *func)
       switch (cf_node->type) {
       case PCO_CF_NODE_TYPE_IF: {
          pco_if *pif = pco_cf_node_as_if(cf_node);
-         pif->pred_exec = can_pred_exec(pif);
+         pif->pred_exec = can_pred_exec(pif, func);
          util_dynarray_append(&pif_stack, pif);
 
          if (!pif->pred_exec)
