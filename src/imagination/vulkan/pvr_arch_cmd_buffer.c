@@ -10841,8 +10841,29 @@ static struct {
 } pvr_apple_poly_dumps[8];
 static unsigned pvr_apple_poly_ndumps;
 
+/* G4P_TESSDUMP=dir: a tessellation draw's heap and its blob (TCS output, coord allocs, counts) as files */
+static struct {
+   const void *map;
+   uint32_t bytes;
+   char name[16];
+} pvr_apple_tess_dumps[8];
+static unsigned pvr_apple_tess_ndumps, pvr_apple_tess_seq;
+
 void pvr_apple_poly_dump_after_submit(void)
 {
+   for (unsigned i = 0; i < pvr_apple_tess_ndumps; i++) {
+      char path[512];
+      snprintf(path, sizeof(path), "%s/%u-%s.bin", getenv("G4P_TESSDUMP"), pvr_apple_tess_seq,
+               pvr_apple_tess_dumps[i].name);
+      FILE *fp = fopen(path, "wb");
+      if (fp) {
+         fwrite(pvr_apple_tess_dumps[i].map, 1, pvr_apple_tess_dumps[i].bytes, fp);
+         fclose(fp);
+      }
+   }
+   if (pvr_apple_tess_ndumps)
+      pvr_apple_tess_seq++;
+   pvr_apple_tess_ndumps = 0;
    for (unsigned i = 0; i < pvr_apple_poly_ndumps; i++) {
       const uint32_t *m = pvr_apple_poly_dumps[i].map;
       const unsigned words = MIN2(pvr_apple_poly_dumps[i].bytes / 4, 32u);
@@ -10961,15 +10982,35 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
 
    /* the tessellation parameters (hk_upload_tess_params) */
    struct poly_tess_params tp = { 0 };
-   const uint64_t heap_mem = pvr_apple_poly_alloc(cmd_buffer, heap_B);
+   struct pvr_suballoc_bo *heap_bo = NULL, *heap_struct_bo = NULL;
+   const uint64_t heap_mem =
+      pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, heap_B, &heap_bo) == VK_SUCCESS
+         ? heap_bo->dev_addr.addr
+         : 0;
    const struct poly_heap heap = { .base = heap_mem, .bottom = 0, .size = (uint32_t)heap_B };
-   const uint64_t heap_addr = pvr_apple_poly_upload(cmd_buffer, &heap, sizeof(heap));
+   const uint64_t heap_addr = pvr_arch_cmd_buffer_upload_general(cmd_buffer, &heap, sizeof(heap), &heap_struct_bo) ==
+                                    VK_SUCCESS
+                                 ? heap_struct_bo->dev_addr.addr
+                                 : 0;
    struct pvr_suballoc_bo *blob_bo;
    const uint64_t blob_B = unrolled * (p->tcs_stride_B + 8) + 5 * 4;
    if (!heap_mem || !heap_addr || !ro_sink || !vp.output_buffer ||
        pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, blob_B, &blob_bo) != VK_SUCCESS)
       return true;
    const uint64_t blob = blob_bo->dev_addr.addr;
+   if (getenv("G4P_TESSDUMP") && pvr_apple_tess_ndumps + 3 <= ARRAY_SIZE(pvr_apple_tess_dumps)) {
+      const struct {
+         struct pvr_suballoc_bo *bo;
+         uint64_t bytes;
+         const char *name;
+      } d[] = { { heap_bo, heap_B, "heap" }, { heap_struct_bo, sizeof(heap), "heapst" }, { blob_bo, blob_B, "blob" } };
+      for (unsigned i = 0; i < ARRAY_SIZE(d); i++) {
+         pvr_apple_tess_dumps[pvr_apple_tess_ndumps].map = pvr_bo_suballoc_get_map_addr(d[i].bo);
+         pvr_apple_tess_dumps[pvr_apple_tess_ndumps].bytes = (uint32_t)d[i].bytes;
+         snprintf(pvr_apple_tess_dumps[pvr_apple_tess_ndumps].name, 16, "%s", d[i].name);
+         pvr_apple_tess_ndumps++;
+      }
+   }
    tp.heap = heap_addr;
    tp.patch_coord_buffer = heap_mem;
    tp.tcs_buffer = blob;

@@ -230,13 +230,20 @@ static bool pvr_poly_lower_scratch_access(nir_builder *b, nir_intrinsic_instr *i
       nir_def *v;
 
       if (bits < 32) {
-         /* each component from its dword, shifted */
+         /*
+          * each component from its dword, shifted and masked: the narrowing conversion alone is not enough, pco
+          * does 8 / 16-bit arithmetic in 32-bit registers (a bool array's element read as true when a later byte
+          * of its dword was set: the quad tessellator's insideTessFactorOdd[V], 2026-12-04)
+          */
          nir_def *c[NIR_MAX_VEC_COMPONENTS];
          for (unsigned i = 0; i < nc; i++) {
             nir_def *o = nir_iadd_imm(b, offset, i * bits / 8);
             nir_def *w = nir_load_global_2x32(b, 1, 32, pvr_poly_scratch_addr(b, s, nir_iand_imm(b, o, ~3u)),
                                               .align_mul = 4);
-            c[i] = nir_u2uN(b, nir_ushr(b, w, nir_imul_imm(b, nir_iand_imm(b, o, 3), 8)), bits);
+            c[i] = nir_u2uN(b,
+                            nir_iand_imm(b, nir_ushr(b, w, nir_imul_imm(b, nir_iand_imm(b, o, 3), 8)),
+                                         BITFIELD_MASK(bits)),
+                            bits);
          }
          v = nir_vec(b, c, nc);
       } else {

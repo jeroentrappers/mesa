@@ -3902,6 +3902,11 @@ static const char *pvr_poly_prebuilt_dir(void)
    return dir[0] ? dir : NULL;
 }
 
+static int pvr_poly_strcmp(const void *a, const void *b)
+{
+   return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
 static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAKE3_HEX_LEN])
 {
    struct mesa_blake3 ctx;
@@ -3913,6 +3918,33 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
    _mesa_blake3_update(&ctx, layout, sizeof(layout));
    _mesa_blake3_update(&ctx, name, strlen(name) + 1);
    _mesa_blake3_update(&ctx, &spec, sizeof(spec));
+   /*
+    * the compiler's debug / experiment switches change the code: every G4P_* / PCO_* variable set is part of the key
+    * (an experiment never loads, or leaves behind, the default build's kernels), but those that do not reach a driver
+    * kernel's compile
+    */
+   static const char *const benign[] = {
+      "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
+      "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
+      "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
+      "G4P_TESSDUMP",
+   };
+   extern char **environ;
+   const char *vars[256];
+   unsigned nvars = 0;
+   for (char **e = environ; e && *e && nvars < ARRAY_SIZE(vars); e++) {
+      if (strncmp(*e, "G4P_", 4) && strncmp(*e, "PCO_", 4))
+         continue;
+      const size_t n = strcspn(*e, "=");
+      bool skip = false;
+      for (unsigned i = 0; i < ARRAY_SIZE(benign) && !skip; i++)
+         skip = strlen(benign[i]) == n && !strncmp(*e, benign[i], n);
+      if (!skip)
+         vars[nvars++] = *e;
+   }
+   qsort(vars, nvars, sizeof(vars[0]), pvr_poly_strcmp);
+   for (unsigned i = 0; i < nvars; i++)
+      _mesa_blake3_update(&ctx, vars[i], strlen(vars[i]) + 1);
    _mesa_blake3_final(&ctx, h);
    _mesa_blake3_format(hex, h);
 }

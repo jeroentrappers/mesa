@@ -976,6 +976,9 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
 
       case PVR_SUB_CMD_TYPE_COMPUTE:
          result = pvr_process_compute_cmd(device, queue, &sub_cmd->compute);
+         /* a failed pre-pass (geometry / tessellation emulation) never reaches its render: dump now */
+         if (result != VK_SUCCESS)
+            pvr_apple_poly_dump_after_submit();
          break;
 
       case PVR_SUB_CMD_TYPE_TRANSFER: {
