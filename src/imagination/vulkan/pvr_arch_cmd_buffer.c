@@ -10881,10 +10881,11 @@ static uint64_t pvr_apple_poly_alloc_dumped(struct pvr_cmd_buffer *cmd_buffer, u
 
 /* a poly driver kernel (pvr_poly.cl) into the pre-pass: its arguments as push constants from 0, scratch if it has */
 static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd *pre, const char *name,
-                                           const void *args, unsigned args_B, uint32_t groups)
+                                           const struct pvr_poly_kernel_spec *spec, const void *args, unsigned args_B,
+                                           uint32_t groups)
 {
    struct pvr_poly_kernel_info ki;
-   const struct pvr_compute_pipeline *cp = pvr_arch_apple_poly_kernel(cmd_buffer->device, name, &ki);
+   const struct pvr_compute_pipeline *cp = pvr_arch_apple_poly_kernel(cmd_buffer->device, name, spec, &ki);
    if (!cp)
       return false;
    struct pvr_push_constants pc = { 0 };
@@ -11038,13 +11039,20 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
       uint64_t p, c_prims, c_invs;
       uint32_t increment;
    } sargs = { tp_addr, ro_sink, ro_sink, 0 };
-   if (!pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &targs, 12, (uint32_t)unrolled) ||
-       !pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, "prefix_sum_tess", &sargs, 28, 1)) {
+   struct pvr_poly_kernel_spec tspec = {
+      .on = true,
+      .mode = POLY_TESS_MODE_COUNT,
+      .partitioning = tp.partitioning,
+      .points = !!tp.points_mode,
+   };
+   if (!pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &tspec, &targs, 12, (uint32_t)unrolled) ||
+       !pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, "prefix_sum_tess", NULL, &sargs, 28, 1)) {
       mesa_logw_once("apple-g4p: tessellation draws dropped: the tessellator kernels are not usable on the A8");
       return true;
    }
    targs.mode = POLY_TESS_MODE_WITH_COUNTS;
-   pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &targs, 12, (uint32_t)unrolled);
+   tspec.mode = POLY_TESS_MODE_WITH_COUNTS;
+   pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &tspec, &targs, 12, (uint32_t)unrolled);
 
    /* the draw: the TES as the vertex shader, U32 indices at the heap base, the count patched before submit */
    const VkPrimitiveTopology rast_topo = tp.points_mode ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST

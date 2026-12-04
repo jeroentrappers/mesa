@@ -199,8 +199,11 @@ struct pvr_device {
     * first use (pvr_arch_apple_poly_kernel); NULL until then
     */
    simple_mtx_t apple_poly_kernel_mtx;
-   struct pvr_compute_pipeline *apple_poly_kernels[16];
-   bool apple_poly_kernel_failed[16];
+   struct pvr_compute_pipeline *apple_poly_kernels[16][13 /* PVR_POLY_KERNEL_SPECS */];
+   bool apple_poly_kernel_failed[16][13 /* PVR_POLY_KERNEL_SPECS */];
+   struct {
+      unsigned push_B, scratch_B, scratch_pc; /* struct pvr_poly_kernel_info */
+   } apple_poly_kernel_info[16][13];
    struct list_head render_states;
 
    /* Data Source for GPU tracing */
@@ -314,7 +317,9 @@ void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device);
 
 /* apple-g4p (2026-12-04): a poly driver kernel by name, compiled on first use; NULL: not encodable / not built */
 struct pvr_poly_kernel_info;
+struct pvr_poly_kernel_spec;
 const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_device *device, const char *name,
+                                                                   const struct pvr_poly_kernel_spec *spec,
                                                                    struct pvr_poly_kernel_info *info);
 void PVR_PER_ARCH(apple_poly_kernels_finish)(struct pvr_device *device);
 

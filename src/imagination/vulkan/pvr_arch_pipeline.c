@@ -58,6 +58,12 @@
 #include "pvr_types.h"
 #include "pvr_usc.h"
 #include "poly/pvr_poly.h"
+#include "pvr_poly_compiler_hash.h"
+#include "util/mesa-blake3.h"
+#include "util/os_time.h"
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #include "util/log.h"
 #include "util/macros.h"
@@ -3542,7 +3548,13 @@ static bool pvr_poly_kernel_child(void *arg, unsigned k, int fd)
       close(fd);
       return true;
    }
-   nir_shader *nir = pvr_poly_build_kernel(k, &name, &info);
+   /* G4P_POLYCHECK_SPEC=mode,partitioning,points: a specialised tessellator */
+   struct pvr_poly_kernel_spec spec = { 0 };
+   const char *sp = getenv("G4P_POLYCHECK_SPEC");
+   unsigned sm, spa, spt;
+   if (sp && sscanf(sp, "%u,%u,%u", &sm, &spa, &spt) == 3 && sm < 2 && spa < 3)
+      spec = (struct pvr_poly_kernel_spec){ .on = true, .mode = sm, .partitioning = spa, .points = !!spt };
+   nir_shader *nir = pvr_poly_build_kernel(k, &spec, &name, &info);
    dprintf(fd, "kernel %s", name);
    close(fd);
    if (!nir) {
@@ -3560,6 +3572,25 @@ static bool pvr_poly_kernel_child(void *arg, unsigned k, int fd)
 void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device)
 {
    static bool done;
+
+   /* G4P_POLYPREBUILD=name[:mode,partitioning,points]: that driver kernel compiled into the prebuilt directory */
+   const char *pre = getenv("G4P_POLYPREBUILD");
+   if (pre && pre[0] && !done) {
+      char name[64];
+      unsigned m, pa, pt;
+      struct pvr_poly_kernel_spec spec = { 0 };
+      snprintf(name, sizeof(name), "%s", pre);
+      char *colon = strchr(name, ':');
+      if (colon) {
+         *colon = 0;
+         if (sscanf(colon + 1, "%u,%u,%u", &m, &pa, &pt) == 3 && m < 2 && pa < 3)
+            spec = (struct pvr_poly_kernel_spec){ .on = true, .mode = m, .partitioning = pa, .points = !!pt };
+      }
+      done = true;
+      const struct pvr_compute_pipeline *cp = PVR_PER_ARCH(apple_poly_kernel)(device, name, &spec, NULL);
+      mesa_loge("g4p polyprebuild: %s: %s", pre, cp ? "ok" : "FAILED");
+      return;
+   }
 
    if (done || !getenv("G4P_POLYCHECK"))
       return;
@@ -3683,6 +3714,71 @@ static void pvr_poly_pipeline_destroy(struct pvr_device *device,
 }
 
 /* a compute variant (VS as compute, GS main) compiled, A8-encoded (with the encoder's retry) and uploaded */
+/* a compiled (or prebuilt) emulation compute program: uploaded, its PDS program made */
+static VkResult pvr_poly_compute_create(struct pvr_device *device,
+                                        const VkAllocationCallbacks *allocator,
+                                        struct vk_pipeline_layout *layout,
+                                        struct pvr_graphics_pipeline *gfx_pipeline,
+                                        const char *kind,
+                                        const pco_data *data,
+                                        const void *bin,
+                                        unsigned bin_size,
+                                        struct pvr_compute_pipeline **out)
+{
+   const uint32_t cache_line_size = pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   VkResult result;
+
+   struct pvr_compute_pipeline *cp =
+      vk_zalloc2(&device->vk.alloc, allocator, sizeof(*cp), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!cp)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   /* not an API object: the graphics pipeline's layout (not referenced), destroyed with it */
+   cp->base.type = PVR_PIPELINE_TYPE_COMPUTE;
+   cp->base.layout = gfx_pipeline ? gfx_pipeline->base.layout : layout;
+   memcpy(&cp->cs_data, data, sizeof(*data));
+   cp->cs_data.common.apple_wg_ids = NULL; /* compile-time only */
+
+   if (device->ws->features.apple_usc && cp->cs_data.common.apple_stub && !gfx_pipeline) {
+      /* a driver kernel (pvr_arch_apple_poly_kernel): not usable */
+      pvr_pipeline_destroy_shader_data(&cp->cs_data, false);
+      vk_free2(&device->vk.alloc, allocator, cp);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   if (device->ws->features.apple_usc && cp->cs_data.common.apple_stub) {
+      gfx_pipeline->apple_stub = true;
+      if (getenv("G4P_WSIDBG") || getenv("G4P_POLYDBG"))
+         mesa_loge("g4p poly: pipeline %p %s is the stand-in (draws skipped)", (void *)gfx_pipeline, kind);
+   }
+
+   result = pvr_gpu_upload_usc(device, bin, bin_size, cache_line_size, &cp->shader_state.shader_bo);
+   if (result == VK_SUCCESS) {
+      result = pvr_pds_descriptor_program_create_and_upload(device, allocator, layout, MESA_SHADER_COMPUTE,
+                                                            &cp->cs_data, &cp->descriptor_state, NULL);
+      if (result != VK_SUCCESS)
+         pvr_bo_suballoc_free(cp->shader_state.shader_bo);
+   }
+   if (result != VK_SUCCESS) {
+      pvr_pipeline_destroy_shader_data(&cp->cs_data, false);
+      vk_free2(&device->vk.alloc, allocator, cp);
+      return result;
+   }
+   if (getenv("G4P_POLYDBG"))
+      mesa_loge("g4p poly: pipeline %p %s: %u bytes, temps %u, shareds %u, spilled %u%s", (void *)gfx_pipeline, kind,
+                bin_size, cp->cs_data.common.temps, cp->cs_data.common.shareds, cp->cs_data.common.spilled_temps,
+                cp->cs_data.common.apple_stub ? ", refused" : "");
+   *out = cp;
+   return VK_SUCCESS;
+}
+
+/* pvr_poly_compile_compute's result copied here when set (a driver kernel to store, pvr_poly_prebuilt_store) */
+struct pvr_poly_compiled {
+   pco_data data;
+   void *bin;
+   unsigned bin_size;
+   struct pvr_poly_kernel_info info; /* prebuilt kernels: the argument layout */
+};
+static __thread struct pvr_poly_compiled *pvr_poly_capture;
+
 static VkResult pvr_poly_compile_compute(struct pvr_device *device,
                                          const VkAllocationCallbacks *allocator,
                                          const VkGraphicsPipelineCreateInfo *ci,
@@ -3693,7 +3789,6 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
                                          struct pvr_compute_pipeline **out)
 {
    pco_ctx *pco_ctx = device->pdevice->pco_ctx;
-   const uint32_t cache_line_size = pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    void *mem_ctx = ralloc_context(NULL);
    pco_data data = { 0 };
    VkResult result;
@@ -3751,58 +3846,143 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
       ralloc_free(mem_ctx);
       return VK_ERROR_INITIALIZATION_FAILED;
    }
-
-   struct pvr_compute_pipeline *cp =
-      vk_zalloc2(&device->vk.alloc, allocator, sizeof(*cp), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!cp) {
-      ralloc_free(mem_ctx);
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (pvr_poly_capture) {
+      pvr_poly_capture->data = *pco_shader_data(cs);
+      pvr_poly_capture->bin_size = pco_shader_binary_size(cs);
+      pvr_poly_capture->bin = malloc(pvr_poly_capture->bin_size);
+      if (pvr_poly_capture->bin)
+         memcpy(pvr_poly_capture->bin, pco_shader_binary_data(cs), pvr_poly_capture->bin_size);
    }
-   /* not an API object: the graphics pipeline's layout (not referenced), destroyed with it */
-   cp->base.type = PVR_PIPELINE_TYPE_COMPUTE;
-   cp->base.layout = gfx_pipeline ? gfx_pipeline->base.layout : layout;
-   pvr_compute_state_save(cp, cs);
-
-   if (device->ws->features.apple_usc && cp->cs_data.common.apple_stub && !gfx_pipeline) {
-      /* a driver kernel (pvr_arch_apple_poly_kernel): not usable */
-      pvr_pipeline_destroy_shader_data(&cp->cs_data, false);
-      vk_free2(&device->vk.alloc, allocator, cp);
-      ralloc_free(mem_ctx);
-      return VK_ERROR_INITIALIZATION_FAILED;
-   }
-   if (device->ws->features.apple_usc && cp->cs_data.common.apple_stub) {
-      gfx_pipeline->apple_stub = true;
-      if (getenv("G4P_WSIDBG") || getenv("G4P_POLYDBG"))
-         mesa_loge("g4p poly: pipeline %p %s is the stand-in (draws skipped)", (void *)gfx_pipeline, kind);
-   }
-
-   result = pvr_gpu_upload_usc(device, pco_shader_binary_data(cs), pco_shader_binary_size(cs), cache_line_size,
-                               &cp->shader_state.shader_bo);
-   if (result == VK_SUCCESS) {
-      result = pvr_pds_descriptor_program_create_and_upload(device, allocator, layout, MESA_SHADER_COMPUTE,
-                                                            &cp->cs_data, &cp->descriptor_state, NULL);
-      if (result != VK_SUCCESS)
-         pvr_bo_suballoc_free(cp->shader_state.shader_bo);
-   }
-   if (result != VK_SUCCESS) {
-      pvr_pipeline_destroy_shader_data(&cp->cs_data, false);
-      vk_free2(&device->vk.alloc, allocator, cp);
-      ralloc_free(mem_ctx);
-      return result;
-   }
-   if (getenv("G4P_POLYDBG"))
-      mesa_loge("g4p poly: pipeline %p %s: %u bytes, temps %u, shareds %u, spilled %u%s", (void *)gfx_pipeline, kind,
-                pco_shader_binary_size(cs), cp->cs_data.common.temps, cp->cs_data.common.shareds,
-                cp->cs_data.common.spilled_temps, cp->cs_data.common.apple_stub ? ", refused" : "");
-   *out = cp;
+   result = pvr_poly_compute_create(device, allocator, layout, gfx_pipeline, kind, pco_shader_data(cs),
+                                    pco_shader_binary_data(cs), pco_shader_binary_size(cs), out);
    ralloc_free(mem_ctx);
-   return VK_SUCCESS;
+   return result;
 }
 
 /* the layout of the driver kernels: no descriptor sets, arguments in push constants */
 static struct vk_pipeline_layout pvr_apple_poly_kernel_layout;
 
+/*
+ * apple-g4p (2026-12-04): prebuilt driver kernels. A compiled kernel (its pco_data and A8 code) is a file named by its
+ * key in a directory, by default pvr_poly_kernels/ next to the driver (G4P_POLYKERNELS=dir: another one). The key
+ * hashes the sources the kernel is made from (PVR_POLY_COMPILER_HASH, made at build time: its OpenCL, poly, NIR,
+ * SPIR-V, pco, this file), its name and variant and the layout of pco_data: a kernel made from other sources is never
+ * loaded. A kernel not found is compiled and stored there
+ * (if writable), so it is compiled once; tools/shim/poly-prebuild.sh fills the directory on the laptop beforehand
+ * (the tessellators take minutes on the phone). G4P_POLYKERNELS=0: neither loaded nor stored.
+ */
+#define PVR_POLY_PREBUILT_MAGIC 0x4b503447u /* "G4PK" */
+#define PVR_POLY_PREBUILT_VERSION 2u
+
+struct pvr_poly_prebuilt_header {
+   uint32_t magic, version, data_size, bin_size;
+   uint32_t push_B, scratch_B, scratch_pc; /* struct pvr_poly_kernel_info */
+   uint32_t pad;
+};
+
+static const char *pvr_poly_prebuilt_dir(void)
+{
+   static char dir[4096];
+   static bool init;
+
+   if (!init) {
+      init = true;
+      const char *env = getenv("G4P_POLYKERNELS");
+      Dl_info info;
+      if (env && !strcmp(env, "0")) {
+         dir[0] = 0;
+      } else if (env && env[0]) {
+         snprintf(dir, sizeof(dir), "%s", env);
+      } else if (dladdr((void *)pvr_poly_prebuilt_dir, &info) && info.dli_fname) {
+         const char *slash = strrchr(info.dli_fname, '/');
+         if (slash)
+            snprintf(dir, sizeof(dir), "%.*s/pvr_poly_kernels", (int)(slash - info.dli_fname), info.dli_fname);
+      }
+   }
+   return dir[0] ? dir : NULL;
+}
+
+static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAKE3_HEX_LEN])
+{
+   struct mesa_blake3 ctx;
+   blake3_hash h;
+   const uint32_t layout[2] = { PVR_POLY_PREBUILT_VERSION, sizeof(pco_data) };
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, PVR_POLY_COMPILER_HASH, strlen(PVR_POLY_COMPILER_HASH));
+   _mesa_blake3_update(&ctx, layout, sizeof(layout));
+   _mesa_blake3_update(&ctx, name, strlen(name) + 1);
+   _mesa_blake3_update(&ctx, &spec, sizeof(spec));
+   _mesa_blake3_final(&ctx, h);
+   _mesa_blake3_format(hex, h);
+}
+
+/* the prebuilt kernel @hex, NULL if none (or not of this layout) */
+static bool pvr_poly_prebuilt_load(const char *hex, struct pvr_poly_compiled *c)
+{
+   const char *dir = pvr_poly_prebuilt_dir();
+   char path[4096 + BLAKE3_HEX_LEN + 8];
+   struct pvr_poly_prebuilt_header hdr;
+   bool ok = false;
+
+   if (!dir)
+      return false;
+   snprintf(path, sizeof(path), "%s/%s.bin", dir, hex);
+   FILE *f = fopen(path, "rb");
+   if (!f)
+      return false;
+   if (fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == PVR_POLY_PREBUILT_MAGIC &&
+       hdr.version == PVR_POLY_PREBUILT_VERSION && hdr.data_size == sizeof(pco_data) && hdr.bin_size &&
+       hdr.bin_size < (64u << 20)) {
+      c->bin = malloc(hdr.bin_size);
+      c->bin_size = hdr.bin_size;
+      c->info.push_B = hdr.push_B;
+      c->info.scratch_B = hdr.scratch_B;
+      c->info.scratch_pc = hdr.scratch_pc;
+      ok = c->bin && fread(&c->data, sizeof(c->data), 1, f) == 1 && fread(c->bin, hdr.bin_size, 1, f) == 1;
+      if (!ok) {
+         free(c->bin);
+         c->bin = NULL;
+      }
+   }
+   fclose(f);
+   return ok;
+}
+
+static void pvr_poly_prebuilt_store(const char *hex, const struct pvr_poly_compiled *c)
+{
+   const char *dir = pvr_poly_prebuilt_dir();
+   char path[4096 + BLAKE3_HEX_LEN + 8], tmp[sizeof(path) + 16];
+   const struct pvr_poly_prebuilt_header hdr = {
+      PVR_POLY_PREBUILT_MAGIC,
+      PVR_POLY_PREBUILT_VERSION,
+      sizeof(pco_data),
+      c->bin_size,
+      c->info.push_B,
+      c->info.scratch_B,
+      c->info.scratch_pc,
+      0,
+   };
+   pco_data data = c->data;
+
+   if (!dir || !c->bin)
+      return;
+   data.common.apple_wg_ids = NULL;
+   mkdir(dir, 0755);
+   snprintf(path, sizeof(path), "%s/%s.bin", dir, hex);
+   snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+   FILE *f = fopen(tmp, "wb");
+   if (!f)
+      return;
+   const bool ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 && fwrite(&data, sizeof(data), 1, f) == 1 &&
+                   fwrite(c->bin, c->bin_size, 1, f) == 1;
+   if (fclose(f) == 0 && ok && rename(tmp, path) == 0)
+      return;
+   unlink(tmp);
+}
+
 const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_device *device, const char *name,
+                                                                   const struct pvr_poly_kernel_spec *spec,
                                                                    struct pvr_poly_kernel_info *info)
 {
    unsigned k = 0;
@@ -3810,38 +3990,79 @@ const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_de
       ;
    if (k >= pvr_poly_kernel_count() || k >= ARRAY_SIZE(device->apple_poly_kernels))
       return NULL;
+   /* G4P_POLYSPEC=0: the generic tessellators */
+   static int nospec = -1;
+   if (nospec < 0)
+      nospec = getenv("G4P_POLYSPEC") && !strcmp(getenv("G4P_POLYSPEC"), "0");
+   if (nospec)
+      spec = NULL;
+   const unsigned s = pvr_poly_kernel_spec_index(spec);
+   STATIC_ASSERT(ARRAY_SIZE(device->apple_poly_kernels[0]) == PVR_POLY_KERNEL_SPECS);
 
    simple_mtx_lock(&device->apple_poly_kernel_mtx);
-   if (!device->apple_poly_kernels[k] && !device->apple_poly_kernel_failed[k]) {
+   if (!device->apple_poly_kernels[k][s] && !device->apple_poly_kernel_failed[k][s]) {
       const char *built_name;
-      struct pvr_poly_kernel_info ki;
-      nir_shader *nir = pvr_poly_build_kernel(k, &built_name, &ki);
-      if (!nir || pvr_poly_compile_compute(device, NULL, NULL, &pvr_apple_poly_kernel_layout, NULL, nir, name,
-                                           &device->apple_poly_kernels[k]) != VK_SUCCESS) {
-         device->apple_poly_kernel_failed[k] = true;
-         mesa_loge("apple-g4p: poly kernel %s not usable on the A8", name);
+      struct pvr_poly_kernel_info ki = { 0 };
+      struct pvr_poly_compiled c = { 0 };
+      char hex[BLAKE3_HEX_LEN];
+      VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+      const int64_t t0 = os_time_get_nano();
+
+      pvr_poly_prebuilt_key(name, s, hex);
+      if (pvr_poly_prebuilt_load(hex, &c)) {
+         ki = c.info;
+         result = pvr_poly_compute_create(device, NULL, &pvr_apple_poly_kernel_layout, NULL, name, &c.data, c.bin,
+                                          c.bin_size, &device->apple_poly_kernels[k][s]);
+         if (getenv("G4P_POLYDBG"))
+            mesa_loge("g4p poly: kernel %s (variant %u) prebuilt %s: %u bytes", name, s, hex, c.bin_size);
+      } else {
+         nir_shader *nir = pvr_poly_build_kernel(k, spec, &built_name, &ki);
+         if (nir) {
+            c.info = ki;
+            pvr_poly_capture = &c;
+            result = pvr_poly_compile_compute(device, NULL, NULL, &pvr_apple_poly_kernel_layout, NULL, nir, name,
+                                              &device->apple_poly_kernels[k][s]);
+            pvr_poly_capture = NULL;
+            if (result == VK_SUCCESS)
+               pvr_poly_prebuilt_store(hex, &c);
+            if (getenv("G4P_POLYDBG") || os_time_get_nano() - t0 > 2000000000ll)
+               mesa_loge("g4p poly: kernel %s (variant %u) compiled in %.1f s%s", name, s,
+                         (os_time_get_nano() - t0) / 1e9,
+                         pvr_poly_prebuilt_dir() ? "" : " (G4P_POLYKERNELS=0: not stored)");
+         }
+      }
+      free(c.bin);
+      device->apple_poly_kernel_info[k][s].push_B = ki.push_B;
+      device->apple_poly_kernel_info[k][s].scratch_B = ki.scratch_B;
+      device->apple_poly_kernel_info[k][s].scratch_pc = ki.scratch_pc;
+      if (result != VK_SUCCESS) {
+         device->apple_poly_kernel_failed[k][s] = true;
+         mesa_loge("apple-g4p: poly kernel %s (variant %u) not usable on the A8", name, s);
       }
    }
    simple_mtx_unlock(&device->apple_poly_kernel_mtx);
-   if (info && device->apple_poly_kernels[k]) {
-      const char *n2;
-      nir_shader *tmp = pvr_poly_build_kernel(k, &n2, info); /* the argument layout (push bytes, scratch) */
-      ralloc_free(tmp);
+   if (info && device->apple_poly_kernels[k][s]) {
+      /* the argument layout (push bytes, scratch), from the kernel's build */
+      info->push_B = device->apple_poly_kernel_info[k][s].push_B;
+      info->scratch_B = device->apple_poly_kernel_info[k][s].scratch_B;
+      info->scratch_pc = device->apple_poly_kernel_info[k][s].scratch_pc;
    }
-   return device->apple_poly_kernels[k];
+   return device->apple_poly_kernels[k][s];
 }
 
 void PVR_PER_ARCH(apple_poly_kernels_finish)(struct pvr_device *device)
 {
    for (unsigned k = 0; k < ARRAY_SIZE(device->apple_poly_kernels); k++) {
-      struct pvr_compute_pipeline *cp = device->apple_poly_kernels[k];
-      if (!cp)
-         continue;
-      pvr_pds_descriptor_program_destroy(device, NULL, &cp->descriptor_state);
-      pvr_bo_suballoc_free(cp->shader_state.shader_bo);
-      pvr_pipeline_destroy_shader_data(&cp->cs_data, false);
-      vk_free2(&device->vk.alloc, NULL, cp);
-      device->apple_poly_kernels[k] = NULL;
+      for (unsigned s = 0; s < PVR_POLY_KERNEL_SPECS; s++) {
+         struct pvr_compute_pipeline *cp = device->apple_poly_kernels[k][s];
+         if (!cp)
+            continue;
+         pvr_pds_descriptor_program_destroy(device, NULL, &cp->descriptor_state);
+         pvr_bo_suballoc_free(cp->shader_state.shader_bo);
+         pvr_pipeline_destroy_shader_data(&cp->cs_data, false);
+         vk_free2(&device->vk.alloc, NULL, cp);
+         device->apple_poly_kernels[k][s] = NULL;
+      }
    }
 }
 

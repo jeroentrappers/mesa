@@ -19,6 +19,7 @@
 #include "pco/pco.h"
 #include "poly/cl/libpoly.h"
 #include "poly/geometry.h"
+#include "poly/tessellator.h"
 #include "poly/nir/poly_nir.h"
 #include "pvr_poly_cl.h"
 #include "pvr_poly_tess_spv.h"
@@ -318,9 +319,69 @@ static void pvr_poly_lower_scratch(nir_shader *nir, struct pvr_poly_scratch *s)
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, pvr_poly_lower_scratch_access, nir_metadata_control_flow, s);
 }
 
+struct pvr_poly_spec_state {
+   nir_def *params; /* the poly_tess_params address (argument 0) */
+   const struct pvr_poly_kernel_spec *spec;
+};
+
+/* a 32-bit load at params + a constant offset: that field's specialised value */
+static bool pvr_poly_specialise_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct pvr_poly_spec_state *st = data;
+
+   if (intr->intrinsic != nir_intrinsic_load_global_constant && intr->intrinsic != nir_intrinsic_load_global)
+      return false;
+   if (intr->def.num_components != 1 || intr->def.bit_size != 32)
+      return false;
+   nir_def *addr = intr->src[0].ssa;
+   nir_alu_instr *add = nir_def_is_alu(addr) ? nir_def_as_alu(addr) : NULL;
+   uint64_t offset;
+   if (addr == st->params) {
+      offset = 0;
+   } else if (add && add->op == nir_op_iadd && add->src[0].src.ssa == st->params &&
+              nir_src_is_const(add->src[1].src)) {
+      offset = nir_src_as_uint(add->src[1].src);
+   } else if (add && add->op == nir_op_iadd && add->src[1].src.ssa == st->params &&
+              nir_src_is_const(add->src[0].src)) {
+      offset = nir_src_as_uint(add->src[0].src);
+   } else {
+      return false;
+   }
+
+   uint32_t value;
+   if (offset == offsetof(struct poly_tess_params, partitioning))
+      value = st->spec->partitioning;
+   else if (offset == offsetof(struct poly_tess_params, points_mode))
+      value = st->spec->points;
+   else
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_int(b, value));
+   return true;
+}
+
+/* the specialised fields as constants, the dead variants' code removed */
+static void pvr_poly_specialise(nir_shader *nir, nir_def *params, const struct pvr_poly_kernel_spec *spec)
+{
+   struct pvr_poly_spec_state st = { params, spec };
+   bool progress = false;
+
+   if (!spec || !spec->on)
+      return;
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(progress, nir, nir_shader_intrinsics_pass, pvr_poly_specialise_load, nir_metadata_control_flow, &st);
+   if (getenv("G4P_POLYDBG"))
+      mesa_loge("g4p poly: kernel %s: mode %u partitioning %u points %u%s", nir->info.name, spec->mode,
+                spec->partitioning, spec->points, progress ? "" : " (no field reads found)");
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dead_cf);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
 /* kernel @k from pvr_poly_tess.cl: a call of its function with @args, the library linked in and inlined */
 static bool pvr_poly_build_spirv(nir_builder *b, const struct pvr_poly_kernel *k, nir_def **args,
-                                 struct pvr_poly_scratch *scratch)
+                                 struct pvr_poly_scratch *scratch, const struct pvr_poly_kernel_spec *spec)
 {
    nir_shader *lib = pvr_poly_tess_library();
    if (!lib)
@@ -339,6 +400,20 @@ static bool pvr_poly_build_spirv(nir_builder *b, const struct pvr_poly_kernel *k
    NIR_PASS(_, nir, nir_inline_functions);
    nir_remove_non_entrypoints(nir);
    ralloc_free(lib);
+   pvr_poly_specialise(nir, args[0], spec);
+   /*
+    * the tessellators' loops stay loops (G4P_POLYUNROLL=1: unrolled): unrolled, the quad tessellator's edge loops
+    * repeat the stitching code (2026-12-04, writing pass, integer: 379 -> 330 spills, 463 -> 433 KB, 48 -> 31 s)
+    */
+   if (!getenv("G4P_POLYUNROLL")) {
+      nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+            nir_cf_node *parent = block->cf_node.parent;
+            if (parent && parent->type == nir_cf_node_loop)
+               nir_cf_node_as_loop(parent)->control = nir_loop_control_dont_unroll;
+         }
+      }
+   }
    NIR_PASS(_, nir, nir_opt_deref);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_remove_dead_derefs);
@@ -356,9 +431,14 @@ static bool pvr_poly_build_spirv(nir_builder *b, const struct pvr_poly_kernel *k
 }
 
 /* a compute shader of one invocation per workgroup around kernel @index (an application-like shader for pco) */
-nir_shader *pvr_poly_build_kernel(unsigned index, const char **name, struct pvr_poly_kernel_info *info)
+nir_shader *pvr_poly_build_kernel(unsigned index, const struct pvr_poly_kernel_spec *spec, const char **name,
+                                  struct pvr_poly_kernel_info *info)
 {
    const struct pvr_poly_kernel *k = &pvr_poly_kernels[index];
+   const bool tess = !strncmp(k->name, "tess_", 5) && strcmp(k->name, "tess_setup_indirect");
+
+   if (!tess)
+      spec = NULL;
 
    *name = k->name;
    if (info)
@@ -379,13 +459,17 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const char **name, struct pvr_
       args[i] = pvr_poly_load_pc(&b, k->arg_bits[i], offset);
       offset += k->arg_bits[i] / 8;
    }
+   /* a specialised tessellator's pass (argument 1) is a constant; it stays in the argument layout */
+   if (spec && spec->on)
+      args[1] = nir_imm_int(&b, spec->mode);
 
    if (k->build) {
       k->build(&b, args);
+      pvr_poly_specialise(b.shader, args[0], spec);
    } else {
       /* the scratch base after the arguments */
       struct pvr_poly_scratch scratch = { .pc = ALIGN_POT(offset, 8) };
-      if (!pvr_poly_build_spirv(&b, k, args, &scratch)) {
+      if (!pvr_poly_build_spirv(&b, k, args, &scratch, spec)) {
          ralloc_free(b.shader);
          return NULL;
       }
@@ -401,6 +485,8 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const char **name, struct pvr_
    bool compute = true;
    NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, pvr_poly_lower_sysvals, nir_metadata_control_flow, &compute);
    pvr_poly_lower_memory(b.shader);
+   if (getenv("G4P_POLYNIRDUMP"))
+      nir_print_shader(b.shader, stderr);
    return b.shader;
 }
 

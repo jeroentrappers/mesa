@@ -106,7 +106,27 @@ struct pvr_poly_kernel_info {
    unsigned scratch_pc;
 };
 
-nir_shader *pvr_poly_build_kernel(unsigned index, const char **name, struct pvr_poly_kernel_info *info);
+/*
+ * apple-g4p (2026-12-04): a tessellator kernel specialised for one pass (poly_tess_mode), partitioning and points
+ * mode: the kernel's reads of those poly_tess_params fields become constants (pvr_poly_specialise), which prunes the
+ * code of the other variants and its register pressure. !on: the generic kernel (fields read at run time).
+ */
+struct pvr_poly_kernel_spec {
+   bool on;
+   uint8_t mode;         /* enum poly_tess_mode */
+   uint8_t partitioning; /* enum poly_tess_partitioning */
+   uint8_t points;
+};
+
+#define PVR_POLY_KERNEL_SPECS 13 /* generic + 2 modes x 3 partitionings x points */
+
+static inline unsigned pvr_poly_kernel_spec_index(const struct pvr_poly_kernel_spec *s)
+{
+   return s && s->on ? 1 + s->mode * 6 + s->partitioning * 2 + !!s->points : 0;
+}
+
+nir_shader *pvr_poly_build_kernel(unsigned index, const struct pvr_poly_kernel_spec *spec, const char **name,
+                                  struct pvr_poly_kernel_info *info);
 
 gl_varying_slot pvr_poly_primitive_id_slot(uint64_t outputs_written);
 void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot);

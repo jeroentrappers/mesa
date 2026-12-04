@@ -86,6 +86,23 @@ pvr_poly_tess_spv_h = custom_target(
   command : [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@', 'pvr_poly_tess_spv'],
 )
 
+# apple-g4p (2026-12-04): the sources of the poly driver kernels hashed, the key of a prebuilt kernel
+# (pvr_arch_pipeline.c); every hashed file is in the depfile
+pvr_poly_compiler_hash_h = custom_target(
+  'pvr_poly_compiler_hash.h',
+  input : 'poly/pvr_poly_compiler_hash.py',
+  output : 'pvr_poly_compiler_hash.h',
+  depfile : 'pvr_poly_compiler_hash.h.d',
+  command : [prog_python, '@INPUT@', '@OUTPUT@', '@DEPFILE@',
+             join_paths(meson.project_source_root(), 'src/imagination/pco'),
+             join_paths(meson.project_source_root(), 'src/imagination/vulkan/poly'),
+             join_paths(meson.project_source_root(), 'src/poly'),
+             join_paths(meson.project_source_root(), 'src/compiler/nir'),
+             join_paths(meson.project_source_root(), 'src/compiler/spirv'),
+             join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+             files('pvr_arch_pipeline.c')],
+)
+
 pvr_files = files(
   'winsys/powervr/pvr_drm.c',
   'winsys/powervr/pvr_drm_bo.c',
@@ -146,6 +163,7 @@ common_per_arch_files = [
   pvr_entrypoints[0],
   pvr_drirc[1],
   sha1_h,
+  pvr_poly_compiler_hash_h,
 ]
 
 common_per_arch_files += files(
