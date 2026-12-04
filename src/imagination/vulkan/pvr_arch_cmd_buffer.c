@@ -10891,10 +10891,6 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       return false;
    if (!count || !instances)
       return true;
-   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
-      mesa_logw_once("apple-g4p: geometry shader draws in secondary command buffers are not emulated yet");
-      return true;
-   }
    if (indexed && dyn->ia.primitive_restart_enable)
       mesa_logw_once("apple-g4p: geometry shader draws with primitive restart: restart is not unrolled yet");
    if (dbg)
@@ -11859,6 +11855,24 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                         sec_sub_cmd,
                         &sec_cmd_buffer->sub_cmds,
                         link) {
+      /*
+       * apple-g4p (2026-12-03): the compute pre-pass of a geometry shader draw recorded in the secondary (and its
+       * barrier, pvr_apple_poly_pre): before the primary's render, as for a draw recorded in the primary
+       */
+      if (sec_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE || sec_sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT) {
+         struct pvr_sub_cmd *c = vk_zalloc(&cmd_buffer->vk.pool->alloc, sizeof(*c), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (!c)
+            return vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         c->type = sec_sub_cmd->type;
+         c->owned = false;
+         if (c->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            c->compute = sec_sub_cmd->compute;
+         else
+            c->event = sec_sub_cmd->event;
+         list_addtail(&c->link, &primary_sub_cmd->link);
+         continue;
+      }
+
       /* Only graphics secondary execution supported within a renderpass. */
       assert(sec_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
