@@ -1336,7 +1336,7 @@ static bool pvr_poly_rast_store_to_var(nir_builder *b, nir_intrinsic_instr *intr
  * per-primitive value written alike for each vertex of a primitive (the provoking one's counts), so each vertex's own
  * value decides. The stores are poly's unconditional ones at the end of the program (store_output intrinsics).
  */
-static bool pvr_poly_cull_other_layers(nir_shader *nir)
+static bool pvr_poly_cull_other(nir_shader *nir, gl_varying_slot slot, unsigned pc, bool remove_store)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_intrinsic_instr *layer = NULL, *pos[4] = { NULL };
@@ -1350,7 +1350,7 @@ static bool pvr_poly_cull_other_layers(nir_shader *nir)
          if (intr->intrinsic != nir_intrinsic_store_output || !nir_src_is_const(intr->src[1]))
             continue;
          const gl_varying_slot loc = nir_intrinsic_io_semantics(intr).location + nir_src_as_uint(intr->src[1]);
-         if (loc == VARYING_SLOT_LAYER) {
+         if (loc == slot) {
             if (layer)
                return false; /* more than one store: not poly's form */
             layer = intr;
@@ -1370,7 +1370,7 @@ static bool pvr_poly_cull_other_layers(nir_shader *nir)
 
    nir_builder b = nir_builder_create(impl);
    b.cursor = nir_after_instr(&layer->instr);
-   nir_def *same = nir_ieq(&b, layer->src[0].ssa, pvr_poly_load_pc(&b, 32, PVR_POLY_PC_LAYER));
+   nir_def *same = nir_ieq(&b, layer->src[0].ssa, pvr_poly_load_pc(&b, 32, pc));
    for (unsigned i = 0; i < npos; i++) {
       nir_intrinsic_instr *st = pos[i];
       const unsigned comp0 = nir_intrinsic_component(st);
@@ -1389,6 +1389,9 @@ static bool pvr_poly_cull_other_layers(nir_shader *nir)
       nir_src_rewrite(&st->src[0], nir_vec(&b, c, v->num_components));
       b.cursor = nir_after_instr(&st->instr);
    }
+   /* the A8's TA takes no viewport target from the vertex: the value only selects the primitives drawn */
+   if (remove_store)
+      nir_instr_remove(&layer->instr);
    nir_progress(true, impl, nir_metadata_control_flow);
    return true;
 }
@@ -1731,9 +1734,12 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          pvr_poly_finish(rast);
          pvr_poly_mark_invocation_loops(rast, invocations);
          {
-            const bool layered = pvr_poly_cull_other_layers(rast);
-            if (info)
+            const bool layered = pvr_poly_cull_other(rast, VARYING_SLOT_LAYER, PVR_POLY_PC_LAYER, false);
+            const bool viewport = pvr_poly_cull_other(rast, VARYING_SLOT_VIEWPORT, PVR_POLY_PC_VIEWPORT, true);
+            if (info) {
                info->rast_layered = layered;
+               info->rast_viewport = viewport;
+            }
          }
          if (rv) {
             /* M3: the rast VS as the pipeline's vertex shader (pvr_arch_pipeline.c, G4P_POLYGS=1) */

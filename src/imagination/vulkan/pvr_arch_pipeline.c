@@ -3927,7 +3927,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_NOPOLYFENCE", "G4P_TESPASSALL", "G4P_NOTESPASSGS", "G4P_NOPASSPRIMID", "G4P_TESSHEAPMB",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_NOPOLYFENCE", "G4P_MULTIVP", "G4P_NOMULTIVP", "G4P_NOVPTGT", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_NOTESPASSGS", "G4P_NOPASSPRIMID", "G4P_TESSHEAPMB",
    };
    extern char **environ;
    const char *vars[256];
@@ -4168,6 +4168,7 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    memcpy(p->vbo_slot, info.vbo_slot, sizeof(p->vbo_slot));
    p->vbo_slots = info.vbo_slots;
    p->rast_layered = info.rast_layered;
+   p->rast_viewport = info.rast_viewport;
    p->xfb = info.gs.xfb;
    p->xfb_static_prims = info.gs.xfb ? info.xfb_static_prims : -1;
    p->xfb_vpp = info.xfb_vpp;

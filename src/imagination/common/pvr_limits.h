@@ -34,7 +34,7 @@
 
 #define PVR_MAX_COLOR_ATTACHMENTS PVR_NUM_PBE_EMIT_REGS
 #define PVR_MAX_QUEUES 2U
-#define PVR_MAX_VIEWPORTS 1U
+#define PVR_MAX_VIEWPORTS 16U /* apple-g4p (2026-12-05): the PPP takes 16 (view_port_count); advertised with G4P_MULTIVP */
 #define PVR_MAX_NEG_OFFSCREEN_OFFSET 4096U
 #define PVR_MAX_MULTIVIEW 6U
 

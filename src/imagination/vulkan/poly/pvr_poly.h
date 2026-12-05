@@ -39,6 +39,8 @@ struct vk_graphics_pipeline_state;
 #define PVR_POLY_PC_VBO (PVR_POLY_PC_OFFSET + 64) /* 64-bit vertex buffer addresses, the used bindings in order */
 /* apple-g4p (2026-12-02, M4): the framebuffer layer this render draws (layered GS output: the rast VS culls the rest) */
 #define PVR_POLY_PC_LAYER (PVR_POLY_PC_VBO + 8 * PVR_MAX_VERTEX_INPUT_BINDINGS)
+/* apple-g4p (2026-12-05): the viewport this rast draw draws (a GS writing gl_ViewportIndex: one draw per viewport) */
+#define PVR_POLY_PC_VIEWPORT (PVR_POLY_PC_LAYER + 4)
 /*
  * apple-g4p (2026-12-03): the vertex buffer strides, 32 bits per used binding in the PVR_POLY_PC_VBO order: the
  * draw's (Zink sets them as dynamic state, so the pipeline's are 0)
@@ -63,6 +65,7 @@ struct pvr_poly_build_info {
    unsigned vbo_slots;
    unsigned rast_outputs_unmatched; /* rast VS outputs without a plain GS output variable (given vec4 ones) */
    bool rast_layered; /* the rast VS writes gl_Layer: it culls primitives of layers other than PVR_POLY_PC_LAYER */
+   bool rast_viewport; /* the rast VS wrote gl_ViewportIndex: it culls primitives of viewports other than PVR_POLY_PC_VIEWPORT */
    /*
     * apple-g4p (2026-12-03): transform feedback from the GS (written by the rast VS from poly_geometry_params
     * xfb_base / xfb_verts): stream 0's primitives per input primitive when known at compile time (-1: not), the

@@ -272,7 +272,12 @@ static void pvr_physical_device_get_supported_features(
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = true,
-      .multiViewport = false,
+      /*
+       * apple-g4p (2026-12-05): several viewports (the PPP takes 16). A GS's gl_ViewportIndex is emulated (one rast
+       * draw per viewport, pvr_apple_poly_draw); the VS / TES cannot write it (no shaderOutputViewportIndex).
+       * G4P_NOMULTIVP=1: one viewport as before.
+       */
+      .multiViewport = getenv("G4P_NOMULTIVP") == NULL,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
       .textureCompressionASTC_LDR = false,
@@ -790,7 +795,7 @@ static bool pvr_physical_device_get_properties(
       .maxMultiDrawCount = 2048,
       .maxSamplerLodBias = 16.0f,
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
-      .maxViewports = 1U, /* Requires multiViewport */
+      .maxViewports = getenv("G4P_NOMULTIVP") ? 1U : PVR_MAX_VIEWPORTS, /* Requires multiViewport */
 
       .maxViewportDimensions[0] = max_render_size,
       .maxViewportDimensions[1] = max_render_size,

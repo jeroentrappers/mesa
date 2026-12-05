@@ -8024,7 +8024,8 @@ static void pvr_setup_output_select(struct pvr_cmd_buffer *const cmd_buffer)
 
    const bool has_point_size = varyings[VARYING_SLOT_PSIZ].count > 0;
 
-   const bool has_viewport = varyings[VARYING_SLOT_VIEWPORT].count > 0;
+   /* G4P_NOVPTGT=1 (experiment): the vertex's viewport target not declared to the TA */
+   const bool has_viewport = varyings[VARYING_SLOT_VIEWPORT].count > 0 && !getenv("G4P_NOVPTGT");
 
    const bool has_layer = varyings[VARYING_SLOT_LAYER].count > 0;
 
@@ -8037,6 +8038,9 @@ static void pvr_setup_output_select(struct pvr_cmd_buffer *const cmd_buffer)
       state.tsp_unclamped_z_pres = fs_data->fs.uses.z;
 
       state.vtxsize = vs_data->vs.vtxouts;
+      /* G4P_VPTSIZE=1 (experiment): the viewport target word outside the vertex size */
+      if (has_viewport && getenv("G4P_VPTSIZE"))
+         state.vtxsize -= 1;
       state.psprite_size_pres = has_point_size;
       state.vpt_tgt_pres = has_viewport;
       state.render_tgt_pres = has_layer;
@@ -8558,29 +8562,46 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
       uint32_t left;
       uint32_t top;
 
-      /* We don't support multiple viewport calculations. */
-      assert(dynamic_state->vp.viewport_count == 1);
-      /* We don't support multiple scissor calculations. */
-      assert(dynamic_state->vp.scissor_count == 1);
+      /*
+       * apple-g4p (2026-12-05, G4P_MULTIVP experiment): with several viewports, the scissor of each (overlapped with
+       * its viewport) in consecutive scissor words from the scissor index, the region clip their union (whether the
+       * ISP offsets the scissor index by the vertex's viewport target is what the experiment tests)
+       */
+      const uint32_t nvp = MAX2(MIN2(dynamic_state->vp.viewport_count, dynamic_state->vp.scissor_count), 1u);
+      struct pvr_scissor_words extra[16];
+      uint32_t ux0 = UINT32_MAX, uy0 = UINT32_MAX, ux1 = 0, uy1 = 0;
 
-      pvr_get_viewport_scissor_overlap(viewport, scissor, &overlap_rect);
-
-      x = overlap_rect.offset.x;
-      y = overlap_rect.offset.y;
-      width = overlap_rect.extent.width;
-      height = overlap_rect.extent.height;
-
-      pvr_csb_pack (&scissor_words.w0, IPF_SCISSOR_WORD_0, word0) {
-         word0.scw0_xmax = x + width;
-         word0.scw0_xmin = x;
+      for (uint32_t v = 0; v < MIN2(nvp, 16u); v++) {
+         pvr_get_viewport_scissor_overlap(&dynamic_state->vp.viewports[v], &dynamic_state->vp.scissors[v],
+                                          &overlap_rect);
+         const uint32_t vx = overlap_rect.offset.x, vy = overlap_rect.offset.y;
+         const uint32_t vw = overlap_rect.extent.width, vh = overlap_rect.extent.height;
+         pvr_csb_pack (&extra[v].w0, IPF_SCISSOR_WORD_0, word0) {
+            word0.scw0_xmax = vx + vw;
+            word0.scw0_xmin = vx;
+         }
+         pvr_csb_pack (&extra[v].w1, IPF_SCISSOR_WORD_1, word1) {
+            word1.scw1_ymax = vy + vh;
+            word1.scw1_ymin = vy;
+         }
+         if (vw && vh) {
+            ux0 = MIN2(ux0, vx);
+            uy0 = MIN2(uy0, vy);
+            ux1 = MAX2(ux1, vx + vw);
+            uy1 = MAX2(uy1, vy + vh);
+         }
       }
+      if (ux0 == UINT32_MAX)
+         ux0 = uy0 = ux1 = uy1 = 0;
+      x = ux0;
+      y = uy0;
+      width = ux1 - ux0;
+      height = uy1 - uy0;
+      scissor_words = extra[0];
+      (void)viewport;
+      (void)scissor;
 
-      pvr_csb_pack (&scissor_words.w1, IPF_SCISSOR_WORD_1, word1) {
-         word1.scw1_ymax = y + height;
-         word1.scw1_ymin = y;
-      }
-
-      if (cmd_buffer->scissor_array.size &&
+      if (nvp == 1 && cmd_buffer->scissor_array.size &&
           cmd_buffer->scissor_words.w0 == scissor_words.w0 &&
           cmd_buffer->scissor_words.w1 == scissor_words.w1) {
          return;
@@ -8623,8 +8644,8 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
          util_dynarray_num_elements(&cmd_buffer->scissor_array,
                                     struct pvr_scissor_words);
 
-      util_dynarray_append(&cmd_buffer->scissor_array,
-                           cmd_buffer->scissor_words);
+      for (uint32_t v = 0; v < MIN2(nvp, 16u); v++)
+         util_dynarray_append(&cmd_buffer->scissor_array, extra[v]);
 
       header->pres_ispctl_dbsc = true;
       header->pres_region_clip = true;
@@ -9168,7 +9189,7 @@ static void pvr_setup_ppp_control(struct pvr_cmd_buffer *const cmd_buffer)
  * 4 - PDS State for fragment phase (PDSSTATEPTR0)
  * 6 - ISP Control Words
  */
-#define PVR_MAX_PPP_STATE_DWORDS 31
+#define PVR_MAX_PPP_STATE_DWORDS (31 + 6 * (PVR_MAX_VIEWPORTS - 1)) /* six words a viewport */
 
 static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
                                    struct pvr_sub_cmd_gfx *const sub_cmd)
@@ -11724,38 +11745,75 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
    const VkIndexType saved_itype = state->index_buffer_binding.type;
    const struct pvr_cmd_buffer_draw_state draw_state = { .draw_indexed = hw_indexed };
 
-   update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_POLY_PC_OFFSET, sizeof(blk),
-                         blk);
+   /*
+    * apple-g4p (2026-12-05): a GS writing gl_ViewportIndex with several viewports: the A8's TA takes no viewport target
+    * from the vertex (declaring one breaks its vertex layout), so the rast draw runs once per viewport, that viewport
+    * and its scissor as the only ones, and the rast VS culls the primitives of the others (PVR_POLY_PC_VIEWPORT)
+    */
+   const uint32_t nvp = p->rast_viewport ? MIN2(MAX2(MIN2(dyn->vp.viewport_count, dyn->vp.scissor_count), 1u), 16u) : 1u;
+   const uint32_t saved_vp_count = dyn->vp.viewport_count, saved_sc_count = dyn->vp.scissor_count;
+   VkViewport vp_copy[16];
+   VkRect2D sc_copy[16];
+   for (uint32_t v = 0; v < nvp; v++) {
+      vp_copy[v] = dyn->vp.viewports[v];
+      sc_copy[v] = dyn->vp.scissors[v];
+   }
    dyn->ia.primitive_topology = rast_topo;
    dyn->ia.primitive_restart_enable = hw_indexed;
    state->index_buffer_binding.type = VK_INDEX_TYPE_UINT32;
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
-   state->dirty.isp_userpass = true;
-   pvr_update_draw_state(state, &draw_state);
-
-   result = pvr_validate_draw_state(cmd_buffer);
-   /*
-    * G4P_LAYERREPLAY=1: the push constants this draw reads were uploaded by the validation (dirty above): their
-    * PVR_POLY_PC_LAYER word is set to each layer before its render is submitted
-    */
-   if (result == VK_SUCCESS)
-      state->current_sub_cmd->gfx.apple_poly_draws++;
-   if (result == VK_SUCCESS && layered && pvr_apple_layer_replay()) {
-      const struct pvr_push_constants *vpc = &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
-      struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
-      if (vpc->apple_map && vpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
-         uint32_t *w = (uint32_t *)((uint8_t *)vpc->apple_map + PVR_POLY_PC_LAYER);
-         util_dynarray_append(&gsub->apple_layer_words, w);
-         gsub->apple_layered_draws++;
+   for (uint32_t v = 0; v < nvp; v++) {
+      blk[(PVR_POLY_PC_VIEWPORT - PVR_POLY_PC_OFFSET) / 4] = v;
+      update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_POLY_PC_OFFSET, sizeof(blk),
+                            blk);
+      if (nvp > 1) {
+         dyn->vp.viewports[0] = vp_copy[v];
+         dyn->vp.scissors[0] = sc_copy[v];
+         dyn->vp.viewport_count = 1;
+         dyn->vp.scissor_count = 1;
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
       }
+      state->dirty.isp_userpass = true;
+      pvr_update_draw_state(state, &draw_state);
+      result = pvr_validate_draw_state(cmd_buffer);
+      /*
+       * G4P_LAYERREPLAY=1: the push constants this draw reads were uploaded by the validation (dirty above): their
+       * PVR_POLY_PC_LAYER word is set to each layer before its render is submitted
+       */
+      if (result == VK_SUCCESS)
+         state->current_sub_cmd->gfx.apple_poly_draws++;
+      if (result == VK_SUCCESS && layered && pvr_apple_layer_replay()) {
+         const struct pvr_push_constants *vpc = &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
+         struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
+         if (vpc->apple_map && vpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
+            uint32_t *w = (uint32_t *)((uint8_t *)vpc->apple_map + PVR_POLY_PC_LAYER);
+            util_dynarray_append(&gsub->apple_layer_words, w);
+            gsub->apple_layered_draws++;
+         }
+      }
+      if (result == VK_SUCCESS)
+         pvr_apple_poly_emit_index_list(cmd_buffer, &state->current_sub_cmd->gfx, rast_topo,
+                                        hw_indexed ? PVR_DEV_ADDR(gp.output_index_buffer + 4ull * gp.draw.first_index)
+                                                   : PVR_DEV_ADDR_INVALID,
+                                        gp.draw.index_count, gp.draw.instance_count);
    }
-   if (result == VK_SUCCESS)
-      pvr_apple_poly_emit_index_list(cmd_buffer, &state->current_sub_cmd->gfx, rast_topo,
-                                     hw_indexed ? PVR_DEV_ADDR(gp.output_index_buffer + 4ull * gp.draw.first_index)
-                                                : PVR_DEV_ADDR_INVALID,
-                                     gp.draw.index_count, gp.draw.instance_count);
+   if (nvp > 1) {
+      for (uint32_t v = 0; v < nvp; v++) {
+         dyn->vp.viewports[v] = vp_copy[v];
+         dyn->vp.scissors[v] = sc_copy[v];
+      }
+      dyn->vp.viewport_count = saved_vp_count;
+      dyn->vp.scissor_count = saved_sc_count;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
+   }
 
    /* the application's state back for the next draw */
    dyn->ia.primitive_topology = saved_topo;
