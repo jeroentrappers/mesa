@@ -10996,9 +10996,13 @@ static uint64_t pvr_apple_poly_alloc_dumped(struct pvr_cmd_buffer *cmd_buffer, u
 /* per-draw buffers above this are not allocated: the draw is dropped (logged) */
 #define PVR_APPLE_POLY_MAX_BUFFER (64ull << 20)
 
-/* per patch at tessellation level 64: the tessellator's indices and domain points, worst case (quads) */
-#define PVR_APPLE_TESS_PATCH_HEAP (160u << 10)
-#define PVR_APPLE_TESS_HEAP_MAX (48ull << 20)
+/*
+ * 2026-12-05: the tessellation heap, one per command buffer, shared by its tessellated draws (as honeykrisp's device
+ * heap, reset per command buffer): the GPU allocates each draw's indices and domain points from it, so a draw takes
+ * what its tessellation levels need instead of a worst case per patch (160 KiB at level 64: primitive_discard's 729
+ * patches were dropped). The prefix sum culls a draw that would not fit (pvr_poly.cl). G4P_TESSHEAPMB=n: its size.
+ */
+#define PVR_APPLE_TESS_HEAP_DEFAULT_MB 32u
 
 /* a poly driver kernel (pvr_poly.cl) into the pre-pass: its arguments as push constants from 0, scratch if it has */
 static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd *pre, const char *name,
@@ -11256,8 +11260,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    const uint64_t unrolled = (uint64_t)patches * instances;
    if (!unrolled)
       return true;
-   const uint64_t heap_B = MIN2(unrolled * PVR_APPLE_TESS_PATCH_HEAP, PVR_APPLE_TESS_HEAP_MAX);
-   if ((uint64_t)count * instances > 65535 || unrolled > 65535 || unrolled * PVR_APPLE_TESS_PATCH_HEAP > heap_B) {
+   if ((uint64_t)count * instances > 65535 || unrolled > 65535) {
       mesa_loge("apple-g4p: tessellation draw dropped: %u vertices x %u instances (%" PRIu64 " patches)", count,
                 instances, unrolled);
       return true;
@@ -11294,28 +11297,42 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
 
    /* the tessellation parameters (hk_upload_tess_params) */
    struct poly_tess_params tp = { 0 };
-   struct pvr_suballoc_bo *heap_bo = NULL, *heap_struct_bo = NULL;
-   const uint64_t heap_mem =
-      pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, heap_B, &heap_bo) == VK_SUCCESS
-         ? heap_bo->dev_addr.addr
-         : 0;
-   const struct poly_heap heap = { .base = heap_mem, .bottom = 0, .size = (uint32_t)heap_B };
-   const uint64_t heap_addr = pvr_arch_cmd_buffer_upload_general(cmd_buffer, &heap, sizeof(heap), &heap_struct_bo) ==
-                                    VK_SUCCESS
-                                 ? heap_struct_bo->dev_addr.addr
-                                 : 0;
+   struct pvr_suballoc_bo *heap_struct_bo = NULL;
+   if (!state->apple_tess_heap) {
+      const uint64_t mb = getenv("G4P_TESSHEAPMB") ? strtoull(getenv("G4P_TESSHEAPMB"), NULL, 0)
+                                                   : PVR_APPLE_TESS_HEAP_DEFAULT_MB;
+      const uint64_t bytes = CLAMP(mb, 1, 1024) << 20;
+      struct pvr_suballoc_bo *bo = NULL;
+      if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, bytes, &bo) == VK_SUCCESS) {
+         /* the index list's address word is patched as a low word plus the first index: within one 4 GiB block */
+         if ((bo->dev_addr.addr >> 32) != ((bo->dev_addr.addr + bytes - 1) >> 32)) {
+            mesa_loge("apple-g4p: the tessellation heap crosses a 4 GiB boundary: tessellated draws dropped");
+         } else {
+            const struct poly_heap h = { .base = bo->dev_addr.addr, .bottom = 0, .size = (uint32_t)bytes };
+            if (pvr_arch_cmd_buffer_upload_general(cmd_buffer, &h, sizeof(h), &heap_struct_bo) == VK_SUCCESS) {
+               state->apple_tess_heap = heap_struct_bo->dev_addr.addr;
+               state->apple_tess_heap_mem = bo->dev_addr.addr;
+               state->apple_tess_heap_B = (uint32_t)bytes;
+               state->apple_tess_heap_bo = bo;
+            }
+         }
+      }
+   }
+   struct pvr_suballoc_bo *heap_bo = state->apple_tess_heap_bo;
+   const uint64_t heap_mem = state->apple_tess_heap_mem, heap_addr = state->apple_tess_heap;
+   const uint64_t heap_B = state->apple_tess_heap_B;
    struct pvr_suballoc_bo *blob_bo;
    const uint64_t blob_B = unrolled * (p->tcs_stride_B + 8) + 5 * 4;
    if (!heap_mem || !heap_addr || !ro_sink || !vp.output_buffer ||
        pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, blob_B, &blob_bo) != VK_SUCCESS)
       return true;
    const uint64_t blob = blob_bo->dev_addr.addr;
-   if (getenv("G4P_TESSDUMP") && pvr_apple_tess_ndumps + 3 <= ARRAY_SIZE(pvr_apple_tess_dumps)) {
+   if (getenv("G4P_TESSDUMP") && pvr_apple_tess_ndumps + 2 <= ARRAY_SIZE(pvr_apple_tess_dumps)) {
       const struct {
          struct pvr_suballoc_bo *bo;
          uint64_t bytes;
          const char *name;
-      } d[] = { { heap_bo, heap_B, "heap" }, { heap_struct_bo, sizeof(heap), "heapst" }, { blob_bo, blob_B, "blob" } };
+      } d[] = { { heap_bo, heap_B, "heap" }, { blob_bo, blob_B, "blob" } };
       for (unsigned i = 0; i < ARRAY_SIZE(d); i++) {
          pvr_apple_tess_dumps[pvr_apple_tess_ndumps].map = pvr_bo_suballoc_get_map_addr(d[i].bo);
          pvr_apple_tess_dumps[pvr_apple_tess_ndumps].addr = d[i].bo->dev_addr.addr;
@@ -11464,6 +11481,14 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
       struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
       gsub->apple_poly_draws++;
       pvr_apple_poly_emit_index_list(cmd_buffer, gsub, rast_topo, PVR_DEV_ADDR(heap_mem), 0, 1);
+      /* the draw's first index in the shared heap (out_draws[2], the prefix sum's): into the address's low word */
+      const struct pvr_apple_count_patch ap = {
+         .word = (uint32_t *)gsub->control_stream.next - 2,
+         .src = (const uint32_t *)((const uint8_t *)pvr_bo_suballoc_get_map_addr(blob_bo) + (tp.out_draws - blob)) + 2,
+         .mul = 4,
+         .base = (uint32_t)heap_mem,
+      };
+      util_dynarray_append(&gsub->apple_count_patches, ap);
       /* INDEX_LIST2 (the count) is the last word written for a one-instance draw */
       const struct pvr_apple_count_patch cp = {
          .word = (uint32_t *)gsub->control_stream.next - 1,

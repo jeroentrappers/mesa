@@ -481,6 +481,10 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
 
    /* apple-g4p (2026-12-04, M6): index counts the render's compute pre-pass wrote (tessellation) */
    util_dynarray_foreach (&sub_cmd->apple_count_patches, struct pvr_apple_count_patch, cp) {
+      if (cp->mul) {
+         *cp->word = cp->base + *(volatile const uint32_t *)cp->src * cp->mul;
+         continue;
+      }
       const int64_t v = (int64_t)*(volatile const uint32_t *)cp->src + cp->bias;
       *cp->word = (uint32_t)MAX2(v, 0);
       if (getenv("G4P_POLYDBG"))

@@ -1450,13 +1450,31 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    nir_shader *tcs = stages[MESA_SHADER_TESS_CTRL];
    nir_shader *tes = stages[MESA_SHADER_TESS_EVAL];
    nir_shader *gs = stages[MESA_SHADER_GEOMETRY];
+   bool gs_passthrough = false;
    unsigned n = 0;
+   /*
+    * 2026-12-05: Vulkan lets the TCS declare the tessellation modes instead of the TES; poly's TES lowering reads
+    * them from the TES (gl_TessCoord.z for triangles, points): the TCS's where the TES leaves them unspecified
+    * (tessellation.tesscoord.*_execution_mode_in_tesc)
+    */
+   if (tcs && tes) {
+      struct shader_info *t = &tes->info;
+      const struct shader_info *c = &tcs->info;
+      if (t->tess._primitive_mode == TESS_PRIMITIVE_UNSPECIFIED)
+         t->tess._primitive_mode = c->tess._primitive_mode;
+      if (t->tess.spacing == TESS_SPACING_UNSPECIFIED)
+         t->tess.spacing = c->tess.spacing;
+      t->tess.ccw |= c->tess.ccw;
+      t->tess.point_mode |= c->tess.point_mode;
+   }
    struct pvr_poly_static_state st = { -1, -1, false, 0 };
 
    if (tes && !gs && !getenv("G4P_NOTESPASSGS")) {
       nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
-      if (tes->info.writes_memory) {
+      /* G4P_TESPASSALL=1 (test): the passthrough GS behind every TES */
+      if (tes->info.writes_memory || getenv("G4P_TESPASSALL")) {
          gs = pvr_poly_passthrough_gs_for(tes, tcs);
+         gs_passthrough = true;
          if (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG"))
             mesa_loge("g4p poly: the TES writes memory: a passthrough GS behind it (TES as compute)");
       }
@@ -1582,6 +1600,16 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
             if (rv->n < ARRAY_SIZE(rv->gs_vars))
                rv->gs_vars[rv->n++] = nir_variable_clone(var, gs);
          }
+      }
+      /*
+       * 2026-12-05: the passthrough GS writes its outputs with store_output; the TES's variables on it only describe
+       * the rast VS's outputs (rv above). Left on the shader, output lowering copied them (never written: undefined)
+       * over the stored values at every vertex: the rast VS's position and varyings were undefined
+       * (tessellation.user_defined_io, primitive_discard: nothing drawn)
+       */
+      if (gs_passthrough) {
+         nir_foreach_shader_out_variable_safe (var, gs)
+            exec_node_remove(&var->node);
       }
 
       const unsigned invocations = gs->info.gs.invocations;

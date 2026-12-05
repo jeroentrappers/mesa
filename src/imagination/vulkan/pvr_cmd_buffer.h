@@ -162,6 +162,12 @@ struct pvr_apple_count_patch {
    uint32_t *word;
    const uint32_t *src;
    int32_t bias; /* added to *src, clamped at 0 (VDMCTRL_INDEX_LIST3 holds the instance count - 1) */
+   /*
+    * 2026-12-05: mul != 0: an address word instead, base + *src * mul (VDMCTRL_INDEX_LIST1, the low word of the index
+    * buffer address: a tessellated draw's first index in the command buffer's shared heap)
+    */
+   uint32_t mul;
+   uint32_t base;
 };
 
 /*
@@ -727,6 +733,14 @@ struct pvr_cmd_buffer_state {
    uint32_t pds_compute_descriptor_data_offset;
    /* apple-g4p (2026-12-01): the dispatch's workgroup count, for the compute spill buffer (pco apple_spill_group_bytes) */
    uint64_t apple_cs_groups;
+   /*
+    * apple-g4p (2026-12-05): the tessellation heap every tessellated draw of this command buffer allocates from on
+    * the GPU (poly_heap at apple_tess_heap, its memory at apple_tess_heap_mem): 0 until the first such draw
+    */
+   uint64_t apple_tess_heap;
+   uint64_t apple_tess_heap_mem;
+   uint32_t apple_tess_heap_B;
+   struct pvr_suballoc_bo *apple_tess_heap_bo;
 };
 
 /* Do not change this. This is the format used for the depth_bias_array

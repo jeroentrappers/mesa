@@ -116,6 +116,21 @@ pvr_poly_prefix_sum_tess(global struct poly_tess_params *p,
       p->counts[i] = total;
    }
 
+   /*
+    * apple-g4p (2026-12-05): the heap is the command buffer's, shared by its tessellated draws. A draw whose indices
+    * and domain points might not fit is culled: every patch's first tessellation factor 0 (the writing pass then
+    * draws nothing for it and allocates nothing), no indices. A patch of c indices has at most c + 4 points (8 bytes
+    * each); every allocation over-allocates its 16-byte alignment.
+    */
+   uint64_t need_B = (uint64_t)total * 12 + 16 + (uint64_t)p->nr_patches * 48;
+   if ((uint64_t)p->heap->bottom + need_B > p->heap->size) {
+      for (uint i = 0; i < p->nr_patches; ++i) {
+         p->tcs_buffer[i * p->tcs_stride_el] = 0.0f;
+         p->counts[i] = 0;
+      }
+      total = 0;
+   }
+
    /* Allocate 4-byte indices */
    uint32_t elsize_B = sizeof(uint32_t);
    uint32_t size_B = total * elsize_B;
