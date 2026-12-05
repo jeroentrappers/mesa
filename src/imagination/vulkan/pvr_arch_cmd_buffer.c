@@ -11260,6 +11260,20 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    const uint64_t unrolled = (uint64_t)patches * instances;
    if (!unrolled)
       return true;
+   /*
+    * 2026-12-05: a draw of more instances than one dispatch grid takes runs as several draws of fewer instances, the
+    * base instance advanced (tessellation.misc_draw.tess_factor_barrier_bug: 524288 instances of one patch)
+    */
+   if (instances > 1 && patches && ((uint64_t)count * instances > 65535 || unrolled > 65535) &&
+       (uint64_t)count <= 65535 && patches <= 65535) {
+      const uint32_t chunk = MIN2(65535 / count, 65535 / patches);
+      for (uint32_t i = 0; i < instances; i += chunk) {
+         if (!pvr_apple_poly_tess_draw(cmd_buffer, p, indexed, count, MIN2(chunk, instances - i), first, vertex_offset,
+                                       first_instance + i))
+            return false;
+      }
+      return true;
+   }
    if ((uint64_t)count * instances > 65535 || unrolled > 65535) {
       mesa_loge("apple-g4p: tessellation draw dropped: %u vertices x %u instances (%" PRIu64 " patches)", count,
                 instances, unrolled);
