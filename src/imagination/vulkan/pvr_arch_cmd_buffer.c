@@ -11430,10 +11430,19 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    const VkPrimitiveTopology saved_topo = dyn->ia.primitive_topology;
    const bool saved_restart = dyn->ia.primitive_restart_enable;
    const VkIndexType saved_itype = state->index_buffer_binding.type;
+   const VkFrontFace saved_ff = dyn->rs.front_face;
    const struct pvr_cmd_buffer_draw_state draw_state = { .draw_indexed = true };
 
    update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_POLY_PC_OFFSET, sizeof(blk),
                          blk);
+   /*
+    * 2026-12-05: the front face flipped by the domain's winding (as honeykrisp's cull state for tessellation
+    * without a GS): poly's tessellator emits its triangles in one orientation (tessellation.winding: every ccw case
+    * failed, every cw one passed). G4P_TESSFFOLD=1: as before.
+    */
+   if (!getenv("G4P_TESSFFOLD") && (p->tess_ccw ^ (dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT)))
+      dyn->rs.front_face = saved_ff == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                                               : VK_FRONT_FACE_CLOCKWISE;
    dyn->ia.primitive_topology = rast_topo;
    dyn->ia.primitive_restart_enable = false;
    state->index_buffer_binding.type = VK_INDEX_TYPE_UINT32;
@@ -11459,6 +11468,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    dyn->ia.primitive_topology = saved_topo;
    dyn->ia.primitive_restart_enable = saved_restart;
    state->index_buffer_binding.type = saved_itype;
+   dyn->rs.front_face = saved_ff;
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
