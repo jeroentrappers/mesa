@@ -1414,10 +1414,27 @@ static nir_shader *pvr_poly_passthrough_gs_for(nir_shader *tes, const nir_shader
       key->output_components[i] = n ? n : 4;
       key->output_types[i] = nir_type_uint32;
    }
+   /* the TES variables' types per slot (their clones go on the GS below: a store's type must match its variable's) */
+   nir_foreach_shader_out_variable (var, tes) {
+      const struct glsl_type *t = glsl_without_array(var->type);
+      if (var->data.location < 0 || glsl_get_bit_size(t) != 32)
+         continue;
+      const nir_alu_type at = nir_get_nir_type_for_glsl_base_type(glsl_get_base_type(t));
+      const unsigned slots = glsl_count_attribute_slots(var->type, false);
+      for (unsigned k = 0; k < slots && var->data.location + k < NUM_TOTAL_VARYING_SLOTS; k++)
+         key->output_types[var->data.location + k] = at;
+   }
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, tes->options, "passthrough gs");
    poly_nir_passthrough_gs(&b, key);
    b.shader->info.next_stage = MESA_SHADER_FRAGMENT;
+   /*
+    * the TES's output variables (types, locations, interpolation) on the GS: the rast VS's outputs are made from the
+    * GS's variables (pvr_poly_rast_vars); without them the FS's inputs matched nothing and read 0
+    * (tessellation.user_defined_io: every image black)
+    */
+   nir_foreach_shader_out_variable (var, tes)
+      nir_shader_add_variable(b.shader, nir_variable_clone(var, b.shader));
    return b.shader;
 }
 

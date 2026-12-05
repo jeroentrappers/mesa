@@ -11103,7 +11103,7 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
                                 PVR_APPLE_TESSGS_VB_CAP);
    struct poly_vertex_params tvp;
    poly_vertex_params_init(&tvp, p->tes_outputs, wg);
-   tvp.output_buffer = pvr_apple_poly_alloc(cmd_buffer, vb_cap);
+   tvp.output_buffer = pvr_apple_poly_alloc_dumped(cmd_buffer, vb_cap);
 
    struct poly_geometry_params gp;
    poly_geometry_params_init(&gp, gs_in, wg);
