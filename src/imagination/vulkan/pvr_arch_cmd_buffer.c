@@ -10766,6 +10766,15 @@ static void pvr_apple_poly_dispatch_patched(struct pvr_cmd_buffer *cmd_buffer,
    state->dirty.compute_pipeline_binding = true;
    state->max_shared_regs = pre->compute.num_shared_regs;
 
+   /*
+    * 2026-12-05: each dispatch of the emulation reads what the previous ones wrote (VS -> TCS -> counting -> prefix
+    * sum -> writing pass): a compute fence before it, as a compute -> compute pipeline barrier does. Without it the
+    * CDM overlaps them: the quad writing pass read the index buffer address before the prefix sum stored it and wrote
+    * its indices at 0 + offset (shader_input_output.barrier; tessellation.common_edge with 8+ workgroups).
+    * G4P_NOPOLYFENCE=1: none (as before).
+    */
+   if (!getenv("G4P_NOPOLYFENCE"))
+      pvr_arch_compute_generate_fence(cmd_buffer, &pre->compute, false);
    pre->compute.apple_last_kernel3 = NULL;
    pvr_cmd_dispatch_into(cmd_buffer, &pre->compute, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, grid);
    if (grid_src && pre->compute.apple_last_kernel3) {
@@ -11009,14 +11018,12 @@ static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, st
       update_push_constants(&pc, ki.scratch_pc, 8, &scratch);
    }
    /*
-    * 2026-12-05: a driver kernel's workgroups in batches of at most 4, the base in its group-base push constant. The
-    * quad tessellator (16 patches: tessellation.common_edge.quads_*) corrupted its pointers and stored near address 0
-    * with 8 or more workgroups of a pass in one dispatch, never with 7 or fewer; batching the writing pass alone (the
-    * one with memory homes) was not enough, the counting pass needs it too. Not the spill buffer's size, not the spill
-    * store / reload ordering (waits on every group did not help); cause open (re/GPU-GS-TESS-PLAN.md).
-    * G4P_TESSBATCH=k: batches of k (0: one dispatch as before).
+    * 2026-12-05: a driver kernel's workgroups can be dispatched in batches, the base in its group-base push constant.
+    * Batches of 4 were the workaround for the quad tessellator storing near address 0 with 8+ workgroups; the cause
+    * was the missing fence between the emulation's dispatches (pvr_apple_poly_dispatch_patched), so one dispatch
+    * again. G4P_TESSBATCH=k: batches of k (test).
     */
-   const uint32_t batch = getenv("G4P_TESSBATCH") ? (uint32_t)atoi(getenv("G4P_TESSBATCH")) : 4u;
+   const uint32_t batch = getenv("G4P_TESSBATCH") ? (uint32_t)atoi(getenv("G4P_TESSBATCH")) : 0u;
    if (ki.group_base_pc && batch && groups > batch) {
       const uint32_t k = batch;
       for (uint32_t g = 0; g < groups; g += k) {
