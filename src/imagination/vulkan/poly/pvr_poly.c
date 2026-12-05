@@ -1404,6 +1404,9 @@ static nir_shader *pvr_poly_passthrough_gs_for(nir_shader *tes, const nir_shader
                : mode == TESS_PRIMITIVE_ISOLINES        ? MESA_PRIM_LINES
                                                         : MESA_PRIM_TRIANGLES;
    key->outputs = tes->info.outputs_written;
+   /* G4P_NOPASSPRIMID=1 (experiment): gl_PrimitiveID (no variable on the TES) not passed through */
+   if (getenv("G4P_NOPASSPRIMID"))
+      key->outputs &= ~VARYING_BIT_PRIMITIVE_ID;
    key->clip_distance_array_size = tes->info.clip_distance_array_size;
    key->cull_distance_array_size = tes->info.cull_distance_array_size;
    for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {

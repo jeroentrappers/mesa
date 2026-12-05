@@ -11116,7 +11116,7 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
    uint64_t ib_cap = 0;
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       ib_cap = MIN2(MAX2(vb_cap / out_B / vpp * MAX2(p->gs_max_indices, 1u) * 4, 64ull << 10), PVR_APPLE_TESSGS_IB_CAP);
-      gp.output_index_buffer = pvr_apple_poly_alloc(cmd_buffer, ib_cap);
+      gp.output_index_buffer = pvr_apple_poly_alloc_dumped(cmd_buffer, ib_cap);
    } else if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
       uint32_t idx[ARRAY_SIZE(p->gs_topology)];
       for (unsigned i = 0; i < p->gs_max_indices && i < ARRAY_SIZE(idx); i++)

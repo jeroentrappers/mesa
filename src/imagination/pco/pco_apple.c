@@ -1552,7 +1552,16 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          return false;
       }
       const unsigned lo = hw_reg(e, addr);
-      const pco_ref dref = group_src(igrp, instr->src[0]);
+      pco_ref dref = group_src(igrp, instr->src[0]);
+      /*
+       * 2026-12-05: the data from the address vector's tail when it carries it (Rogue's st form: address, then
+       * data): pco_ra's vector spilling rebuilds each reader of a spilled vector separately, and the rebuild of src[0]
+       * was dead to Rogue's encoding (it reads the address vector), so src[0] named registers nothing wrote (a
+       * TES-as-compute's gl_Position: x right, y / z / w stale; tessellation.user_defined_io black).
+       * G4P_STDATAS0=1: src[0] as before.
+       */
+      if (pco_ref_is_reg(addr) && pco_ref_get_chans(addr) >= 2 + count && !ref_has_mods(addr) && !getenv("G4P_STDATAS0"))
+         dref = pco_ref_chans(pco_ref_offset(addr, 2), count);
       /*
        * 2026-11-28: vertex / fragment, the address pair at or past r31 (fragment tile-buffer stores in large
        * programs): copied into a pair below r32 (scratch or borrowed), stepped by 4 a word
