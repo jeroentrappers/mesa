@@ -534,6 +534,22 @@ static unsigned pvr_poly_type_size(const struct glsl_type *type, UNUSED bool bin
 }
 
 /* I/O variables to intrinsics, as poly's passes take them (io semantics); the variables go */
+/*
+ * 2026-12-05: pco has the instance ID include the base instance (instance_id_includes_base_index: the VDM's), so
+ * gl_InstanceIndex is a bare load_instance_id; the VS as compute gets the dispatch's instance ID, without it. The
+ * application's reads get the base added here, before poly's passes add their own (raw) instance ID reads for the
+ * output buffer's layout (tessellation.misc_draw.non_zero_vertex_instance: gl_InstanceIndex 0 instead of 1)
+ */
+static bool pvr_poly_add_base_instance(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_instance_id)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *sum = nir_iadd(b, &intr->def, nir_load_base_instance(b));
+   nir_def_rewrite_uses_after(&intr->def, sum);
+   return true;
+}
+
 static void pvr_poly_lower_io(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -542,6 +558,8 @@ static void pvr_poly_lower_io(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    /* system value variables to intrinsics now: poly's passes rewrite the intrinsics (vertex / instance IDs) */
    NIR_PASS(_, nir, nir_lower_system_values);
+   if (nir->info.stage == MESA_SHADER_VERTEX && nir->options->instance_id_includes_base_index)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, pvr_poly_add_base_instance, nir_metadata_control_flow, NULL);
    nir_shader_gather_info(nir, impl);
 
    if (nir->info.stage != MESA_SHADER_TESS_CTRL)
