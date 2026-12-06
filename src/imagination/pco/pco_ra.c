@@ -417,7 +417,16 @@ static unsigned apple_reload_busy_dst(pco_instr *instr)
  */
 static bool apple_dst_after_srcs(const pco_instr *instr)
 {
-   return instr->op == PCO_OP_ADD64_32 || instr->op == PCO_OP_IMADD64;
+   if (instr->op == PCO_OP_ADD64_32 || instr->op == PCO_OP_IMADD64)
+      return true;
+   /*
+    * 2026-12-06 (G4P_SELREUSE=1 experiment): a select group (pco_apple.c enc_movc_group) reads its values into its
+    * own scratch and writes the destination last, in its final movc, outside fragment programs (their pair form
+    * writes the destination first): a spilled select's definition may take a source's reload register (soft-fp64's
+    * three-way selects found none free: "no free reload register ... op bcsel")
+    */
+   return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) && getenv("G4P_SELREUSE") &&
+          instr->parent_func->parent_shader->stage != MESA_SHADER_FRAGMENT;
 }
 
 /* apple-g4p: the reload registers r0..r2 an instruction already uses as a source or a destination */
