@@ -3927,7 +3927,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_NOPOLYFENCE", "G4P_MULTIVP", "G4P_NOMULTIVP", "G4P_NOVPTGT", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_NOTESPASSGS", "G4P_NOPASSPRIMID", "G4P_TESSHEAPMB",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_NOPOLYFENCE", "G4P_MULTIVP", "G4P_NOMULTIVP", "G4P_NOTESRETRY", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_NOVPTGT", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_NOTESPASSGS", "G4P_NOPASSPRIMID", "G4P_TESSHEAPMB",
    };
    extern char **environ;
    const char *vars[256];
@@ -4897,6 +4897,26 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
                                           allocator,
                                           gfx_pipeline,
                                           &state);
+   /*
+    * apple-g4p (2026-12-05): a tessellation pipeline (no GS) whose TES as the rast VS was refused (its outputs past
+    * the registers: a vertex program cannot spill to memory) is compiled again with the TES as compute behind the
+    * passthrough GS (tessellation.tess_io.max_in_out). G4P_NOTESRETRY=1: not.
+    */
+   bool has_tes = false, has_gs = false;
+   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      has_tes |= pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+      has_gs |= pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_GEOMETRY_BIT;
+   }
+   if (result == VK_ERROR_INITIALIZATION_FAILED && has_tes && !has_gs && pvr_apple_polytess() &&
+       !getenv("G4P_NOTESRETRY")) {
+      pvr_poly_pipeline_destroy(device, allocator, gfx_pipeline);
+      gfx_pipeline->apple_stub = false; /* the refused attempt's stand-in mark */
+      pvr_poly_force_tes_passthrough = true;
+      result = pvr_graphics_pipeline_compile(device, cache, pCreateInfo, allocator, gfx_pipeline, &state);
+      pvr_poly_force_tes_passthrough = false;
+      mesa_loge("g4p poly: tessellation pipeline compiled again with the TES as compute: %s",
+                result == VK_SUCCESS ? "created" : "still refused");
+   }
    if (result != VK_SUCCESS)
       goto err_pipeline_finish;
 

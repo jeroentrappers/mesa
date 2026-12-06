@@ -299,8 +299,10 @@ static void pvr_physical_device_get_supported_features(
       .shaderClipDistance = true,
       .shaderCullDistance = true,
       .shaderFloat64 = false,
-      .shaderInt64 = false,
-      .shaderInt16 = false,
+      /* apple-g4p (2026-12-06): G4P_INT64=1 (experiment): 64-bit integers, lowered to 32-bit pairs (nir_lower_int64) */
+      .shaderInt64 = getenv("G4P_INT64") != NULL,
+      /* apple-g4p (2026-12-06): G4P_INT16=1 (experiment): 16-bit integers, widened to 32 bits */
+      .shaderInt16 = getenv("G4P_INT16") != NULL,
       .shaderResourceResidency = false,
       .shaderResourceMinLod = false,
       .sparseBinding = false,
@@ -319,7 +321,7 @@ static void pvr_physical_device_get_supported_features(
       .storageBuffer16BitAccess = false,
       .uniformAndStorageBuffer16BitAccess = false,
       .storagePushConstant16 = false,
-      .storageInputOutput16 = false,
+      .storageInputOutput16 = getenv("G4P_INT16") != NULL, /* apple-g4p (2026-12-06, experiment) */
       .variablePointers = false,
       .protectedMemory = false,
       .samplerYcbcrConversion = true,
@@ -332,7 +334,7 @@ static void pvr_physical_device_get_supported_features(
       .storagePushConstant8 = false,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
-      .shaderFloat16 = false,
+      .shaderFloat16 = getenv("G4P_F16") != NULL, /* apple-g4p (2026-12-06, experiment): computed in 32 bits */
       .shaderInt8 = false,
       .descriptorIndexing = false,
       .shaderInputAttachmentArrayDynamicIndexing = true,

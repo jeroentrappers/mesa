@@ -792,6 +792,9 @@ static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *da
    if (bits <= 1 || bits >= 32)
       return 0;
    t = nir_alu_type_get_base_type(t);
+   /* apple-g4p (2026-12-06, G4P_F16=1 experiment): 16-bit float arithmetic in 32 bits too (shaderFloat16) */
+   if (t == nir_type_float && bits == 16 && getenv("G4P_F16"))
+      return 32;
    return t == nir_type_int || t == nir_type_uint ? 32 : 0;
 }
 

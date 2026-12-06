@@ -2190,10 +2190,16 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
               (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | rs << 2) << 8), 0x0120, 0x0460);
          return true;
       }
+      /*
+       * 2026-12-06: rpt 1 (a single f2f16, shaderFloat16 in 32 bits): the low half only, the same form. With
+       * G4P_F16, pco's round-toward-zero f2f16 takes it too (the form rounds to nearest: Vulkan leaves f2f16's
+       * rounding to the implementation)
+       */
+      const unsigned nh = MAX2(igrp->hdr.rpt, 1u);
       if (pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT) != PCO_PCK_FMT_F16F16 ||
-          igrp->hdr.rpt != 2 || pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) ||
-          pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) || !dst || rs > APPLE_MAX_REG - 1 ||
-          pco_ref_get_chans(igrp->srcs.s[2]) < 2)
+          nh > 2 || (pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && !getenv("G4P_F16")) ||
+          pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) || !dst || rs + nh - 1 > APPLE_MAX_REG ||
+          pco_ref_get_chans(igrp->srcs.s[2]) < nh)
          return false;
       /* halves: dest word 0x?3xx | 2d (+1 for the high half), the 16-bit index of the 32-bit register d */
       if (getenv("G4P_PCKDELAY") && e->nscratch <= APPLE_MAX_REG) {
@@ -2201,7 +2207,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          enc_mov_imm(e, reg_word(e, e->nscratch), 0);
          e->max_temp = MAX2(e->max_temp, e->nscratch + 1);
       }
-      for (unsigned h = 0; h < 2; h++)
+      for (unsigned h = 0; h < nh; h++)
          EMIT(e, e->fs ? 0x0189 : 0x1189, (uint16_t)(dst + h), (uint16_t)(0x01 | (0x01 | (rs + h) << 2) << 8), 0x01a0,
               0x0b44, 0x0070);
       return true;

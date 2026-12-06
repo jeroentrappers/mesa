@@ -142,6 +142,12 @@ gl_varying_slot pvr_poly_primitive_id_slot(uint64_t outputs_written);
 void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot);
 gl_varying_slot pvr_poly_link_fs_layer(nir_shader *rast, nir_shader *fs);
 
+/*
+ * apple-g4p (2026-12-05): set (per thread) while a tessellation pipeline is compiled again after its TES as the rast
+ * VS was refused: the TES runs as compute (it spills to memory) behind the passthrough GS
+ */
+extern __thread bool pvr_poly_force_tes_passthrough;
+
 unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                                  const struct vk_graphics_pipeline_state *state,
                                  struct pvr_poly_variant out[PVR_POLY_MAX_VARIANTS],

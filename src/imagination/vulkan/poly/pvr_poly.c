@@ -801,13 +801,19 @@ static bool pvr_poly_lower_global(nir_builder *b, nir_intrinsic_instr *intr, UNU
       nir_def *addr = nir_unpack_64_2x32(b, intr->src[0].ssa);
       const unsigned nc = intr->def.num_components, bits = intr->def.bit_size;
       if (bits < 32) {
-         /* 8 / 16-bit (index buffers): the dword around it, shifted (pco's global loads are 32-bit) */
-         assert(nc == 1);
-         nir_def *a64 = intr->src[0].ssa;
-         nir_def *sh = nir_imul_imm(b, nir_iand_imm(b, nir_u2u32(b, a64), 3), 8);
-         nir_def *w = nir_load_global_2x32(b, 1, 32, nir_unpack_64_2x32(b, nir_iand_imm(b, a64, ~3ull)),
-                                           .access = nir_intrinsic_access(intr), .align_mul = 4);
-         nir_def_replace(&intr->def, nir_u2uN(b, nir_ushr(b, w, sh), bits));
+         /*
+          * 8 / 16-bit (index buffers; 16-bit varyings, 2026-12-06: vectors): each component from the dword around
+          * it, shifted (pco's global loads are 32-bit)
+          */
+         nir_def *c[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned i = 0; i < nc; i++) {
+            nir_def *a64 = nir_iadd_imm(b, intr->src[0].ssa, i * bits / 8);
+            nir_def *sh = nir_imul_imm(b, nir_iand_imm(b, nir_u2u32(b, a64), 3), 8);
+            nir_def *w = nir_load_global_2x32(b, 1, 32, nir_unpack_64_2x32(b, nir_iand_imm(b, a64, ~3ull)),
+                                              .access = nir_intrinsic_access(intr), .align_mul = 4);
+            c[i] = nir_u2uN(b, nir_ushr(b, w, sh), bits);
+         }
+         nir_def_replace(&intr->def, nir_vec(b, c, nc));
          return true;
       }
       const bool wide = bits == 64;
@@ -833,15 +839,21 @@ static bool pvr_poly_lower_global(nir_builder *b, nir_intrinsic_instr *intr, UNU
       nir_def *addr = nir_unpack_64_2x32(b, intr->src[1].ssa);
       unsigned wm = nir_intrinsic_write_mask(intr);
       if (val->bit_size < 32) {
-         /* 8 / 16-bit: read-modify-write of the dword (not atomic: the kernels run one invocation) */
-         assert(val->num_components == 1);
-         nir_def *a64 = intr->src[1].ssa;
-         nir_def *a = nir_unpack_64_2x32(b, nir_iand_imm(b, a64, ~3ull));
-         nir_def *sh = nir_imul_imm(b, nir_iand_imm(b, nir_u2u32(b, a64), 3), 8);
-         nir_def *mask = nir_ishl(b, nir_imm_int(b, (int)BITFIELD_MASK(val->bit_size)), sh);
-         nir_def *w = nir_load_global_2x32(b, 1, 32, a, .align_mul = 4);
-         w = nir_ior(b, nir_iand(b, w, nir_inot(b, mask)), nir_ishl(b, nir_u2u32(b, val), sh));
-         nir_store_global_2x32(b, w, a, .write_mask = 1, .align_mul = 4);
+         /*
+          * 8 / 16-bit: read-modify-write of each written component's dword (not atomic: the kernels run one
+          * invocation; a variant's invocations write disjoint vertices)
+          */
+         for (unsigned i = 0; i < val->num_components; i++) {
+            if (!(wm & BITFIELD_BIT(i)))
+               continue;
+            nir_def *a64 = nir_iadd_imm(b, intr->src[1].ssa, i * val->bit_size / 8);
+            nir_def *a = nir_unpack_64_2x32(b, nir_iand_imm(b, a64, ~3ull));
+            nir_def *sh = nir_imul_imm(b, nir_iand_imm(b, nir_u2u32(b, a64), 3), 8);
+            nir_def *mask = nir_ishl(b, nir_imm_int(b, (int)BITFIELD_MASK(val->bit_size)), sh);
+            nir_def *w = nir_load_global_2x32(b, 1, 32, a, .align_mul = 4);
+            w = nir_ior(b, nir_iand(b, w, nir_inot(b, mask)), nir_ishl(b, nir_u2u32(b, nir_channel(b, val, i)), sh));
+            nir_store_global_2x32(b, w, a, .write_mask = 1, .align_mul = 4);
+         }
          nir_instr_remove(&intr->instr);
          return true;
       }
@@ -1462,6 +1474,8 @@ static nir_shader *pvr_poly_passthrough_gs_for(nir_shader *tes, const nir_shader
    return b.shader;
 }
 
+__thread bool pvr_poly_force_tes_passthrough;
+
 unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                                  const struct vk_graphics_pipeline_state *state,
                                  struct pvr_poly_variant out[PVR_POLY_MAX_VARIANTS],
@@ -1493,7 +1507,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    if (tes && !gs && !getenv("G4P_NOTESPASSGS")) {
       nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
       /* G4P_TESPASSALL=1 (test): the passthrough GS behind every TES */
-      if (tes->info.writes_memory || getenv("G4P_TESPASSALL")) {
+      if (tes->info.writes_memory || pvr_poly_force_tes_passthrough || getenv("G4P_TESPASSALL")) {
          gs = pvr_poly_passthrough_gs_for(tes, tcs);
          gs_passthrough = true;
          if (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG"))
