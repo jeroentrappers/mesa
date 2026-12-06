@@ -546,6 +546,7 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    } while (0)
 
 static bool apple_lower_f16_conv(nir_builder *b, nir_alu_instr *alu, UNUSED void *data);
+static bool apple_lower_scmp64(nir_builder *b, nir_alu_instr *alu, UNUSED void *data);
 
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
@@ -593,6 +594,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
        * apple-g4p (2026-12-06): 64-bit float ops the passes above made (fabs / compares / fmul of a lowered double)
        * in software again, before the 64-bit integer lowering (the driver's soft-fp64 hook, pvr_fp64.c)
        */
+      APPLE_OPT_PASS(nir_shader_alu_pass, apple_lower_scmp64, nir_metadata_control_flow, NULL);
       if (pco_lower_fp64_hook)
          APPLE_OPT_PASS(pco_lower_fp64_hook);
 
@@ -922,6 +924,37 @@ static bool apple_lower_f16_conv(nir_builder *b, nir_alu_instr *alu, UNUSED void
       }
    }
    nir_def_replace(&alu->def, r);
+   return true;
+}
+
+/*
+ * apple-g4p (2026-12-06): 64-bit slt / sge / seq / sne (step() of doubles) as b2f(compare) and 64-bit flrp as
+ * a + c * (b - a), which soft-fp64 lowers;
+ * left as they were they reached the encoder as 64-bit ops once pack_64_2x32_split stopped being lowered
+ */
+static bool apple_lower_scmp64(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   nir_op cmp;
+
+   if (alu->op == nir_op_flrp && alu->def.bit_size == 64) {	/* flrp(a, b, c) = a + c * (b - a) */
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *a = nir_ssa_for_alu_src(b, alu, 0), *bb = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *c = nir_ssa_for_alu_src(b, alu, 2);
+      nir_def_replace(&alu->def, nir_fadd(b, a, nir_fmul(b, c, nir_fsub(b, bb, a))));
+      return true;
+   }
+   switch (alu->op) {
+   case nir_op_slt: cmp = nir_op_flt; break;
+   case nir_op_sge: cmp = nir_op_fge; break;
+   case nir_op_seq: cmp = nir_op_feq; break;
+   case nir_op_sne: cmp = nir_op_fneu; break;
+   default: return false;
+   }
+   if (nir_src_bit_size(alu->src[0].src) != 64)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *c = nir_build_alu2(b, cmp, nir_ssa_for_alu_src(b, alu, 0), nir_ssa_for_alu_src(b, alu, 1));
+   nir_def_replace(&alu->def, nir_b2fN(b, c, alu->def.bit_size));
    return true;
 }
 
