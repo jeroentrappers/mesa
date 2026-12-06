@@ -7214,7 +7214,8 @@ static void pvr_compute_update_kernel_apple(
        * barrier hang (if it serializes the tasks of a workgroup, a waiting task never lets the next start).
        * G4P_TGBARSD=1: USC as for the other kernels.
        */
-      .sd_type = cs_data->common.shareds && !(cs_data->cs.apple_tgbar_kick && !getenv("G4P_TGBARSD"))
+      .sd_type = cs_data->common.shareds && !(cs_data->cs.apple_tgbar_kick && !getenv("G4P_TGBARSD")) &&
+                       !getenv("G4P_CSSDNONE")	/* 2026-12-06 probe: does SD USC serialize the clusters? */
                     ? ROGUE_CDMCTRL_SD_TYPE_USC
                     : ROGUE_CDMCTRL_SD_TYPE_NONE,
       .usc_unified_size = DIV_ROUND_UP(temps << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
