@@ -181,8 +181,9 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
       last_emit = nir_emitpix_pco(&b, state0, state1);
    }
 
-   assert(last_emit);
-   nir_intrinsic_set_freep(last_emit, true);
+   /* apple-g4p (2026-12-06): nothing to emit (no colour surfaces in this tile): an end-of-tile with no emitpix */
+   if (last_emit)
+      nir_intrinsic_set_freep(last_emit, true);
 
    /* Just return. */
    nir_jump(&b, nir_jump_return);

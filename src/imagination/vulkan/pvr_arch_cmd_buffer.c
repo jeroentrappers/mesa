@@ -1189,7 +1189,7 @@ static void pvr_setup_pbe_state(
    uint32_t view_index)
 {
    const struct pvr_image *image = pvr_image_view_get_image(iview);
-   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   const struct pvr_image_plane *plane = pvr_view_plane_const(image, iview->vk.aspects);
    uint32_t level_pitch = plane->mip_levels[iview->vk.base_mip_level].pitch;
 
    struct pvr_pbe_surf_params surface_params;
@@ -1239,8 +1239,10 @@ static void pvr_setup_pbe_state(
       const uint32_t slice = iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D ? iview->vk.storage.z_slice_offset
                                                                          : iview->vk.base_array_layer;
       const uint32_t index = (image->vk.image_type == VK_IMAGE_TYPE_3D ? slice : iview->vk.base_array_layer) + view_index;
+      /* + plane->offset (apple-g4p 2026-12-06): a single-plane view of a multi-planar image (0 otherwise) */
       surface_params.addr = PVR_DEV_ADDR_OFFSET(
-         image->vma->dev_addr, pvr_image_subresource_offset(image, plane, iview->vk.base_mip_level, index));
+         image->vma->dev_addr,
+         plane->offset + pvr_image_subresource_offset(image, plane, iview->vk.base_mip_level, index));
    } else {
       /*
        * apple-g4p (G4P_LAYERREPLAY=1): a layer of a 3D image's 2D-array view is a z slice (the PBE's slice below),
@@ -1254,7 +1256,7 @@ static void pvr_setup_pbe_state(
        */
       surface_params.addr = PVR_DEV_ADDR_OFFSET(
          image->vma->dev_addr,
-         (apple_slice ? 0 : plane->layer_size * view_index) +
+         plane->offset + (apple_slice ? 0 : plane->layer_size * view_index) +
             plane->mip_levels[iview->vk.base_mip_level].offset);
       if (!iview->vk.storage.z_slice_offset) {
          surface_params.addr =
@@ -1689,7 +1691,11 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
          if (PVR_HAS_FEATURE(dev_info, gs_rta_support) &&
              rstate->layers > 1 &&
              image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED) {
-            const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+            /*
+             * apple-g4p (2026-12-06): a view of one plane of a multi-planar image (ycbcr render_attachment): that
+             * plane's layer stride (pvr_single_plane_const asserted)
+             */
+            const struct pvr_image_plane *plane = pvr_view_plane_const(image, iview->vk.aspects);
 
             emit_state->layer_size[emit_state->emit_count] = pvr_image_layer_stride(plane, iview->vk.base_mip_level);
          }

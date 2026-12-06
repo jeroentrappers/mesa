@@ -876,10 +876,22 @@ static bool z_replicate(nir_shader *shader, struct pfo_state *state)
                                      state->fs->z_replicate,
                                      glsl_float_type());
 
-   assert(state->depth_feedback_src);
-
    nir_builder b = nir_builder_at(
       nir_after_block(nir_impl_last_block(nir_shader_get_entrypoint(shader))));
+   /*
+    * apple-g4p (2026-12-06): a shader that writes no depth (depth read-only input attachment, renderpass
+    * self_dep ..._depth_read_only) was an assertion
+    */
+   if (!state->depth_feedback_src) {
+      /*
+       * the system values are allocated by now, so frag_coord cannot be read here: a stand-in (refused under
+       * G4P_REFUSEPIPE) instead of the assertion
+       */
+      if (!pco_apple_refusal[0])
+         snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "z replicate without a depth source");
+      container_of(state->fs, pco_data, fs)->common.apple_stub = true;
+      state->depth_feedback_src = nir_imm_float(&b, 0.0f);
+   }
    nir_store_output(&b,
                     state->depth_feedback_src,
                     nir_imm_int(&b, 0),

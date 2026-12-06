@@ -1155,6 +1155,17 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
       UNREACHABLE("");
    }
 
+   /*
+    * apple-g4p (2026-12-06): an output without registers (more colour targets than the A8 encoder takes, e.g.
+    * renderpass multisample_resolve max_attachments): refuse the shader instead of asserting
+    */
+   if (tctx->shader->ctx->apple_usc && component >= range->count) {
+      if (!pco_apple_refusal[0])
+         snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "fragment output %u read without registers",
+                  location);
+      tctx->shader->data.common.apple_stub = true;
+      return pco_movi32(&tctx->b, dest, pco_ref_imm32(0));
+   }
    assert(component < range->count);
 
    if (!tile_buffer) {

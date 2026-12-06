@@ -129,6 +129,26 @@ pvr_single_plane_const(const struct pvr_image *image)
    return &image->planes[0];
 }
 
+/*
+ * apple-g4p (2026-12-06): the plane a view addresses: a single-plane view of a multi-planar image names its plane in
+ * vk.aspects (PLANE_N); a full YCbCr view (several plane bits or COLOR) falls back to plane 0. Single-plane images as
+ * pvr_single_plane_const.
+ */
+static inline const struct pvr_image_plane *
+pvr_view_plane_const(const struct pvr_image *image, VkImageAspectFlags view_aspects)
+{
+   const VkImageAspectFlags planes =
+      view_aspects & (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT);
+
+   if (image->plane_count == 1)
+      return &image->planes[0];
+   if (planes == VK_IMAGE_ASPECT_PLANE_1_BIT)
+      return &image->planes[1];
+   if (planes == VK_IMAGE_ASPECT_PLANE_2_BIT)
+      return &image->planes[2];
+   return &image->planes[0];
+}
+
 static inline struct pvr_image_plane *
 pvr_plane_from_aspect(struct pvr_image *image, VkImageAspectFlags aspect)
 {
