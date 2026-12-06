@@ -86,6 +86,22 @@ pvr_poly_tess_spv_h = custom_target(
   command : [prog_python, '@INPUT0@', '@INPUT1@', '@OUTPUT@', 'pvr_poly_tess_spv'],
 )
 
+# apple-g4p (2026-12-06): Mesa's software double-precision library (float64.glsl, as anv's) for shaderFloat64
+pvr_float64_spv_h = custom_target(
+  'pvr_float64_spv.h',
+  input : [glsl2spirv, float64_glsl_file],
+  output : 'pvr_float64_spv.h',
+  command : [
+    prog_python, '@INPUT@', '@OUTPUT@',
+    prog_glslang,
+    '--vn', 'pvr_float64_spv_source',
+    '--glsl-version', '450',
+    '-Olib',
+    glslang_depfile,
+  ],
+  depfile : 'pvr_float64_spv.h.d',
+)
+
 # apple-g4p (2026-12-04): the sources of the poly driver kernels hashed, the key of a prebuilt kernel
 # (pvr_arch_pipeline.c); every hashed file is in the depfile
 pvr_poly_compiler_hash_h = custom_target(
@@ -120,6 +136,7 @@ pvr_files = files(
   'pvr_dump_bo.c',
   'pvr_free_list.c',
   'pvr_formats.c',
+  'pvr_fp64.c',
   'pvr_image.c',
   'pvr_instance.c',
   'pvr_nir_lower_ycbcr.c',
@@ -258,7 +275,7 @@ endforeach
 
 libvulkan_powervr_mesa = shared_library(
   'vulkan_powervr_mesa',
-  [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h, pvr_poly_nir, pvr_poly_tess_spv_h],
+  [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h, pvr_poly_nir, pvr_poly_tess_spv_h, pvr_float64_spv_h],
   include_directories : [
     inc_poly,
     pvr_includes,

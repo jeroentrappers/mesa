@@ -569,6 +569,13 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       };
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
 
+      /*
+       * apple-g4p (2026-12-06): 64-bit float ops the passes above made (fabs / compares / fmul of a lowered double)
+       * in software again, before the 64-bit integer lowering (the driver's soft-fp64 hook, pvr_fp64.c)
+       */
+      if (pco_lower_fp64_hook)
+         NIR_PASS(progress, nir, pco_lower_fp64_hook);
+
       NIR_PASS(progress, nir, nir_lower_int64);
 
       NIR_PASS(progress, nir, nir_opt_phi_precision);
@@ -767,6 +774,36 @@ static bool apple_lower_subgroups1(nir_builder *b, nir_intrinsic_instr *intr, UN
  * left 16-bit phis and integer ALU ops that back-propagation (mov 16 <- 32) and RA asserted on. Integer ALU ops and
  * phis narrower than 32 bits run in 32 bits; conversions stay (u2u16 truncates, u2u32 zero-extends as before).
  */
+/* apple-g4p (2026-12-06): the driver's software double lowering (pvr_fp64.c), NULL if none */
+bool (*pco_lower_fp64_hook)(nir_shader *nir);
+
+/* apple-g4p (2026-12-06): 64-bit accesses as twice the 32-bit components (up to four a time); others unchanged */
+static nir_mem_access_size_align apple_mem_access_size_align(nir_intrinsic_op intrin,
+                                                             uint8_t bytes,
+                                                             uint8_t bit_size,
+                                                             uint32_t align_mul,
+                                                             uint32_t align_offset,
+                                                             bool offset_is_const,
+                                                             enum gl_access_qualifier access,
+                                                             const void *cb_data)
+{
+   const uint32_t align = nir_combined_align(align_mul, align_offset);
+   if (bit_size == 64) {
+      return (nir_mem_access_size_align){
+         .num_components = MIN2(bytes / 4, 4),
+         .bit_size = 32,
+         .align = MIN2(align, 4),
+         .shift = nir_mem_access_shift_method_scalar,
+      };
+   }
+   return (nir_mem_access_size_align){
+      .num_components = MIN2(bytes / (bit_size / 8), NIR_MAX_VEC_COMPONENTS),
+      .bit_size = bit_size,
+      .align = MIN2(align, bit_size / 8),
+      .shift = nir_mem_access_shift_method_scalar,
+   };
+}
+
 static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *data)
 {
    if (instr->type == nir_instr_type_phi) {
@@ -3467,6 +3504,18 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             data->cs.apple_tgbar_kick && !getenv("G4P_TGBARNORESV") ? (data->cs.apple_tgbar_kick == 2 ? 16 : 8) : 0;
       }
    }
+   /*
+    * apple-g4p (2026-12-06): 64-bit memory accesses (shaderInt64 / soft-fp64 doubles in buffers) as 32-bit pairs:
+    * pco's buffer, global and shared accesses are 32-bit (trans_load_buffer asserted)
+    */
+   NIR_PASS(_,
+            nir,
+            nir_lower_mem_access_bit_sizes,
+            &(nir_lower_mem_access_bit_sizes_options){
+               .callback = apple_mem_access_size_align,
+               .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared |
+                        nir_var_mem_push_const,
+            });
    NIR_PASS(_,
             nir,
             nir_lower_io_to_scalar,
@@ -3940,6 +3989,14 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * translatable (64-bit address arithmetic: poly's helpers, pvr_poly.c, aborted in trans_alu). Folded here; a
     * program without such pairs or 64-bit phis is unchanged.
     */
+   /* apple-g4p (2026-12-06): doubles the last rounds made (fsqrt -> frsq of a lowered double), then their int64 */
+   if (pco_lower_fp64_hook && pco_lower_fp64_hook(nir)) {
+      NIR_PASS(_, nir, nir_lower_int64);
+      NIR_PASS(_, nir, nir_lower_pack);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    bool apple_folded = false;
    /* 64-bit phis (registers: pack_64_2x32_split stored to them) as two 32-bit ones, their packs folded below */
    NIR_PASS(apple_folded, nir, nir_lower_64bit_phis);
@@ -3952,6 +4009,23 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+
+   /* G4P_PACKDBG=1 (debug): the uses of 64-bit packs left after the folds */
+   if (getenv("G4P_PACKDBG")) {
+      nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_alu || nir_instr_as_alu(instr)->op != nir_op_pack_64_2x32_split)
+                  continue;
+               nir_foreach_use (src, &nir_instr_as_alu(instr)->def) {
+                  fprintf(stderr, "packdbg use: ");
+                  nir_print_instr(nir_src_use_instr(src), stderr);
+                  fprintf(stderr, "\n");
+               }
+            }
+         }
+      }
+   }
 
    /* Temporary: lower phi undefs to zero because at this stage we don't want to
     * lower *all* undefs to zero, but still want to avoid undefined behaviour...
