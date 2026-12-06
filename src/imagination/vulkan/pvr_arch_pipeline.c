@@ -104,6 +104,14 @@ static bool pvr_apple_stub_refused(const struct pvr_device *device, pco_shader *
    if (!device->ws->features.apple_usc || !pco_shader_data(shader)->common.apple_stub || !getenv("G4P_REFUSEPIPE"))
       return false;
    mesa_loge("apple-g4p: pipeline not created: a shader is not encodable for the A8 yet");
+   /*
+    * apple-g4p (2026-12-06): G4P_REFUSEABORT=1 (full-suite shim triage): the refusal ends the process with its reason,
+    * so deqp-runner records it as a crash with the log (on the shim every image comparison fails anyway)
+    */
+   if (getenv("G4P_REFUSEABORT")) {
+      fprintf(stderr, "G4P-REFUSED: %s\n", pco_apple_refusal[0] ? pco_apple_refusal : "(no reason recorded)");
+      abort();
+   }
    return true;
 }
 
@@ -2459,8 +2467,8 @@ static void pvr_alloc_cs_shmem(pco_data *data, nir_shader *nir)
       /* Reserve space in coefficients for use as shared memory. */
       data->cs.shmem.start = data->common.coeffs;
 
-      /* DWORD granularity. */
-      data->cs.shmem.count >>= 2;
+      /* DWORD granularity (apple-g4p 2026-12-06: rounded up: 16-bit shared data can end inside a word) */
+      data->cs.shmem.count = DIV_ROUND_UP(data->cs.shmem.count, 4);
       data->common.coeffs += data->cs.shmem.count;
    }
 }
@@ -3929,7 +3937,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_NOPOLYFENCE", "G4P_MULTIVP", "G4P_NOMULTIVP", "G4P_NOTESRETRY", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_NOVPTGT", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_NOTESPASSGS", "G4P_NOPASSPRIMID", "G4P_TESSHEAPMB",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_GSKEEPWRITES", "G4P_NOTESSGS", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_NOPOLYFENCE", "G4P_MULTIVP", "G4P_NOMULTIVP", "G4P_NOTESRETRY", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_NOVPTGT", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_NOTESPASSGS", "G4P_NOPASSPRIMID", "G4P_TESSHEAPMB",
    };
    extern char **environ;
    const char *vars[256];

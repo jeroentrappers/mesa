@@ -70,8 +70,13 @@ static const nir_shader_compiler_options nir_options = {
 
    .lower_int64_options = ~0U,
    .lower_pack_64_2x32 = true,
-   .lower_pack_64_2x32_split = true,
-   .lower_unpack_64_2x32_split = true,
+   /*
+    * apple-g4p (2026-12-06): pack_64_2x32_split / unpack_64_2x32_split_x / _y stay: they are what nir_lower_int64
+    * makes, and lowered by nir_opt_algebraic they were 64-bit ops it lowered again (soft-fp64 shaders ran the opt
+    * loop to its 1000-iteration cap, minutes a compile). pco_postprocess_nir folds unpack(pack(lo, hi)).
+    */
+   .lower_pack_64_2x32_split = false,
+   .lower_unpack_64_2x32_split = false,
    /* apple-g4p (2026-12-06): 16-bit halves of a word as shifts / masks (16-bit storage, fp16 in 32 bits) */
    .lower_pack_32_2x16_split = true,
    .lower_unpack_32_2x16_split = true,
@@ -530,6 +535,18 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    return true;
 }
 
+/* apple-g4p (2026-12-06): a pass, named on stderr when it still makes progress near the loop cap */
+#define APPLE_OPT_PASS(...)                                                                                            \
+   do {                                                                                                                \
+      bool _p = false;                                                                                                 \
+      NIR_PASS(_p, nir, __VA_ARGS__);                                                                                  \
+      if (_p && count > 995)                                                                                           \
+         fprintf(stderr, "pco opt loop %u: %s\n", count, #__VA_ARGS__);                                               \
+      progress |= _p;                                                                                                  \
+   } while (0)
+
+static bool apple_lower_f16_conv(nir_builder *b, nir_alu_instr *alu, UNUSED void *data);
+
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    bool progress;
@@ -543,55 +560,56 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
          break;
       }
 
-      NIR_PASS(progress, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
-      NIR_PASS(progress, nir, nir_opt_deref);
+      APPLE_OPT_PASS(nir_shrink_vec_array_vars, nir_var_function_temp);
+      APPLE_OPT_PASS(nir_opt_deref);
 
       bool progress_opt_memcpy = false;
       NIR_PASS(progress_opt_memcpy, nir, nir_opt_memcpy);
       progress |= progress_opt_memcpy;
 
       if (progress_opt_memcpy)
-         NIR_PASS(progress, nir, nir_split_var_copies);
+         APPLE_OPT_PASS(nir_split_var_copies);
 
-      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      APPLE_OPT_PASS(nir_lower_vars_to_ssa);
 
       if (!nir->info.var_copies_lowered)
-         NIR_PASS(progress, nir, nir_opt_find_array_copies);
-      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
-      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+         APPLE_OPT_PASS(nir_opt_find_array_copies);
+      APPLE_OPT_PASS(nir_opt_copy_prop_vars);
+      APPLE_OPT_PASS(nir_opt_dead_write_vars);
 
-      NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_remove_phis);
-      NIR_PASS(progress, nir, nir_opt_dce);
-      NIR_PASS(progress, nir, nir_opt_dead_cf);
-      NIR_PASS(progress, nir, nir_opt_cse);
-      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      APPLE_OPT_PASS(nir_opt_copy_prop);
+      APPLE_OPT_PASS(nir_opt_remove_phis);
+      APPLE_OPT_PASS(nir_opt_dce);
+      APPLE_OPT_PASS(nir_opt_dead_cf);
+      APPLE_OPT_PASS(nir_opt_cse);
+      APPLE_OPT_PASS(nir_opt_if, nir_opt_if_optimize_phi_true_false);
       nir_opt_peephole_select_options peep_opts = {
          .limit = 64,
          .expensive_alu_ok = true,
       };
-      NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
+      APPLE_OPT_PASS(nir_opt_peephole_select, &peep_opts);
 
       /*
        * apple-g4p (2026-12-06): 64-bit float ops the passes above made (fabs / compares / fmul of a lowered double)
        * in software again, before the 64-bit integer lowering (the driver's soft-fp64 hook, pvr_fp64.c)
        */
       if (pco_lower_fp64_hook)
-         NIR_PASS(progress, nir, pco_lower_fp64_hook);
+         APPLE_OPT_PASS(pco_lower_fp64_hook);
 
-      NIR_PASS(progress, nir, nir_lower_int64);
+      APPLE_OPT_PASS(nir_lower_int64);
+      APPLE_OPT_PASS(nir_shader_alu_pass, apple_lower_f16_conv, nir_metadata_control_flow, NULL);
 
-      NIR_PASS(progress, nir, nir_opt_phi_precision);
-      NIR_PASS(progress, nir, nir_lower_alu);
-      NIR_PASS(progress, nir, pco_nir_lower_alu);
-      NIR_PASS(progress, nir, nir_lower_pack);
+      APPLE_OPT_PASS(nir_opt_phi_precision);
+      APPLE_OPT_PASS(nir_lower_alu);
+      APPLE_OPT_PASS(pco_nir_lower_alu);
+      APPLE_OPT_PASS(nir_lower_pack);
 
       if (algebraic) {
-         NIR_PASS(progress, nir, nir_opt_algebraic);
-         NIR_PASS(progress, nir, pco_nir_lower_algebraic);
+         APPLE_OPT_PASS(nir_opt_algebraic);
+         APPLE_OPT_PASS(pco_nir_lower_algebraic);
       }
 
-      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      APPLE_OPT_PASS(nir_opt_constant_folding);
 
       nir_load_store_vectorize_options vectorize_opts = {
          .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global,
@@ -602,15 +620,15 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       if (data->common.robust_buffer_access)
          vectorize_opts.robust_modes = nir_var_mem_ubo | nir_var_mem_ssbo;
 
-      NIR_PASS(progress, nir, nir_opt_load_store_vectorize, &vectorize_opts);
+      APPLE_OPT_PASS(nir_opt_load_store_vectorize, &vectorize_opts);
 
-      NIR_PASS(progress, nir, nir_opt_shrink_stores, false);
-      NIR_PASS(progress, nir, nir_opt_shrink_vectors, true);
+      APPLE_OPT_PASS(nir_opt_shrink_stores, false);
+      APPLE_OPT_PASS(nir_opt_shrink_vectors, true);
 
-      NIR_PASS(progress, nir, nir_opt_loop);
-      NIR_PASS(progress, nir, nir_lower_alu_to_scalar, NULL, NULL);
-      NIR_PASS(progress, nir, nir_opt_undef);
-      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      APPLE_OPT_PASS(nir_opt_loop);
+      APPLE_OPT_PASS(nir_lower_alu_to_scalar, NULL, NULL);
+      APPLE_OPT_PASS(nir_opt_undef);
+      APPLE_OPT_PASS(nir_opt_loop_unroll);
    } while (progress);
 }
 
@@ -791,6 +809,20 @@ static nir_mem_access_size_align apple_mem_access_size_align(nir_intrinsic_op in
                                                              const void *cb_data)
 {
    const uint32_t align = nir_combined_align(align_mul, align_offset);
+   /*
+    * apple-g4p (2026-12-06): the encoder loads and stores 32-bit words only (shared memory: coefficient registers;
+    * buffers: st32 / ld32): 8 / 16-bit data as whole words where aligned, else a word loaded and shifted, or stored
+    * as a pair of word atomics (and / or: the rest of the word may be another invocation's)
+    */
+   if (bit_size < 32) {
+      const bool words = align >= 4 && bytes >= 4;
+      return (nir_mem_access_size_align){
+         .num_components = words ? MIN2(bytes / 4, 4) : 1,
+         .bit_size = 32,
+         .align = 4,
+         .shift = nir_mem_access_shift_method_scalar,
+      };
+   }
    if (bit_size == 64) {
       return (nir_mem_access_size_align){
          .num_components = MIN2(bytes / 4, 4),
@@ -847,6 +879,50 @@ static bool apple_widen_io16(nir_builder *b, nir_intrinsic_instr *intr, UNUSED v
    default:
       return false;
    }
+}
+
+/*
+ * apple-g4p (2026-12-06): float16 conversions the encoder has no form for (b2f16, i2f16, u2f16; f2i / f2u / f2b of a
+ * float16) through 32 bits: x2f16(a) -> f2f16(x2f32(a')), f2x(a16) -> f2x(f2f32(a16)). f2f16 / f2f32 stay.
+ */
+static bool apple_lower_f16_conv(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (!info->is_conversion || info->num_inputs != 1)
+      return false;
+   const unsigned dbits = alu->def.bit_size, sbits = nir_src_bit_size(alu->src[0].src);
+   const nir_alu_type dt = nir_alu_type_get_base_type(info->output_type);
+   const nir_alu_type st = nir_alu_type_get_base_type(info->input_types[0]);
+   if (dt == nir_type_float && st == nir_type_float)
+      return false; /* f2f16 / f2f32 / f2f64: the encoder's or soft-fp64's */
+   const bool to_f16 = dt == nir_type_float && dbits == 16;
+   const bool from_f16 = st == nir_type_float && sbits == 16;
+   if (!to_f16 && !from_f16)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *r;
+   if (to_f16) {
+      nir_def *w = a;
+      if (st == nir_type_int && sbits < 32)
+         w = nir_i2i32(b, a);
+      else if (st == nir_type_uint && sbits < 32)
+         w = nir_u2u32(b, a);
+      nir_def *f = st == nir_type_bool ? nir_b2f32(b, a) :
+                   st == nir_type_int ? nir_i2f32(b, w) : nir_u2f32(b, w);
+      r = nir_f2f16(b, f);
+   } else {
+      nir_def *f = nir_f2f32(b, a);
+      if (dt == nir_type_bool)
+         r = nir_fneu(b, f, nir_imm_float(b, 0.0f));
+      else {
+         nir_def *i = dt == nir_type_int ? nir_f2i32(b, f) : nir_f2u32(b, f);
+         r = dbits == 32 ? i : dt == nir_type_int ? nir_i2iN(b, i, dbits) : nir_u2uN(b, i, dbits);
+      }
+   }
+   nir_def_replace(&alu->def, r);
+   return true;
 }
 
 static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *data)
@@ -1014,6 +1090,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_var_function_temp,
             UINT32_MAX);
 
+   NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_f16_conv, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_bit_size, apple_widen_small_int_cb, NULL);
 
    pco_nir_opt(ctx, nir, data, true);
@@ -3560,6 +3637,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                .callback = apple_mem_access_size_align,
                .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared |
                         nir_var_mem_push_const,
+               .may_lower_unaligned_stores_to_atomics = true,
             });
    NIR_PASS(_,
             nir,

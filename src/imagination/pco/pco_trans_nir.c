@@ -3518,10 +3518,12 @@ static unsigned try_collate_vec_srcs(trans_ctx *tctx,
 
    for (unsigned s = 0; s < num_srcs; ++s) {
       pco_instr *parent_instr = find_parent_instr_from(src[s], from);
-      assert(parent_instr);
 
-      /* This is a purely scalar source; append it and continue. */
-      if (parent_instr->op != PCO_OP_COMP) {
+      /*
+       * This is a purely scalar source; append it and continue. apple-g4p (2026-12-06): so is one without a parent
+       * before the cursor (untyped-pointer type punning, float64 -> vec4 float16: was an assertion)
+       */
+      if (!parent_instr || parent_instr->op != PCO_OP_COMP) {
          collated_src[num_srcs_collated++] = src[s];
          continue;
       }

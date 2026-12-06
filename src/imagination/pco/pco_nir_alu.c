@@ -70,10 +70,9 @@ pco_nir_lower_alu_instr(nir_builder *b, nir_alu_instr *alu, void *cb_data)
       b->fp_math_ctrl = alu->fp_math_ctrl;
       b->cursor = nir_after_instr(&alu->instr);
       nir_def *alu_src = nir_ssa_for_alu_src(b, alu, 0);
-      nir_def *fsign_sz = nir_bcsel(b,
-                                    nir_feq(b, alu_src, nir_imm_float(b, -0.0)),
-                                    nir_imm_float(b, -0.0),
-                                    &alu->def);
+      /* apple-g4p (2026-12-06): -0.0 of the operand's size (float16 fsign) */
+      nir_def *nzero = nir_imm_floatN_t(b, -0.0, alu_src->bit_size);
+      nir_def *fsign_sz = nir_bcsel(b, nir_feq(b, alu_src, nzero), nzero, &alu->def);
       alu->fp_math_ctrl &= ~nir_fp_preserve_signed_zero;
       nir_def_rewrite_uses_after(&alu->def, fsign_sz);
       b->fp_math_ctrl = old_fp_math_ctrl;
