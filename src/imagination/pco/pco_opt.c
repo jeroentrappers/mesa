@@ -545,6 +545,213 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
  * \param[in,out] shader PCO shader.
  * \return True if the pass made progress.
  */
+
+/*
+ * apple-g4p (2026-12-06): copies between NIR registers (vregs: phis out of SSA, loop-carried values) and SSA values
+ * folded away within a block. "mbyp %t, $v" -> the uses of %t read $v (all of them in the block, before any write of
+ * $v); "op %t ...; mbyp $v, %t" -> op writes $v (%t's only use, nothing reads or writes $v in between). A loop of 16
+ * FMA chains took five instructions an FMA (copy in, two constants, fmad, copy out) and each loop-carried value a
+ * register of its own next to its temporary (spills; the glperf compute kernel hung). G4P_NOVREGPROP=1: off.
+ */
+static bool apple_vreg_prop_op_ok(const pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_MBYP:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool apple_instr_reads_vreg(const pco_instr *instr, unsigned v)
+{
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_vreg(*psrc) && psrc->val == v)
+         return true;
+   }
+   return false;
+}
+
+static bool apple_instr_writes_vreg(const pco_instr *instr, unsigned v)
+{
+   pco_foreach_instr_dest (pdest, instr) {
+      if (pco_ref_is_vreg(*pdest) && pdest->val == v)
+         return true;
+   }
+   return false;
+}
+
+static bool apple_same_exec(const pco_instr *a, const pco_instr *b)
+{
+   const unsigned ea = pco_instr_has_exec_cnd(a) ? pco_instr_get_exec_cnd(a) : 0;
+   const unsigned eb = pco_instr_has_exec_cnd(b) ? pco_instr_get_exec_cnd(b) : 0;
+   return ea == eb;
+}
+
+static bool apple_opt_vreg_prop(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned *nuses = rzalloc_array_size(NULL, sizeof(*nuses), func->next_ssa);
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr)
+            nuses[psrc->val]++;
+      }
+
+      pco_foreach_block_in_func (block, func) {
+         /* forward: mbyp %t, $v */
+         pco_foreach_instr_in_block_safe (instr, block) {
+            if (instr->op != PCO_OP_MBYP || instr->num_dests != 1 || instr->num_srcs != 1 ||
+                !pco_ref_is_ssa(instr->dest[0]) || !pco_ref_is_vreg(instr->src[0]) ||
+                pco_ref_has_mods_set(instr->src[0]) || pco_ref_get_chans(instr->dest[0]) != 1 ||
+                pco_ref_get_chans(instr->src[0]) != 1)
+               continue;
+            const unsigned t = instr->dest[0].val, v = instr->src[0].val;
+            unsigned found = 0;
+            bool ok = true;
+            for (pco_instr *u = pco_next_instr(instr); u && u->parent_block == block; u = pco_next_instr(u)) {
+               bool uses = false;
+               pco_foreach_instr_src_ssa (psrc, u) {
+                  if (psrc->val == t)
+                     uses = true;
+               }
+               if (uses) {
+                  if (!apple_vreg_prop_op_ok(u) || !apple_same_exec(instr, u)) {
+                     ok = false;
+                     break;
+                  }
+                  pco_foreach_instr_src_ssa (psrc, u) {
+                     if (psrc->val == t)
+                        found++;
+                  }
+               }
+               if (found == nuses[t] || apple_instr_writes_vreg(u, v))
+                  break;
+            }
+            if (!ok || found != nuses[t] || !found)
+               continue;
+            for (pco_instr *u = pco_next_instr(instr); u && u->parent_block == block && found; u = pco_next_instr(u)) {
+               pco_foreach_instr_src_ssa (psrc, u) {
+                  if (psrc->val == t) {
+                     pco_ref r = instr->src[0];
+                     r.neg = psrc->neg;
+                     r.abs = psrc->abs;
+                     r.flr = psrc->flr;
+                     *psrc = r;
+                     found--;
+                  }
+               }
+            }
+            nuses[t] = 0;
+            pco_instr_delete(instr);
+            progress = true;
+         }
+
+         /* backward: op %t ...; mbyp $v, %t */
+         pco_foreach_instr_in_block_safe (instr, block) {
+            if (instr->op != PCO_OP_MBYP || instr->num_dests != 1 || instr->num_srcs != 1 ||
+                !pco_ref_is_vreg(instr->dest[0]) || !pco_ref_is_ssa(instr->src[0]) ||
+                pco_ref_has_mods_set(instr->src[0]) || pco_ref_get_chans(instr->src[0]) != 1 ||
+                nuses[instr->src[0].val] != 1)
+               continue;
+            const unsigned t = instr->src[0].val, v = instr->dest[0].val;
+            pco_instr *def = NULL;
+            bool clash = false;
+            for (pco_instr *d = pco_prev_instr(instr); d && d->parent_block == block; d = pco_prev_instr(d)) {
+               bool defines = false;
+               pco_foreach_instr_dest_ssa (pdest, d) {
+                  if (pdest->val == t)
+                     defines = true;
+               }
+               if (defines) {
+                  def = d;
+                  break;
+               }
+               if (apple_instr_reads_vreg(d, v) || apple_instr_writes_vreg(d, v)) {
+                  clash = true;
+                  break;
+               }
+            }
+            if (!def || clash || def->num_dests != 1 || def->op == PCO_OP_MBYP || !apple_vreg_prop_op_ok(def) ||
+                !apple_same_exec(def, instr) || pco_ref_has_mods_set(def->dest[0]))
+               continue;
+            def->dest[0] = instr->dest[0];
+            nuses[t] = 0;
+            pco_instr_delete(instr);
+            progress = true;
+         }
+      }
+      ralloc_free(nuses);
+   }
+   return progress;
+}
+
+
+/*
+ * apple-g4p (2026-12-06): one movi32 per constant per block: later identical ones (same value, same execution
+ * condition) read the first one's value instead (nir_opt_sink places a constant before each use: two per FMA in a
+ * loop of FMA chains)
+ */
+static bool apple_opt_cse_movi32(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned *repl = rzalloc_array_size(NULL, sizeof(*repl), func->next_ssa);
+      for (unsigned i = 0; i < func->next_ssa; i++)
+         repl[i] = ~0u;
+      bool any = false;
+      pco_foreach_block_in_func (block, func) {
+         /* loop bodies only: elsewhere the longer-lived constants cost registers (two unrolled robustness2 and an
+          * ssbo layout case were refused) for no repeated work */
+         bool in_loop = false;
+         for (pco_cf_node *cf = block->cf_node.parent; cf; cf = cf->parent) {
+            if (cf->type == PCO_CF_NODE_TYPE_LOOP) {
+               in_loop = true;
+               break;
+            }
+         }
+         if (!in_loop)
+            continue;
+         pco_instr *seen[16];
+         unsigned nseen = 0;
+         pco_foreach_instr_in_block_safe (instr, block) {
+            if (instr->op != PCO_OP_MOVI32 || instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
+                pco_ref_get_chans(instr->dest[0]) != 1 || !pco_ref_is_imm(instr->src[0]))
+               continue;
+            pco_instr *first = NULL;
+            for (unsigned k = 0; k < nseen; k++) {
+               if (seen[k]->src[0].val == instr->src[0].val && apple_same_exec(seen[k], instr) &&
+                   pco_ref_get_bits(seen[k]->dest[0]) == pco_ref_get_bits(instr->dest[0])) {
+                  first = seen[k];
+                  break;
+               }
+            }
+            if (!first) {
+               if (nseen < ARRAY_SIZE(seen))
+                  seen[nseen++] = instr;
+               continue;
+            }
+            repl[instr->dest[0].val] = first->dest[0].val;
+            pco_instr_delete(instr);
+            any = progress = true;
+         }
+      }
+      if (any) {
+         pco_foreach_instr_in_func (instr, func) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               if (repl[psrc->val] != ~0u)
+                  psrc->val = repl[psrc->val];
+            }
+         }
+      }
+      ralloc_free(repl);
+   }
+   return progress;
+}
+
 bool pco_opt(pco_shader *shader)
 {
    bool progress = false;
@@ -559,6 +766,10 @@ bool pco_opt(pco_shader *shader)
     */
 
    PCO_PASS(progress, shader, pco_opt_prop_hw_comps);
+   if (shader->ctx->apple_usc && !getenv("G4P_NOVREGPROP"))
+      PCO_PASS(progress, shader, apple_opt_vreg_prop);
+   if (shader->ctx->apple_usc && !getenv("G4P_NOIMMCSE"))
+      PCO_PASS(progress, shader, apple_opt_cse_movi32);
 
    PCO_PASS(progress, shader, pco_opt_lower_mods, &ctx);
    ralloc_free(ctx.mem_ctx);
