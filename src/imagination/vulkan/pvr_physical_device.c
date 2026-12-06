@@ -298,10 +298,16 @@ static void pvr_physical_device_get_supported_features(
       .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = true,
       .shaderCullDistance = true,
-      /* apple-g4p (2026-12-06): G4P_F64=1 (experiment): double precision in software (pvr_fp64.c) */
-      .shaderFloat64 = getenv("G4P_F64") != NULL,
-      /* apple-g4p (2026-12-06): G4P_INT64=1 (experiment): 64-bit integers, lowered to 32-bit pairs (nir_lower_int64) */
-      .shaderInt64 = getenv("G4P_INT64") != NULL,
+      /*
+       * apple-g4p (2026-12-06): double precision in software (pvr_fp64.c): tess_io with_f64 10 / 10, the feature
+       * sample's fp64 cases pass, none crashed. G4P_NOF64=1: off.
+       */
+      .shaderFloat64 = getenv("G4P_NOF64") == NULL,
+      /*
+       * apple-g4p (2026-12-06): 64-bit integers, lowered to 32-bit pairs (nir_lower_int64): tess_io with_i64 10 / 10,
+       * the feature sample's int64 cases pass. G4P_NOINT64=1: off.
+       */
+      .shaderInt64 = getenv("G4P_NOINT64") == NULL,
       /* apple-g4p (2026-12-06): G4P_INT16=1 (experiment): 16-bit integers, widened to 32 bits */
       .shaderInt16 = getenv("G4P_INT16") != NULL,
       .shaderResourceResidency = false,

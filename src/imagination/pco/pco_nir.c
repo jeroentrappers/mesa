@@ -72,6 +72,9 @@ static const nir_shader_compiler_options nir_options = {
    .lower_pack_64_2x32 = true,
    .lower_pack_64_2x32_split = true,
    .lower_unpack_64_2x32_split = true,
+   /* apple-g4p (2026-12-06): 16-bit halves of a word as shifts / masks (16-bit storage, fp16 in 32 bits) */
+   .lower_pack_32_2x16_split = true,
+   .lower_unpack_32_2x16_split = true,
 
    .lower_interpolate_at = true,
 
@@ -802,6 +805,48 @@ static nir_mem_access_size_align apple_mem_access_size_align(nir_intrinsic_op in
       .align = MIN2(align, bit_size / 8),
       .shift = nir_mem_access_shift_method_scalar,
    };
+}
+
+/*
+ * apple-g4p (2026-12-06): a 16-bit input / output (storageInputOutput16, VK_KHR_16bit_storage) moved as 32 bits: the
+ * value converted to / from its 32-bit type, the intrinsic's type widened (the varyings are 32-bit words anyway)
+ */
+static bool apple_widen_io16(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output: {
+      nir_def *v = intr->src[0].ssa;
+      if (v->bit_size != 16)
+         return false;
+      const nir_alu_type t = nir_intrinsic_src_type(intr);
+      const nir_alu_type base = nir_alu_type_get_base_type(t);
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *w = base == nir_type_float ? nir_f2f32(b, v) : base == nir_type_int ? nir_i2i32(b, v) : nir_u2u32(b, v);
+      nir_src_rewrite(&intr->src[0], w);
+      nir_intrinsic_set_src_type(intr, base | 32);
+      return true;
+   }
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_per_vertex_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_load_per_vertex_output: {
+      if (intr->def.bit_size != 16)
+         return false;
+      const nir_alu_type t = nir_intrinsic_has_dest_type(intr) ? nir_intrinsic_dest_type(intr) : nir_type_float16;
+      const nir_alu_type base = nir_alu_type_get_base_type(t);
+      intr->def.bit_size = 32;
+      if (nir_intrinsic_has_dest_type(intr))
+         nir_intrinsic_set_dest_type(intr, base | 32);
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *n = base == nir_type_float ? nir_f2f16(b, &intr->def) : nir_u2u16(b, &intr->def);
+      nir_def_rewrite_uses_after(&intr->def, n);
+      return true;
+   }
+   default:
+      return false;
+   }
 }
 
 static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *data)
@@ -3614,6 +3659,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             glsl_type_size,
             nir_lower_io_lower_64bit_to_32 |
                nir_lower_io_use_interpolated_input_intrinsics);
+   /* apple-g4p (2026-12-06): 16-bit varyings (storageInputOutput16) as 32-bit ones */
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_widen_io16, nir_metadata_control_flow, NULL);
 
    /*
     * apple-g4p (9.69): software transform feedback, while the outputs are intrinsics (they become variables again
