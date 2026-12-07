@@ -81,6 +81,7 @@
 #include "vk_pipeline_cache.h"
 #include "vk_pipeline_layout.h"
 #include "vk_render_pass.h"
+#include "vk_shader_module.h"
 #include "vk_util.h"
 #include "vulkan/runtime/vk_pipeline.h"
 #include "vulkan/vulkan_core.h"
@@ -1481,6 +1482,8 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
 
    uint64_t varyings_used = fs->info.inputs_read &
                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("g4p: FS inputs_read %#" PRIx64 ", varyings used %#" PRIx64, (uint64_t)fs->info.inputs_read, varyings_used);
    pco_vs_data *vs_data = &gfx_pipeline->vs_data.vs;
    pco_fs_data *fs_data = &gfx_pipeline->fs_data.fs;
 
@@ -4253,6 +4256,44 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+/*
+ * apple-g4p (2026-12-07): the FS's SPIR-V decorates a variable BuiltIn PrimitiveId (OpDecorate %x BuiltIn 7): a
+ * scan of the words, before any NIR, to choose the geometry shader emulation for a VS + FS pipeline
+ */
+static bool pvr_apple_fs_spirv_reads_primitive_id(const VkGraphicsPipelineCreateInfo *ci)
+{
+   for (uint32_t i = 0; i < ci->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *st = &ci->pStages[i];
+      if (st->stage != VK_SHADER_STAGE_FRAGMENT_BIT)
+         continue;
+      const uint32_t *w = NULL;
+      size_t n = 0;
+      VK_FROM_HANDLE(vk_shader_module, module, st->module);
+      if (module && module->size) {
+         w = (const uint32_t *)module->data;
+         n = module->size / 4;
+      } else {
+         const VkShaderModuleCreateInfo *mci = vk_find_struct_const(st->pNext, SHADER_MODULE_CREATE_INFO);
+         if (mci) {
+            w = mci->pCode;
+            n = mci->codeSize / 4;
+         }
+      }
+      for (size_t k = 5; w && k < n;) {
+         const unsigned op = w[k] & 0xffff, len = w[k] >> 16;
+         if (!len)
+            break;
+         /* OpDecorate (71) target BuiltIn (11) PrimitiveId (7); OpMemberDecorate (72) target member BuiltIn 7 */
+         if (op == 71 && len >= 4 && k + 3 < n && w[k + 2] == 11 && w[k + 3] == 7)
+            return true;
+         if (op == 72 && len >= 5 && k + 4 < n && w[k + 3] == 11 && w[k + 4] == 7)
+            return true;
+         k += len;
+      }
+   }
+   return false;
+}
+
 /* Compiles and uploads shaders and PDS programs. */
 /* an FS's gl_PrimitiveID input as 0 (no stage writes it) */
 static bool pvr_apple_fs_primitive_id_zero(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
@@ -4299,10 +4340,41 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    const bool apple_tess = (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] == ~0 || !getenv("G4P_NOTESSGS")) &&
                            gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 &&
                            gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0 && pvr_apple_polytess();
+   /*
+    * 2026-12-07: a VS + FS pipeline whose FS reads gl_PrimitiveID: the A8 TA has no primitive ID, so the geometry
+    * shader emulation runs it behind a pass-through GS that writes gl_PrimitiveIDIn (pvr_poly_vs_primid_gs). The GS's
+    * input primitive is the topology's class (a dynamic topology stays in it: Zink's are dynamic); no adjacency or
+    * patches. G4P_NOVSPRIMGS=1: not (the FS then reads 0).
+    */
+   enum mesa_prim apple_primid_prim = MESA_PRIM_COUNT;
+   if (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] == ~0 &&
+       gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] == ~0 &&
+       gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] == ~0 &&
+       gfx_pipeline->stage_indices[MESA_SHADER_VERTEX] != ~0 &&
+       gfx_pipeline->stage_indices[MESA_SHADER_FRAGMENT] != ~0 && pvr_apple_polygs() && device->ws->features.apple_usc &&
+       !getenv("G4P_NOVSPRIMGS") && state->ia &&
+       pvr_apple_fs_spirv_reads_primitive_id(pCreateInfo)) {
+      switch (state->ia->primitive_topology) {
+      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+         apple_primid_prim = MESA_PRIM_POINTS;
+         break;
+      case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+      case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+         apple_primid_prim = MESA_PRIM_LINES;
+         break;
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+         apple_primid_prim = MESA_PRIM_TRIANGLES;
+         break;
+      default:
+         break;
+      }
+   }
    const bool apple_poly = (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 &&
                             gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] == ~0 &&
                             gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] == ~0 && pvr_apple_polygs()) ||
-                           apple_tess;
+                           apple_tess || apple_primid_prim != MESA_PRIM_COUNT;
    if (!apple_poly && (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0 ||
                        gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 ||
                        gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0))
@@ -4417,6 +4489,12 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
    /* apple-g4p (2026-12-02, M3): the variants first, then the rast VS and the FS as a pipeline's VS and FS */
    if (apple_poly) {
+      if (apple_primid_prim != MESA_PRIM_COUNT && !nir_shaders[MESA_SHADER_GEOMETRY]) {
+         nir_shaders[MESA_SHADER_GEOMETRY] = pvr_poly_vs_primid_gs(nir_shaders[MESA_SHADER_VERTEX],
+                                                                   nir_shaders[MESA_SHADER_FRAGMENT], apple_primid_prim);
+         if (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG"))
+            mesa_loge("g4p poly: pipeline %p: FS gl_PrimitiveID: a pass-through GS behind the VS", (void *)gfx_pipeline);
+      }
       result = pvr_poly_pipeline_build(device, allocator, pCreateInfo, layout, state, gfx_pipeline, nir_shaders,
                                        shader_mem_ctx);
       if (result != VK_SUCCESS)
@@ -4426,7 +4504,13 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          if (!nir_shaders[stage])
             continue;
          pvr_early_init_shader_data(&shader_data[stage], nir_shaders[stage], pCreateInfo, device);
+         if (getenv("G4P_INDBG"))
+            mesa_loge("g4p indbg: stage %d before preprocess: in %#" PRIx64 " out %#" PRIx64, stage,
+                      (uint64_t)nir_shaders[stage]->info.inputs_read, (uint64_t)nir_shaders[stage]->info.outputs_written);
          pco_preprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
+         if (getenv("G4P_INDBG"))
+            mesa_loge("g4p indbg: stage %d after preprocess: in %#" PRIx64 " out %#" PRIx64, stage,
+                      (uint64_t)nir_shaders[stage]->info.inputs_read, (uint64_t)nir_shaders[stage]->info.outputs_written);
       }
    }
 
@@ -4436,7 +4520,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
     * pipeline.monolithic.misc.implicit_primitive_id, rasterization.culling.primitive_id). TODO: a real ID by the
     * geometry shader emulation's pass-through.
     */
-   if (nir_shaders[MESA_SHADER_FRAGMENT] && nir_shaders[MESA_SHADER_VERTEX] &&
+   if (nir_shaders[MESA_SHADER_FRAGMENT] && nir_shaders[MESA_SHADER_VERTEX] && !getenv("G4P_NOPRIMID0") &&
        !(nir_shaders[MESA_SHADER_VERTEX]->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)) {
       NIR_PASS(_, nir_shaders[MESA_SHADER_FRAGMENT], nir_lower_system_values);
       NIR_PASS(_, nir_shaders[MESA_SHADER_FRAGMENT], nir_shader_intrinsics_pass, pvr_apple_fs_primitive_id_zero,
@@ -4456,6 +4540,9 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                       producer_data,
                       &shader_data[stage]);
 
+      if (getenv("G4P_INDBG"))
+         mesa_loge("g4p indbg: stage %d after link: in %#" PRIx64 " out %#" PRIx64, stage,
+                   (uint64_t)nir_shaders[stage]->info.inputs_read, (uint64_t)nir_shaders[stage]->info.outputs_written);
       producer = nir_shaders[stage];
       producer_data = &shader_data[stage];
    }

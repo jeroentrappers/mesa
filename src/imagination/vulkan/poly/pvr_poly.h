@@ -140,6 +140,7 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const struct pvr_poly_kernel_s
 
 gl_varying_slot pvr_poly_primitive_id_slot(uint64_t outputs_written);
 void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot);
+nir_shader *pvr_poly_vs_primid_gs(nir_shader *vs, nir_shader *fs, enum mesa_prim prim);
 gl_varying_slot pvr_poly_link_fs_layer(nir_shader *rast, nir_shader *fs);
 
 /*

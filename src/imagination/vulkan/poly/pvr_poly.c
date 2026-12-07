@@ -1514,6 +1514,80 @@ static nir_shader *pvr_poly_passthrough_gs_for(nir_shader *tes, const nir_shader
    return b.shader;
 }
 
+/* a pass-through GS's gl_PrimitiveID input as the GS's own gl_PrimitiveIDIn */
+static bool pvr_poly_primid_in(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_per_vertex_input ||
+       nir_intrinsic_io_semantics(intr).location != *(const gl_varying_slot *)data)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *id = nir_load_primitive_id(b);
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < intr->def.num_components; i++)
+      c[i] = i ? nir_imm_int(b, 0) : id;
+   nir_def_replace(&intr->def, nir_vec(b, c, intr->def.num_components));
+   return true;
+}
+
+/*
+ * apple-g4p (2026-12-07): the pass-through GS behind a VS whose pipeline's FS reads gl_PrimitiveID (no GS in the
+ * pipeline, the A8 TA has no primitive ID): the VS's outputs copied, gl_PrimitiveIDIn written to a free user slot
+ * as a flat uint, and the FS's gl_PrimitiveID moved to that slot (the emulation's own gl_PrimitiveID output, slot
+ * moved by pvr_poly_rast_vars, was dropped before the FS: nothing drawn). NULL if no slot is free.
+ * @prim: the input primitive (points, lines or triangles: strips and fans are decomposed by the emulation).
+ */
+nir_shader *pvr_poly_vs_primid_gs(nir_shader *vs, nir_shader *fs, enum mesa_prim prim)
+{
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+   /* a free user slot (as a GS's own flat varying, which links and iterates like any: tools/glperf/gsflatprobe) */
+   const gl_varying_slot slot = pvr_poly_primitive_id_slot(vs->info.outputs_written | fs->info.inputs_read);
+   if (slot == VARYING_SLOT_MAX)
+      return NULL;
+   nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
+   const size_t key_size = poly_passthrough_gs_key_size(0);
+   struct poly_passthrough_gs_key *key = rzalloc_size(vs, key_size);
+
+   key->prim = prim;
+   key->outputs = (vs->info.outputs_written & ~VARYING_BIT_PRIMITIVE_ID) | BITFIELD64_BIT(slot);
+   key->clip_distance_array_size = vs->info.clip_distance_array_size;
+   key->cull_distance_array_size = vs->info.cull_distance_array_size;
+   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+      /* the tessellation levels / bounding box (nir_slot_num_components asserts there outside the TCS) */
+      const unsigned n = i == VARYING_SLOT_TESS_LEVEL_OUTER || i == VARYING_SLOT_TESS_LEVEL_INNER ||
+                               i == VARYING_SLOT_BOUNDING_BOX0 || i == VARYING_SLOT_BOUNDING_BOX1
+                            ? 4
+                            : nir_slot_num_components(i, MESA_SHADER_VERTEX);
+      key->output_components[i] = n ? n : 4;
+      key->output_types[i] = nir_type_uint32;
+   }
+   key->output_components[slot] = 1;
+   nir_foreach_shader_out_variable (var, vs) {
+      const struct glsl_type *t = glsl_without_array(var->type);
+      if (var->data.location < 0 || glsl_get_bit_size(t) != 32)
+         continue;
+      const nir_alu_type at = nir_get_nir_type_for_glsl_base_type(glsl_get_base_type(t));
+      const unsigned slots = glsl_count_attribute_slots(var->type, false);
+      for (unsigned k = 0; k < slots && var->data.location + k < NUM_TOTAL_VARYING_SLOTS; k++)
+         key->output_types[var->data.location + k] = at;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, vs->options, "passthrough gs (primitive id)");
+   poly_nir_passthrough_gs(&b, key);
+   b.shader->info.next_stage = MESA_SHADER_FRAGMENT;
+   gl_varying_slot sl = slot;
+   nir_shader_intrinsics_pass(b.shader, pvr_poly_primid_in, nir_metadata_control_flow, &sl);
+   b.shader->info.inputs_read &= ~BITFIELD64_BIT(slot);
+   BITSET_SET(b.shader->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+   nir_foreach_shader_out_variable (var, vs)
+      nir_shader_add_variable(b.shader, nir_variable_clone(var, b.shader));
+   nir_variable *pid = nir_variable_create(b.shader, nir_var_shader_out, glsl_uint_type(), "poly_primitive_id");
+   pid->data.location = slot;
+   pid->data.interpolation = INTERP_MODE_FLAT;
+   /* the FS's gl_PrimitiveID reads that slot */
+   pvr_poly_lower_fs_primitive_id(fs, slot);
+   return b.shader;
+}
+
 __thread bool pvr_poly_force_tes_passthrough;
 
 unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
@@ -1525,7 +1599,8 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    nir_shader *tcs = stages[MESA_SHADER_TESS_CTRL];
    nir_shader *tes = stages[MESA_SHADER_TESS_EVAL];
    nir_shader *gs = stages[MESA_SHADER_GEOMETRY];
-   bool gs_passthrough = false;
+   /* 2026-12-07: pvr_poly_vs_primid_gs's GS is one too (store_output form: its variables only describe) */
+   bool gs_passthrough = gs && gs->info.name && !strncmp(gs->info.name, "passthrough gs", 14);
    unsigned n = 0;
    /*
     * 2026-12-05: Vulkan lets the TCS declare the tessellation modes instead of the TES; poly's TES lowering reads
