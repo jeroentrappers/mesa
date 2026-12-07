@@ -1110,6 +1110,9 @@ pvr_compute_pipeline_init(struct pvr_device *device,
 {
    VkResult result;
 
+   /* apple-g4p (2026-12-07): this pipeline's first refusal, not one left over from an earlier shader of the thread */
+   pco_apple_refusal[0] = 0;
+
    compute_pipeline->base.pipeline_flags =
       vk_compute_pipeline_create_flags(pCreateInfo);
 
@@ -4825,6 +4828,9 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
    struct vk_multiview_state mv_state;
    struct vk_render_pass_state rp_state;
    VkResult result;
+
+   /* apple-g4p (2026-12-07): this pipeline's first refusal, not one left over from an earlier shader of the thread */
+   pco_apple_refusal[0] = 0;
 
    gfx_pipeline->base.pipeline_flags =
       vk_graphics_pipeline_create_flags(pCreateInfo);
