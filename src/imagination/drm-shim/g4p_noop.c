@@ -67,7 +67,12 @@ static int g4p_ioctl_bo_create(int fd, UNUSED unsigned long request, void *arg)
    struct shim_bo *bo = calloc(1, sizeof(*bo));
    const uint64_t size = ALIGN_POT(a->size, 4096);
 
-   drm_shim_bo_init(bo, size);
+   /* 2026-12-07: the shim's address space full (Vulkan memory.allocation 494 MB): fail as the kernel would, instead
+    * of handing out (and then freeing) a buffer at offset 0, which asserted in util_vma_heap_free */
+   if (drm_shim_bo_init(bo, size)) {
+      free(bo);
+      return -ENOMEM;
+   }
    a->handle = drm_shim_bo_get_handle(shim_fd, bo);
    a->mmap_offset = drm_shim_bo_get_mmap_offset(shim_fd, bo);
    if (a->flags & APPLE_G4P_BO_NOMAP) {
