@@ -635,10 +635,20 @@ static void spill_vreg_home(unsigned v, pco_func *func, pco_ra_ctx *ctx)
 }
 
 /* the most read vreg that fits to a home (spill_vreg_home); false: none, or not the emulation's compute programs */
-static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_graph *ra_graph, unsigned num_ssas,
-                                 unsigned num_vregs)
+/*
+ * apple-g4p (2026-12-07): any compute program where allocation failed (@failed: nothing else left to spill), not only
+ * the emulation's: GLES31 precision matrixcompmult lowp_compute.mat4 keeps 32 bounds-checked loads in vregs.
+ * G4P_NOVECSPILL_CS=1: the emulation's only, as before.
+ */
+static bool apple_cs_spills(bool failed)
 {
-   if (!func->parent_shader->ctx->apple_usc || ctx->temp_alloc_offset != 3 || !pco_apple_vecspill_cs ||
+   return pco_apple_vecspill_cs || (failed && !getenv("G4P_NOVECSPILL_CS"));
+}
+
+static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_graph *ra_graph, unsigned num_ssas,
+                                 unsigned num_vregs, bool failed)
+{
+   if (!func->parent_shader->ctx->apple_usc || ctx->temp_alloc_offset != 3 || !apple_cs_spills(failed) ||
        func->parent_shader->stage != MESA_SHADER_COMPUTE || !num_vregs)
       return false;
    unsigned *vuses = rzalloc_array_size(NULL, sizeof(*vuses), num_vregs);
@@ -1464,7 +1474,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * tess_isoline's encoding). G4P_VREGLAST=1: vregs only when nothing else is left.
        */
       if (!getenv("G4P_VREGLAST") && ctx->spilled_temps >= PCO_APPLE_MAX_HOMES &&
-          apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs)) {
+          apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs, false)) {
          ralloc_free(ra_regs);
          return false;
       }
@@ -1519,7 +1529,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
           (ctx->vspill_done || ctx->allocable_temps >= apple_grow_max) && !getenv("G4P_NOVECSPILL") &&
           /* vertex / fragment only (verified there); G4P_VECSPILL_CS=1 or pco_apple_vecspill_cs: compute too */
-          (func->parent_shader->stage != MESA_SHADER_COMPUTE || pco_apple_vecspill_cs || getenv("G4P_VECSPILL_CS"))) {
+          (func->parent_shader->stage != MESA_SHADER_COMPUTE || apple_cs_spills(true) || getenv("G4P_VECSPILL_CS"))) {
          /*
           * apple-g4p (2026-12-02): nothing scalar left to spill at the cap: a vector (spill_vec_home). Candidates are
           * vectors that are not part of a bigger one (overrides) and not made by vector spilling; the cost is the
@@ -1556,7 +1566,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ralloc_free(ra_regs);
          return true;
       }
-      if (spill_index == ~0 && apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs)) {
+      if (spill_index == ~0 && apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs, true)) {
          ralloc_free(ra_regs);
          return false;
       }
