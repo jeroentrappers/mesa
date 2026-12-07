@@ -780,6 +780,15 @@ static bool apple_lower_subgroups1(nir_builder *b, nir_intrinsic_instr *intr, UN
       r = nir_load_local_invocation_index(b);
       break;
    case nir_intrinsic_load_num_subgroups: {
+      /*
+       * 2026-12-07: a fixed workgroup size as a constant (this runs after nir_lower_compute_system_values: the size
+       * load left was an unallocated system value, pvr_alloc_cs_sysvals asserted: subgroups.size_control compute)
+       */
+      if (b->shader->info.stage == MESA_SHADER_COMPUTE && !b->shader->info.workgroup_size_variable) {
+         const uint16_t *wg = b->shader->info.workgroup_size;
+         r = nir_imm_int(b, wg[0] * wg[1] * wg[2]);
+         break;
+      }
       nir_def *ws = nir_load_workgroup_size(b);
       r = nir_imul(b, nir_imul(b, nir_channel(b, ws, 0), nir_channel(b, ws, 1)), nir_channel(b, ws, 2));
       break;
@@ -1073,6 +1082,12 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (!apple_sg1) /* Rogue's 32-wide lowering; size 1 left nothing for it */
       NIR_PASS(_, nir, pco_nir_lower_subgroups);
+   /*
+    * 2026-12-07: again after nir_lower_subgroups, whose ballot bit counts / masks read gl_SubgroupInvocationID (an
+    * unallocated system value: pvr_alloc_cs_sysvals asserted, subgroups.ballot_other / builtin_var compute)
+    */
+   else
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_subgroups1, nir_metadata_control_flow, NULL);
 
    NIR_PASS(_,
             nir,

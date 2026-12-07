@@ -867,13 +867,16 @@ static void pvr_pipeline_init(struct pvr_device *device,
 
    assert(!pipeline->layout);
    pipeline->layout = vk_pipeline_layout_from_handle(layout);
-   vk_pipeline_layout_ref(pipeline->layout);
+   /* apple-g4p (2026-12-07): a pipeline library without shaders may have no layout (VK_NULL_HANDLE) */
+   if (pipeline->layout)
+      vk_pipeline_layout_ref(pipeline->layout);
 }
 
 static void pvr_pipeline_finish(struct pvr_device *device,
                                 struct pvr_pipeline *pipeline)
 {
-   vk_pipeline_layout_unref(&device->vk, pipeline->layout);
+   if (pipeline->layout)
+      vk_pipeline_layout_unref(&device->vk, pipeline->layout);
    vk_object_base_finish(&pipeline->base);
 }
 
@@ -1731,14 +1734,13 @@ static void try_allocate_vars(pco_range *allocation_list,
 static void check_unused_sysvals(
    BITSET_WORD system_values_read[static BITSET_WORDS(SYSTEM_VALUE_MAX)])
 {
-#if MESA_DEBUG
+   /* apple-g4p: named in every build (the full-suite triage runs release builds) */
    if (!__bitset_is_empty(system_values_read, BITSET_WORDS(SYSTEM_VALUE_MAX))) {
       gl_system_value sysval;
       BITSET_FOREACH_SET (sysval, system_values_read, SYSTEM_VALUE_MAX) {
-         debug_printf("unhandled sysval: %s\n", gl_system_value_name(sysval));
+         mesa_loge("unhandled sysval: %s", gl_system_value_name(sysval));
       }
    }
-#endif
 }
 
 static void pvr_alloc_vs_sysvals(pco_data *data, nir_shader *nir)
@@ -4252,6 +4254,24 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
 }
 
 /* Compiles and uploads shaders and PDS programs. */
+/* an FS's gl_PrimitiveID input as 0 (no stage writes it) */
+static bool pvr_apple_fs_primitive_id_zero(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   bool prim_id = intr->intrinsic == nir_intrinsic_load_primitive_id;
+   if ((intr->intrinsic == nir_intrinsic_load_input || intr->intrinsic == nir_intrinsic_load_interpolated_input) &&
+       nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_PRIMITIVE_ID)
+      prim_id = true;
+   if (intr->intrinsic == nir_intrinsic_load_deref) {
+      const nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
+      prim_id = var && var->data.mode == nir_var_shader_in && var->data.location == VARYING_SLOT_PRIMITIVE_ID;
+   }
+   if (!prim_id)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+   return true;
+}
+
 static VkResult
 pvr_graphics_pipeline_compile(struct pvr_device *const device,
                               struct vk_pipeline_cache *cache,
@@ -4408,6 +4428,21 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          pvr_early_init_shader_data(&shader_data[stage], nir_shaders[stage], pCreateInfo, device);
          pco_preprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
       }
+   }
+
+   /*
+    * apple-g4p (2026-12-07): an FS's gl_PrimitiveID with no stage writing it (no geometry shader: the A8 TA's
+    * primitive ID is not known) reads 0 instead of coefficients never allocated (pco asserted:
+    * pipeline.monolithic.misc.implicit_primitive_id, rasterization.culling.primitive_id). TODO: a real ID by the
+    * geometry shader emulation's pass-through.
+    */
+   if (nir_shaders[MESA_SHADER_FRAGMENT] && nir_shaders[MESA_SHADER_VERTEX] &&
+       !(nir_shaders[MESA_SHADER_VERTEX]->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)) {
+      NIR_PASS(_, nir_shaders[MESA_SHADER_FRAGMENT], nir_lower_system_values);
+      NIR_PASS(_, nir_shaders[MESA_SHADER_FRAGMENT], nir_shader_intrinsics_pass, pvr_apple_fs_primitive_id_zero,
+               nir_metadata_control_flow, NULL);
+      nir_shader_gather_info(nir_shaders[MESA_SHADER_FRAGMENT],
+                             nir_shader_get_entrypoint(nir_shaders[MESA_SHADER_FRAGMENT]));
    }
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
@@ -5053,12 +5088,14 @@ static uint32_t pvr_get_executable_count(struct pvr_pipeline *pipeline)
       struct pvr_graphics_pipeline *const gfx_pipeline =
          to_pvr_graphics_pipeline(pipeline);
 
-      for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
-         size_t stage_index = gfx_pipeline->stage_indices[stage];
-
-         if (stage_index != ~0)
-            exe_count++;
-      }
+      /*
+       * apple-g4p (2026-12-07): two executables at most, the vertex one standing for the pre-rasterisation stages
+       * (geometry / tessellation run as compute plus the rast VS: pvr_poly), the fragment one; a GS pipeline counted
+       * three and asserted (pipeline.monolithic.executable_properties.graphics.vertex_stage_geometry_stage_*)
+       */
+      exe_count = 1;
+      if (gfx_pipeline->stage_indices[MESA_SHADER_FRAGMENT] != ~0)
+         exe_count++;
       break;
    }
 
@@ -5150,6 +5187,12 @@ VkResult PVR_PER_ARCH(GetPipelineExecutablePropertiesKHR)(
                                 &out,
                                 vertProps) {
          vertProps->stages |= VK_SHADER_STAGE_VERTEX_BIT;
+         if (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0)
+            vertProps->stages |= VK_SHADER_STAGE_GEOMETRY_BIT;
+         if (gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0)
+            vertProps->stages |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+         if (gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0)
+            vertProps->stages |= VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
          VK_COPY_STR(vertProps->name, "vertex");
          VK_COPY_STR(vertProps->description, "Vulkan Vertex Shader");
          vertProps->subgroupSize = device->pdevice->vk.properties.subgroupSize;

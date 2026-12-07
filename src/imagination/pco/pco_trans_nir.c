@@ -586,6 +586,9 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
 
    unsigned component_size = ROGUE_USC_COEFFICIENT_SET_SIZE * component;
    unsigned chans_size = ROGUE_USC_COEFFICIENT_SET_SIZE * chans;
+   if (component_size + chans_size > range->count)
+      mesa_loge("pco: FS input at location %u component %u x %u outside its coefficients (%u)", location, component,
+                chans, range->count);
    assert(component_size + chans_size <= range->count);
 
    unsigned coeffs_index = range->start + component_size;
