@@ -1626,18 +1626,36 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          const unsigned base = lo;
          unsigned t = ~0U, four = ~0U;
          if (count > 1) {
-            t = new_scratch(e);
-            const unsigned t1 = new_scratch(e);
-            four = new_scratch(e);
-            if (e->failed || t1 != t + 1)
+            /*
+             * 2026-12-07: an ascending pair (scratch_pair: free scratch, else two borrowed); two new_scratch() calls
+             * borrowed downwards (r31, r30) once the scratch ran out and the store was refused (spirv_assembly
+             * type.vec4.*.frag 16-word stores). G4P_STPAIROLD=1: the two calls as before.
+             */
+            if (getenv("G4P_STPAIROLD")) {
+               t = new_scratch(e);
+               const unsigned t1 = new_scratch(e);
+               if (t1 != t + 1)
+                  t = ~0U;
+            } else {
+               t = scratch_pair(e);
+            }
+            four = t == ~0U ? ~0U : new_scratch(e);
+            if (e->failed || t == ~0U || t + 1 > APPLE_MAX_REG || four > APPLE_MAX_REG) {
+               if (getenv("G4P_WSIDBG"))
+                  mesa_loge("pco/apple: st refused: scratch pair r%d, four r%d (failed %d)", (int)t, (int)four,
+                            e->failed);
                return false;
+            }
             enc_alu2(e, REG(t + 1), lo + 1, lo + 1, ALU_OR);
          }
          for (unsigned c = 0; c < count; c++) {
             const unsigned data =
                int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
-            if (data == ~0U)
+            if (data == ~0U) {
+               if (getenv("G4P_WSIDBG"))
+                  mesa_loge("pco/apple: st refused: data word %u", c);
                return false;
+            }
             unsigned a = base;
             if (c) {
                enc_mov_imm(e, REG(four), 4 * c);
