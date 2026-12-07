@@ -696,6 +696,50 @@ trans_load_fs_coeffs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
    return pco_mov(&tctx->b, dest, coeffs, .rpt = chans);
 }
 
+/*
+ * apple-g4p (2026-12-07): a tile-buffer component's byte offset from the pixel position (the A8 has no tiled
+ * load / store special registers: the layout of the store path below, shared by the loads)
+ */
+static pco_ref apple_tb_offset(trans_ctx *tctx, unsigned component)
+{
+   pco_ref px = pco_ref_new_ssa32(tctx->func), py = pco_ref_new_ssa32(tctx->func);
+   pco_pck(&tctx->b, px, pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC), .pck_fmt = PCO_PCK_FMT_U32,
+           .roundzero = true);
+   pco_pck(&tctx->b, py, pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC), .pck_fmt = PCO_PCK_FMT_U32,
+           .roundzero = true);
+   pco_ref ys = pco_ref_new_ssa32(tctx->func), pix = pco_ref_new_ssa32(tctx->func);
+   pco_ref nine = pco_ref_new_ssa32(tctx->func), five = pco_ref_new_ssa32(tctx->func);
+   pco_movi32(&tctx->b, nine, pco_ref_imm32(9));
+   pco_movi32(&tctx->b, five, pco_ref_imm32(5));
+   /*
+    * 2026-12-01: renders wider than 512 pixels (the GLES shader executor's 8192 x 2..3 targets: precision
+    * transpose / outerproduct / matrixcompmult / frexp vertex and fragment): y << 9 | x let x >= 512 run into the
+    * rows of y. Each 512-column band of x goes 32 rows further down: row y + 32 (x >> 9), column x & 511, the
+    * same for x < 512 and one-to-one for any render up to 512 x 512 or 8192 x 32 (pvr_arch_job_transfer.c
+    * apple_tb_pixel). G4P_TBPITCH512=1: y << 9 | x as before.
+    */
+   if (!getenv("G4P_TBPITCH512")) {
+      pco_ref band = pco_ref_new_ssa32(tctx->func), band32 = pco_ref_new_ssa32(tctx->func);
+      pco_ref yb = pco_ref_new_ssa32(tctx->func), xl = pco_ref_new_ssa32(tctx->func);
+      pco_ref m511 = pco_ref_new_ssa32(tctx->func);
+      pco_shift(&tctx->b, band, px, nine, pco_ref_null(), .shiftop = PCO_SHIFTOP_SHR);
+      pco_shift(&tctx->b, band32, band, five, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+      pco_iadd32(&tctx->b, yb, py, band32, pco_ref_null());
+      pco_movi32(&tctx->b, m511, pco_ref_imm32(511));
+      pco_logical(&tctx->b, xl, pco_ref_null(), px, pco_ref_null(), m511, .logiop = PCO_LOGIOP_AND);
+      px = xl;
+      py = yb;
+   }
+   pco_shift(&tctx->b, ys, py, nine, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+   pco_logical(&tctx->b, pix, pco_ref_null(), ys, pco_ref_null(), px, .logiop = PCO_LOGIOP_OR);
+   pco_ref bytes = pco_ref_new_ssa32(tctx->func), cofs = pco_ref_new_ssa32(tctx->func);
+   pco_shift(&tctx->b, bytes, pix, five, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+   pco_movi32(&tctx->b, cofs, pco_ref_imm32(4 * component));
+   pco_ref tiled_offset = pco_ref_new_ssa32(tctx->func);
+   pco_iadd32(&tctx->b, tiled_offset, bytes, cofs, pco_ref_null());
+   return tiled_offset;
+}
+
 /**
  * \brief Translates a NIR fs store_output intrinsic into PCO.
  *
@@ -764,43 +808,8 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
    if (apple_tb && getenv("G4P_TBDBG"))
       mesa_loge("g4p tb store: location %u tile buffer %u component %u (offset %u) chans %u", location,
                 tile_buffer_id, component, range->offset, pco_ref_get_chans(src));
-   if (apple_tb) {
-      pco_ref px = pco_ref_new_ssa32(tctx->func), py = pco_ref_new_ssa32(tctx->func);
-      pco_pck(&tctx->b, px, pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC), .pck_fmt = PCO_PCK_FMT_U32,
-              .roundzero = true);
-      pco_pck(&tctx->b, py, pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC), .pck_fmt = PCO_PCK_FMT_U32,
-              .roundzero = true);
-      pco_ref ys = pco_ref_new_ssa32(tctx->func), pix = pco_ref_new_ssa32(tctx->func);
-      pco_ref nine = pco_ref_new_ssa32(tctx->func), five = pco_ref_new_ssa32(tctx->func);
-      pco_movi32(&tctx->b, nine, pco_ref_imm32(9));
-      pco_movi32(&tctx->b, five, pco_ref_imm32(5));
-      /*
-       * 2026-12-01: renders wider than 512 pixels (the GLES shader executor's 8192 x 2..3 targets: precision
-       * transpose / outerproduct / matrixcompmult / frexp vertex and fragment): y << 9 | x let x >= 512 run into the
-       * rows of y. Each 512-column band of x goes 32 rows further down: row y + 32 (x >> 9), column x & 511, the
-       * same for x < 512 and one-to-one for any render up to 512 x 512 or 8192 x 32 (pvr_arch_job_transfer.c
-       * apple_tb_pixel). G4P_TBPITCH512=1: y << 9 | x as before.
-       */
-      if (!getenv("G4P_TBPITCH512")) {
-         pco_ref band = pco_ref_new_ssa32(tctx->func), band32 = pco_ref_new_ssa32(tctx->func);
-         pco_ref yb = pco_ref_new_ssa32(tctx->func), xl = pco_ref_new_ssa32(tctx->func);
-         pco_ref m511 = pco_ref_new_ssa32(tctx->func);
-         pco_shift(&tctx->b, band, px, nine, pco_ref_null(), .shiftop = PCO_SHIFTOP_SHR);
-         pco_shift(&tctx->b, band32, band, five, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
-         pco_iadd32(&tctx->b, yb, py, band32, pco_ref_null());
-         pco_movi32(&tctx->b, m511, pco_ref_imm32(511));
-         pco_logical(&tctx->b, xl, pco_ref_null(), px, pco_ref_null(), m511, .logiop = PCO_LOGIOP_AND);
-         px = xl;
-         py = yb;
-      }
-      pco_shift(&tctx->b, ys, py, nine, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
-      pco_logical(&tctx->b, pix, pco_ref_null(), ys, pco_ref_null(), px, .logiop = PCO_LOGIOP_OR);
-      pco_ref bytes = pco_ref_new_ssa32(tctx->func), cofs = pco_ref_new_ssa32(tctx->func);
-      pco_shift(&tctx->b, bytes, pix, five, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
-      pco_movi32(&tctx->b, cofs, pco_ref_imm32(4 * component));
-      tiled_offset = pco_ref_new_ssa32(tctx->func);
-      pco_iadd32(&tctx->b, tiled_offset, bytes, cofs, pco_ref_null());
-   }
+   if (apple_tb)
+      tiled_offset = apple_tb_offset(tctx, component);
 
    pco_add64_32(&tctx->b,
                 addr_data_comps[0],
@@ -1192,6 +1201,9 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
    unsigned sr_index = component < 4 ? component + PCO_SR_TILED_LD_COMP0
                                      : component + PCO_SR_TILED_LD_COMP4 - 4;
    pco_ref tiled_offset = pco_ref_hwreg(sr_index, PCO_REG_CLASS_SPEC);
+   /* apple-g4p (2026-12-07): the A8 tile buffer's layout (G4P_NOTBLOAD=1: the tiled-load register as on Rogue) */
+   if (tctx->pco_ctx->apple_usc && !getenv("G4P_NOTILEBUF") && !getenv("G4P_NOTBLOAD"))
+      tiled_offset = apple_tb_offset(tctx, component);
 
    pco_add64_32(&tctx->b,
                 addr_comps[0],
