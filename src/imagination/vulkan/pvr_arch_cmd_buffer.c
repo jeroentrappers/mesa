@@ -786,12 +786,22 @@ static VkResult pvr_setup_texture_state_words(
        * program's normalised sample at the pixel position (iOS samples normalised), 1 / width and 1 / height in the
        * meta words a 2D colour load does not use
        */
+      /*
+       * 2026-12-07: an array view's load (layered replay renders) samples pixel coordinates unnormalised, the meta
+       * scale 1.0 (the load program multiplies by it): the normalised sample of a 16 / 64-bit integer array view
+       * read the texel at x + 0.5 of a 1-texel-wide image (GLES3 texsubimage3d_pbo r16ui / rgba16i 2d_array, the
+       * texture's pixels outside the upload). G4P_LOADNORMARRAY=1: normalised, as before.
+       */
+      const bool unnorm = getenv("G4P_LOADUNNORM") ||
+                          (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && !getenv("G4P_LOADNORMARRAY"));
       /* bit 17 of word 1: unnormalised coordinates (Apple's load program's sampler, 00000fff 02022400) */
       descriptor->sampler.words[0] =
-         (uint64_t)(0x02000000u | 2u << 12 | 2u << 9 | (getenv("G4P_LOADUNNORM") ? 1u << 17 : 0)) << 32 | 0xfff;
+         (uint64_t)(0x02000000u | 2u << 12 | 2u << 9 | (unnorm ? 1u << 17 : 0)) << 32 | 0xfff;
       descriptor->sampler.words[1] = 0;
-      descriptor->image.meta[PCO_IMAGE_META_BUFFER_ELEMS] = fui(1.0f / MAX2(image_view->vk.extent.width, 1));
-      descriptor->image.meta[PCO_IMAGE_META_PCK_INFO] = fui(1.0f / MAX2(image_view->vk.extent.height, 1));
+      descriptor->image.meta[PCO_IMAGE_META_BUFFER_ELEMS] =
+         fui(unnorm && !getenv("G4P_LOADUNNORM") ? 1.0f : 1.0f / MAX2(image_view->vk.extent.width, 1));
+      descriptor->image.meta[PCO_IMAGE_META_PCK_INFO] =
+         fui(unnorm && !getenv("G4P_LOADUNNORM") ? 1.0f : 1.0f / MAX2(image_view->vk.extent.height, 1));
       if (getenv("G4P_SMPMETA")) /* debugging (2026-11-28): the sampler words also at shared 4..7 */
          memcpy(descriptor->image.meta, descriptor->sampler.words, 16);
    }
@@ -10994,13 +11004,16 @@ void pvr_apple_poly_dump_after_submit(void)
    pvr_apple_tess_ndumps = 0;
    for (unsigned i = 0; i < pvr_apple_poly_ndumps; i++) {
       const uint32_t *m = pvr_apple_poly_dumps[i].map;
-      const unsigned words = MIN2(pvr_apple_poly_dumps[i].bytes / 4, 32u);
-      char line[512];
+      /* G4P_POLYDUMP=N (N > 1): the first N words (default 32) */
+      const unsigned maxw = atoi(getenv("G4P_POLYDUMP") ? getenv("G4P_POLYDUMP") : "0") > 1
+                               ? (unsigned)atoi(getenv("G4P_POLYDUMP")) : 32u;
+      const unsigned words = MIN2(pvr_apple_poly_dumps[i].bytes / 4, MIN2(maxw, 256u));
+      char line[256 * 12 + 64];
       int len = 0;
 
       for (unsigned w = 0; w < words && len < (int)sizeof(line) - 12; w++)
          len += snprintf(line + len, sizeof(line) - len, "%s%08x", w % 8 ? " " : " | ", m[w]);
-      mesa_loge("g4p polydump: vertex outputs at %#" PRIx64 " (%u B):%s", pvr_apple_poly_dumps[i].addr,
+      mesa_loge("g4p polydump: buffer at %#" PRIx64 " (%u B):%s", pvr_apple_poly_dumps[i].addr,
                 pvr_apple_poly_dumps[i].bytes, line);
    }
    pvr_apple_poly_ndumps = 0;
@@ -11650,7 +11663,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
    }
    vp.output_buffer = vb_size ? pvr_apple_poly_alloc_dumped(cmd_buffer, vb_size) : ro_sink;
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-      gp.output_index_buffer = pvr_apple_poly_alloc(cmd_buffer, idx_bytes);
+      gp.output_index_buffer = pvr_apple_poly_alloc_dumped(cmd_buffer, idx_bytes);
       gp.draw.first_index = 0;
    } else if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
       /* poly's 8-bit static topology as 32-bit indices, 0xff restarts as 0xffffffff (the draw's cut index) */
@@ -11786,6 +11799,11 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
          BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
       }
       state->dirty.isp_userpass = true;
+      /* the FS's gl_Layer word (pvr_poly_link_fs_layer), rewritten before each layer's render as the rast VS's */
+      if (layered && pvr_apple_layer_replay() && !getenv("G4P_FSLAYERVAR")) {
+         const uint32_t zero = 0;
+         update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT], PVR_POLY_PC_LAYER, 4, &zero);
+      }
       pvr_update_draw_state(state, &draw_state);
       result = pvr_validate_draw_state(cmd_buffer);
       /*
@@ -11801,6 +11819,11 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
             uint32_t *w = (uint32_t *)((uint8_t *)vpc->apple_map + PVR_POLY_PC_LAYER);
             util_dynarray_append(&gsub->apple_layer_words, w);
             gsub->apple_layered_draws++;
+         }
+         const struct pvr_push_constants *fpc = &state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT];
+         if (!getenv("G4P_FSLAYERVAR") && fpc->apple_map && fpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
+            uint32_t *w = (uint32_t *)((uint8_t *)fpc->apple_map + PVR_POLY_PC_LAYER);
+            util_dynarray_append(&gsub->apple_layer_words, w);
          }
       }
       if (result == VK_SUCCESS)

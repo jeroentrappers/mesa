@@ -413,8 +413,11 @@ static VkResult pvr_apple_process_layers(struct pvr_device *device,
 {
    struct pvr_render_job *job = &sub_cmd->job;
    const struct pvr_apple_layer_job *lj = util_dynarray_begin(&sub_cmd->apple_layer_jobs);
-   const uint32_t layers =
+   uint32_t layers =
       MIN2(sub_cmd->apple_layers, util_dynarray_num_elements(&sub_cmd->apple_layer_jobs, struct pvr_apple_layer_job));
+   /* debug (G4P_LAYERMAX=n): only the first n layers' renders */
+   if (getenv("G4P_LAYERMAX"))
+      layers = MIN2(layers, (uint32_t)atoi(getenv("G4P_LAYERMAX")));
    const pvr_dev_addr_t ds_addr = job->ds.addr;
    struct pvr_apple_layer_job saved;
    VkResult result = VK_SUCCESS;
@@ -998,7 +1001,9 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          assert(sub_cmd->gfx.job.view_state.rt_datasets);
          result =
             pvr_process_graphics_cmd(device, queue, cmd_buffer, &sub_cmd->gfx);
-         pvr_apple_poly_dump_after_submit(); /* G4P_POLYDUMP=1 */
+         /* G4P_POLYDUMP=1: after the render holding the poly draws (an earlier render of the buffer has none) */
+         if (sub_cmd->gfx.apple_poly_draws)
+            pvr_apple_poly_dump_after_submit();
          break;
       }
 
