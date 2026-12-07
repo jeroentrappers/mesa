@@ -686,6 +686,84 @@ static pco_ref vspill_reload(pco_builder *b, pco_ra_ctx *ctx, pco_func *func, un
    return t;
 }
 
+static pco_instr *vspill_find_def(pco_func *func, unsigned val)
+{
+   pco_instr *sdef = NULL;
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (pd, instr) {
+         if (pd->val == val)
+            sdef = instr;
+      }
+   }
+   return sdef;
+}
+
+/*
+ * apple-g4p (2026-12-07): a vec's source @src to homes after its definition and back right before the vec (@b): a
+ * scalar as one home; a vector (a load's result) component by component, rebuilt there from its homes; a vector made
+ * by another vec rebuilt there from its own sources the same way (nested coalescing: GLES31 usubborrow uvec4
+ * geometry's vertex program kept two 6-register store vectors live from their 4-component loads on, across a third,
+ * and nothing was left to spill). Null: nothing to do (already a reload).
+ */
+static pco_ref vspill_src_home(pco_builder *b, pco_ra_ctx *ctx, pco_func *func, pco_ref src, unsigned depth)
+{
+   pco_instr *sdef = vspill_find_def(func, src.val);
+   if (!sdef || _mesa_set_search(ctx->vspill_done, sdef) || depth > 4)
+      return pco_ref_null();
+   const unsigned chans = pco_ref_get_chans(src);
+   pco_ref sv = pco_ref_reset_mods(src);
+
+   if (sdef->op == PCO_OP_VEC && chans > 1) {
+      pco_ref srcs[16];
+      unsigned n = 0;
+      bool changed = false;
+      pco_foreach_instr_src (ps, sdef) {
+         if (n >= ARRAY_SIZE(srcs))
+            return pco_ref_null();
+         pco_ref r = *ps;
+         if (pco_ref_is_ssa(r)) {
+            pco_ref t = vspill_src_home(b, ctx, func, r, depth + 1);
+            if (!pco_ref_is_null(t)) {
+               pco_ref_xfer_mods(&t, ps, false);
+               r = t;
+               changed = true;
+            }
+         }
+         srcs[n++] = r;
+      }
+      if (!changed)
+         return pco_ref_null();
+      pco_ref nv = pco_ref_new_ssa(func, pco_ref_get_bits(sv), chans);
+      vspill_mark(ctx, pco_vec(b, nv, n, srcs));
+      return nv;
+   }
+
+   if (chans > 16)
+      return pco_ref_null();
+   if (chans > 1 && getenv("G4P_SPILLDBG"))
+      mesa_loge("pco/apple: vec source %%%u (%u chans, op %s) to homes", src.val, chans, pco_op_info[sdef->op].str);
+   const unsigned h = ctx->spilled_temps;
+   ctx->spilled_temps += chans;
+   pco_instr *snext = pco_next_instr(sdef);
+   pco_builder sb = pco_builder_create(func, snext && snext->op == PCO_OP_WDF ? pco_cursor_after_instr(snext)
+                                                                              : pco_cursor_after_instr(sdef));
+   if (chans == 1) {
+      vspill_mark(ctx, pco_mbyp(&sb, pco_ref_hwreg(PCO_APPLE_HOME_BASE + h, PCO_REG_CLASS_TEMP), sv));
+      return vspill_reload(b, ctx, func, h);
+   }
+   pco_ref srcs[16];
+   for (unsigned c = 0; c < chans; c++) {
+      pco_ref t = pco_ref_new_ssa32(func);
+      vspill_mark(ctx, pco_comp(&sb, t, sv, pco_ref_val16(c)));
+      vspill_mark(ctx, pco_mbyp(&sb, pco_ref_hwreg(PCO_APPLE_HOME_BASE + h + c, PCO_REG_CLASS_TEMP), t));
+   }
+   for (unsigned c = 0; c < chans; c++)
+      srcs[c] = vspill_reload(b, ctx, func, h + c);
+   pco_ref nv = pco_ref_new_ssa(func, pco_ref_get_bits(sv), chans);
+   vspill_mark(ctx, pco_vec(b, nv, chans, srcs));
+   return nv;
+}
+
 static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
 {
    void *mem = ralloc_context(NULL);
@@ -720,30 +798,18 @@ static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
     * a vector made by a vec: its scalar sources share its registers (overrides), so its registers are live from the
     * first source's definition on (GLES3 outerproduct.mediump_fragment.mat4: store data made early, stored at the
     * end). First each such source goes to a home after its definition and comes back right before the vec (no longer
-    * coalesced); the vector itself is spilled when picked again. G4P_VECSPILL_NOSRC=1: the vector only.
+    * coalesced; vector sources too since 2026-12-07, vspill_src_home); the vector itself is spilled when picked again.
+    * G4P_VECSPILL_NOSRC=1: the vector only; G4P_VECSPILL_SRC1=1: scalar sources only (as before).
     */
    if (def->op == PCO_OP_VEC && !getenv("G4P_VECSPILL_NOSRC")) {
       unsigned nsrc = 0;
+      pco_builder db = pco_builder_create(func, pco_cursor_before_instr(def));
       pco_foreach_instr_src_ssa (psrc, def) {
-         if (pco_ref_get_chans(*psrc) != 1)
+         if (pco_ref_get_chans(*psrc) != 1 && getenv("G4P_VECSPILL_SRC1"))
             continue;
-         pco_instr *sdef = NULL;
-         pco_foreach_instr_in_func (instr, func) {
-            pco_foreach_instr_dest_ssa (pd, instr) {
-               if (pd->val == psrc->val)
-                  sdef = instr;
-            }
-         }
-         if (!sdef || _mesa_set_search(ctx->vspill_done, sdef))
+         pco_ref t = vspill_src_home(&db, ctx, func, *psrc, 0);
+         if (pco_ref_is_null(t))
             continue;
-         const unsigned h = ctx->spilled_temps++;
-         pco_instr *snext = pco_next_instr(sdef);
-         pco_builder sb = pco_builder_create(func, snext && snext->op == PCO_OP_WDF ? pco_cursor_after_instr(snext)
-                                                                                    : pco_cursor_after_instr(sdef));
-         pco_ref sv = pco_ref_reset_mods(*psrc);
-         vspill_mark(ctx, pco_mbyp(&sb, pco_ref_hwreg(PCO_APPLE_HOME_BASE + h, PCO_REG_CLASS_TEMP), sv));
-         sb = pco_builder_create(func, pco_cursor_before_instr(def));
-         pco_ref t = vspill_reload(&sb, ctx, func, h);
          pco_ref_xfer_mods(&t, psrc, false);
          *psrc = t;
          nsrc++;
@@ -1497,6 +1563,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc) {
          /* apple-g4p (9.69): not allocatable: the shader is not encoded (its pipeline is not created), no abort */
          mesa_loge("pco/apple: register allocation failed (nothing left to spill)");
+         if (getenv("G4P_RADBG"))
+            mesa_loge("pco/apple RADBG: stage %d homes %u alloc %u off %u grown %u vspill %d rounds %u ssas %u vregs %u",
+                      func->parent_shader->stage, ctx->spilled_temps, ctx->allocable_temps, ctx->temp_alloc_offset,
+                      ctx->apple_grown, ctx->vspill_done != NULL, ctx->spill_rounds, num_ssas, num_vregs);
+         if (getenv("G4P_RADBG") && atoi(getenv("G4P_RADBG")) > 1)
+            pco_print_shader(func->parent_shader, stderr, "ra failure");
          if (!pco_apple_refusal[0])
             snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "register allocation (nothing left to spill)");
          func->parent_shader->data.common.apple_stub = true;
