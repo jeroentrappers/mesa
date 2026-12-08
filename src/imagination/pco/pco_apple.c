@@ -1086,6 +1086,133 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
    e->emit_word = (uint16_t)(npo << 12 | 0x11c);
 }
 
+/*
+ * The compute register layout: the temporaries from CS_TEMPS, the frame (its
+ * mask register below r32) when the program has ifs, padding, shared atomics or
+ * barriers, and the per-group scratch start.
+ */
+static void apple_compute_layout(struct apple_enc *e, pco_shader *shader)
+{
+   if (g4p_opt(REGDBG))
+      mesa_loge("pco/apple: compute: nscratch %u nvtx %u temps %u spilled %u",
+                e->nscratch,
+                e->nvtx,
+                shader->data.common.temps,
+                shader->data.common.spilled_temps);
+   e->nscratch = CS_TEMPS + (e->nscratch - e->nvtx);
+   e->nvtx = CS_TEMPS;
+   e->max_temp = CS_TEMPS;
+   pco_foreach_func_in_shader (f, shader)
+      e->cs_frame |= apple_cf_list_has_if(&f->body);
+   e->cs_frame |= apple_cs_padded(shader);
+   /* the atomic loop's mask level */
+   e->cs_frame |= apple_shader_has_shared_atomic(shader);
+   e->tgbar_left =
+      shader->data.cs.apple_tgbar_kick ? apple_shader_tgbarriers(shader) : 0;
+   /* the barrier's push / pop (apple_enc_tgbarrier) */
+   e->cs_frame |= e->tgbar_left > 0;
+   /*
+    * 2026-12-01: MAX2 evaluates the ++ twice, so the mask register is one
+    * past the next free one (a hole). Kept for programs where that still
+    * lands below r32 (their encoding unchanged); where it would land on r32,
+    * the mask takes the free register instead (GLES3.1 precision
+    * outerproduct.lowp_compute.mat2x3: r9 + 22 temporaries, mask r31).
+    */
+   if (e->cs_frame && e->nscratch + 1 > APPLE_MAX_REG &&
+       e->nscratch <= APPLE_MAX_REG) {
+      e->nscratch++;
+      e->max_temp = MAX2(e->max_temp, e->nscratch);
+   } else if (e->cs_frame) { /* the frame's mask register */
+      e->max_temp = MAX2(e->max_temp, ++e->nscratch);
+   }
+   e->cs_scratch = e->nscratch;
+   /*
+    * 2026-12-01: the frame's mask register (cs_scratch - 1: r9 + the RA's
+    * temporaries, + 1 with the hole above) must be below r32: the push / pop
+    * / if forms carry it in a 5-bit field (0x0100 | m << 2: r32 sets the
+    * operand's bit-7 flag and reads r0). With 23+ temporaries it landed on
+    * r32 / r33 and the GPU hung (GLES3.1 precision asin.lowp_compute.vec3,
+    * outerproduct.highp_compute.mat3x2 / mediump_compute.mat2x4,
+    * usubborrow.uvec4 compute). Refused here, so the pipeline compiles it
+    * again with fewer temporaries (pvr_arch_pipeline.c).
+    */
+   if (e->cs_frame && e->cs_scratch - 1 > APPLE_MAX_REG) {
+      apple_unsupported(e,
+                        "compute frame mask register above r31",
+                        e->cs_scratch - 1);
+   }
+   if (g4p_opt(REGDBG))
+      mesa_loge("pco/apple: compute: frame %d, mask register r%u",
+                e->cs_frame,
+                e->cs_scratch - 1);
+}
+
+/*
+ * The fragment register layout: the temporaries after the pixel output
+ * registers used, the mask register, and the pixel position and coverage
+ * registers the prologue fills when the program reads them.
+ */
+static void apple_fragment_layout(struct apple_enc *e, pco_shader *shader)
+{
+   /*
+    * temporaries after the pixel output registers actually used (bank 1
+    * r0..: two per 8 / 16-bit target) instead of a fixed 8: registers are
+    * scarce (9.60)
+    */
+   unsigned fs_base = 2;
+   for (unsigned l = FRAG_RESULT_DATA0; l < FRAG_RESULT_DATA0 + 8; l++) {
+      const pco_range *o = &shader->data.fs.outputs[l];
+      if (o->count && !(shader->data.fs.output_tile_buffers &
+                        BITFIELD_BIT(l - FRAG_RESULT_DATA0)))
+         fs_base = MAX2(fs_base, o->start + o->count);
+   }
+   fs_base = MIN2(fs_base, FS_TEMPS);
+   if (g4p_opt(FSBASE8))
+      fs_base = FS_TEMPS;
+   e->nscratch = fs_base + (e->nscratch - e->nvtx);
+   e->nvtx = fs_base;
+   e->max_temp = fs_base;
+   /* the mask's register (its high half): ifs and selects */
+   e->fs_mask = e->nscratch++;
+   e->max_temp = MAX2(e->max_temp, e->nscratch);
+   /* the pixel position, when read: two registers, filled by the prologue */
+   bool pos = false;
+   pco_foreach_func_in_shader (f, shader)
+      pco_foreach_block_in_func (blk, f)
+         pco_foreach_igrp_in_block (g, blk) {
+            for (unsigned k = 0; k < ARRAY_SIZE(g->srcs.s); k++)
+               pos |= pco_ref_is_reg(g->srcs.s[k]) &&
+                      pco_ref_get_reg_class(g->srcs.s[k]) ==
+                         PCO_REG_CLASS_SPEC &&
+                      (pco_ref_get_reg_index(g->srcs.s[k]) == PCO_SR_X_P ||
+                       pco_ref_get_reg_index(g->srcs.s[k]) == PCO_SR_Y_P);
+            /* 9.69: also as an instruction's own operand (GLES3.1
+             * separate_shader.random: alu source x_p) */
+            for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++) {
+               if (!g->instrs[p])
+                  continue;
+               pco_foreach_instr_src (ps, g->instrs[p])
+                  pos |= pco_ref_is_reg(*ps) &&
+                         pco_ref_get_reg_class(*ps) == PCO_REG_CLASS_SPEC &&
+                         (pco_ref_get_reg_index(*ps) == PCO_SR_X_P ||
+                          pco_ref_get_reg_index(*ps) == PCO_SR_Y_P);
+            }
+         }
+   if (pos) {
+      e->pos_reg = e->nscratch;
+      e->nscratch += 2;
+      e->max_temp = MAX2(e->max_temp, e->nscratch);
+   }
+   /* G4P_FSSTGUARD=5: the coverage for the stores' guard, two registers
+    * (when they fit below r32) */
+   if (apple_fsst_variant(e) == 5 && apple_shader_has_fs_store(shader) &&
+       e->nscratch + 2 <= APPLE_MAX_REG + 1) {
+      e->cov_reg = e->nscratch;
+      e->nscratch += 2;
+      e->max_temp = MAX2(e->max_temp, e->nscratch);
+   }
+}
+
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
    struct apple_enc e = { .buf = &shader->binary,
@@ -1135,126 +1262,11 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
                PCO_APPLE_MAX_HOMES);
       }
    }
-   if (e.cs) {
-      if (g4p_opt(REGDBG))
-         mesa_loge(
-            "pco/apple: compute: nscratch %u nvtx %u temps %u spilled %u",
-            e.nscratch,
-            e.nvtx,
-            shader->data.common.temps,
-            shader->data.common.spilled_temps);
-      e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
-      e.nvtx = CS_TEMPS;
-      e.max_temp = CS_TEMPS;
-      pco_foreach_func_in_shader (f, shader)
-         e.cs_frame |= apple_cf_list_has_if(&f->body);
-      e.cs_frame |= apple_cs_padded(shader);
-      /* the atomic loop's mask level */
-      e.cs_frame |= apple_shader_has_shared_atomic(shader);
-      e.tgbar_left =
-         shader->data.cs.apple_tgbar_kick ? apple_shader_tgbarriers(shader) : 0;
-      /* the barrier's push / pop (apple_enc_tgbarrier) */
-      e.cs_frame |= e.tgbar_left > 0;
-      /*
-       * 2026-12-01: MAX2 evaluates the ++ twice, so the mask register is one
-       * past the next free one (a hole). Kept for programs where that still
-       * lands below r32 (their encoding unchanged); where it would land on r32,
-       * the mask takes the free register instead (GLES3.1 precision
-       * outerproduct.lowp_compute.mat2x3: r9 + 22 temporaries, mask r31).
-       */
-      if (e.cs_frame && e.nscratch + 1 > APPLE_MAX_REG &&
-          e.nscratch <= APPLE_MAX_REG) {
-         e.nscratch++;
-         e.max_temp = MAX2(e.max_temp, e.nscratch);
-      } else if (e.cs_frame) { /* the frame's mask register */
-         e.max_temp = MAX2(e.max_temp, ++e.nscratch);
-      }
-      e.cs_scratch = e.nscratch;
-      /*
-       * 2026-12-01: the frame's mask register (cs_scratch - 1: r9 + the RA's
-       * temporaries, + 1 with the hole above) must be below r32: the push / pop
-       * / if forms carry it in a 5-bit field (0x0100 | m << 2: r32 sets the
-       * operand's bit-7 flag and reads r0). With 23+ temporaries it landed on
-       * r32 / r33 and the GPU hung (GLES3.1 precision asin.lowp_compute.vec3,
-       * outerproduct.highp_compute.mat3x2 / mediump_compute.mat2x4,
-       * usubborrow.uvec4 compute). Refused here, so the pipeline compiles it
-       * again with fewer temporaries (pvr_arch_pipeline.c).
-       */
-      if (e.cs_frame && e.cs_scratch - 1 > APPLE_MAX_REG) {
-         apple_unsupported(&e,
-                           "compute frame mask register above r31",
-                           e.cs_scratch - 1);
-      }
-      if (g4p_opt(REGDBG))
-         mesa_loge("pco/apple: compute: frame %d, mask register r%u",
-                   e.cs_frame,
-                   e.cs_scratch - 1);
-   }
+   if (e.cs)
+      apple_compute_layout(&e, shader);
    e.fs = shader->stage == MESA_SHADER_FRAGMENT;
-   if (e.fs) {
-      /*
-       * temporaries after the pixel output registers actually used (bank 1
-       * r0..: two per 8 / 16-bit target) instead of a fixed 8: registers are
-       * scarce (9.60)
-       */
-      unsigned fs_base = 2;
-      for (unsigned l = FRAG_RESULT_DATA0; l < FRAG_RESULT_DATA0 + 8; l++) {
-         const pco_range *o = &shader->data.fs.outputs[l];
-         if (o->count && !(shader->data.fs.output_tile_buffers &
-                           BITFIELD_BIT(l - FRAG_RESULT_DATA0)))
-            fs_base = MAX2(fs_base, o->start + o->count);
-      }
-      fs_base = MIN2(fs_base, FS_TEMPS);
-      if (g4p_opt(FSBASE8))
-         fs_base = FS_TEMPS;
-      e.nscratch = fs_base + (e.nscratch - e.nvtx);
-      e.nvtx = fs_base;
-      e.max_temp = fs_base;
-      bool cf = false;
-      pco_foreach_func_in_shader (f, shader)
-         cf |= apple_cf_list_has_if(&f->body);
-      (void)cf;
-      { /* the mask's register (its high half): ifs and selects */
-         e.fs_mask = e.nscratch++;
-         e.max_temp = MAX2(e.max_temp, e.nscratch);
-      }
-      /* the pixel position, when read: two registers, filled by the prologue */
-      bool pos = false;
-      pco_foreach_func_in_shader (f, shader)
-         pco_foreach_block_in_func (blk, f)
-            pco_foreach_igrp_in_block (g, blk) {
-               for (unsigned k = 0; k < ARRAY_SIZE(g->srcs.s); k++)
-                  pos |= pco_ref_is_reg(g->srcs.s[k]) &&
-                         pco_ref_get_reg_class(g->srcs.s[k]) ==
-                            PCO_REG_CLASS_SPEC &&
-                         (pco_ref_get_reg_index(g->srcs.s[k]) == PCO_SR_X_P ||
-                          pco_ref_get_reg_index(g->srcs.s[k]) == PCO_SR_Y_P);
-               /* 9.69: also as an instruction's own operand (GLES3.1
-                * separate_shader.random: alu source x_p) */
-               for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++) {
-                  if (!g->instrs[p])
-                     continue;
-                  pco_foreach_instr_src (ps, g->instrs[p])
-                     pos |= pco_ref_is_reg(*ps) &&
-                            pco_ref_get_reg_class(*ps) == PCO_REG_CLASS_SPEC &&
-                            (pco_ref_get_reg_index(*ps) == PCO_SR_X_P ||
-                             pco_ref_get_reg_index(*ps) == PCO_SR_Y_P);
-               }
-            }
-      if (pos) {
-         e.pos_reg = e.nscratch;
-         e.nscratch += 2;
-         e.max_temp = MAX2(e.max_temp, e.nscratch);
-      }
-      /* G4P_FSSTGUARD=5: the coverage for the stores' guard, two registers
-       * (when they fit below r32) */
-      if (apple_fsst_variant(&e) == 5 && apple_shader_has_fs_store(shader) &&
-          e.nscratch + 2 <= APPLE_MAX_REG + 1) {
-         e.cov_reg = e.nscratch;
-         e.nscratch += 2;
-         e.max_temp = MAX2(e.max_temp, e.nscratch);
-      }
-   }
+   if (e.fs)
+      apple_fragment_layout(&e, shader);
    if (shader->stage == MESA_SHADER_VERTEX) {
       /* the mask's register (its high half), as in fragment programs (iOS
        * vs-if, 9.50): ifs, loops and selects */
