@@ -234,6 +234,8 @@ unsigned apple_new_scratch(struct apple_enc *e);
 unsigned apple_int_src(struct apple_enc *e, pco_ref ref);
 
 /* pco_apple_alu.c */
+bool apple_enc_unpack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr);
+bool apple_enc_pack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr);
 void apple_enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm);
 void apple_enc_alu_lit(struct apple_enc *e,
                        uint16_t dst,
@@ -264,6 +266,7 @@ bool apple_enc_movc_group(struct apple_enc *e, pco_igrp *igrp);
 bool apple_enc_dual_move_group(struct apple_enc *e, pco_igrp *igrp);
 
 /* pco_apple_tex.c */
+unsigned apple_shared_base(pco_ref ref);
 bool apple_is_samp_num(struct apple_enc *e, pco_ref ref);
 void apple_enc_samp_num(struct apple_enc *e, uint16_t dst);
 bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr);

@@ -1245,3 +1245,222 @@ bool apple_enc_dual_move_group(struct apple_enc *e, pco_igrp *igrp)
    }
    return apple_enc_move(e, d0, src[0]) && apple_enc_move(e, d1, src[1]);
 }
+
+/* an unpack (unpck): narrow formats to 32-bit values */
+bool apple_enc_unpack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
+{
+   /* u32 / s32 -> f32 (iOS conv.u2f / i2f): `1199 d (0x15 / 0x17 | (0x01 | s
+    * << 2) << 8) 0120 0468` */
+   const uint16_t dst = apple_dst_word(e, igrp->dests.w[0]);
+   unsigned rs = apple_int_src(e, apple_group_src(igrp, instr->src[0]));
+   const unsigned fmt = pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT);
+   const unsigned shs = apple_shared_base(apple_group_src(igrp, instr->src[0]));
+   /* a scratch register below r32: the next one, or with homes in use reload
+    * register r0 (pco_ra.c) */
+   const unsigned lsc = e->nscratch <= APPLE_MAX_REG ? e->nscratch
+                                                     : apple_reload_scratch(e);
+   if (rs == ~0U && shs != ~0U && lsc != ~0U &&
+       apple_enc_shared_move(e, apple_reg_word(e, lsc), shs)) {
+      /* a shared register (a uniform converted in place): into a scratch
+       * register first */
+      e->max_temp = MAX2(e->max_temp, lsc + 1);
+      rs = lsc;
+   } else if (rs > APPLE_MAX_REG && rs < 128 && lsc != ~0U) {
+      /* a home above r31: into a scratch register first */
+      apple_enc_home_read(e, apple_reg_word(e, lsc), rs);
+      e->max_temp = MAX2(e->max_temp, lsc + 1);
+      rs = lsc;
+   }
+   if (g4p_opt(WSIDBG) && (rs > APPLE_MAX_REG || !dst))
+      mesa_loge("pco/apple: unpck source r%u (shared %u, scratch %u) dst %04x",
+                rs,
+                shs,
+                e->nscratch,
+                dst);
+   if (fmt == PCO_PCK_FMT_F16F16 && dst && rs <= APPLE_MAX_REG &&
+       igrp->hdr.rpt <= 2 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
+      /*
+       * f16 pair -> f32 (iOS conv.h2f / blend-alpha, g4pvar 9.60): the f32
+       * move with word 4 0d44; the source byte 0x01 | s << 2 reads the low
+       * half, | 2 the high half
+       */
+      const unsigned d =
+         apple_hw_reg(e, apple_group_src(igrp, igrp->dests.w[0]));
+      for (unsigned h = 0; h < igrp->hdr.rpt && d != ~0U; h++) {
+         e->max_temp = MAX2(e->max_temp, d + h + 1);
+         EMIT(e,
+              e->fs ? 0x0199 : 0x1199,
+              apple_reg_word(e, d + h),
+              (uint16_t)(0x01 | (0x01 | rs << 2 | h << 1) << 8),
+              0x01a0,
+              0x0d44,
+              0x0070);
+      }
+      return d != ~0U;
+   }
+   if (!dst || rs > APPLE_MAX_REG ||
+       (fmt != PCO_PCK_FMT_U32 && fmt != PCO_PCK_FMT_S32) || igrp->hdr.rpt > 1)
+      SMP_FAIL();
+   EMIT(e,
+        e->fs ? 0x0199 : 0x1199,
+        dst,
+        (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x15 : 0x17) | (0x01 | rs << 2)
+                                                               << 8),
+        0x0120,
+        0x0468);
+   return true;
+}
+
+/* a pack (pck): 32-bit values to narrow formats, with the conversions */
+bool apple_enc_pack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
+{
+   const uint16_t dst = apple_dst_word(e, igrp->dests.w[0]);
+   unsigned rs = apple_hw_reg(e, igrp->srcs.s[2]);
+   const unsigned fmt = pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT);
+   /* 9.69: the pixel position (int(gl_FragCoord.xy)): its registers, as
+    * apple_enc_move's */
+   const pco_ref ps = igrp->srcs.s[2];
+   if (rs == ~0U && e->fs && e->pos_reg && pco_ref_is_reg(ps) &&
+       pco_ref_get_reg_class(ps) == PCO_REG_CLASS_SPEC &&
+       (pco_ref_get_reg_index(ps) == PCO_SR_X_P ||
+        pco_ref_get_reg_index(ps) == PCO_SR_Y_P))
+      rs = e->pos_reg + (pco_ref_get_reg_index(ps) == PCO_SR_Y_P);
+   if (g4p_opt(WSIDBG))
+      mesa_loge(
+         "pco/apple: pck fmt %u rpt %u dst %04x class %d chans %u roundzero %u scale %u src class %d index %u",
+         fmt,
+         igrp->hdr.rpt,
+         dst,
+         pco_ref_is_reg(igrp->dests.w[0])
+            ? (int)pco_ref_get_reg_class(igrp->dests.w[0])
+            : -1,
+         pco_ref_get_chans(igrp->srcs.s[2]),
+         pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO),
+         pco_instr_get_mod(instr, PCO_OP_MOD_SCALE),
+         pco_ref_is_reg(ps) ? (int)pco_ref_get_reg_class(ps) : -1,
+         pco_ref_is_reg(ps) ? pco_ref_get_reg_index(ps) : 0);
+   /* 9.69: the ZERO format writes 0 (pco: zeroed components; GLES3.1
+    * program_interface_query / ssbo.layout) */
+   if (fmt == PCO_PCK_FMT_ZERO && dst && igrp->hdr.rpt <= 1) {
+      apple_enc_mov_imm(e, dst, 0);
+      return !e->failed;
+   }
+   /* 2026-11-28: ONE writes 1.0 (the shader executor's padded outputs, GLES3
+    * precision.transpose) */
+   if (fmt == PCO_PCK_FMT_ONE && dst && igrp->hdr.rpt <= 1) {
+      apple_enc_mov_imm(e, dst, 0x3f800000);
+      return !e->failed;
+   }
+   if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) &&
+       !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && igrp->hdr.rpt <= 1 &&
+       dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) &&
+       e->nscratch + 1 <= APPLE_MAX_REG) {
+      /* 9.69: rounding to nearest (array layers): floor(x + 0.5), then the
+       * truncating conversion */
+      const unsigned h = apple_new_scratch(e), t = apple_new_scratch(e);
+      apple_enc_mov_imm(e, REG(h), 0x3f000000u);
+      apple_enc_alu2(e, REG(t), rs, h, ALU_FADD);
+      EMIT(e,
+           e->fs ? 0x019c : 0x219c,
+           REG(h),
+           (uint16_t)(0x0100 | t << 2),
+           0x0040);
+      EMIT(e,
+           e->fs ? 0x0199 : 0x1199,
+           dst,
+           (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | h << 2)
+                                                                  << 8),
+           0x0120,
+           0x0460);
+      return !e->failed;
+   }
+   if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) &&
+       !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && igrp->hdr.rpt <= 1 &&
+       dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
+      /*
+       * 2026-12-01: the same rounding with one scratch register (no two free
+       * below r32: GLES3.1
+       * opaque_type_indexing.sampler.const_literal.compute.isampler2darray,
+       * 14 values in homes, the conversion in place): t = 0.5, t = x + t, t
+       * = floor(t), dst = conv(t).
+       */
+      const unsigned t = e->nscratch <= APPLE_MAX_REG ? apple_new_scratch(e)
+                                                      : apple_reload_scratch(e);
+      if (t != ~0U && t <= APPLE_MAX_REG && t != rs && !e->failed) {
+         apple_enc_mov_imm(e, REG(t), 0x3f000000u);
+         apple_enc_alu2(e, REG(t), rs, t, ALU_FADD);
+         EMIT(e,
+              e->fs ? 0x019c : 0x219c,
+              REG(t),
+              (uint16_t)(0x0100 | t << 2),
+              0x0040);
+         EMIT(e,
+              e->fs ? 0x0199 : 0x1199,
+              dst,
+              (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) |
+                         (0x01 | t << 2) << 8),
+              0x0120,
+              0x0460);
+         e->max_temp = MAX2(e->max_temp, t + 1);
+         return !e->failed;
+      }
+   }
+   if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) &&
+       pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && igrp->hdr.rpt <= 1 &&
+       dst && rs > 31 && rs < 128 &&
+       !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
+      /* a source above r31 (a relocated vertex input / home: GLES3
+       * shaders.random.all_features.vertex.80): copied */
+      const unsigned lsc =
+         e->nscratch <= APPLE_MAX_REG ? e->nscratch : apple_reload_scratch(e);
+      if (lsc != ~0U) {
+         apple_enc_home_read(e, apple_reg_word(e, lsc), rs);
+         e->max_temp = MAX2(e->max_temp, lsc + 1);
+         rs = lsc;
+      }
+   }
+   if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) &&
+       pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && igrp->hdr.rpt <= 1 &&
+       dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
+      /* f32 -> u32 / s32, truncating (conv.f2u / f2i): `1199 d (0x11 / 0x13
+       * | (0x01 | s << 2) << 8) 0120 0460` */
+      EMIT(e,
+           e->fs ? 0x0199 : 0x1199,
+           dst,
+           (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | rs << 2)
+                                                                  << 8),
+           0x0120,
+           0x0460);
+      return true;
+   }
+   /*
+    * 2026-12-06: rpt 1 (a single f2f16, shaderFloat16 in 32 bits): the low
+    * half only, the same form. With G4P_F16, pco's round-toward-zero f2f16
+    * takes it too (the form rounds to nearest: Vulkan leaves f2f16's
+    * rounding to the implementation)
+    */
+   const unsigned nh = MAX2(igrp->hdr.rpt, 1u);
+   if (pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT) != PCO_PCK_FMT_F16F16 ||
+       nh > 2 ||
+       (pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && !g4p_opt(F16)) ||
+       pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) || !dst ||
+       rs + nh - 1 > APPLE_MAX_REG || pco_ref_get_chans(igrp->srcs.s[2]) < nh)
+      return false;
+   /* halves: dest word 0x?3xx | 2d (+1 for the high half), the 16-bit index
+    * of the 32-bit register d */
+   if (g4p_opt(PCKDELAY) && e->nscratch <= APPLE_MAX_REG) {
+      /* experiment (9.64): one unrelated instruction between the producer
+       * and the pack */
+      apple_enc_mov_imm(e, apple_reg_word(e, e->nscratch), 0);
+      e->max_temp = MAX2(e->max_temp, e->nscratch + 1);
+   }
+   for (unsigned h = 0; h < nh; h++)
+      EMIT(e,
+           e->fs ? 0x0189 : 0x1189,
+           (uint16_t)(dst + h),
+           (uint16_t)(0x01 | (0x01 | (rs + h) << 2) << 8),
+           0x01a0,
+           0x0b44,
+           0x0070);
+   return true;
+}
