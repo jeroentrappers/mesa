@@ -961,6 +961,131 @@ static void apple_emit_stand_in(pco_shader *shader, struct apple_enc *e)
    shader->data.common.temps = MAX2(shader->data.common.temps, 8);
 }
 
+/*
+ * The pixel outputs of a fragment program: whether it writes any colour, the
+ * emit word covering the output registers written (9.67: iOS emits 1 register
+ * for R / RG targets, 2 for RGBA, 4 for RGBA32F), and the colour target layout
+ * the end of tile must take.
+ */
+static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
+{
+   unsigned npo = 0;
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_block_in_func (blk, f) {
+         pco_foreach_igrp_in_block (g, blk) {
+            for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w); i++) {
+               const pco_ref q = g->dests.w[i];
+               if (pco_ref_is_reg(q) &&
+                   pco_ref_get_reg_class(q) == PCO_REG_CLASS_PIXOUT)
+                  npo =
+                     MAX2(npo, pco_ref_get_reg_index(q) + pco_ref_get_chans(q));
+            }
+            pco_foreach_instr_in_igrp (in, g) {
+               pco_foreach_instr_dest (pd, in) {
+                  if (pco_ref_is_reg(*pd) &&
+                      pco_ref_get_reg_class(*pd) == PCO_REG_CLASS_PIXOUT)
+                     npo = MAX2(npo,
+                                pco_ref_get_reg_index(*pd) +
+                                   pco_ref_get_chans(*pd));
+               }
+            }
+         }
+      }
+   }
+   e->fs_noout = !npo;
+   npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : 4;
+   /*
+    * Colour targets: the end of tile takes up to four (the layouts below); a
+    * shader whose targets it cannot take is not encoded (its pipeline is not
+    * created). G4P_MRT=1: try anyway.
+    */
+   unsigned ntargets = 0;
+   /* the four colour attachments' slots only (later slots carry other data,
+    * with formats in GLES3 cases) */
+   /* targets in tile buffers are stores (pco_trans_nir.c), not the end of
+    * tile's */
+   for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++)
+      ntargets += shader->data.fs.outputs[i].count > 0 &&
+                  shader->data.fs.output_formats[i] != PIPE_FORMAT_NONE &&
+                  !(shader->data.fs.output_tile_buffers &
+                    BITFIELD_BIT(i - FRAG_RESULT_DATA0));
+   /*
+    * several targets (9.69): up to four, RGBA8 / BGRA8 UNORM (two output
+    * registers each, f16 pairs) and R32 float / integer (one), at most four
+    * registers, each target's outputs right after the previous target's: the
+    * winsys's multi-target end of tile (formats checked at render pass /
+    * rendering creation, pvr_apple_mrt_ok()).
+    */
+   bool mrt2 = ntargets > 1;
+   unsigned mrt_reg = 0;
+   /* 2026-11-28: RGBA8 / BGRA8 targets packed into one register each when
+    * the f16 pairs do not fit (pco_nir_pvfio.c) */
+   enum pipe_format mrt_fl[4];
+   for (unsigned i = 0; i < ntargets && i < 4; i++)
+      mrt_fl[i] = shader->data.fs.output_formats[FRAG_RESULT_DATA0 + i];
+   const bool mrt_pack8 = ntargets <= 4 &&
+                          pvr_apple_mrt_pack8(mrt_fl, ntargets);
+   for (unsigned i = FRAG_RESULT_DATA0;
+        mrt2 && i < FRAG_RESULT_DATA0 + ntargets;
+        i++) {
+      const enum pipe_format f = shader->data.fs.output_formats[i];
+      const unsigned regs = mrt_pack8 && pvr_apple_mrt_pack8_fmt(f)
+                               ? 1
+                               : pvr_apple_mrt_regs_pipe(f);
+      if (!regs || !shader->data.fs.outputs[i].count ||
+          shader->data.fs.outputs[i].start != mrt_reg)
+         mrt2 = false;
+      mrt_reg += regs;
+   }
+   if (mrt_reg > 4)
+      mrt2 = false;
+   /*
+    * 2026-12-02 (common/pvr_apple_mrt.h): unused colour slots between
+    * targets (or a first slot the shader does not write): any layout whose
+    * targets' registers do not overlap and fit in the four. Each target's
+    * first register goes to the end of tile from the render's layout
+    * (bits 4..5 of its format word, pvr_g4p.c).
+    */
+   if (ntargets > 1 && !mrt2) {
+      const bool pack8 = pvr_apple_mrt_pack8_slots(
+         &shader->data.fs.output_formats[FRAG_RESULT_DATA0]);
+      unsigned used = 0;
+      mrt2 = true;
+      for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++) {
+         const enum pipe_format f = shader->data.fs.output_formats[i];
+         if (!shader->data.fs.outputs[i].count || f == PIPE_FORMAT_NONE ||
+             (shader->data.fs.output_tile_buffers &
+              BITFIELD_BIT(i - FRAG_RESULT_DATA0)))
+            continue;
+         const unsigned regs = pack8 && pvr_apple_mrt_pack8_fmt(f)
+                                  ? 1
+                                  : pvr_apple_mrt_regs_pipe(f);
+         const unsigned start = shader->data.fs.outputs[i].start;
+         if (!regs || start + regs > 4 || (used & BITFIELD_RANGE(start, regs)))
+            mrt2 = false;
+         else
+            used |= BITFIELD_RANGE(start, regs);
+      }
+   }
+   if (ntargets > 1 && !mrt2 && !shader->is_internal && !g4p_opt(MRT)) {
+      for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
+         if (shader->data.fs.outputs[i].count)
+            mesa_loge(
+               "pco/apple: output %u: start %u count %u format %s (%u regs)",
+               i - FRAG_RESULT_DATA0,
+               shader->data.fs.outputs[i].start,
+               shader->data.fs.outputs[i].count,
+               util_format_short_name(shader->data.fs.output_formats[i]),
+               pvr_apple_mrt_regs_pipe(shader->data.fs.output_formats[i]));
+      mesa_loge("pco/apple: %u colour targets: not encodable yet (one only)",
+                ntargets);
+      e->failed = true;
+   }
+   if (g4p_opt(EMIT2))
+      npo = 2;
+   e->emit_word = (uint16_t)(npo << 12 | 0x11c);
+}
+
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
    struct apple_enc e = { .buf = &shader->binary,
@@ -983,127 +1108,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.nscratch = PCO_APPLE_VIN_KEEP + (e.nscratch - e.nvtx);
       e.nvtx = PCO_APPLE_VIN_KEEP;
    }
-   {
-      /* 9.67: the emit covers the output registers written (iOS: 1 for R / RG
-       * targets, 2 for RGBA, 4 for RGBA32F) */
-      unsigned npo = 0;
-      pco_foreach_func_in_shader (f, shader) {
-         pco_foreach_block_in_func (blk, f) {
-            pco_foreach_igrp_in_block (g, blk) {
-               for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w); i++) {
-                  const pco_ref q = g->dests.w[i];
-                  if (pco_ref_is_reg(q) &&
-                      pco_ref_get_reg_class(q) == PCO_REG_CLASS_PIXOUT)
-                     npo =
-                        MAX2(npo,
-                             pco_ref_get_reg_index(q) + pco_ref_get_chans(q));
-               }
-               pco_foreach_instr_in_igrp (in, g) {
-                  pco_foreach_instr_dest (pd, in) {
-                     if (pco_ref_is_reg(*pd) &&
-                         pco_ref_get_reg_class(*pd) == PCO_REG_CLASS_PIXOUT)
-                        npo = MAX2(npo,
-                                   pco_ref_get_reg_index(*pd) +
-                                      pco_ref_get_chans(*pd));
-                  }
-               }
-            }
-         }
-      }
-      e.fs_noout = !npo;
-      npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : 4;
-      /*
-       * 9.69: one colour target only (no multiple-render-target end of tile on
-       * the A8 yet; a render with several hung the GPU): a shader writing more
-       * is not encoded (its pipeline is not created). G4P_MRT=1: try anyway.
-       */
-      unsigned ntargets = 0;
-      /* the four colour attachments' slots only (later slots carry other data,
-       * with formats in GLES3 cases) */
-      /* targets in tile buffers are stores (pco_trans_nir.c), not the end of
-       * tile's */
-      for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++)
-         ntargets += shader->data.fs.outputs[i].count > 0 &&
-                     shader->data.fs.output_formats[i] != PIPE_FORMAT_NONE &&
-                     !(shader->data.fs.output_tile_buffers &
-                       BITFIELD_BIT(i - FRAG_RESULT_DATA0));
-      /*
-       * several targets (9.69): up to four, RGBA8 / BGRA8 UNORM (two output
-       * registers each, f16 pairs) and R32 float / integer (one), at most four
-       * registers, each target's outputs right after the previous target's: the
-       * winsys's multi-target end of tile (formats checked at render pass /
-       * rendering creation, pvr_apple_mrt_ok()).
-       */
-      bool mrt2 = ntargets > 1;
-      unsigned mrt_reg = 0;
-      /* 2026-11-28: RGBA8 / BGRA8 targets packed into one register each when
-       * the f16 pairs do not fit (pco_nir_pvfio.c) */
-      enum pipe_format mrt_fl[4];
-      for (unsigned i = 0; i < ntargets && i < 4; i++)
-         mrt_fl[i] = shader->data.fs.output_formats[FRAG_RESULT_DATA0 + i];
-      const bool mrt_pack8 = ntargets <= 4 &&
-                             pvr_apple_mrt_pack8(mrt_fl, ntargets);
-      for (unsigned i = FRAG_RESULT_DATA0;
-           mrt2 && i < FRAG_RESULT_DATA0 + ntargets;
-           i++) {
-         const enum pipe_format f = shader->data.fs.output_formats[i];
-         const unsigned regs = mrt_pack8 && pvr_apple_mrt_pack8_fmt(f)
-                                  ? 1
-                                  : pvr_apple_mrt_regs_pipe(f);
-         if (!regs || !shader->data.fs.outputs[i].count ||
-             shader->data.fs.outputs[i].start != mrt_reg)
-            mrt2 = false;
-         mrt_reg += regs;
-      }
-      if (mrt_reg > 4)
-         mrt2 = false;
-      /*
-       * 2026-12-02 (common/pvr_apple_mrt.h): unused colour slots between
-       * targets (or a first slot the shader does not write): any layout whose
-       * targets' registers do not overlap and fit in the four. Each target's
-       * first register goes to the end of tile from the render's layout
-       * (bits 4..5 of its format word, pvr_g4p.c).
-       */
-      if (ntargets > 1 && !mrt2) {
-         const bool pack8 = pvr_apple_mrt_pack8_slots(
-            &shader->data.fs.output_formats[FRAG_RESULT_DATA0]);
-         unsigned used = 0;
-         mrt2 = true;
-         for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++) {
-            const enum pipe_format f = shader->data.fs.output_formats[i];
-            if (!shader->data.fs.outputs[i].count || f == PIPE_FORMAT_NONE ||
-                (shader->data.fs.output_tile_buffers &
-                 BITFIELD_BIT(i - FRAG_RESULT_DATA0)))
-               continue;
-            const unsigned regs = pack8 && pvr_apple_mrt_pack8_fmt(f)
-                                     ? 1
-                                     : pvr_apple_mrt_regs_pipe(f);
-            const unsigned start = shader->data.fs.outputs[i].start;
-            if (!regs || start + regs > 4 ||
-                (used & BITFIELD_RANGE(start, regs)))
-               mrt2 = false;
-            else
-               used |= BITFIELD_RANGE(start, regs);
-         }
-      }
-      if (ntargets > 1 && !mrt2 && !shader->is_internal && !g4p_opt(MRT)) {
-         for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
-            if (shader->data.fs.outputs[i].count)
-               mesa_loge(
-                  "pco/apple: output %u: start %u count %u format %s (%u regs)",
-                  i - FRAG_RESULT_DATA0,
-                  shader->data.fs.outputs[i].start,
-                  shader->data.fs.outputs[i].count,
-                  util_format_short_name(shader->data.fs.output_formats[i]),
-                  pvr_apple_mrt_regs_pipe(shader->data.fs.output_formats[i]));
-         mesa_loge("pco/apple: %u colour targets: not encodable yet (one only)",
-                   ntargets);
-         e.failed = true;
-      }
-      if (g4p_opt(EMIT2))
-         npo = 2;
-      e.emit_word = (uint16_t)(npo << 12 | 0x11c);
-   }
+   apple_pixel_outputs(&e, shader);
    e.home_skip = g4p_opt(HOMESKIP) ? atoi(g4p_opt(HOMESKIP)) : 0;
    /*
     * 2026-12-01: compute homes that do not fit the registers go to memory
