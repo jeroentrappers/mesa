@@ -29,6 +29,7 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "pco_apple_isa.h"
 #include "common/pvr_apple_mrt.h"
 #include "common/pvr_apple_options.h"
 #include "util/log.h"
@@ -64,7 +65,7 @@ struct apple_enc {
    unsigned grp_scratch; /* vertex / fragment: the first per-group scratch register (after the ring) */
    pco_igrp *cur_igrp;     /* the group being encoded */
    bool home_mapped;       /* home indices remapped by lifetime (apple_map_homes) */
-   uint16_t emit_word;     /* fragment: the pixel apple_emit's first word, N << 12 | 0x11c for N output registers (9.67) */
+   uint16_t emit_word;     /* fragment: the pixel emit's first word, N << 12 | 0x11c for N output registers (9.67) */
    uint8_t home_map[PCO_APPLE_HOME_INDICES]; /* home index - PCO_APPLE_HOME_BASE -> register above r31 - 32 */
    unsigned nhomes;        /* registers above r31 the map uses */
    /*
@@ -100,15 +101,6 @@ struct apple_enc {
    uint32_t kval[64];
 };
 
-/* ALU forms (8.55): rd = a op b, 32-bit; sources r << 2 (bit 7 = last use: left clear, 8.74) */
-#define ALU_FADD 0x0044
-#define ALU_FMUL 0x0048
-#define ALU_OR 0x00ce
-#define ALU_IADD 0x00a1
-#define ALU_IMUL 0x00a2 /* the low 32 bits (brkosebay g5p binop_code: iadd a1, imul a2), 9.69 */
-#define ALU_AND 0x00c8
-#define ALU_XOR 0x00c6
-
 /*
  * Compute register layout. At entry r0 = the instance's index in its workgroup (8.74); the prologue copies it to
  * CS_LID and loads the workgroup ID (`1516 0004` + wait: r2..r4) into CS_WGID..+2. The store (8.52) takes its
@@ -120,7 +112,7 @@ struct apple_enc {
 
 /*
  * Fragment register layout (9.33): iOS's fragment programs keep everything in register bank 1 (operand words
- * 0x01xx: the iterate's and the sample's registers, the output registers 0.. that the apple_emit reads); bank 3 (0x03xx) is
+ * 0x01xx: the iterate's and the sample's registers, the output registers 0.. that the emit reads); bank 3 (0x03xx) is
  * another file. pco's temporaries go to bank 1 above the output registers; moves are `0198 d (0x0100 | s << 2) 0154
  * 0038`, two-source ALU ops the bank-1 form (W0 bit 12 clear: 0x0199) and packs `0189`.
  */

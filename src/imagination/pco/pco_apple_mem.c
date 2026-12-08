@@ -172,7 +172,7 @@ bool apple_enc_shared_atomic_group(struct apple_enc *e, pco_igrp *igrp)
 
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d0);
    const unsigned start = apple_enc_halfwords(e);
-   EMIT(e, 0x1515, (uint16_t)(0x0500 | 2 * o), (uint16_t)(0x4000 | 2 * a), 0x024d);
+   EMIT(e, 0x1515, (uint16_t)(0x0500 | 2 * o), (uint16_t)(0x4000 | 2 * a), A8_WAIT(1));
    switch (kind) {
    case A_ADD: apple_enc_alu2(e, REG(n), o, v, ALU_IADD); break;
    case A_AND: apple_enc_alu2(e, REG(n), o, v, ALU_AND); break;
@@ -206,7 +206,7 @@ bool apple_enc_shared_atomic_group(struct apple_enc *e, pco_igrp *igrp)
    EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * n), (uint16_t)(0xc000 | 2 * a));
    EMIT(e, 0x042f);
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0xa6d7);
-   EMIT(e, 0x004d);
+   EMIT(e, A8_WAIT(0));
    apple_enc_jump_back(e, start);
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
    if (d != ~0U) {
@@ -287,17 +287,17 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
       const unsigned a = form == 2 ? 4 : 0;
       if (e->failed || py > APPLE_MAX_REG)
          return false;
-      EMIT(e, 0x004d);
+      EMIT(e, A8_WAIT(0));
       EMIT(e, 0x0182, 0x0101, 0x0120, 0x0121, 0x0110, 0xa1bd, 0x00b0);
       EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d1);
       EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pr), (uint16_t)(0x4000 | a));
-      EMIT(e, 0x004d);
+      EMIT(e, A8_WAIT(0));
       apple_enc_alu2(e, REG(ps), pr, pr, ALU_OR);
       EMIT(e, 0x1189, (uint16_t)(0x0300 | 2 * pr), (uint16_t)(0x0103 | pr << 10), 0x0120, 0x0ea1);
       EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pr), (uint16_t)(0xc000 | a));
-      EMIT(e, 0x004d);
+      EMIT(e, A8_WAIT(0));
       EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
-      EMIT(e, 0x004d);
+      EMIT(e, A8_WAIT(0));
       apple_enc_alu2(e, REG(px), CS_LID, CS_LID, ALU_OR);
       if (!g4p_opt(TGBARNORESV)) { /* cs-v4: the shader's t[] starts after the reserved words (pco_nir_sync.c) */
          apple_enc_mov_imm(e, REG(py), form == 2 ? 4 : 2);
@@ -305,18 +305,18 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
       }
       for (unsigned k = 0; k < apple_shm_doublings(); k++)
          apple_enc_alu2(e, REG(px), px, px, ALU_IADD);
-      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * ps), (uint16_t)(0x8000 | 2 * px), 0x004d);
+      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * ps), (uint16_t)(0x8000 | 2 * px), A8_WAIT(0));
       apple_enc_mov_imm(e, REG(py), 1u << apple_shm_doublings());
       apple_enc_alu2(e, REG(px), px, py, ALU_IADD);
-      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * pq), (uint16_t)(0x8000 | 2 * px), 0x004d);
+      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * pq), (uint16_t)(0x8000 | 2 * px), A8_WAIT(0));
       /* then G4P_TGBARPROBE more plain reads in a row (no branch), the last one stored at lid + 2 */
       const unsigned nrd = MIN2((unsigned)atoi(g4p_opt(TGBARPROBE)), 512);
       for (unsigned k = 0; k < nrd; k++) {
          EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
-         EMIT(e, 0x004d);
+         EMIT(e, A8_WAIT(0));
       }
       apple_enc_alu2(e, REG(px), px, py, ALU_IADD);
-      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * pq), (uint16_t)(0x8000 | 2 * px), 0x004d);
+      EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * pq), (uint16_t)(0x8000 | 2 * px), A8_WAIT(0));
       EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
       e->kmask = 0;
       return !e->failed;
@@ -328,7 +328,7 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
    const unsigned N = ((rem - 1) % 15) + 1;
    const unsigned T = 2 * tl, r = rl, a = form == 2 ? 4 : 0;
 
-   EMIT(e, 0x004d);
+   EMIT(e, A8_WAIT(0));
    apple_enc_mov_imm(e, REG(tl), tasks - 1);
    EMIT(e, 0x1181, (uint16_t)(0x0101 | T << 9), 0x0120, 0xa5bd, 0x0070);
    const unsigned skip = apple_enc_halfwords(e);
@@ -337,13 +337,13 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d1);
    const unsigned ll = apple_enc_halfwords(e);
    EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * r), (uint16_t)(0x4000 | a));
-   EMIT(e, 0x004d);
+   EMIT(e, A8_WAIT(0));
    EMIT(e, 0x398a, (uint16_t)(0x0300 | 2 * r), (uint16_t)(0x017f | T << 9), 0x71fe, (uint16_t)(0x0100 | r << 2), 0x3fbd,
         0x0058);
    EMIT(e, 0x1189, (uint16_t)(0x0300 | 2 * r), (uint16_t)(0x0103 | r << 10), 0x0120, 0x0ea1);
    EMIT(e, 0x21a8, (uint16_t)(0x0300 | (2 * r + 1)), (uint16_t)(0x0102 | r << 2), 0x06c5);
    EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * r), (uint16_t)(0xc000 | a));
-   EMIT(e, 0x004d);
+   EMIT(e, A8_WAIT(0));
    apple_enc_jump_word(e, 0x0161, 2 * ((int32_t)ll - (int32_t)apple_enc_halfwords(e)));
    EMIT(e, 0x1181, (uint16_t)(0x0101 | r << 10), 0x0120, 0xa5bd, 0x0070);
    EMIT(e, (uint16_t)(N << 11 | 0x042f));
@@ -352,14 +352,14 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
    const unsigned spin = apple_enc_halfwords(e);
    EMIT(e, (uint16_t)(N << 11 | 0x000f));
    EMIT(e, 0x0d16, (uint16_t)(0x0100 | T), (uint16_t)(a + 1));
-   EMIT(e, 0x004d);
+   EMIT(e, A8_WAIT(0));
    EMIT(e, 0x3181, (uint16_t)(0x0100 | T << 9 | (2 * r + 1) << 1), 0xacbd);
    apple_enc_jump_word(e, 0x0121, 2 * ((int32_t)spin - (int32_t)apple_enc_halfwords(e)));
    const unsigned pop = apple_enc_halfwords(e);
    apple_enc_jump_patch(e, last, 2 * ((int32_t)pop - (int32_t)last));
    EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
    apple_enc_jump_patch(e, skip, 2 * ((int32_t)apple_enc_halfwords(e) - (int32_t)skip));
-   EMIT(e, 0x004d);
+   EMIT(e, A8_WAIT(0));
    e->kmask = 0;
    return !e->failed;
 }

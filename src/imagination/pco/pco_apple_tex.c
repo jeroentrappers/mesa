@@ -90,7 +90,7 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             EMIT(e, 0x0918, (uint16_t)(0x0100 | 2 * r), (uint16_t)c0);
          else
             EMIT(e, 0x0918, (uint16_t)(2 * r));
-         EMIT(e, 0x004d);
+         EMIT(e, A8_WAIT(0));
          return true;
       }
       /*
@@ -115,7 +115,7 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             e->max_temp = MAX2(e->max_temp, rb + 2);
             for (unsigned c = 0; c < k; c += 2) {
                EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * rb), (uint16_t)(c0 + 4 * c));
-               EMIT(e, 0x004d);
+               EMIT(e, A8_WAIT(0));
                for (unsigned u = c; u < MIN2(c + 2, k); u++) {
                   e->max_temp = MAX2(e->max_temp, r + u + 1);
                   apple_enc_alu2(e, apple_reg_word(e, r + u), rb + (u - c), rb + (u - c), ALU_OR);
@@ -131,7 +131,7 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          e->max_temp = MAX2(e->max_temp, base + ((k + 1) & ~1u));
          for (unsigned c = 0; c < k; c += 2)
             EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (base + c)), (uint16_t)(c0 + 4 * c));
-         EMIT(e, 0x004d);
+         EMIT(e, A8_WAIT(0));
          for (unsigned c = 0; c < k; c++) {
             e->max_temp = MAX2(e->max_temp, r + c + 1);
             apple_enc_alu2(e, apple_reg_word(e, r + c), base + c, base + c, ALU_OR);
@@ -162,7 +162,7 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             apple_enc_alu2(e, apple_reg_word(e, sv), r + c + 1, r + c + 1, ALU_OR);
             e->max_temp = MAX2(e->max_temp, r + c + 2);
             EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
-            EMIT(e, 0x004d);
+            EMIT(e, A8_WAIT(0));
             apple_enc_alu2(e, apple_reg_word(e, r + c + 1), sv, sv, ALU_OR);
          } else if (r + c + 1 <= APPLE_MAX_REG) {
             /* the same with no scratch below r32 (2026-11-28): kept above the homes (wide forms) */
@@ -170,7 +170,7 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             apple_enc_alu2(e, apple_reg_word(e, hv), r + c + 1, r + c + 1, ALU_OR);
             e->max_temp = MAX2(e->max_temp, r + c + 2);
             EMIT(e, 0x1118, (uint16_t)(0x8100 | 2 * (r + c)), (uint16_t)(c0 + 4 * c));
-            EMIT(e, 0x004d);
+            EMIT(e, A8_WAIT(0));
             apple_enc_home_read(e, apple_reg_word(e, r + c + 1), hv);
          } else {
             if (g4p_opt(WSIDBG))
@@ -179,7 +179,7 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             return false;
          }
       }
-      EMIT(e, 0x004d);
+      EMIT(e, A8_WAIT(0));
       return true;
    }
    case PCO_OP_SMP: {
@@ -412,7 +412,7 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                        * lost);
                        */
                       (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx ? 0x0004 : 0)),
-           (uint16_t)(0x0100 | 2 * cr), vlod ? 0x8000 : vtx ? 0x801c : 0x8000, 0x004d);
+           (uint16_t)(0x0100 | 2 * cr), vlod ? 0x8000 : vtx ? 0x801c : 0x8000, A8_WAIT(0));
       for (unsigned c = 0; sd != r && c < k; c++)
          apple_enc_alu2(e, apple_reg_word(e, r + c), sd + c, sd + c, ALU_OR);
       for (unsigned c = k; save && c < 4; c++)
@@ -562,7 +562,7 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
  * A fragment shader that writes one perspective-interpolated vec4 varying to an f16-pair colour output: pco's
  * fitrp (4 components from coefficients cf4.., W from cf0..3) into temporaries, f16 packs, moves to po0 / po1.
  * Apple's iterate writes the output registers directly (iOS B-varying, 9.13): `0118 a100 0104 0004`, wait,
- * apple_emit. Only this exact shape is accepted until the iterate's fields are decoded.
+ * emit. Only this exact shape is accepted until the iterate's fields are decoded.
  */
 bool apple_enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
 {
@@ -643,7 +643,7 @@ bool apple_enc_varying_passthrough(struct apple_enc *e, pco_shader *shader)
    }
 
    EMIT(e, 0x0118, 0xa100, 0x0104, 0x0004); /* iterate the vec4 varying into the output registers (f16) */
-   EMIT(e, 0x004d);                         /* wait for the iteration */
-   EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000); /* apple_emit, end */
+   EMIT(e, A8_WAIT(0));                         /* wait for the iteration */
+   EMIT(e, e->emit_word, 0x0900, 0x8200, A8_END); /* emit, end */
    return true;
 }

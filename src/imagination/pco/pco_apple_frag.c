@@ -75,7 +75,7 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
                mesa_loge("pco/apple: G4P_FSSTGUARD=5: no register pair for the coverage, store unguarded");
             return false;
          }
-         EMIT(e, 0x8104, (uint16_t)(2 * c), 0x004d);
+         EMIT(e, 0x8104, (uint16_t)(2 * c), A8_WAIT(0));
       }
       apple_enc_mov_imm(e, apple_reg_word(e, c + 1), 0);
       EMIT(e, 0x0199, apple_reg_word(e, c + 1), (uint16_t)((c + 1) << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008); /* p = 0 < cov */
@@ -107,7 +107,7 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
          return false;
       }
       EMIT(e, 0x8104, (uint16_t)(2 * cov));
-      EMIT(e, 0x004d);
+      EMIT(e, A8_WAIT(0));
       apple_enc_mov_imm(e, apple_reg_word(e, zero), 0);
       EMIT(e, 0x0199, apple_reg_word(e, t), (uint16_t)(zero << 2 | (0x01 | cov << 2) << 8), 0x61b6, 0x0008); /* p = 0 < cov */
       apple_fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);

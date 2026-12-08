@@ -43,7 +43,7 @@ void apple_enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    w[n++] = 0x0154;
    w[n++] = 0x0038;
    if (g4p_opt(MOVWAIT)) /* experiment (9.64): a wait after each immediate move */
-      w[n++] = 0x004d;
+      w[n++] = A8_WAIT(0);
    apple_emit(e, w, n);
 }
 
@@ -148,7 +148,7 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
        */
       if (!g4p_opt(FACE) || g4p_opt(FACE)[0] != '1') {
          EMIT(e, 0x0918, dst, 0x0100, 0x0080);
-         EMIT(e, 0x004d);
+         EMIT(e, A8_WAIT(0));
       } else {
          EMIT(e, 0x0198, dst, 0x0131, 0x0110, 0x0154, 0x0038);
       }
@@ -187,13 +187,13 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
    if (e->fs && pco_ref_get_reg_class(src) == PCO_REG_CLASS_PIXOUT && pco_ref_get_reg_index(src) < 8) {
       /*
        * a read of the pixel output (pco's blending / colour masks): iOS blend-alpha first loads the tile's colour
-       * into the output registers (`211c 2900 0200`, then a wait; the apple_emit is `211c 0900 8200`), which are bank-1
+       * into the output registers (`211c 2900 0200`, then a wait; the emit is `211c 0900 8200`), which are bank-1
        * registers 0.. (9.60)
        */
       if (!e->tile_loaded) {
-         /* the dword count as the apple_emit's (9.69: a fixed 211c loaded half of a 4-dword RGBA32F pixel for blending) */
+         /* the dword count as the emit's (9.69: a fixed 211c loaded half of a 4-dword RGBA32F pixel for blending) */
          EMIT(e, e->emit_word && !g4p_opt(TILELD2) ? (uint16_t)((e->emit_word & 0xf000) | 0x11c) : 0x211c,
-              0x2900, 0x0200, 0x004d);
+              0x2900, 0x0200, A8_WAIT(0));
          e->tile_loaded = true;
       }
       EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | pco_ref_get_reg_index(src) << 2), 0x0154, 0x0038);
@@ -505,7 +505,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          if (d + i < 64)
             e->kmask &= ~(1ull << (d + i));
       }
-      EMIT(e, 0x004d);
+      EMIT(e, A8_WAIT(0));
       return true;
    }
    case PCO_OP_ATOMIC: {
@@ -535,7 +535,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             EMIT(e, 0x2110, (uint16_t)(0x0100 | 2 * d), (uint16_t)(0x6100 | 2 * a3), (uint16_t)(aop << 9));
          else
             EMIT(e, 0x2110, (uint16_t)(0x0100 | 2 * d), (uint16_t)(0x6000 | 2 * a3));
-         EMIT(e, 0x004d);
+         EMIT(e, A8_WAIT(0));
          return true;
       }
       /*
@@ -557,7 +557,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * d), (uint16_t)(0x6100 | 2 * a3), (uint16_t)(aop << 9));
          else
             EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * d), (uint16_t)(0x6000 | 2 * a3));
-         EMIT(e, 0x004d);
+         EMIT(e, A8_WAIT(0));
          if (d < 64)
             e->kmask &= ~(1ull << d);
          return true;
@@ -578,7 +578,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          EMIT(e, w0, (uint16_t)(0x0500 | 2 * d), 0x6100, (uint16_t)(aop << 9));
       else
          EMIT(e, w0, (uint16_t)(0x0500 | 2 * d), 0x6000);
-      EMIT(e, 0x004d);
+      EMIT(e, A8_WAIT(0));
       return true;
    }
    case PCO_OP_ST: {
@@ -644,7 +644,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             if (!apple_fsst_apple_form(e, data, p))
                EMIT(e, e->fs ? 0x2110 : 0x2510, (uint16_t)((e->fs ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
             if (e->fs && !g4p_opt(FSSTNOWAIT))
-               EMIT(e, 0x004d); /* the store done before anything else (a 3D job hung without, 2026-11-28) */
+               EMIT(e, A8_WAIT(0)); /* the store done before anything else (a 3D job hung without, 2026-11-28) */
             apple_fsst_guard_end(e, guard);
          }
          return !e->failed;
@@ -701,7 +701,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             if (!apple_fsst_apple_form(e, data, a))
                EMIT(e, e->fs ? 0x2110 : 0x2510, (uint16_t)((e->fs ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
             if (e->fs && !g4p_opt(FSSTNOWAIT))
-               EMIT(e, 0x004d);
+               EMIT(e, A8_WAIT(0));
             apple_fsst_guard_end(e, guard);
          }
          return !e->failed;

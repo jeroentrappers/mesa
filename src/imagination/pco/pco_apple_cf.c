@@ -21,7 +21,7 @@ void apple_enc_jump_to_block_end(struct apple_enc *e)
 
    EMIT(e, 0x0100, 0x0100 | (target - at), 0x0000);
    while (2 * apple_enc_halfwords(e) < target)
-      EMIT(e, 0xc000);
+      EMIT(e, A8_PAD);
 }
 
 /* a jump with a condition word (0x0100 always, 0x0101 any active, 0x0120 / 0x0121 / 0x0161 Apple's barrier forms), offset in bytes from the jump */

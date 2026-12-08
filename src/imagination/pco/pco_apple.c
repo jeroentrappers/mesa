@@ -209,7 +209,7 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                      return;
                   }
                   EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * dv),
-                       (uint16_t)(0x8000 | 2 * aw | (g4p_opt(SHMHI) ? 1 : 0)), 0x004d);
+                       (uint16_t)(0x8000 | 2 * aw | (g4p_opt(SHMHI) ? 1 : 0)), A8_WAIT(0));
                } else {
                   const unsigned d = apple_hw_reg(e, dr);
                   if (d == ~0U || d > APPLE_MAX_REG) {
@@ -218,7 +218,7 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   }
                   e->max_temp = MAX2(e->max_temp, d + 1);
                   EMIT(e, 0x1515, (uint16_t)(0x0500 | 2 * d),
-                       (uint16_t)(g4p_opt(SHMFMTL) ? (0x0001 | aw << 2) : (2 * aw)), 0x024d);
+                       (uint16_t)(g4p_opt(SHMFMTL) ? (0x0001 | aw << 2) : (2 * aw)), A8_WAIT(1));
                }
                if (e->failed)
                   return;
@@ -238,7 +238,7 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   EMIT(e, e->fs ? 0x0199 : 0x1199, dst, (uint16_t)(0x01 | (0x01 | r << 2) << 8), 0x01a0,
                        (uint16_t)(0x0944 | (ms.neg ? 0x8000 : 0)), (uint16_t)(0x0070 | (ms.abs ? 0x8000 : 0)));
                   if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT)
-                     EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000);
+                     EMIT(e, e->emit_word, 0x0900, 0x8200, A8_END);
                   else if (igrp->hdr.end)
                      apple_unsupported(e, "end on a move", instr->op);
                   break;
@@ -313,7 +313,7 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   EMIT(e, 0x0189, (uint16_t)(0x0100 + h), (uint16_t)(0x01 | (0x01 | t << 2) << 8), 0x01a0, 0x0b44,
                        0x0070);
             }
-            EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000); /* apple_emit the pixel, end of program (9.08) */
+            EMIT(e, e->emit_word, 0x0900, 0x8200, A8_END); /* emit the pixel, end of program (9.08) */
          } else if (igrp->hdr.end)
             apple_unsupported(e, "end on a move", instr->op);
          break;
@@ -563,18 +563,18 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_WDF:
       case PCO_OP_NOP:
          /*
-          * a fragment program without colour writes (depth-only passes): apple_emit, end (9.60). 9.69: the tile's colour
-          * loaded into the output registers first, so the apple_emit stores what was there: the apple_emit of the unwritten
+          * a fragment program without colour writes (depth-only passes): emit, end (9.60). 9.69: the tile's colour
+          * loaded into the output registers first, so the emit stores what was there: the emit of the unwritten
           * registers stored garbage under a zero colour write mask, and those draws lost depth writes in part of
           * their area (GLES3 fragment_ops.depth_stencil, g4pvk TRI=7 G4PVK_ZMASK0=1).
           */
          if (igrp->hdr.end && e->fs) {
             if (e->fs_noout && !e->tile_loaded) {
                EMIT(e, !g4p_opt(TILELD2) ? (uint16_t)((e->emit_word & 0xf000) | 0x11c) : 0x211c, 0x2900, 0x0200,
-                    0x004d);
+                    A8_WAIT(0));
                e->tile_loaded = true;
             }
-            EMIT(e, e->emit_word, 0x0900, 0x8200, 0x8000);
+            EMIT(e, e->emit_word, 0x0900, 0x8200, A8_END);
          }
          else if (igrp->hdr.end && !e->cs)
             apple_unsupported(e, "end on a nop", instr->op);
@@ -671,7 +671,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.nvtx = PCO_APPLE_VIN_KEEP;
    }
    {
-      /* 9.67: the apple_emit covers the output registers written (iOS: 1 for R / RG targets, 2 for RGBA, 4 for RGBA32F) */
+      /* 9.67: the emit covers the output registers written (iOS: 1 for R / RG targets, 2 for RGBA, 4 for RGBA32F) */
       unsigned npo = 0;
       pco_foreach_func_in_shader (f, shader) {
          pco_foreach_block_in_func (blk, f) {
@@ -956,7 +956,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        */
       const unsigned t = e.nscratch;
       e.max_temp = MAX2(e.max_temp, t + 1);
-      EMIT(&e, 0x211c, 0x6800, 0x004d);
+      EMIT(&e, 0x211c, 0x6800, A8_WAIT(0));
       EMIT(&e, 0x0199, apple_reg_word(&e, e.pos_reg), 0x8115, 0x0120, 0x0468);
       EMIT(&e, 0x0199, apple_reg_word(&e, e.pos_reg + 1), 0x8515, 0x0120, 0x0468);
       /* the raw value is the sample position in 1/16 pixels (pixel centre: 16 x + 8, g4pgl G4PGL_FC, 9.60) */
@@ -965,7 +965,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       apple_enc_alu2(&e, apple_reg_word(&e, e.pos_reg + 1), e.pos_reg + 1, t, ALU_FMUL);
    }
    if (e.cov_reg)
-      EMIT(&e, 0x8104, (uint16_t)(2 * e.cov_reg), 0x004d); /* the coverage (G4P_FSSTGUARD=5), wait */
+      EMIT(&e, 0x8104, (uint16_t)(2 * e.cov_reg), A8_WAIT(0)); /* the coverage (G4P_FSSTGUARD=5), wait */
    if (shader->stage == MESA_SHADER_FRAGMENT && !e.pos_reg && !e.cov_reg && apple_enc_varying_passthrough(&e, shader)) {
       /* done */
    } else if (shader->stage != MESA_SHADER_VERTEX && shader->stage != MESA_SHADER_FRAGMENT && !e.cs) {
@@ -1003,7 +1003,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       }
       if (e.cs) {
          EMIT(&e, 0x3199, REG3(CS_LID), 0x0100, ALU_OR); /* r5 = r0 | r0: the local index */
-         EMIT(&e, 0x1516, 0x0004, 0x004d);               /* r2..r4 = workgroup ID (8.74), wait */
+         EMIT(&e, 0x1516, 0x0004, A8_WAIT(0));               /* r2..r4 = workgroup ID (8.74), wait */
          for (unsigned i = 0; i < 3; i++)
             apple_enc_alu2(&e, REG3(CS_WGID + i), 2 + i, 2 + i, ALU_OR);
          if (e.mem_slots) {
@@ -1055,7 +1055,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
    if (e.cs && !e.failed) {
       apple_enc_jump_to_block_end(&e); /* the end word at a 64-byte boundary (8.62; no frame needed: g4pframe) */
-      EMIT(&e, 0x8000);
+      EMIT(&e, A8_END);
    }
 stand_in:
    if (e.failed) {
@@ -1067,16 +1067,16 @@ stand_in:
       /*
        * 9.69: a minimal valid A8 program instead (the draw / dispatch then gives wrong results, which the caller sees,
        * but the GPU never runs non-A8 code: under the Vulkan CTS that hung the GPU and lost the device each time).
-       * Vertex: r0 to output 0 with end (8.99); fragment: apple_emit the pixel, end (9.08); compute: end.
+       * Vertex: r0 to output 0 with end (8.99); fragment: emit the pixel, end (9.08); compute: end.
        */
       if (shader->stage == MESA_SHADER_VERTEX) {
          EMIT(&e, 0x155e, 0xc100, 0x0000);
       } else if (shader->stage == MESA_SHADER_FRAGMENT) {
-         /* the apple_emit word of this shader's outputs (a fixed 211c hung renders of 1- / 4-dword targets) */
-         EMIT(&e, e.emit_word ? e.emit_word : 0x211c, 0x0900, 0x8200, 0x8000);
+         /* the emit word of this shader's outputs (a fixed 211c hung renders of 1- / 4-dword targets) */
+         EMIT(&e, e.emit_word ? e.emit_word : 0x211c, 0x0900, 0x8200, A8_END);
       } else {
          apple_enc_jump_to_block_end(&e); /* compute: the end word at a 64-byte boundary (8.62) */
-         EMIT(&e, 0x8000);
+         EMIT(&e, A8_END);
       }
       shader->data.common.temps = MAX2(shader->data.common.temps, 8);
       return;
