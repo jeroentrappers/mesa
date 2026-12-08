@@ -1,5 +1,3 @@
-#define _GNU_SOURCE 1
-#include <dlfcn.h>
 /*
  * Copyright © 2026 Jeroen Trappers
  * SPDX-License-Identifier: MIT
@@ -20,6 +18,8 @@
  *
  * Status: buffers, heaps, device info and render submission; compute and transfer are not implemented yet.
  */
+
+#define _GNU_SOURCE 1
 
 #include <errno.h>
 #include <inttypes.h>
@@ -53,6 +53,7 @@
 #include "util/os_file.h"
 #include "util/format/u_format.h"
 #include "util/format_srgb.h"
+#include "util/u_debug_stack.h"
 #include "vk_format.h"
 #include "common/pvr_apple_mrt.h"
 #include "common/pvr_apple_wide.h"
@@ -66,7 +67,6 @@
 #define G4P_VIS_SIZE 0x01000000ULL
 
 /* offsets in the static buffer */
-#define ST_EOT_CODE 0x0000 /* Mesa's pixel event PDS code segment */
 #define ST_TA_CODE 0x0400  /* the TA's own PDS programs (9.10) */
 #define ST_TA_DATA 0x0480
 #define ST_TA_TASK 0x0500
@@ -226,12 +226,10 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
 
    size = ALIGN_POT(ALIGN_POT(size, alignment), ws->page_size);
    if (g4p_opt(BOTRACE) && size == 0x1000) {
-      Dl_info di;
-      void *a[3] = { __builtin_return_address(0), __builtin_extract_return_addr(__builtin_return_address(1)),
-                     __builtin_extract_return_addr(__builtin_return_address(2)) };
-      if (dladdr(a[0], &di))
-         mesa_loge("g4p: bo trace %#lx %#lx %#lx", (unsigned long)((char *)a[0] - (char *)di.dli_fbase),
-                   (unsigned long)((char *)a[1] - (char *)di.dli_fbase), (unsigned long)((char *)a[2] - (char *)di.dli_fbase));
+      /* the callers of a one-page allocation (G4P_BOTRACE) */
+      struct debug_stack_frame frames[4];
+      debug_backtrace_capture(frames, 1, ARRAY_SIZE(frames));
+      debug_backtrace_dump(frames, ARRAY_SIZE(frames));
    }
    bo = vk_zalloc(ws->alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!bo)
@@ -407,7 +405,7 @@ static bool g4p_import_map_ok(const struct g4p_bo *bo)
 static VkResult g4p_buffer_map(struct pvr_winsys_bo *pbo, void *addr)
 {
    struct g4p_bo *bo = to_g4p_bo(pbo);
-   void *map;
+   void *map = NULL;
    VkResult result;
 
    if (pbo->is_imported && !g4p_import_map_ok(bo)) {

@@ -1062,9 +1062,9 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
       if (g4p_opt(SYNCDBG) && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
           queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG]) {
          const void *before = (void *)device->vk.alloc.pfnFree;
-         vk_sync_wait(&device->vk, queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG], 0, VK_SYNC_WAIT_COMPLETE,
-                      UINT64_MAX);
-         mesa_loge("g4p sync: graphics job done: allocator free %p before the wait, %p after", before,
+         const VkResult wait = vk_sync_wait(&device->vk, queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG], 0,
+                                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+         mesa_loge("g4p sync: graphics job done (wait %d): allocator free %p before the wait, %p after", wait, before,
                    (void *)device->vk.alloc.pfnFree);
       }
       if (g4p_opt(SYNCDBG) && !device->vk.alloc.pfnFree)
