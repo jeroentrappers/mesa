@@ -92,6 +92,467 @@ bool apple_is_io(pco_ref ref, enum pco_io io)
    return pco_ref_is_io(ref) && pco_ref_get_io(ref) == io;
 }
 
+/*
+ * The group's single main-phase move (s0 -> w0) with the forms around it:
+ * memory homes, shared and special registers, immediates, the pixel emit.
+ * Returns true when the group is finished, false for its next phase.
+ */
+static bool enc_move_group(struct apple_enc *e,
+                           pco_igrp *igrp,
+                           pco_instr *instr,
+                           unsigned p)
+{
+   /* the group's single main-phase move: s0 -> w0 */
+   /* 2026-12-01: a spill to / reload from a home in memory */
+   if (e->cs && e->mem_slots) {
+      const pco_ref msr = apple_group_src(igrp, instr->src[0]),
+                    mdr = igrp->dests.w[0];
+      const unsigned ms = apple_mem_home(e, msr), md = apple_mem_home(e, mdr);
+      if (ms != ~0U || md != ~0U) {
+         if (!apple_enc_mem_home(e, igrp, ms, md, msr, mdr))
+            return true;
+         return false;
+      }
+   }
+   /*
+    * on by default; before the 2026-11-27 capture the address was ignored
+    * (every lane hit one word: the corpus kernel's `0d16 8106 000e` after
+    * its store, or an addressing bit, is still missing)
+    */
+   if (e->cs && (p == PCO_OP_PHASE_0 || p == PCO_OP_PHASE_1) &&
+       igrp->hdr.rpt <= 1 && !igrp->hdr.end) {
+      const pco_ref sr = apple_group_src(igrp, instr->src[0]),
+                    dr = igrp->dests.w[0];
+      const unsigned sh0 = e->shader->data.cs.shmem.start,
+                     shn = e->shader->data.cs.shmem.count;
+      /*
+       * 9.69: shared memory. pco keeps it in coefficient registers
+       * (cf<start>.. , indexed as cf<n>[idx0]); the A8 has threadgroup
+       * memory (iOS corpus tgmem): store `1514 (0x0500 | 2 d) (0x8001 | 2
+       * a)`, load `1515 (0x0500 | 2 d) (2 a) 024d`, a = the byte offset.
+       * An index register's value is remembered. The address operand is a
+       * 16-bit register, bit 0 the high half (iOS capture 2026-11-27,
+       * xtra-cs-tgaddr: the store offset in r5.hi as 0x800b, the load
+       * offset in r5 as 0x000a): ours is the low half of a 32-bit offset,
+       * 0x8000 | 2 a (0x8001 named the high half, 0 for every lane: "one
+       * word")
+       */
+      const bool to_idx = (pco_ref_is_reg(dr) || pco_ref_is_idx_reg(dr)) &&
+                          dr.reg_class == PCO_REG_CLASS_INDEX;
+      const unsigned idx_n = pco_ref_is_idx_reg(dr) ? dr.idx_reg.num
+                             : to_idx               ? pco_ref_get_reg_index(dr)
+                                                    : 0;
+      if (to_idx && idx_n < 2) {
+         const unsigned r = apple_int_src(e, sr);
+         if (r == ~0U || r > APPLE_MAX_REG) {
+            apple_unsupported(e, "index register source", instr->op);
+            return true;
+         }
+         /* a private copy: the source register may be reused before the
+          * access */
+         const unsigned c = apple_new_scratch(e);
+         apple_enc_alu2(e, REG(c), r, r, ALU_OR);
+         e->idx_val[idx_n] = c + 1;
+         return false;
+      }
+      const bool st = pco_ref_get_reg_class(dr) == PCO_REG_CLASS_COEFF &&
+                      (pco_ref_is_idx_reg(dr) || pco_ref_is_reg(dr));
+      const bool ld =
+         pco_ref_get_reg_class(sr) == PCO_REG_CLASS_COEFF &&
+         (pco_ref_is_idx_reg(sr) ||
+          (pco_ref_is_reg(sr) && pco_ref_get_reg_index(sr) >= sh0 &&
+           pco_ref_get_reg_index(sr) < sh0 + shn));
+      if ((st || ld) && shn) {
+         const pco_ref m = st ? dr : sr;
+         const bool ix = pco_ref_is_idx_reg(m);
+         const unsigned off = ix ? m.idx_reg.offset : pco_ref_get_reg_index(m);
+         const unsigned ir = ix ? e->idx_val[m.idx_reg.num & 1] : 0;
+         if (off < sh0 || (ix && !ir)) {
+            apple_unsupported(e, "shared memory access", instr->op);
+            return true;
+         }
+         apple_shm_keep_idx(e, m);
+         const unsigned a = apple_new_scratch(e);
+         apple_enc_mov_imm(e, REG(a), off - sh0);
+         if (ix)
+            apple_enc_alu2(e, REG(a), a, ir - 1, ALU_IADD);
+         for (unsigned k = 0; k < apple_shm_doublings(); k++)
+            apple_enc_alu2(e, REG(a), a, a, ALU_IADD);
+         unsigned aw = a;
+         /* experiment: the corpus words with the address in r4 */
+         if (g4p_opt(SHMR4)) {
+            apple_enc_alu2(e, REG(4), a, a, ALU_OR);
+            aw = 4;
+         }
+         if (st) {
+            const unsigned dv = apple_int_src(e, sr);
+            if (dv == ~0U || dv > APPLE_MAX_REG) {
+               apple_unsupported(e, "shared store data", instr->op);
+               return true;
+            }
+            EMIT(e,
+                 0x1514,
+                 (uint16_t)(0x0500 | 2 * dv),
+                 (uint16_t)(0x8000 | 2 * aw | (g4p_opt(SHMHI) ? 1 : 0)),
+                 A8_WAIT(0));
+         } else {
+            const unsigned d = apple_hw_reg(e, dr);
+            if (d == ~0U || d > APPLE_MAX_REG) {
+               apple_unsupported(e, "shared load destination", instr->op);
+               return true;
+            }
+            e->max_temp = MAX2(e->max_temp, d + 1);
+            EMIT(e,
+                 0x1515,
+                 (uint16_t)(0x0500 | 2 * d),
+                 (uint16_t)(g4p_opt(SHMFMTL) ? (0x0001 | aw << 2) : (2 * aw)),
+                 A8_WAIT(1));
+         }
+         if (e->failed)
+            return true;
+         return false;
+      }
+   }
+   const uint16_t dst = apple_dst_word(e, igrp->dests.w[0]);
+   {
+      /* a negated / absolute move: the f32 move with its modifier bits
+       * (9.53) straight into the destination */
+      const pco_ref ms = apple_group_src(igrp, instr->src[0]);
+      if (p == PCO_OP_PHASE_0 && dst && igrp->hdr.rpt <= 1 &&
+          pco_ref_is_reg(ms) && (ms.neg || ms.abs) && !ms.flr && !ms.oneminus &&
+          !ms.clamp && (!ms.elem || ms.elem == 0xf)) {
+         pco_ref base = ms;
+         base.neg = base.abs = false;
+         const unsigned r = apple_src_to_reg(e, base, e->nscratch);
+         if (r <= APPLE_MAX_REG) {
+            EMIT(e,
+                 e->fs ? 0x0199 : 0x1199,
+                 dst,
+                 (uint16_t)(0x01 | (0x01 | r << 2) << 8),
+                 0x01a0,
+                 (uint16_t)(0x0944 | (ms.neg ? 0x8000 : 0)),
+                 (uint16_t)(0x0070 | (ms.abs ? 0x8000 : 0)));
+            if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT)
+               EMIT(e, e->emit_word, 0x0900, 0x8200, A8_END);
+            else if (igrp->hdr.end)
+               apple_unsupported(e, "end on a move", instr->op);
+            return false;
+         }
+      }
+   }
+   if (igrp->hdr.rpt > 1 && p == PCO_OP_PHASE_0 && !igrp->hdr.end) {
+      /* a repeated move (shared uniform-buffer words, 9.60): one move per
+       * word */
+      const pco_ref s0 = apple_group_src(igrp, instr->src[0]),
+                    d0 = igrp->dests.w[0];
+      bool ok = pco_ref_is_reg(s0) && pco_ref_is_reg(d0) &&
+                !apple_ref_has_mods(s0);
+      for (unsigned r = 0; ok && r < igrp->hdr.rpt; r++) {
+         const uint16_t dw =
+            apple_dst_word(e, pco_ref_offset(pco_ref_chans(d0, 1), r));
+         ok = dw &&
+              apple_enc_move(e, dw, pco_ref_offset(pco_ref_chans(s0, 1), r));
+      }
+      if (!ok) {
+         apple_unsupported(e, "mbyp repeat", instr->op);
+         return true;
+      }
+      return false;
+   }
+   {
+      /* a move onto itself (seen in phase 1, 9.63): nothing */
+      const pco_ref sr = apple_group_src(igrp, instr->src[0]),
+                    dr = igrp->dests.w[0];
+      if (pco_ref_is_reg(sr) && pco_ref_is_reg(dr) && !apple_ref_has_mods(sr) &&
+          apple_hw_reg(e, sr) != ~0U &&
+          apple_hw_reg(e, sr) == apple_hw_reg(e, dr) &&
+          pco_ref_get_reg_class(sr) == pco_ref_get_reg_class(dr) &&
+          !igrp->hdr.end)
+         return false;
+   }
+   /* phase 1 moves encode as phase 0 ones (the groups' phases do not
+    * change a lone move, 9.63) */
+   if ((p != PCO_OP_PHASE_0 && p != PCO_OP_PHASE_1) || !dst ||
+       !apple_enc_move(e, dst, apple_group_src(igrp, instr->src[0]))) {
+      const pco_ref sr = apple_group_src(igrp, instr->src[0]),
+                    dr = igrp->dests.w[0];
+      mesa_loge("pco/apple: mbyp types: dest %d (val %u) source %d (val %u)",
+                (int)dr.type,
+                (unsigned)dr.val,
+                (int)sr.type,
+                (unsigned)sr.val);
+      if (pco_ref_is_idx_reg(dr) || pco_ref_is_idx_reg(sr)) {
+         const pco_ref x = pco_ref_is_idx_reg(dr) ? dr : sr;
+         const unsigned k = e->idx_val[x.idx_reg.num & 1];
+         mesa_loge(
+            "pco/apple: mbyp indexed %s: class %d offset %u idx%u (value register %d)",
+            pco_ref_is_idx_reg(dr) ? "dest" : "source",
+            (int)x.reg_class,
+            (unsigned)x.idx_reg.offset,
+            (unsigned)x.idx_reg.num,
+            k ? (int)k - 1 : -1);
+      }
+      mesa_loge(
+         "pco/apple: mbyp in phase %u (stage %d internal %d): dest class %d index %u, source class %d index %u",
+         p,
+         e->shader->stage,
+         e->shader->is_internal,
+         pco_ref_is_reg(dr) ? (int)pco_ref_get_reg_class(dr) : -1,
+         pco_ref_is_reg(dr) ? pco_ref_get_reg_index(dr) : 0,
+         pco_ref_is_reg(sr) ? (int)pco_ref_get_reg_class(sr) : -1,
+         pco_ref_is_reg(sr) ? pco_ref_get_reg_index(sr) : 0);
+      if (e->cs)
+         mesa_loge(
+            "pco/apple: cs layout: wgid %u+%u numwgs %u+%u shmem %u+%u coeffs %u",
+            e->shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start,
+            e->shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count,
+            e->shader->data.common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].start,
+            e->shader->data.common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].count,
+            e->shader->data.cs.shmem.start,
+            e->shader->data.cs.shmem.count,
+            e->shader->data.common.coeffs);
+      apple_unsupported(e, "mbyp form", instr->op);
+      return true;
+   }
+   if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT) {
+      if (g4p_opt(TAP) && !e->shader->is_internal) {
+         /* debug (9.64): the outputs replaced by hardware register
+          * G4P_TAP as f16 (all four channels) */
+         unsigned t = atoi(g4p_opt(TAP));
+         if (t > APPLE_MAX_REG && t < 128 && e->nscratch <= APPLE_MAX_REG) {
+            apple_enc_home_read(e, apple_reg_word(e, e->nscratch), t);
+            t = e->nscratch;
+         }
+         /* t * 0.25 + 0.5: signs visible */
+         if (e->nscratch + 1 <= APPLE_MAX_REG) {
+            const unsigned u = e->nscratch + 1;
+            apple_enc_alu_lit(e,
+                              apple_reg_word(e, u),
+                              0x3e800000,
+                              t,
+                              ALU_FMUL,
+                              false);
+            apple_enc_alu_lit(e,
+                              apple_reg_word(e, u),
+                              0x3f000000,
+                              u,
+                              ALU_FADD,
+                              false);
+            t = u;
+         }
+         for (unsigned h = 0; h < 4; h++)
+            EMIT(e,
+                 0x0189,
+                 (uint16_t)(0x0100 + h),
+                 (uint16_t)(0x01 | (0x01 | t << 2) << 8),
+                 0x01a0,
+                 0x0b44,
+                 0x0070);
+      }
+      /* emit the pixel, end of program (9.08) */
+      EMIT(e, e->emit_word, 0x0900, 0x8200, A8_END);
+   } else if (igrp->hdr.end)
+      apple_unsupported(e, "end on a move", instr->op);
+   return false;
+}
+
+/*
+ * Float min / max, add, multiply and multiply-add of a group. Returns true when
+ * the group is finished, false for its next phase.
+ */
+static bool enc_float_alu(struct apple_enc *e,
+                          pco_igrp *igrp,
+                          pco_instr *instr,
+                          unsigned p,
+                          unsigned scratch)
+{
+   const uint16_t dst = apple_dst_word(e, igrp->dests.w[0]);
+   /* fresh scratch registers per instruction (simple; the window is sized
+    * to cover them) */
+   unsigned sc = e->ring_blocks
+                    ? e->ring_base + 3 * (e->ring_pos++ % e->ring_blocks)
+                    : e->nscratch;
+   const bool ring = e->ring_blocks != 0;
+   unsigned r[3] = { ~0U, ~0U, ~0U };
+   const unsigned n = instr->op == PCO_OP_FMAD ? 3 : 2;
+   if (p != PCO_OP_PHASE_0 || !dst || igrp->hdr.end) {
+      apple_unsupported(e, "alu form", instr->op);
+      return true;
+   }
+   /*
+    * saturate (9.64): bit 1 of the operation (brkosebay's binop_code | 2:
+    * fadd 44 -> 46, fmul 48 -> 4a, fma 4c -> 4e); it was dropped, and pco
+    * folds max(x, 0) / clamp into fadd.sat x, 0 (glmark2 terrain's noise)
+    */
+   const uint16_t sat = instr->op != PCO_OP_MIN && instr->op != PCO_OP_MAX &&
+                              pco_instr_has_mod(instr, PCO_OP_MOD_SAT) &&
+                              pco_instr_get_mod(instr, PCO_OP_MOD_SAT)
+                           ? 2
+                           : 0;
+   if ((instr->op == PCO_OP_FADD || instr->op == PCO_OP_FMUL)) {
+      /* a constant source as the literal (no move into a scratch
+       * register) */
+      const pco_ref s0 = apple_group_src(igrp, instr->src[0]),
+                    s1 = apple_group_src(igrp, instr->src[1]);
+      uint32_t kv;
+      int li = apple_ref_const(s0, &kv) ? 0 : apple_ref_const(s1, &kv) ? 1 : -1;
+      if (li >= 0) {
+         pco_ref b = li ? s0 : s1;
+         const bool negb = b.neg;
+         b.neg = false;
+         uint32_t bk;
+         if (!apple_ref_const(b, &bk) && !b.abs && !b.flr && !b.oneminus &&
+             !b.clamp && (!b.elem || b.elem == 0xf)) {
+            const unsigned rb = apple_src_to_reg(e, b, sc);
+            if (rb <= APPLE_MAX_REG) {
+               e->max_temp = MAX2(e->max_temp, rb == sc ? sc + 1 : sc);
+               if (g4p_opt(WSIDBG))
+                  mesa_logi("pco/apple: literal %s %08x fs %d",
+                            instr->op == PCO_OP_FADD ? "fadd" : "fmul",
+                            kv,
+                            e->fs);
+               apple_enc_alu_lit(
+                  e,
+                  dst,
+                  kv,
+                  rb,
+                  (instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat,
+                  negb);
+               return false;
+            }
+         }
+      }
+   }
+   if (instr->op == PCO_OP_FMAD) {
+      /*
+       * the fused form (Apple's ffma as brkosebay's A8 / A9 encoder
+       * writes it, re/COMPARE-BRKOSEBAY-A8.md): (hdr << 8 | 9a) dst (a <<
+       * 2 | (01 | b << 2) << 8) (c << 2 | 0100) (4c | neg << 8), header
+       * 01 (fragment) / 39 (vertex: sources A, B, C in our bank), negate
+       * flags 80 / 40 / 20 for a / b / c. Source modifiers other than
+       * negate (and operands past r31) take the multiply + add path
+       * below.
+       */
+      const pco_ref fs0 = apple_group_src(igrp, instr->src[0]),
+                    fs1 = apple_group_src(igrp, instr->src[1]),
+                    fs2 = apple_group_src(igrp, instr->src[2]);
+      unsigned q[3];
+      const pco_ref fsr[3] = { fs0, fs1, fs2 };
+      bool ok = true;
+      unsigned neg = 0;
+      unsigned fsc = sc;
+      for (unsigned i = 0; i < 3 && ok; i++) {
+         pco_ref base = fsr[i];
+         if (base.abs || base.flr || base.oneminus || base.clamp ||
+             (base.elem && base.elem != 0xf)) {
+            ok = false;
+            break;
+         }
+         if (base.neg)
+            neg |= 0x80 >> i;
+         base.neg = false;
+         q[i] = apple_src_to_reg(e, base, fsc);
+         if (q[i] == fsc)
+            fsc++;
+         ok = q[i] <= APPLE_MAX_REG;
+      }
+      if (ok) {
+         e->max_temp = MAX2(e->max_temp, fsc);
+         EMIT(e,
+              (uint16_t)((e->fs ? 0x01 : 0x39) << 8 | 0x9a),
+              dst,
+              (uint16_t)(q[0] << 2 | (0x01 | q[1] << 2) << 8),
+              (uint16_t)(q[2] << 2 | 0x0100),
+              (uint16_t)((0x4c | sat) | neg << 8));
+         return false;
+      }
+   }
+   for (unsigned i = 0; i < n; i++) {
+      r[i] = apple_src_to_reg(e, apple_group_src(igrp, instr->src[i]), sc);
+      if (r[i] == sc)
+         sc++;
+      if (r[i] == ~0U) {
+         if (g4p_opt(WSIDBG)) {
+            const pco_ref q = apple_group_src(igrp, instr->src[i]);
+            mesa_loge(
+               "pco/apple: alu source %u: type %u class %u index %u mods %u%u%u%u%u elem %x scratch %u",
+               i,
+               q.type,
+               pco_ref_is_reg(q) ? pco_ref_get_reg_class(q) : 99,
+               pco_ref_is_reg(q) ? pco_ref_get_reg_index(q) : 0,
+               q.neg,
+               q.abs,
+               q.flr,
+               q.oneminus,
+               q.clamp,
+               q.elem,
+               sc);
+         }
+         apple_unsupported(e, "alu source", instr->op);
+         return true;
+      }
+   }
+   if (instr->op == PCO_OP_FMAD) {
+      /* d = a * b + c as a multiply into a scratch register and an add */
+      if (sc > APPLE_MAX_REG) {
+         /* out of scratch: the product in the destination, unless the
+          * addend lives there */
+         const unsigned dr = apple_hw_reg(e, igrp->dests.w[0]);
+         if (dr == ~0U || dr == r[2]) {
+            /* then in the register above the homes, added back through
+             * the wide form */
+            const unsigned h = apple_high_scratch(e);
+            apple_enc_alu2(e, apple_reg_word(e, h), r[0], r[1], ALU_FMUL);
+            apple_enc_alu2_wide(e, dst, h, r[2], ALU_FADD | sat);
+            return false;
+         }
+         apple_enc_alu2(e, dst, r[0], r[1], ALU_FMUL);
+         apple_enc_alu2(e, dst, dr, r[2], ALU_FADD | sat);
+      } else {
+         e->max_temp = MAX2(e->max_temp, sc + 1);
+         apple_enc_alu2(e, apple_reg_word(e, sc), r[0], r[1], ALU_FMUL);
+         apple_enc_alu2(e, dst, sc, r[2], ALU_FADD | sat);
+         sc++;
+      }
+   } else if (instr->op == PCO_OP_MIN || instr->op == PCO_OP_MAX) {
+      /* 5-word compare forms (iOS corpus uint/int/float.min/max): op
+       * word, then 0x0008 */
+      const bool mx = instr->op == PCO_OP_MAX;
+      uint16_t opw;
+      switch (pco_instr_get_mod(instr, PCO_OP_MOD_TST_TYPE_MAIN)) {
+      case PCO_TST_TYPE_MAIN_F32:
+         opw = mx ? 0x415c : 0x4158;
+         break;
+      case PCO_TST_TYPE_MAIN_U32:
+         opw = mx ? 0x21b3 : 0x21b2;
+         break;
+      case PCO_TST_TYPE_MAIN_S32:
+         opw = mx ? 0x21bb : 0x21ba;
+         break;
+      default:
+         apple_unsupported(e,
+                           "min/max type",
+                           pco_instr_get_mod(instr, PCO_OP_MOD_TST_TYPE_MAIN));
+         return true;
+      }
+      EMIT(e,
+           A8_ALU2_W0(e->fs),
+           dst,
+           (uint16_t)(r[0] << 2 | (0x01 | r[1] << 2) << 8),
+           opw,
+           0x0008);
+   } else {
+      apple_enc_alu2(e,
+                     dst,
+                     r[0],
+                     r[1],
+                     (instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat);
+   }
+   if (!ring)
+      e->nscratch = sc;
+   return false;
+}
+
 void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    /* scratch registers live within a group: every group starts from the first
@@ -174,272 +635,10 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          }
          break;
       }
-      case PCO_OP_MBYP: {
-         /* the group's single main-phase move: s0 -> w0 */
-         /* 2026-12-01: a spill to / reload from a home in memory */
-         if (e->cs && e->mem_slots) {
-            const pco_ref msr = apple_group_src(igrp, instr->src[0]),
-                          mdr = igrp->dests.w[0];
-            const unsigned ms = apple_mem_home(e, msr),
-                           md = apple_mem_home(e, mdr);
-            if (ms != ~0U || md != ~0U) {
-               if (!apple_enc_mem_home(e, igrp, ms, md, msr, mdr))
-                  return;
-               break;
-            }
-         }
-         /*
-          * on by default; before the 2026-11-27 capture the address was ignored
-          * (every lane hit one word: the corpus kernel's `0d16 8106 000e` after
-          * its store, or an addressing bit, is still missing)
-          */
-         if (e->cs && (p == PCO_OP_PHASE_0 || p == PCO_OP_PHASE_1) &&
-             igrp->hdr.rpt <= 1 && !igrp->hdr.end) {
-            const pco_ref sr = apple_group_src(igrp, instr->src[0]),
-                          dr = igrp->dests.w[0];
-            const unsigned sh0 = e->shader->data.cs.shmem.start,
-                           shn = e->shader->data.cs.shmem.count;
-            /*
-             * 9.69: shared memory. pco keeps it in coefficient registers
-             * (cf<start>.. , indexed as cf<n>[idx0]); the A8 has threadgroup
-             * memory (iOS corpus tgmem): store `1514 (0x0500 | 2 d) (0x8001 | 2
-             * a)`, load `1515 (0x0500 | 2 d) (2 a) 024d`, a = the byte offset.
-             * An index register's value is remembered. The address operand is a
-             * 16-bit register, bit 0 the high half (iOS capture 2026-11-27,
-             * xtra-cs-tgaddr: the store offset in r5.hi as 0x800b, the load
-             * offset in r5 as 0x000a): ours is the low half of a 32-bit offset,
-             * 0x8000 | 2 a (0x8001 named the high half, 0 for every lane: "one
-             * word")
-             */
-            const bool to_idx =
-               (pco_ref_is_reg(dr) || pco_ref_is_idx_reg(dr)) &&
-               dr.reg_class == PCO_REG_CLASS_INDEX;
-            const unsigned idx_n = pco_ref_is_idx_reg(dr) ? dr.idx_reg.num
-                                   : to_idx ? pco_ref_get_reg_index(dr)
-                                            : 0;
-            if (to_idx && idx_n < 2) {
-               const unsigned r = apple_int_src(e, sr);
-               if (r == ~0U || r > APPLE_MAX_REG) {
-                  apple_unsupported(e, "index register source", instr->op);
-                  return;
-               }
-               /* a private copy: the source register may be reused before the
-                * access */
-               const unsigned c = apple_new_scratch(e);
-               apple_enc_alu2(e, REG(c), r, r, ALU_OR);
-               e->idx_val[idx_n] = c + 1;
-               break;
-            }
-            const bool st = pco_ref_get_reg_class(dr) == PCO_REG_CLASS_COEFF &&
-                            (pco_ref_is_idx_reg(dr) || pco_ref_is_reg(dr));
-            const bool ld =
-               pco_ref_get_reg_class(sr) == PCO_REG_CLASS_COEFF &&
-               (pco_ref_is_idx_reg(sr) ||
-                (pco_ref_is_reg(sr) && pco_ref_get_reg_index(sr) >= sh0 &&
-                 pco_ref_get_reg_index(sr) < sh0 + shn));
-            if ((st || ld) && shn) {
-               const pco_ref m = st ? dr : sr;
-               const bool ix = pco_ref_is_idx_reg(m);
-               const unsigned off = ix ? m.idx_reg.offset
-                                       : pco_ref_get_reg_index(m);
-               const unsigned ir = ix ? e->idx_val[m.idx_reg.num & 1] : 0;
-               if (off < sh0 || (ix && !ir)) {
-                  apple_unsupported(e, "shared memory access", instr->op);
-                  return;
-               }
-               apple_shm_keep_idx(e, m);
-               const unsigned a = apple_new_scratch(e);
-               apple_enc_mov_imm(e, REG(a), off - sh0);
-               if (ix)
-                  apple_enc_alu2(e, REG(a), a, ir - 1, ALU_IADD);
-               for (unsigned k = 0; k < apple_shm_doublings(); k++)
-                  apple_enc_alu2(e, REG(a), a, a, ALU_IADD);
-               unsigned aw = a;
-               /* experiment: the corpus words with the address in r4 */
-               if (g4p_opt(SHMR4)) {
-                  apple_enc_alu2(e, REG(4), a, a, ALU_OR);
-                  aw = 4;
-               }
-               if (st) {
-                  const unsigned dv = apple_int_src(e, sr);
-                  if (dv == ~0U || dv > APPLE_MAX_REG) {
-                     apple_unsupported(e, "shared store data", instr->op);
-                     return;
-                  }
-                  EMIT(e,
-                       0x1514,
-                       (uint16_t)(0x0500 | 2 * dv),
-                       (uint16_t)(0x8000 | 2 * aw | (g4p_opt(SHMHI) ? 1 : 0)),
-                       A8_WAIT(0));
-               } else {
-                  const unsigned d = apple_hw_reg(e, dr);
-                  if (d == ~0U || d > APPLE_MAX_REG) {
-                     apple_unsupported(e, "shared load destination", instr->op);
-                     return;
-                  }
-                  e->max_temp = MAX2(e->max_temp, d + 1);
-                  EMIT(e,
-                       0x1515,
-                       (uint16_t)(0x0500 | 2 * d),
-                       (uint16_t)(g4p_opt(SHMFMTL) ? (0x0001 | aw << 2)
-                                                   : (2 * aw)),
-                       A8_WAIT(1));
-               }
-               if (e->failed)
-                  return;
-               break;
-            }
-         }
-         const uint16_t dst = apple_dst_word(e, igrp->dests.w[0]);
-         {
-            /* a negated / absolute move: the f32 move with its modifier bits
-             * (9.53) straight into the destination */
-            const pco_ref ms = apple_group_src(igrp, instr->src[0]);
-            if (p == PCO_OP_PHASE_0 && dst && igrp->hdr.rpt <= 1 &&
-                pco_ref_is_reg(ms) && (ms.neg || ms.abs) && !ms.flr &&
-                !ms.oneminus && !ms.clamp && (!ms.elem || ms.elem == 0xf)) {
-               pco_ref base = ms;
-               base.neg = base.abs = false;
-               const unsigned r = apple_src_to_reg(e, base, e->nscratch);
-               if (r <= APPLE_MAX_REG) {
-                  EMIT(e,
-                       e->fs ? 0x0199 : 0x1199,
-                       dst,
-                       (uint16_t)(0x01 | (0x01 | r << 2) << 8),
-                       0x01a0,
-                       (uint16_t)(0x0944 | (ms.neg ? 0x8000 : 0)),
-                       (uint16_t)(0x0070 | (ms.abs ? 0x8000 : 0)));
-                  if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT)
-                     EMIT(e, e->emit_word, 0x0900, 0x8200, A8_END);
-                  else if (igrp->hdr.end)
-                     apple_unsupported(e, "end on a move", instr->op);
-                  break;
-               }
-            }
-         }
-         if (igrp->hdr.rpt > 1 && p == PCO_OP_PHASE_0 && !igrp->hdr.end) {
-            /* a repeated move (shared uniform-buffer words, 9.60): one move per
-             * word */
-            const pco_ref s0 = apple_group_src(igrp, instr->src[0]),
-                          d0 = igrp->dests.w[0];
-            bool ok = pco_ref_is_reg(s0) && pco_ref_is_reg(d0) &&
-                      !apple_ref_has_mods(s0);
-            for (unsigned r = 0; ok && r < igrp->hdr.rpt; r++) {
-               const uint16_t dw =
-                  apple_dst_word(e, pco_ref_offset(pco_ref_chans(d0, 1), r));
-               ok = dw &&
-                    apple_enc_move(e,
-                                   dw,
-                                   pco_ref_offset(pco_ref_chans(s0, 1), r));
-            }
-            if (!ok) {
-               apple_unsupported(e, "mbyp repeat", instr->op);
-               return;
-            }
-            break;
-         }
-         {
-            /* a move onto itself (seen in phase 1, 9.63): nothing */
-            const pco_ref sr = apple_group_src(igrp, instr->src[0]),
-                          dr = igrp->dests.w[0];
-            if (pco_ref_is_reg(sr) && pco_ref_is_reg(dr) &&
-                !apple_ref_has_mods(sr) && apple_hw_reg(e, sr) != ~0U &&
-                apple_hw_reg(e, sr) == apple_hw_reg(e, dr) &&
-                pco_ref_get_reg_class(sr) == pco_ref_get_reg_class(dr) &&
-                !igrp->hdr.end)
-               break;
-         }
-         /* phase 1 moves encode as phase 0 ones (the groups' phases do not
-          * change a lone move, 9.63) */
-         if ((p != PCO_OP_PHASE_0 && p != PCO_OP_PHASE_1) || !dst ||
-             !apple_enc_move(e, dst, apple_group_src(igrp, instr->src[0]))) {
-            const pco_ref sr = apple_group_src(igrp, instr->src[0]),
-                          dr = igrp->dests.w[0];
-            mesa_loge(
-               "pco/apple: mbyp types: dest %d (val %u) source %d (val %u)",
-               (int)dr.type,
-               (unsigned)dr.val,
-               (int)sr.type,
-               (unsigned)sr.val);
-            if (pco_ref_is_idx_reg(dr) || pco_ref_is_idx_reg(sr)) {
-               const pco_ref x = pco_ref_is_idx_reg(dr) ? dr : sr;
-               const unsigned k = e->idx_val[x.idx_reg.num & 1];
-               mesa_loge(
-                  "pco/apple: mbyp indexed %s: class %d offset %u idx%u (value register %d)",
-                  pco_ref_is_idx_reg(dr) ? "dest" : "source",
-                  (int)x.reg_class,
-                  (unsigned)x.idx_reg.offset,
-                  (unsigned)x.idx_reg.num,
-                  k ? (int)k - 1 : -1);
-            }
-            mesa_loge(
-               "pco/apple: mbyp in phase %u (stage %d internal %d): dest class %d index %u, source class %d index %u",
-               p,
-               e->shader->stage,
-               e->shader->is_internal,
-               pco_ref_is_reg(dr) ? (int)pco_ref_get_reg_class(dr) : -1,
-               pco_ref_is_reg(dr) ? pco_ref_get_reg_index(dr) : 0,
-               pco_ref_is_reg(sr) ? (int)pco_ref_get_reg_class(sr) : -1,
-               pco_ref_is_reg(sr) ? pco_ref_get_reg_index(sr) : 0);
-            if (e->cs)
-               mesa_loge(
-                  "pco/apple: cs layout: wgid %u+%u numwgs %u+%u shmem %u+%u coeffs %u",
-                  e->shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID]
-                     .start,
-                  e->shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID]
-                     .count,
-                  e->shader->data.common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS]
-                     .start,
-                  e->shader->data.common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS]
-                     .count,
-                  e->shader->data.cs.shmem.start,
-                  e->shader->data.cs.shmem.count,
-                  e->shader->data.common.coeffs);
-            apple_unsupported(e, "mbyp form", instr->op);
+      case PCO_OP_MBYP:
+         if (enc_move_group(e, igrp, instr, p))
             return;
-         }
-         if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT) {
-            if (g4p_opt(TAP) && !e->shader->is_internal) {
-               /* debug (9.64): the outputs replaced by hardware register
-                * G4P_TAP as f16 (all four channels) */
-               unsigned t = atoi(g4p_opt(TAP));
-               if (t > APPLE_MAX_REG && t < 128 &&
-                   e->nscratch <= APPLE_MAX_REG) {
-                  apple_enc_home_read(e, apple_reg_word(e, e->nscratch), t);
-                  t = e->nscratch;
-               }
-               /* t * 0.25 + 0.5: signs visible */
-               if (e->nscratch + 1 <= APPLE_MAX_REG) {
-                  const unsigned u = e->nscratch + 1;
-                  apple_enc_alu_lit(e,
-                                    apple_reg_word(e, u),
-                                    0x3e800000,
-                                    t,
-                                    ALU_FMUL,
-                                    false);
-                  apple_enc_alu_lit(e,
-                                    apple_reg_word(e, u),
-                                    0x3f000000,
-                                    u,
-                                    ALU_FADD,
-                                    false);
-                  t = u;
-               }
-               for (unsigned h = 0; h < 4; h++)
-                  EMIT(e,
-                       0x0189,
-                       (uint16_t)(0x0100 + h),
-                       (uint16_t)(0x01 | (0x01 | t << 2) << 8),
-                       0x01a0,
-                       0x0b44,
-                       0x0070);
-            }
-            /* emit the pixel, end of program (9.08) */
-            EMIT(e, e->emit_word, 0x0900, 0x8200, A8_END);
-         } else if (igrp->hdr.end)
-            apple_unsupported(e, "end on a move", instr->op);
          break;
-      }
       case PCO_OP_FRCP:
       case PCO_OP_FRSQ:
       case PCO_OP_FLOG:
@@ -476,199 +675,10 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
       case PCO_OP_MAX:
       case PCO_OP_FADD:
       case PCO_OP_FMUL:
-      case PCO_OP_FMAD: {
-         const uint16_t dst = apple_dst_word(e, igrp->dests.w[0]);
-         /* fresh scratch registers per instruction (simple; the window is sized
-          * to cover them) */
-         unsigned sc = e->ring_blocks
-                          ? e->ring_base + 3 * (e->ring_pos++ % e->ring_blocks)
-                          : e->nscratch;
-         const bool ring = e->ring_blocks != 0;
-         unsigned r[3] = { ~0U, ~0U, ~0U };
-         const unsigned n = instr->op == PCO_OP_FMAD ? 3 : 2;
-         if (p != PCO_OP_PHASE_0 || !dst || igrp->hdr.end) {
-            apple_unsupported(e, "alu form", instr->op);
+      case PCO_OP_FMAD:
+         if (enc_float_alu(e, igrp, instr, p, scratch))
             return;
-         }
-         /*
-          * saturate (9.64): bit 1 of the operation (brkosebay's binop_code | 2:
-          * fadd 44 -> 46, fmul 48 -> 4a, fma 4c -> 4e); it was dropped, and pco
-          * folds max(x, 0) / clamp into fadd.sat x, 0 (glmark2 terrain's noise)
-          */
-         const uint16_t sat = instr->op != PCO_OP_MIN &&
-                                    instr->op != PCO_OP_MAX &&
-                                    pco_instr_has_mod(instr, PCO_OP_MOD_SAT) &&
-                                    pco_instr_get_mod(instr, PCO_OP_MOD_SAT)
-                                 ? 2
-                                 : 0;
-         if ((instr->op == PCO_OP_FADD || instr->op == PCO_OP_FMUL)) {
-            /* a constant source as the literal (no move into a scratch
-             * register) */
-            const pco_ref s0 = apple_group_src(igrp, instr->src[0]),
-                          s1 = apple_group_src(igrp, instr->src[1]);
-            uint32_t kv;
-            int li = apple_ref_const(s0, &kv)   ? 0
-                     : apple_ref_const(s1, &kv) ? 1
-                                                : -1;
-            if (li >= 0) {
-               pco_ref b = li ? s0 : s1;
-               const bool negb = b.neg;
-               b.neg = false;
-               uint32_t bk;
-               if (!apple_ref_const(b, &bk) && !b.abs && !b.flr &&
-                   !b.oneminus && !b.clamp && (!b.elem || b.elem == 0xf)) {
-                  const unsigned rb = apple_src_to_reg(e, b, sc);
-                  if (rb <= APPLE_MAX_REG) {
-                     e->max_temp = MAX2(e->max_temp, rb == sc ? sc + 1 : sc);
-                     if (g4p_opt(WSIDBG))
-                        mesa_logi("pco/apple: literal %s %08x fs %d",
-                                  instr->op == PCO_OP_FADD ? "fadd" : "fmul",
-                                  kv,
-                                  e->fs);
-                     apple_enc_alu_lit(
-                        e,
-                        dst,
-                        kv,
-                        rb,
-                        (instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat,
-                        negb);
-                     break;
-                  }
-               }
-            }
-         }
-         if (instr->op == PCO_OP_FMAD) {
-            /*
-             * the fused form (Apple's ffma as brkosebay's A8 / A9 encoder
-             * writes it, re/COMPARE-BRKOSEBAY-A8.md): (hdr << 8 | 9a) dst (a <<
-             * 2 | (01 | b << 2) << 8) (c << 2 | 0100) (4c | neg << 8), header
-             * 01 (fragment) / 39 (vertex: sources A, B, C in our bank), negate
-             * flags 80 / 40 / 20 for a / b / c. Source modifiers other than
-             * negate (and operands past r31) take the multiply + add path
-             * below.
-             */
-            const pco_ref fs0 = apple_group_src(igrp, instr->src[0]),
-                          fs1 = apple_group_src(igrp, instr->src[1]),
-                          fs2 = apple_group_src(igrp, instr->src[2]);
-            unsigned q[3];
-            const pco_ref fsr[3] = { fs0, fs1, fs2 };
-            bool ok = true;
-            unsigned neg = 0;
-            unsigned fsc = sc;
-            for (unsigned i = 0; i < 3 && ok; i++) {
-               pco_ref base = fsr[i];
-               if (base.abs || base.flr || base.oneminus || base.clamp ||
-                   (base.elem && base.elem != 0xf)) {
-                  ok = false;
-                  break;
-               }
-               if (base.neg)
-                  neg |= 0x80 >> i;
-               base.neg = false;
-               q[i] = apple_src_to_reg(e, base, fsc);
-               if (q[i] == fsc)
-                  fsc++;
-               ok = q[i] <= APPLE_MAX_REG;
-            }
-            if (ok) {
-               e->max_temp = MAX2(e->max_temp, fsc);
-               EMIT(e,
-                    (uint16_t)((e->fs ? 0x01 : 0x39) << 8 | 0x9a),
-                    dst,
-                    (uint16_t)(q[0] << 2 | (0x01 | q[1] << 2) << 8),
-                    (uint16_t)(q[2] << 2 | 0x0100),
-                    (uint16_t)((0x4c | sat) | neg << 8));
-               break;
-            }
-         }
-         for (unsigned i = 0; i < n; i++) {
-            r[i] =
-               apple_src_to_reg(e, apple_group_src(igrp, instr->src[i]), sc);
-            if (r[i] == sc)
-               sc++;
-            if (r[i] == ~0U) {
-               if (g4p_opt(WSIDBG)) {
-                  const pco_ref q = apple_group_src(igrp, instr->src[i]);
-                  mesa_loge(
-                     "pco/apple: alu source %u: type %u class %u index %u mods %u%u%u%u%u elem %x scratch %u",
-                     i,
-                     q.type,
-                     pco_ref_is_reg(q) ? pco_ref_get_reg_class(q) : 99,
-                     pco_ref_is_reg(q) ? pco_ref_get_reg_index(q) : 0,
-                     q.neg,
-                     q.abs,
-                     q.flr,
-                     q.oneminus,
-                     q.clamp,
-                     q.elem,
-                     sc);
-               }
-               apple_unsupported(e, "alu source", instr->op);
-               return;
-            }
-         }
-         if (instr->op == PCO_OP_FMAD) {
-            /* d = a * b + c as a multiply into a scratch register and an add */
-            if (sc > APPLE_MAX_REG) {
-               /* out of scratch: the product in the destination, unless the
-                * addend lives there */
-               const unsigned dr = apple_hw_reg(e, igrp->dests.w[0]);
-               if (dr == ~0U || dr == r[2]) {
-                  /* then in the register above the homes, added back through
-                   * the wide form */
-                  const unsigned h = apple_high_scratch(e);
-                  apple_enc_alu2(e, apple_reg_word(e, h), r[0], r[1], ALU_FMUL);
-                  apple_enc_alu2_wide(e, dst, h, r[2], ALU_FADD | sat);
-                  break;
-               }
-               apple_enc_alu2(e, dst, r[0], r[1], ALU_FMUL);
-               apple_enc_alu2(e, dst, dr, r[2], ALU_FADD | sat);
-            } else {
-               e->max_temp = MAX2(e->max_temp, sc + 1);
-               apple_enc_alu2(e, apple_reg_word(e, sc), r[0], r[1], ALU_FMUL);
-               apple_enc_alu2(e, dst, sc, r[2], ALU_FADD | sat);
-               sc++;
-            }
-         } else if (instr->op == PCO_OP_MIN || instr->op == PCO_OP_MAX) {
-            /* 5-word compare forms (iOS corpus uint/int/float.min/max): op
-             * word, then 0x0008 */
-            const bool mx = instr->op == PCO_OP_MAX;
-            uint16_t opw;
-            switch (pco_instr_get_mod(instr, PCO_OP_MOD_TST_TYPE_MAIN)) {
-            case PCO_TST_TYPE_MAIN_F32:
-               opw = mx ? 0x415c : 0x4158;
-               break;
-            case PCO_TST_TYPE_MAIN_U32:
-               opw = mx ? 0x21b3 : 0x21b2;
-               break;
-            case PCO_TST_TYPE_MAIN_S32:
-               opw = mx ? 0x21bb : 0x21ba;
-               break;
-            default:
-               apple_unsupported(e,
-                                 "min/max type",
-                                 pco_instr_get_mod(instr,
-                                                   PCO_OP_MOD_TST_TYPE_MAIN));
-               return;
-            }
-            EMIT(e,
-                 A8_ALU2_W0(e->fs),
-                 dst,
-                 (uint16_t)(r[0] << 2 | (0x01 | r[1] << 2) << 8),
-                 opw,
-                 0x0008);
-         } else {
-            apple_enc_alu2(e,
-                           dst,
-                           r[0],
-                           r[1],
-                           (instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) |
-                              sat);
-         }
-         if (!ring)
-            e->nscratch = sc;
          break;
-      }
       case PCO_OP_BBYP0BM:
          /* the shift group's bypass of its value (s1) into the bitwise
           * pipeline: part of PCO_OP_SHIFT */
