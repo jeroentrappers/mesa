@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "common/pvr_apple_options.h"
 
 /** Context struct for barrier lowering. */
 struct pco_barrier_ctx {
@@ -57,11 +58,11 @@ static void apple_barrier(nir_builder *b, unsigned wg_size, unsigned counter_off
     * cs-v7: G4P_TGBARSPINMAX=n bounds the arrival loop and the wait at n rounds each (a probe of this barrier that
     * cannot hang: past the bound the program goes on, its results wrong); 0 / unset: unbounded as before
     */
-   const unsigned cap = getenv("G4P_TGBARSPINMAX") ? (unsigned)strtoul(getenv("G4P_TGBARSPINMAX"), NULL, 0) : 0;
+   const unsigned cap = g4p_opt(TGBARSPINMAX) ? (unsigned)strtoul(g4p_opt(TGBARSPINMAX), NULL, 0) : 0;
    const enum gl_access_qualifier acc = ACCESS_COHERENT | ACCESS_VOLATILE;
    nir_def *cnt = nir_imm_int(b, counter_offset), *seqo = nir_imm_int(b, sequence_offset);
    nir_def *seq = nir_load_shared(b, 1, 32, seqo, .align_mul = 4, .access = acc);
-   if (getenv("G4P_TGBARNOTAG")) {
+   if (g4p_opt(TGBARNOTAG)) {
       nir_def *old = nir_shared_atomic(b, 32, cnt, nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
       nir_push_if(b, nir_ieq_imm(b, old, wg_size - 1));
       {
@@ -158,7 +159,7 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        * cs-v7: not for the A8 spin barrier (ctx->apple): its counter is tagged and needs no clearing, and a clearing
        * loop (pco_nir.c apple_zero_shared_begin) racing with another task's arrival could lose it
        */
-      if (!ctx->apple || getenv("G4P_TGBARSPINZERO"))
+      if (!ctx->apple || g4p_opt(TGBARSPINZERO))
          info->zero_initialize_shared_memory = true;
    }
 
@@ -207,13 +208,13 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
    struct pco_barrier_ctx ctx = {
       .uses_usclib = &data->common.uses.usclib,
       .cnt_seq_offset = ~0,
-      .apple = apple && getenv("G4P_TGBARRIER"),
+      .apple = apple && g4p_opt(TGBARRIER),
    };
    /*
     * apple-g4p (2026-12-02): G4P_TGBARRIER=1: Apple's barrier (common-store barrier word, sleep / wake); =spin: the
     * shared-memory spin barrier of cs.diff v1 (hung the phone); unset: pco's mutex barrier (refused) as before
     */
-   const char *tgb = getenv("G4P_TGBARRIER");
+   const char *tgb = g4p_opt(TGBARRIER);
    ctx.apple_hw = ctx.apple && tgb && strcmp(tgb, "spin") && shader->info.stage == MESA_SHADER_COMPUTE;
    ctx.apple = ctx.apple && tgb && !strcmp(tgb, "spin");
    /*
@@ -246,7 +247,7 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
                           shader->info.workgroup_size[2];
       data->cs.apple_tgbar_tasks = DIV_ROUND_UP(wg, ROGUE_MAX_INSTANCES_PER_TASK);
       /* G4P_TGBARKICK=1 / 2: that form whatever the shader reads (1 with workgroup IDs: they read the zeroed word) */
-      const int force = getenv("G4P_TGBARKICK") ? atoi(getenv("G4P_TGBARKICK")) : 0;
+      const int force = g4p_opt(TGBARKICK) ? atoi(g4p_opt(TGBARKICK)) : 0;
       data->cs.apple_tgbar_kick = force == 1 || force == 2 ? force : uses_wgid ? 2 : 1;
    }
 
@@ -256,7 +257,7 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
                                               &ctx);
 
    data->common.uses.barriers |= progress;
-   if (progress && ctx.apple && getenv("G4P_TGBARSPINMAX"))
+   if (progress && ctx.apple && g4p_opt(TGBARSPINMAX))
       NIR_PASS(_, shader, nir_lower_vars_to_ssa); /* the bound counters (apple_barrier) */
    if (ctx.apple_hw && (!progress || data->cs.apple_tgbar_tasks <= 1))
       data->cs.apple_tgbar_kick = 0; /* no barrier past one task left: the usual kick */
@@ -264,7 +265,7 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
     * the reserved words (cs-v4): kick form 1 zeroes dwords 0..1 (the barrier word is dword 0), form 2 writes the
     * workgroup ID into dword 0 and zeroes dwords 2..3 (the barrier word is dword 2). G4P_TGBARNORESV=1: none (cs-v3)
     */
-   if (ctx.apple_hw && data->cs.apple_tgbar_kick && !getenv("G4P_TGBARNORESV"))
+   if (ctx.apple_hw && data->cs.apple_tgbar_kick && !g4p_opt(TGBARNORESV))
       shader->info.shared_size += data->cs.apple_tgbar_kick == 2 ? 16 : 8;
 
    return progress;

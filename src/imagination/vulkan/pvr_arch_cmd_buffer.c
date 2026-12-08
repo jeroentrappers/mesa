@@ -92,6 +92,7 @@
 #include "vk_util.h"
 
 #include "pdsc/programs/pdsc_compute.h"
+#include "common/pvr_apple_options.h"
 
 /* Structure used to pass data into pvr_compute_generate_control_stream()
  * function.
@@ -801,7 +802,7 @@ static VkResult pvr_setup_texture_state_words(
          fui(unnorm ? 1.0f : 1.0f / MAX2(image_view->vk.extent.width, 1));
       descriptor->image.meta[PCO_IMAGE_META_PCK_INFO] =
          fui(unnorm ? 1.0f : 1.0f / MAX2(image_view->vk.extent.height, 1));
-      if (getenv("G4P_SMPMETA")) /* debugging (2026-11-28): the sampler words also at shared 4..7 */
+      if (g4p_opt(SMPMETA)) /* debugging (2026-11-28): the sampler words also at shared 4..7 */
          memcpy(descriptor->image.meta, descriptor->sampler.words, 16);
    }
 
@@ -1340,7 +1341,7 @@ static void pvr_setup_pbe_state(
    if (image->memlayout != PVR_MEMLAYOUT_LINEAR && image->vk.image_type == VK_IMAGE_TYPE_3D && view_index &&
        container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc)
       render_params.slice += view_index; /* G4P_LAYERREPLAY=1: the layer's z slice (above) */
-   if (getenv("G4P_PBEDBG")) /* debug (9.69): the target's subresource and address */
+   if (g4p_opt(PBEDBG)) /* debug (9.69): the target's subresource and address */
       mesa_loge("g4p pbe: image %s %ux%ux%u levels %u layers %u bo %#" PRIx64 "+%#" PRIx64 " view type %d level %u "
                 "layer %u z_slice_offset %u view_index %u -> addr %#" PRIx64 " stride %u depth %u size %ux%u",
                 image->vk.image_type == VK_IMAGE_TYPE_3D ? "3D" : "2D", image->vk.extent.width, image->vk.extent.height,
@@ -1348,7 +1349,7 @@ static void pvr_setup_pbe_state(
                 (uint64_t)image->vma->size, iview->vk.view_type, iview->vk.base_mip_level, iview->vk.base_array_layer,
                 iview->vk.storage.z_slice_offset, view_index, surface_params.addr.addr, surface_params.stride,
                 surface_params.depth, surface_params.width, surface_params.height);
-   if (getenv("G4P_PBEDBG"))
+   if (g4p_opt(PBEDBG))
       mesa_loge("g4p pbe: plane size %#" PRIx64 " layer_size %#" PRIx64 " physical %ux%ux%u level %u pitch %u height_pitch %u "
                 "size %#x offset %#x", (uint64_t)plane->size, (uint64_t)plane->layer_size, plane->physical_extent.width,
                 plane->physical_extent.height, plane->physical_extent.depth, iview->vk.base_mip_level,
@@ -1780,7 +1781,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                 * the output registers only): no end-of-tile emit, so the winsys counts the register targets alone
                 * (it saw 3 targets / 6 registers for 2 + 1 and stored the first only). G4P_TBEMIT=1: emitted too.
                 */
-               if (!getenv("G4P_TBEMIT"))
+               if (!g4p_opt(TBEMIT))
                   continue;
             }
          }
@@ -1844,7 +1845,7 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
    struct pvr_render_pass_info *render_pass_info = &cmd_buffer->state.render_pass_info;
    struct pvr_render_job *job = &sub_cmd->job;
    const struct pvr_render_state *rstate = render_pass_info->rstate;
-   const bool dbg = getenv("G4P_WSIDBG") || getenv("G4P_LAYERDBG");
+   const bool dbg = g4p_opt(WSIDBG) || g4p_opt(LAYERDBG);
    const char *why = NULL;
 
    sub_cmd->apple_layers = 0;
@@ -4030,7 +4031,7 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
    }
    /* apple-g4p (2026-12-02): G4P_RIDEFER=1: layered clear load ops by background + deferred fills (pvr_blit.c) */
    const bool apple_defer = cmd_buffer->device->ws->features.apple_usc && tile_aligned && layers > 1 &&
-                            getenv("G4P_RIDEFER");
+                            g4p_opt(RIDEFER);
 
    image_aspect = vk_format_aspects(vk_format);
    assert((image_aspect & ~dsc_aspect_flags) == 0);
@@ -5046,7 +5047,7 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
             pbe_emits++;
          } else if (!attachment->is_pbe_downscalable) {
             surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
-         } else if (pvr_apple_f16_outputs && !getenv("G4P_PBERESOLVE2")) {
+         } else if (pvr_apple_f16_outputs && !g4p_opt(PBERESOLVE2)) {
             /* apple-g4p (2026-11-30): the source stored too: a transfer resolve (pvr_arch_hw_pass.c, the same rule) */
             surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
          } else {
@@ -5456,7 +5457,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    }
 
    /* apple-g4p (9.69): one colour target only (pvr_arch_pass.c) */
-   if (device->ws->features.apple_usc && !getenv("G4P_MRT")) {
+   if (device->ws->features.apple_usc && !g4p_opt(MRT)) {
       uint32_t n = 0;
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
          n += pRenderingInfo->pColorAttachments[i].imageView != VK_NULL_HANDLE;
@@ -6454,7 +6455,7 @@ static VkResult pvr_setup_descriptor_mappings(
                   return result;
             }
 
-            if (getenv("G4P_XFBDBG"))
+            if (g4p_opt(XFBDBG))
                mesa_loge("g4p: stage %d descriptor program: push constants from %#" PRIx64, stage,
                          state->push_consts[stage].dev_addr.addr);
             /* apple-g4p: past the dwords the pipeline skips (pvr_arch_pipeline.c apple_pc_skip) */
@@ -6703,7 +6704,7 @@ static VkResult pvr_setup_descriptor_mappings(
             if (stage == PVR_STAGE_ALLOCATION_COMPUTE && data->common.apple_spill_group_bytes) {
                /* G4P_SPILLGROUPS=n (experiment): the buffer sized for at least n workgroups */
                const uint64_t groups = MAX3(cmd_buffer->state.apple_cs_groups, 1,
-                                            getenv("G4P_SPILLGROUPS") ? (uint64_t)atoi(getenv("G4P_SPILLGROUPS")) : 0);
+                                            g4p_opt(SPILLGROUPS) ? (uint64_t)atoi(g4p_opt(SPILLGROUPS)) : 0);
                const uint64_t bytes = groups * data->common.apple_spill_group_bytes;
                if (bytes > PVR_APPLE_SPILL_MAX_BYTES) {
                   mesa_loge("apple-g4p: compute spill buffer of %" PRIu64 " groups x %u bytes is over the %u MiB cap",
@@ -6711,7 +6712,7 @@ static VkResult pvr_setup_descriptor_mappings(
                   return vk_error(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
                }
                total_spill_mem_size = bytes;
-               if (getenv("G4P_WSIDBG"))
+               if (g4p_opt(WSIDBG))
                   mesa_loge("apple-g4p: compute spill buffer %" PRIu64 " groups x %u bytes (%u registers a thread)", groups,
                             data->common.apple_spill_group_bytes, data->common.temps);
             }
@@ -7140,7 +7141,7 @@ static void pvr_compute_update_kernel_apple(
     * has finished, the cross-task probe shows it, and more temporaries should make it more likely)
     */
    const unsigned temps = MAX2(MAX2(cs_data->common.temps, 8),
-                               getenv("G4P_CSTEMPSMIN") ? (unsigned)atoi(getenv("G4P_CSTEMPSMIN")) : 0u);
+                               g4p_opt(CSTEMPSMIN) ? (unsigned)atoi(g4p_opt(CSTEMPSMIN)) : 0u);
    struct pvr_pds_usc_task_control doutu;
    struct pvr_pds_upload upload;
    uint32_t prog[12] = { 0xc2c00003, 0xf0024001, 0xd3000000, 0xf0034001, 0xfc000002, 0xd3000000, 0, 0 };
@@ -7213,8 +7214,8 @@ static void pvr_compute_update_kernel_apple(
        * barrier hang (if it serializes the tasks of a workgroup, a waiting task never lets the next start).
        * G4P_TGBARSD=1: USC as for the other kernels.
        */
-      .sd_type = cs_data->common.shareds && !(cs_data->cs.apple_tgbar_kick && !getenv("G4P_TGBARSD")) &&
-                       !getenv("G4P_CSSDNONE")	/* 2026-12-06 probe: does SD USC serialize the clusters? */
+      .sd_type = cs_data->common.shareds && !(cs_data->cs.apple_tgbar_kick && !g4p_opt(TGBARSD)) &&
+                       !g4p_opt(CSSDNONE)	/* 2026-12-06 probe: does SD USC serialize the clusters? */
                     ? ROGUE_CDMCTRL_SD_TYPE_USC
                     : ROGUE_CDMCTRL_SD_TYPE_NONE,
       .usc_unified_size = DIV_ROUND_UP(temps << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
@@ -7237,7 +7238,7 @@ static void pvr_compute_update_kernel_apple(
        * +1692 word 0x40000000; ours: size mod 32, 0 = 32, which the A10 notes found decides threadgroup aliasing).
        * Hang risk (8.56: groups of 32 with 1..16 hung): only in the cross-task probe step that names it.
        */
-      .max_instances = getenv("G4P_K8MAXINST") ? CLAMP(atoi(getenv("G4P_K8MAXINST")), 1, 32)
+      .max_instances = g4p_opt(K8MAXINST) ? CLAMP(atoi(g4p_opt(K8MAXINST)), 1, 32)
                                                : MIN2(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
    };
 
@@ -7754,7 +7755,7 @@ static VkResult pvr_cmd_upload_push_consts(struct pvr_cmd_buffer *cmd_buffer,
    push_consts->dev_addr = suballoc_bo->dev_addr;
    push_consts->apple_map = pvr_bo_suballoc_get_map_addr(suballoc_bo);
    push_consts->dirty = false;
-   if (getenv("G4P_XFBDBG") && stage == PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY)
+   if (g4p_opt(XFBDBG) && stage == PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY)
       mesa_loge("g4p: vs push constants uploaded: %u bytes at %#" PRIx64 ", dwords 36/37 %08x %08x",
                 push_consts->bytes_updated, suballoc_bo->dev_addr.addr, ((uint32_t *)push_consts->data)[36],
                 ((uint32_t *)push_consts->data)[37]);
@@ -7858,7 +7859,7 @@ static void pvr_cmd_dispatch(
     * apple-g4p (9.69): a compute shader the A8 cannot encode runs as a stand-in, which hung compute jobs (GLES3.1
     * builtin precision compute cases): its dispatches are skipped, as stand-in draws are. G4P_STUBDRAW=1 runs them.
     */
-   if (cmd_buffer->device->ws->features.apple_usc && cs_data->common.apple_stub && !getenv("G4P_STUBDRAW")) {
+   if (cmd_buffer->device->ws->features.apple_usc && cs_data->common.apple_stub && !g4p_opt(STUBDRAW)) {
       mesa_logw_once("apple-g4p: dispatches with a compute shader the A8 cannot encode yet are skipped");
       pvr_g4p_stub_skips++; /* apple-g4p (2026-12-03): seen by the vk_meta variant probe (rogue/pvr_g4p_meta.c) */
       return;
@@ -7904,7 +7905,7 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    struct pvr_winsys *ws = cmd_buffer->device->ws;
-   if (ws->features.apple_usc && ws->ops->apple_cpu_ptr && !getenv("G4P_INDIRECT")) {
+   if (ws->features.apple_usc && ws->ops->apple_cpu_ptr && !g4p_opt(INDIRECT)) {
       /* apple-g4p (9.69): the group count at record time (CmdDrawIndirect's note) */
       uint64_t avail = 0;
       const uint32_t *g = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset, &avail);
@@ -8038,7 +8039,7 @@ static void pvr_setup_output_select(struct pvr_cmd_buffer *const cmd_buffer)
 
       state.vtxsize = vs_data->vs.vtxouts;
       /* G4P_VPTSIZE=1 (experiment): the viewport target word outside the vertex size */
-      if (has_viewport && getenv("G4P_VPTSIZE"))
+      if (has_viewport && g4p_opt(VPTSIZE))
          state.vtxsize -= 1;
       state.psprite_size_pres = has_point_size;
       state.vpt_tgt_pres = has_viewport;
@@ -8790,7 +8791,7 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
     * gl_SampleMask: fs.uses.sample_shading, pco_nir.c) runs at the FULL rate, as Apple's 4x end of tile does (task
     * word 1 0x14, re/MSAA-A8.md section 3), and reads its sample from the end of tile's source (pco_apple.c)
     */
-   if (cmd_buffer->device->ws->features.apple_usc && getenv("G4P_PERSAMPLE") &&
+   if (cmd_buffer->device->ws->features.apple_usc && g4p_opt(PERSAMPLE) &&
        dynamic_state->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT &&
        state->gfx_pipeline->fs_data.fs.uses.sample_shading)
       doutu_src.sample_rate = ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL;
@@ -10456,7 +10457,7 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
 static bool apple_skip_stub_draw(struct pvr_cmd_buffer *cmd_buffer)
 {
    const struct pvr_graphics_pipeline *p = cmd_buffer->state.gfx_pipeline;
-   if (!cmd_buffer->device->ws->features.apple_usc || getenv("G4P_STUBDRAW"))
+   if (!cmd_buffer->device->ws->features.apple_usc || g4p_opt(STUBDRAW))
       return false;
    if (!p || !p->apple_stub)
       return false;
@@ -10573,7 +10574,7 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
-   if (getenv("G4P_XFBDBG"))
+   if (g4p_opt(XFBDBG))
       mesa_loge("g4p: xfb hook active %d pipeline %p", xs->apple_active, (void *)state->gfx_pipeline);
    if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline)
       return;
@@ -10652,7 +10653,7 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
    blk[9] = count ? first + count - 1 : 0; /* the shader's vertex index limit (pco_nir.c apple_lower_xfb_sysvals) */
    blk[10] = strip_mode | (uint32_t)MIN2(strip_cap, 0x3fffffffu) << 2;
    blk[11] = first;
-   if (getenv("G4P_XFBDBG"))
+   if (g4p_opt(XFBDBG))
       mesa_loge("g4p: xfb draw first %u count %u inst %u: b0 %08x%08x b1 %08x%08x written %llu %llu", first, count,
                 instances, blk[1], blk[0], blk[3], blk[2], (unsigned long long)xs->apple_written[0],
                 (unsigned long long)xs->apple_written[1]);
@@ -10813,7 +10814,7 @@ static void pvr_apple_poly_dispatch_patched(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    /* G4P_POLYDBG=1: the push constants as uploaded for the dispatch (the block's addresses read back) */
-   if (getenv("G4P_POLYDBG")) {
+   if (g4p_opt(POLYDBG)) {
       const struct pvr_push_constants *up = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
       struct pvr_winsys *ws = cmd_buffer->device->ws;
       uint64_t avail = 0;
@@ -10959,7 +10960,7 @@ void pvr_apple_poly_dump_after_submit(void)
 {
    for (unsigned i = 0; i < pvr_apple_tess_ndumps; i++) {
       char path[512];
-      snprintf(path, sizeof(path), "%s/%u-%s.bin", getenv("G4P_TESSDUMP"), pvr_apple_tess_seq,
+      snprintf(path, sizeof(path), "%s/%u-%s.bin", g4p_opt(TESSDUMP), pvr_apple_tess_seq,
                pvr_apple_tess_dumps[i].name);
       FILE *fp = fopen(path, "wb");
       if (fp) {
@@ -10969,7 +10970,7 @@ void pvr_apple_poly_dump_after_submit(void)
    }
    if (pvr_apple_tess_ndumps) {
       char path[512];
-      snprintf(path, sizeof(path), "%s/%u-addrs.txt", getenv("G4P_TESSDUMP"), pvr_apple_tess_seq);
+      snprintf(path, sizeof(path), "%s/%u-addrs.txt", g4p_opt(TESSDUMP), pvr_apple_tess_seq);
       FILE *fp = fopen(path, "w");
       if (fp) {
          for (unsigned i = 0; i < pvr_apple_tess_ndumps; i++)
@@ -10983,8 +10984,8 @@ void pvr_apple_poly_dump_after_submit(void)
    for (unsigned i = 0; i < pvr_apple_poly_ndumps; i++) {
       const uint32_t *m = pvr_apple_poly_dumps[i].map;
       /* G4P_POLYDUMP=N (N > 1): the first N words (default 32) */
-      const unsigned maxw = atoi(getenv("G4P_POLYDUMP") ? getenv("G4P_POLYDUMP") : "0") > 1
-                               ? (unsigned)atoi(getenv("G4P_POLYDUMP")) : 32u;
+      const unsigned maxw = atoi(g4p_opt(POLYDUMP) ? g4p_opt(POLYDUMP) : "0") > 1
+                               ? (unsigned)atoi(g4p_opt(POLYDUMP)) : 32u;
       const unsigned words = MIN2(pvr_apple_poly_dumps[i].bytes / 4, MIN2(maxw, 256u));
       char line[256 * 12 + 64];
       int len = 0;
@@ -11004,7 +11005,7 @@ static uint64_t pvr_apple_poly_alloc_dumped(struct pvr_cmd_buffer *cmd_buffer, u
 
    if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, size, &bo) != VK_SUCCESS)
       return 0;
-   if (getenv("G4P_POLYDUMP") && pvr_apple_poly_ndumps < ARRAY_SIZE(pvr_apple_poly_dumps)) {
+   if (g4p_opt(POLYDUMP) && pvr_apple_poly_ndumps < ARRAY_SIZE(pvr_apple_poly_dumps)) {
       pvr_apple_poly_dumps[pvr_apple_poly_ndumps].map = pvr_bo_suballoc_get_map_addr(bo);
       pvr_apple_poly_dumps[pvr_apple_poly_ndumps].addr = bo->dev_addr.addr;
       pvr_apple_poly_dumps[pvr_apple_poly_ndumps++].bytes = size;
@@ -11046,7 +11047,7 @@ static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, st
     * was the missing fence between the emulation's dispatches (pvr_apple_poly_dispatch_patched), so one dispatch
     * again. G4P_TESSBATCH=k: batches of k (test).
     */
-   const uint32_t batch = getenv("G4P_TESSBATCH") ? (uint32_t)atoi(getenv("G4P_TESSBATCH")) : 0u;
+   const uint32_t batch = g4p_opt(TESSBATCH) ? (uint32_t)atoi(g4p_opt(TESSBATCH)) : 0u;
    if (ki.group_base_pc && batch && groups > batch) {
       const uint32_t k = batch;
       for (uint32_t g = 0; g < groups; g += k) {
@@ -11103,7 +11104,7 @@ static void pvr_apple_tessgs_fixup_fn(const struct pvr_apple_tessgs_fixup *f)
    /* no instances: no vertices either (the instance word's count - 1 clamps at one instance) */
    if (!gp->draw.instance_count)
       gp->draw.index_count = 0;
-   if (getenv("G4P_POLYDBG"))
+   if (g4p_opt(POLYDBG))
       mesa_loge("g4p poly tess+gs: %u indices -> %u input primitives, %u rast indices x %u", n, gp->input_primitives,
                 gp->draw.index_count, gp->draw.instance_count);
 }
@@ -11256,7 +11257,7 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
    state->dirty.isp_userpass = true;
 
-   if (getenv("G4P_POLYDBG"))
+   if (g4p_opt(POLYDBG))
       mesa_loge("g4p poly tess+gs draw: %" PRIu64 " patches, GS in %u, shape %u, mode %u, max_indices %u, TES outputs "
                 "%#" PRIx64 " (%" PRIu64 " B cap), GS indices %" PRIu64 " B cap, rast instances %u%s",
                 unrolled, gs_in, shape, p->gs_mode, p->gs_max_indices, p->tes_outputs, vb_cap, ib_cap, rast_instances,
@@ -11269,7 +11270,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct vk_dynamic_graphics_state *const dyn = &cmd_buffer->vk.dynamic_graphics_state;
-   const bool dbg = getenv("G4P_POLYDBG");
+   const bool dbg = g4p_opt(POLYDBG);
    const uint32_t ips = dyn->ts.patch_control_points;
    VkResult result;
 
@@ -11332,7 +11333,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    struct poly_tess_params tp = { 0 };
    struct pvr_suballoc_bo *heap_struct_bo = NULL;
    if (!state->apple_tess_heap) {
-      const uint64_t mb = getenv("G4P_TESSHEAPMB") ? strtoull(getenv("G4P_TESSHEAPMB"), NULL, 0)
+      const uint64_t mb = g4p_opt(TESSHEAPMB) ? strtoull(g4p_opt(TESSHEAPMB), NULL, 0)
                                                    : PVR_APPLE_TESS_HEAP_DEFAULT_MB;
       const uint64_t bytes = CLAMP(mb, 1, 1024) << 20;
       struct pvr_suballoc_bo *bo = NULL;
@@ -11360,7 +11361,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
        pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, blob_B, &blob_bo) != VK_SUCCESS)
       return true;
    const uint64_t blob = blob_bo->dev_addr.addr;
-   if (getenv("G4P_TESSDUMP") && pvr_apple_tess_ndumps + 2 <= ARRAY_SIZE(pvr_apple_tess_dumps)) {
+   if (g4p_opt(TESSDUMP) && pvr_apple_tess_ndumps + 2 <= ARRAY_SIZE(pvr_apple_tess_dumps)) {
       const struct {
          struct pvr_suballoc_bo *bo;
          uint64_t bytes;
@@ -11398,7 +11399,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    const uint64_t tp_addr = pvr_apple_poly_upload(cmd_buffer, &tp, sizeof(tp));
    if (!vp_addr || !tp_addr)
       return true;
-   if (getenv("G4P_TESSDUMP") && pvr_apple_tess_ndumps < ARRAY_SIZE(pvr_apple_tess_dumps)) {
+   if (g4p_opt(TESSDUMP) && pvr_apple_tess_ndumps < ARRAY_SIZE(pvr_apple_tess_dumps)) {
       static_assert(sizeof(tp) <= sizeof(pvr_apple_tess_tp_copy), "tess params dump");
       memcpy(pvr_apple_tess_tp_copy, &tp, sizeof(tp));
       pvr_apple_tess_dumps[pvr_apple_tess_ndumps].map = pvr_apple_tess_tp_copy;
@@ -11440,7 +11441,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
 
    /* VS, TCS (a workgroup of the output patch size per patch), tessellate (count), prefix sum, tessellate */
    /* G4P_TESSSKIP=mask (bisection): 1 VS, 2 TCS, 4 count, 8 prefix sum, 16 writing pass not dispatched */
-   const unsigned tskip = getenv("G4P_TESSSKIP") ? strtoul(getenv("G4P_TESSSKIP"), NULL, 0) : 0;
+   const unsigned tskip = g4p_opt(TESSSKIP) ? strtoul(g4p_opt(TESSSKIP), NULL, 0) : 0;
    if (!(tskip & 1))
       pvr_apple_poly_dispatch(cmd_buffer, pre, p->vs, &pc, (uint32_t[]){ count, instances, 1 });
    if (!(tskip & 2))
@@ -11559,7 +11560,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct vk_dynamic_graphics_state *const dyn = &cmd_buffer->vk.dynamic_graphics_state;
    const struct pvr_apple_poly_pipeline *p = state->gfx_pipeline ? state->gfx_pipeline->apple_poly : NULL;
-   const bool dbg = getenv("G4P_POLYDBG");
+   const bool dbg = g4p_opt(POLYDBG);
    VkResult result;
 
    if (!p)
@@ -11776,7 +11777,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       }
       state->dirty.isp_userpass = true;
       /* the FS's gl_Layer word (pvr_poly_link_fs_layer), rewritten before each layer's render as the rast VS's */
-      if (layered && !getenv("G4P_FSLAYERVAR")) {
+      if (layered && !g4p_opt(FSLAYERVAR)) {
          const uint32_t zero = 0;
          update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT], PVR_POLY_PC_LAYER, 4, &zero);
       }
@@ -11797,7 +11798,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
             gsub->apple_layered_draws++;
          }
          const struct pvr_push_constants *fpc = &state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT];
-         if (!getenv("G4P_FSLAYERVAR") && fpc->apple_map && fpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
+         if (!g4p_opt(FSLAYERVAR) && fpc->apple_map && fpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
             uint32_t *w = (uint32_t *)((uint8_t *)fpc->apple_map + PVR_POLY_PC_LAYER);
             util_dynarray_append(&gsub->apple_layer_words, w);
          }
@@ -11995,7 +11996,7 @@ static const uint32_t *apple_indirect_params(struct pvr_cmd_buffer *cmd_buffer, 
                                              VkDeviceSize offset)
 {
    struct pvr_winsys *ws = cmd_buffer->device->ws;
-   if (!ws->features.apple_usc || !ws->ops->apple_cpu_ptr || getenv("G4P_INDIRECT"))
+   if (!ws->features.apple_usc || !ws->ops->apple_cpu_ptr || g4p_opt(INDIRECT))
       return NULL;
    uint64_t avail = 0;
    const uint32_t *p = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset, &avail);

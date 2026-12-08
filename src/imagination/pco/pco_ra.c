@@ -34,6 +34,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "common/pvr_apple_options.h"
 
 /** Live range of an SSA variable. */
 struct live_range {
@@ -427,7 +428,7 @@ static bool apple_dst_after_srcs(const pco_instr *instr)
     * writes the destination first): a spilled select's definition may take a source's reload register (soft-fp64's
     * three-way selects found none free: "no free reload register ... op bcsel")
     */
-   return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) && getenv("G4P_SELREUSE") &&
+   return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) && g4p_opt(SELREUSE) &&
           instr->parent_func->parent_shader->stage != MESA_SHADER_FRAGMENT;
 }
 
@@ -835,7 +836,7 @@ static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_grap
     * instead of 14 s to be refused (613 rounds, 1912 homes).
     */
    if (!func->parent_shader->ctx->apple_usc || ctx->temp_alloc_offset != 3 || !apple_cs_spills(failed) ||
-       (func->parent_shader->stage != MESA_SHADER_COMPUTE && (!failed || !getenv("G4P_VREGSPILL_GFX"))) ||
+       (func->parent_shader->stage != MESA_SHADER_COMPUTE && (!failed || !g4p_opt(VREGSPILL_GFX))) ||
        !num_vregs)
       return false;
    unsigned *vuses = rzalloc_array_size(NULL, sizeof(*vuses), num_vregs);
@@ -937,7 +938,7 @@ static pco_ref vspill_src_home(pco_builder *b, pco_ra_ctx *ctx, pco_func *func, 
 
    if (chans > 16)
       return pco_ref_null();
-   if (chans > 1 && getenv("G4P_SPILLDBG"))
+   if (chans > 1 && g4p_opt(SPILLDBG))
       mesa_loge("pco/apple: vec source %%%u (%u chans, op %s) to homes", src.val, chans, pco_op_info[sdef->op].str);
    const unsigned h = ctx->spilled_temps;
    ctx->spilled_temps += chans;
@@ -998,7 +999,7 @@ static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
     * coalesced; vector sources too since 2026-12-07, vspill_src_home); the vector itself is spilled when picked again.
     * G4P_VECSPILL_NOSRC=1: the vector only;
     */
-   if (def->op == PCO_OP_VEC && !getenv("G4P_VECSPILL_NOSRC")) {
+   if (def->op == PCO_OP_VEC && !g4p_opt(VECSPILL_NOSRC)) {
       unsigned nsrc = 0;
       pco_builder db = pco_builder_create(func, pco_cursor_before_instr(def));
       pco_foreach_instr_src_ssa (psrc, def) {
@@ -1010,7 +1011,7 @@ static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
          nsrc++;
       }
       if (nsrc) {
-         if (getenv("G4P_SPILLDBG"))
+         if (g4p_opt(SPILLDBG))
             mesa_loge("pco/apple: vec %%%u: %u sources to homes", vi, nsrc);
          ralloc_free(mem);
          pco_index(func->parent_shader, false);
@@ -1076,7 +1077,7 @@ static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
    }
    vspill_mark(ctx, def);
 
-   if (getenv("G4P_SPILLDBG"))
+   if (g4p_opt(SPILLDBG))
       mesa_loge("pco/apple: vector %%%u (%u chans, op %s) to homes %u..%u: %u reads, %u comps", vi, chans,
                 pco_op_info[def->op].str, base, base + chans - 1, (unsigned)util_dynarray_num_elements(&users, pco_instr *),
                 (unsigned)util_dynarray_num_elements(&comps, pco_instr *));
@@ -1170,7 +1171,7 @@ static bool apple_remat(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, b
 
 static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 {
-   if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !getenv("G4P_NOREMAT") &&
+   if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !g4p_opt(NOREMAT) &&
        apple_remat(spill_index, func, ctx, true))
       return;
    if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3) {
@@ -1597,7 +1598,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          live_ranges[var].end = live_ranges[var].start;
 
    /* Build interference graph from overlapping live ranges. */
-   if (getenv("G4P_RAOLDINTF")) {
+   if (g4p_opt(RAOLDINTF)) {
    for (unsigned var0 = 0; var0 < num_vars; ++var0) {
       for (unsigned var1 = var0 + 1; var1 < num_vars; ++var1) {
          /* If the live ranges overlap, the register nodes interfere. */
@@ -1727,10 +1728,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
     * (spill_vec_home), to compare its IR with the program's IR without (a8diff's IR interpreter): the rewrite's
     * semantics, on programs that allocate.
     */
-   if (allocated && !force_spill && func->parent_shader->ctx->apple_usc && getenv("G4P_VECSPILL_FORCE") &&
+   if (allocated && !force_spill && func->parent_shader->ctx->apple_usc && g4p_opt(VECSPILL_FORCE) &&
        func->type != PCO_FUNC_TYPE_PREAMBLE &&
        (func->parent_shader->stage == MESA_SHADER_FRAGMENT || func->parent_shader->stage == MESA_SHADER_VERTEX) &&
-       ctx->vspill_forced < (unsigned)atoi(getenv("G4P_VECSPILL_FORCE")) &&
+       ctx->vspill_forced < (unsigned)atoi(g4p_opt(VECSPILL_FORCE)) &&
        (ctx->temp_alloc_offset == 3 || !ctx->temp_alloc_offset)) {
       if (!ctx->vspill_done)
          ctx->vspill_done = _mesa_pointer_set_create(NULL);
@@ -1761,7 +1762,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           */
          if (func->parent_shader->stage == MESA_SHADER_COMPUTE)
             ctx->allocable_temps =
-               MIN2(ctx->allocable_temps, getenv("G4P_CSTEMPS") ? (unsigned)atoi(getenv("G4P_CSTEMPS")) :
+               MIN2(ctx->allocable_temps, g4p_opt(CSTEMPS) ? (unsigned)atoi(g4p_opt(CSTEMPS)) :
                                           16u - MIN2(pco_apple_temp_cut, 8u));
          ctx->spill_data = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->allocable_temps -= 3;
@@ -1793,7 +1794,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * (tess_tri: 2111, near the 1900 home indices; 273 so). Below that as before (vregs first from the start lost
        * tess_isoline's encoding). G4P_VREGLAST=1: vregs only when nothing else is left.
        */
-      if (!getenv("G4P_VREGLAST") && ctx->spilled_temps >= PCO_APPLE_MAX_HOMES &&
+      if (!g4p_opt(VREGLAST) && ctx->spilled_temps >= PCO_APPLE_MAX_HOMES &&
           apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs, false)) {
          ralloc_free(ra_regs);
          return false;
@@ -1814,7 +1815,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * spilled: its definition would then go to a reload register and a home, and the vector's component register
        * would keep a stale value (glmark2 terrain's noise at the 18-temp fragment cap: wrong at 19 homes, exact at 10)
        */
-      if (!getenv("G4P_SPILLVECSRC")) {
+      if (!g4p_opt(SPILLVECSRC)) {
          hash_table_u64_foreach (overrides, entry) {
             if (entry.key < num_ssas)
                uses[entry.key] = 0;
@@ -1833,7 +1834,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       /* apple-g4p (2026-12-07): constants are cheap to spill (apple_remat), their remade moves never again */
       float *apple_cost_scale = NULL;
-      if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !getenv("G4P_NOREMAT")) {
+      if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !g4p_opt(NOREMAT)) {
          apple_cost_scale = rzalloc_array_size(ra_regs, sizeof(float), num_ssas);
          for (unsigned u = 0; u < num_ssas; ++u)
             apple_cost_scale[u] = 1.0f;
@@ -1856,7 +1857,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * GPU hung (GLES3.1 precision outerproduct compute: 28 temporaries).
        */
       const unsigned apple_grow_max =
-         func->parent_shader->stage == MESA_SHADER_FRAGMENT && getenv("G4P_FSGROW24") ? 24
+         func->parent_shader->stage == MESA_SHADER_FRAGMENT && g4p_opt(FSGROW24) ? 24
          : func->parent_shader->stage == MESA_SHADER_COMPUTE
             ? 22 - MIN2(ctx->temp_alloc_offset, 22u)
             /*
@@ -1864,11 +1865,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
              * back to the same allocation (Vulkan fragment programs refused "fragment control-flow scratch": the
              * scratch start past r30 at 22 temporaries on each compile). G4P_NOGROWCUT=1: 26 on retries too.
              */
-            : 26 - (getenv("G4P_NOGROWCUT") ? 0u : MIN2(pco_apple_temp_cut, 8u));
+            : 26 - (g4p_opt(NOGROWCUT) ? 0u : MIN2(pco_apple_temp_cut, 8u));
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
-          (ctx->vspill_done || ctx->allocable_temps >= apple_grow_max) && !getenv("G4P_NOVECSPILL") &&
+          (ctx->vspill_done || ctx->allocable_temps >= apple_grow_max) && !g4p_opt(NOVECSPILL) &&
           /* vertex / fragment only (verified there); G4P_VECSPILL_CS=1 or pco_apple_vecspill_cs: compute too */
-          (func->parent_shader->stage != MESA_SHADER_COMPUTE || apple_cs_spills(true) || getenv("G4P_VECSPILL_CS"))) {
+          (func->parent_shader->stage != MESA_SHADER_COMPUTE || apple_cs_spills(true) || g4p_opt(VECSPILL_CS))) {
          /*
           * apple-g4p (2026-12-02): nothing scalar left to spill at the cap: a vector (spill_vec_home). Candidates are
           * vectors that are not part of a bigger one (overrides) and not made by vector spilling; the cost is the
@@ -1882,7 +1883,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
              * grew back to the same allocation. The first compile keeps the grown budget (fewer homes).
              * G4P_VECSPILL_NOGROW=1: the budget before growth on the first compile too.
              */
-            if (pco_apple_temp_cut || getenv("G4P_VECSPILL_NOGROW")) {
+            if (pco_apple_temp_cut || g4p_opt(VECSPILL_NOGROW)) {
                ctx->allocable_temps -= ctx->apple_grown;
                ctx->apple_grown = 0;
             }
@@ -1912,11 +1913,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc) {
          /* apple-g4p (9.69): not allocatable: the shader is not encoded (its pipeline is not created), no abort */
          mesa_loge("pco/apple: register allocation failed (nothing left to spill)");
-         if (getenv("G4P_RADBG"))
+         if (g4p_opt(RADBG))
             mesa_loge("pco/apple RADBG: stage %d homes %u alloc %u off %u grown %u vspill %d rounds %u ssas %u vregs %u",
                       func->parent_shader->stage, ctx->spilled_temps, ctx->allocable_temps, ctx->temp_alloc_offset,
                       ctx->apple_grown, ctx->vspill_done != NULL, ctx->spill_rounds, num_ssas, num_vregs);
-         if (getenv("G4P_RADBG") && atoi(getenv("G4P_RADBG")) > 1)
+         if (g4p_opt(RADBG) && atoi(g4p_opt(RADBG)) > 1)
             pco_print_shader(func->parent_shader, stderr, "ra failure");
          if (!pco_apple_refusal[0])
             snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "register allocation (nothing left to spill)");
@@ -1942,19 +1943,19 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * G4P_NOHOMECOMPACT=1: refuse at once. G4P_HOMECOMPACT_AT=n (test): compact from n indices on, every round
        * (tools: the same programs emulated with and without it).
        */
-      const unsigned compact_at = getenv("G4P_HOMECOMPACT_AT") ? (unsigned)atoi(getenv("G4P_HOMECOMPACT_AT")) : 0;
+      const unsigned compact_at = g4p_opt(HOMECOMPACT_AT) ? (unsigned)atoi(g4p_opt(HOMECOMPACT_AT)) : 0;
       if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
-          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at)) && !getenv("G4P_NOHOMECOMPACT")) {
+          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at)) && !g4p_opt(NOHOMECOMPACT)) {
          const unsigned before = ctx->spilled_temps;
          const unsigned after = apple_compact_homes(func, before);
-         if (getenv("G4P_RADBG"))
+         if (g4p_opt(RADBG))
             mesa_loge("pco/apple RADBG: home indices compacted %u -> %u (round %u)", before, after, ctx->spill_rounds);
          if (after <= PCO_APPLE_HOME_INDICES * 3 / 4 || (compact_at && after < before))
             ctx->spilled_temps = after;
       }
       const bool apple_homes_full = func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
                                     ctx->spilled_temps >= PCO_APPLE_HOME_INDICES &&
-                                    !getenv("G4P_NOHOMECAP");
+                                    !g4p_opt(NOHOMECAP);
       /*
        * 2026-12-08: vertex / fragment programs have no memory homes, so more than 96 homes live at once is refused
        * by the encoder ("home reuse failed"), and further spills only add homes: stop at the first round that gets
@@ -1964,11 +1965,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       const bool apple_live_full = !apple_homes_full && func->parent_shader->ctx->apple_usc &&
                                    ctx->temp_alloc_offset == 3 &&
                                    func->parent_shader->stage != MESA_SHADER_COMPUTE &&
-                                   ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !getenv("G4P_NOLIVEHOMECAP") &&
+                                   ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !g4p_opt(NOLIVEHOMECAP) &&
                                    apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES;
       if (apple_homes_full || apple_live_full ||
-          (func->parent_shader->ctx->apple_usc && getenv("G4P_SPILLROUNDS") &&
-           ctx->spill_rounds >= (unsigned)atoi(getenv("G4P_SPILLROUNDS")))) {
+          (func->parent_shader->ctx->apple_usc && g4p_opt(SPILLROUNDS) &&
+           ctx->spill_rounds >= (unsigned)atoi(g4p_opt(SPILLROUNDS)))) {
          mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
                    ctx->spilled_temps);
          if (!pco_apple_refusal[0])
@@ -1993,7 +1994,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * before), then twice as many every 8 rounds, up to 32. The SSA indices stay valid until one re-index at the
        * end. G4P_SPILL1=1: one a round.
        */
-      const bool batch = func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !getenv("G4P_SPILL1");
+      const bool batch = func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !g4p_opt(SPILL1);
       unsigned nbatch = batch ? MIN2(1u << MIN2(ctx->spill_rounds / 8, 5u), 32u) : 1;
       ctx->spill_rounds++;
       if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
@@ -2009,10 +2010,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                spill_index = next;
                break;
             }
-            if (getenv("G4P_SPILLDBG"))
+            if (g4p_opt(SPILLDBG))
                mesa_loge("pco/apple: round %u candidate %%%u does not fit either", ctx->spill_rounds, next);
          }
-         if (getenv("G4P_SPILLDBG"))
+         if (g4p_opt(SPILLDBG))
             mesa_loge("pco/apple: round %u first pick %%%u after the fit search", ctx->spill_rounds, spill_index);
       }
       if (nbatch > 1) {
@@ -2045,7 +2046,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           * shaders that allocate without it (64bit_compare, ssbo.layout, fp64 precision: up to 614 rounds) their
           * allocation, so no round threshold separates the two.
           */
-         if (np < nbatch && getenv("G4P_BATCHFILL")) {
+         if (np < nbatch && g4p_opt(BATCHFILL)) {
             unsigned cand[32], ncand = 0;
             float score[32];
             for (unsigned u = 0; u < num_ssas; ++u) {
@@ -2078,18 +2079,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                   np++;
             }
          }
-         if (getenv("G4P_SPILLDBG"))
+         if (g4p_opt(SPILLDBG))
             for (unsigned i = 0; i < np; i++)
                mesa_loge("pco/apple: round %u batch pick %%%u fits %d", ctx->spill_rounds, picks[i], apple_spill_fits(func, picks, i + 1));
          for (unsigned i = 0; i < np; i++) {
-            if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !getenv("G4P_NOREMAT") &&
+            if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !g4p_opt(NOREMAT) &&
                 apple_remat(picks[i], func, ctx, false))
                continue;
             spill_home(picks[i], func, ctx, false);
          }
          pco_index(func->parent_shader, false);
       } else {
-         if (getenv("G4P_SPILLDBG"))
+         if (g4p_opt(SPILLDBG))
             mesa_loge("pco/apple: round %u single pick %%%u fits %d", ctx->spill_rounds, spill_index, apple_spill_fits(func, &spill_index, 1));
          spill(spill_index, func, ctx);
       }
@@ -2407,8 +2408,8 @@ bool pco_ra(pco_shader *shader)
             }
          }
       }
-      const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
-                           shader->stage == MESA_SHADER_FRAGMENT ? (getenv("G4P_FSTEMPS") ? atoi(getenv("G4P_FSTEMPS")) : 22) : /* 22 (9.64): at 18 glmark2 terrain's noise came out wrong (19 homes; cause open), exact at 22 / 24; scratch below r32 then comes from the reload temporaries when short */
+      const unsigned lim = g4p_opt(TEMPS) ? atoi(g4p_opt(TEMPS)) :
+                           shader->stage == MESA_SHADER_FRAGMENT ? (g4p_opt(FSTEMPS) ? atoi(g4p_opt(FSTEMPS)) : 22) : /* 22 (9.64): at 18 glmark2 terrain's noise came out wrong (19 homes; cause open), exact at 22 / 24; scratch below r32 then comes from the reload temporaries when short */
                            shader->stage == MESA_SHADER_VERTEX
                               ? MAX2(10, MIN2(24, 25 - MIN2(MIN2(nvi, PCO_APPLE_VIN_KEEP), 15)))
                               : 24; /* selects need 6 scratch (compute: r0..r4 borrowed); the rest goes to homes */
@@ -2513,19 +2514,19 @@ bool pco_ra(pco_shader *shader)
       _mesa_set_destroy(ctx.remat_done, NULL);
    shader->data.common.spilled_temps = ctx.spilled_temps;
    shader->data.common.apple_spill_rounds = ctx.spill_rounds;
-   if (shader->ctx->apple_usc && ctx.spill_rounds && getenv("G4P_RADBG"))
+   if (shader->ctx->apple_usc && ctx.spill_rounds && g4p_opt(RADBG))
       mesa_loge("pco/apple RADBG: stage %d allocation ended after %u spill rounds (%u spilled)", shader->stage,
                 ctx.spill_rounds, ctx.spilled_temps);
    /* 2026-12-01: compute homes that do not fit the registers go to memory (pco_apple.c apple_map_homes) */
    if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES && shader->stage == MESA_SHADER_COMPUTE &&
-       (getenv("G4P_MEMHOMES") || getenv("G4P_MEMHOMECAP"))) {
-      if (getenv("G4P_WSIDBG"))
+       (g4p_opt(MEMHOMES) || g4p_opt(MEMHOMECAP))) {
+      if (g4p_opt(WSIDBG))
          mesa_loge("pco/apple: %u temps spilled (stage %d): homes past the registers above r31 go to memory",
                    ctx.spilled_temps, shader->stage);
    } else if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES)
       mesa_loge("pco/apple: %u temps spilled (stage %d): more than %u registers above r31", ctx.spilled_temps,
                 shader->stage, PCO_APPLE_MAX_HOMES);
-   else if (shader->ctx->apple_usc && ctx.spilled_temps && getenv("G4P_WSIDBG"))
+   else if (shader->ctx->apple_usc && ctx.spilled_temps && g4p_opt(WSIDBG))
       mesa_loge("pco/apple: %u values in registers above r31 (stage %d)", ctx.spilled_temps, shader->stage);
    return progress;
 }

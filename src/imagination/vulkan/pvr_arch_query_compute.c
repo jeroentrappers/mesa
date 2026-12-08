@@ -47,6 +47,7 @@
 #include "vk_util.h"
 
 #include "pdsc/programs/pdsc_compute.h"
+#include "common/pvr_apple_options.h"
 
 static VkResult
 pvr_create_compute_secondary_prog(struct pvr_device *device,
@@ -419,7 +420,7 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
    cmd_buffer->state.current_sub_cmd->is_suspend = query_info->is_suspend;
 
    /* apple-g4p (9.69): on the CPU at submission (pvr_apple_cpu_query); G4P_QUERYGPU=1 the compute programs */
-   if (device->ws->features.apple_usc && !getenv("G4P_QUERYGPU")) {
+   if (device->ws->features.apple_usc && !g4p_opt(QUERYGPU)) {
       struct pvr_sub_cmd_compute *qc = &cmd_buffer->state.current_sub_cmd->compute;
       qc->apple_cpu_query = true;
       qc->apple_query = *query_info;

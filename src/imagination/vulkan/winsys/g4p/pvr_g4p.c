@@ -56,6 +56,7 @@
 #include "vk_format.h"
 #include "common/pvr_apple_mrt.h"
 #include "common/pvr_apple_wide.h"
+#include "common/pvr_apple_options.h"
 
 #define G4P_CODE_BASE 0x300000000ULL
 #define G4P_STATIC_VA APPLE_G4P_CODE_VA_START
@@ -224,7 +225,7 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
    VkResult result;
 
    size = ALIGN_POT(ALIGN_POT(size, alignment), ws->page_size);
-   if (getenv("G4P_BOTRACE") && size == 0x1000) {
+   if (g4p_opt(BOTRACE) && size == 0x1000) {
       Dl_info di;
       void *a[3] = { __builtin_return_address(0), __builtin_extract_return_addr(__builtin_return_address(1)),
                      __builtin_extract_return_addr(__builtin_return_address(2)) };
@@ -294,7 +295,7 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
 created:
    bo->base.ws = ws;
    bo->base.size = size;
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: bo create type %d size %#" PRIx64 " -> handle %u%s", type, size, bo->handle,
                 bo->dmabuf_fd >= 0 ? " (display)" : "");
    *bo_out = &bo->base;
@@ -423,7 +424,7 @@ static VkResult g4p_buffer_map(struct pvr_winsys_bo *pbo, void *addr)
                 (uint64_t)bo->mmap_offset, errno);
       return result;
    }
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p map: bo %p addr %p -> %p size %" PRIu64 " (old %p)", (void *)pbo, addr, map, (uint64_t)pbo->size,
                 pbo->map);
    pbo->map = map;
@@ -432,7 +433,7 @@ static VkResult g4p_buffer_map(struct pvr_winsys_bo *pbo, void *addr)
 
 static VkResult g4p_buffer_unmap(struct pvr_winsys_bo *pbo, bool reserve)
 {
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p unmap: bo %p map %p size %" PRIu64 " reserve %d", (void *)pbo, pbo->map, (uint64_t)pbo->size,
                 reserve);
    VkResult result = pvr_munmap(pbo->map, pbo->size, reserve);
@@ -496,7 +497,7 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
                 (uint64_t)b.gpu_va, (uint64_t)b.offset, (uint64_t)b.size, pbo->is_imported ? " (imported)" : "");
       return result;
    }
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: vm_bind handle %u va %#" PRIx64 "..%#" PRIx64 " (%#" PRIx64 " bytes)", bo->handle,
                 (uint64_t)b.gpu_va, (uint64_t)(b.gpu_va + b.size), (uint64_t)b.size);
    vma->bo = pbo;
@@ -1017,7 +1018,7 @@ static struct g4p_target_fmt g4p_target_format(VkFormat f)
     * the A2R10B10G10 pack mode (0x0e) converted it again (0x3ff00009). G4P_RGB10A2UI0E=1: that word.
     */
    case VK_FORMAT_A2B10G10R10_UINT_PACK32:
-      t = getenv("G4P_RGB10A2UI0E") ? (struct g4p_target_fmt){ 0x0e << 16 | 8, 1, .raw32 = true }
+      t = g4p_opt(RGB10A2UI0E) ? (struct g4p_target_fmt){ 0x0e << 16 | 8, 1, .raw32 = true }
                                     : (struct g4p_target_fmt){ 54 << 16 | 8, 1, .raw32 = true, .slot = G4P_SLOT_R001 };
       break;
    default:
@@ -1196,7 +1197,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          if (r0 || r1) {
             w0 = MIN2(w0, (uint32_t)((r1 >> 32) & 0x3fff) + 1);
             h0 = MIN2(h0, (uint32_t)(r1 & 0x3fff) + 1);
-            if (getenv("G4P_WSIDBG") && (w0 != rt->width || h0 != rt->height))
+            if (g4p_opt(WSIDBG) && (w0 != rt->width || h0 != rt->height))
                mesa_loge("g4p: render clipped to %ux%u (framebuffer %ux%u)", w0, h0, rt->width, rt->height);
          }
       }
@@ -1208,7 +1209,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    struct stream_cursor c;
    struct vk_sync *waits[2] = { info->geometry.wait, info->fragment.wait };
    struct vk_sync *signals[2] = { signal_sync_geom, signal_sync_frag };
-   if (getenv("G4P_RENDERLOG")) {
+   if (g4p_opt(RENDERLOG)) {
       static unsigned nrender;
       mesa_loge("g4p: render %u: %ux%u, geometry stream %u words, fragment stream %u words", nrender++, w, h,
                 info->geometry.fw_stream_len / 4, info->fragment.fw_stream_len / 4);
@@ -1228,7 +1229,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    dbias = rd64(&c);   /* ISP_DBIAS_BASE */
    oclqry = rd64(&c);
    zlsctl = rd64(&c);
-   if (getenv("G4P_DEBUG") && strstr(getenv("G4P_DEBUG"), "noscbase"))
+   if (g4p_opt(DEBUG) && strstr(g4p_opt(DEBUG), "noscbase"))
       scissor = dbias = 0;
    if (!scissor)
       scissor = scr + SCR_68;
@@ -1301,7 +1302,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
     * aligned, e.g. a 1x1 RG8 mip level): the render is not run (it hung the GPU, MMU fault) and its syncs signalled.
     * G4P_STOREALL=1: run it anyway.
     */
-   if (have_state && (pbe_flags & 8) && !getenv("G4P_STOREALL")) {
+   if (have_state && (pbe_flags & 8) && !g4p_opt(STOREALL)) {
       mesa_logw_once("apple-g4p: renders into targets the A8 cannot store (row pitch / alignment) are skipped");
       VkResult r = g4p_wait_syncs(ws, waits, 2);
       if (r != VK_SUCCESS)
@@ -1340,7 +1341,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(ta, 0x090, sbase + ST_TA_TASK);
    w64(ta, 0x0a0, vdm_stream); /* VDM_CTRL_STREAM_BASE */
    g4p_flatten_vdm_calls(to_g4p_ws(ws), vdm_stream);
-   if (getenv("G4P_VDMDUMP")) {
+   if (g4p_opt(VDMDUMP)) {
       /* debug (9.69): Mesa's VDM control stream block by block, links (and their returns) followed */
       uint64_t va = vdm_stream, ret[8];
       unsigned depth = 0;
@@ -1431,7 +1432,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w64(td, 0x650, sload);
    w32(td, 0x0a8, 5 * mx * my / 64 * (ms4 ? 4 : 1));
    /* bring-up switches (9.23): G4P_DEBUG=nobg drops the background object, noeot the end-of-tile program */
-   const char *dbg = getenv("G4P_DEBUG");
+   const char *dbg = g4p_opt(DEBUG);
    if (dbg && strstr(dbg, "nobg"))
       memset(pds_bgnd, 0, sizeof(pds_bgnd)), memset(pr_bgnd, 0, sizeof(pr_bgnd));
    if (dbg && strstr(dbg, "noeot"))
@@ -1587,7 +1588,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             end = MAX2(end, given[k] + mt[k].regs);
          }
          for (unsigned k = 0; ok && k < nt; k++) {
-            if (given[k] != mt[k].reg && getenv("G4P_WSIDBG"))
+            if (given[k] != mt[k].reg && g4p_opt(WSIDBG))
                mesa_loge("g4p: target %u: first output register %u (render's layout; cumulative %u)", k, given[k],
                          mt[k].reg);
             mt[k].reg = given[k];
@@ -1595,9 +1596,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          if (ok)
             mt_regs = end;
       }
-      if (nextra && getenv("G4P_WSIDBG"))
+      if (nextra && g4p_opt(WSIDBG))
          mesa_loge("g4p: %u colour targets, %u output registers%s", nt, mt_regs, mrtn ? " (multi-target end of tile)" : " (first only)");
-      for (unsigned k = 0; nextra && getenv("G4P_WSIDBG") && k < nt; k++)
+      for (unsigned k = 0; nextra && g4p_opt(WSIDBG) && k < nt; k++)
          mesa_loge("g4p: target %u: state %08x %08x, reg words %016" PRIx64 " %016" PRIx64 " %016" PRIx64, k,
                    k ? pbe_staten[k - 1][0] : pbe_state[0], k ? pbe_staten[k - 1][1] : pbe_state[1], pbe[k][0], pbe[k][1],
                    pbe[k][2]);
@@ -1620,10 +1621,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * word stored zeros: CTS renderpass1 unused_clear_attachments with four RGBA8 targets).
        */
       const uint32_t t0_word = mrtn && t0_packed ? mt[0].word : fmt_word;
-      pb[20] = getenv("G4P_PB20") ? (uint32_t)strtoul(getenv("G4P_PB20"), NULL, 0)
+      pb[20] = g4p_opt(PB20) ? (uint32_t)strtoul(g4p_opt(PB20), NULL, 0)
                                   : t0_word | (mrtn ? mt[0].reg << 4 : 0);
-      if (getenv("G4P_PB21"))
-         pb[21] = (uint32_t)strtoul(getenv("G4P_PB21"), NULL, 0);
+      if (g4p_opt(PB21))
+         pb[21] = (uint32_t)strtoul(g4p_opt(PB21), NULL, 0);
       for (unsigned k = 1; mrtn && k < nt; k++) {
          pb[18 + 4 * k] = (uint32_t)mt[k].addr;
          pb[19 + 4 * k] = (uint32_t)(mt[k].addr >> 32);
@@ -1633,7 +1634,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
           */
          pb[20 + 4 * k] = mt[k].word | mt[k].reg << 4 | (mt[k].regs == 2 ? 0x100 : 0);
       }
-      for (unsigned k = 0; mrtn && k < nt && getenv("G4P_WSIDBG"); k++)
+      for (unsigned k = 0; mrtn && k < nt && g4p_opt(WSIDBG); k++)
          mesa_loge("g4p: target %u: format word %08x (reg %u, %u regs, t0 packed %d)", k, pb[20 + 4 * k], mt[k].reg,
                    mt[k].regs, t0_packed);
       if (mrtn) {
@@ -1666,7 +1667,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        */
       uint32_t zero_mbg[4];
       const bool zero_bg = !mbg && !bg_data && !load_usc;
-      if (!mbg && !bg_data && !load_usc && getenv("G4P_BGDBG"))
+      if (!mbg && !bg_data && !load_usc && g4p_opt(BGDBG))
          mesa_loge("g4p: render without background: flags %x state %d bgnd %016" PRIx64 " %016" PRIx64 " %016" PRIx64
                    " fmt %d %ux%u", pbe_flags, have_state, pds_bgnd[0], pds_bgnd[1], pds_bgnd[2], fmt0, w, h);
       if (zero_bg) {
@@ -1678,7 +1679,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          zero_mbg[3] = 0;
          mbg = zero_mbg;
       }
-      if (getenv("G4P_RENDERLOG"))
+      if (g4p_opt(RENDERLOG))
          mesa_loge("g4p: render %ux%u isp_aa %u: %s", w, h, isp_aa & 3,
                    load_usc ? (mrtn ? "load (several targets)" : "load") : mbg ? "clear / background" : "no background");
       if (mbg) {
@@ -1706,7 +1707,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          case VK_FORMAT_B5G5R5A1_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
          case VK_FORMAT_B4G4R4A4_UNORM_PACK16: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB:
          case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
-            mesa_load_fmt = !getenv("G4P_APPLELOADALL");
+            mesa_load_fmt = !g4p_opt(APPLELOADALL);
             break;
          default:
             break;
@@ -1763,7 +1764,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
             load_shareds = 14;
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("g4p: render-pass load (Apple's program): texture state %08x %08x %08x %08x", lc[0], lc[1],
                          lc[2], lc[3]);
          } else if (load_usc && !(dbg && strstr(dbg, "noload"))) {
@@ -1778,8 +1779,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
              * program's are, instead of from Mesa's buffer
              */
             /* debugging (2026-11-28): G4P_BGCLAMP=n: DMA / declare at most n shareds */
-            if (getenv("G4P_BGCLAMP") && load_shareds > strtoul(getenv("G4P_BGCLAMP"), NULL, 0)) {
-               load_shareds = strtoul(getenv("G4P_BGCLAMP"), NULL, 0);
+            if (g4p_opt(BGCLAMP) && load_shareds > strtoul(g4p_opt(BGCLAMP), NULL, 0)) {
+               load_shareds = strtoul(g4p_opt(BGCLAMP), NULL, 0);
                bgd[2] = (mbg[2] & ~0xfffu) | load_shareds;
             }
             uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
@@ -1797,7 +1798,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
              * one unit (0x40) covers 25 temporaries, taken as 32 per unit: 0x10 | ceil(temps / 32) << 6, at most 2.
              * G4P_BGT1=value: forced.
              */
-            t[1] = getenv("G4P_BGT1") ? strtoul(getenv("G4P_BGT1"), NULL, 0)
+            t[1] = g4p_opt(BGT1) ? strtoul(g4p_opt(BGT1), NULL, 0)
                                       : 0x10 | MIN2(DIV_ROUND_UP(MAX2(load_temps, 1u), 32), 2u) << 6;
             if (load_temps > 64)
                mesa_logw_once("apple-g4p: load program with %u temporaries (more than 64 not measured)", load_temps);
@@ -1825,8 +1826,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                unsigned n = 0;
                const unsigned smpsh = strstr(dbg, "smp0") ? 0 : strstr(dbg, "smp4") ? 4 : 8;
                const unsigned sd = strstr(dbg, "dst2") ? 2 : 4, sc = sd == 2 ? 6 : 2; /* sample destination, coords */
-               const float lcx = getenv("G4P_LCX") ? atof(getenv("G4P_LCX")) : 0.5f;
-               const float lcy = getenv("G4P_LCY") ? atof(getenv("G4P_LCY")) : 0.5f;
+               const float lcx = g4p_opt(LCX) ? atof(g4p_opt(LCX)) : 0.5f;
+               const float lcy = g4p_opt(LCY) ? atof(g4p_opt(LCY)) : 0.5f;
                n += g4p_mov_imm(prog + n, (uint16_t)(0x0100 | 2 * sc), fui(lcx));
                n += g4p_mov_imm(prog + n, (uint16_t)(0x0100 | 2 * (sc + 1)), fui(lcy));
                /* sample sd..sd+3 = image (sh0) / sampler (sh8) at (sc, sc + 1) */
@@ -1888,10 +1889,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             const uint16_t eot2[] = { emit0, 0x0900, 0x8200, 0x8000 };
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("g4p: render-pass load: program %#" PRIx64 ", %u shareds, %u temps, DMA ctl %08x", load_usc,
                          load_shareds, load_temps, mbg[2]);
-            if (getenv("G4P_WSIDBG") && col)
+            if (g4p_opt(WSIDBG) && col)
                for (unsigned k = 0; k + 4 <= MIN2(load_shareds, 24u); k += 4)
                   mesa_loge("g4p:   load constants %2u: %08x %08x %08x %08x", k, col[k], col[k + 1], col[k + 2], col[k + 3]);
          } else if (col && !(dbg && strstr(dbg, "r32"))) {
@@ -1964,7 +1965,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                      n += g4p_mov_imm(prog + n, (uint16_t)(o + 2), g4p_f16(d4[2]) | (uint32_t)g4p_f16(d4[3]) << 16);
                   }
                }
-               if (getenv("G4P_WSIDBG"))
+               if (g4p_opt(WSIDBG))
                   mesa_loge("g4p: multi-target clear %08x %08x %08x %08x", col[0], nt > 1 ? col[1] : 0,
                             nt > 2 ? col[2] : 0, nt > 3 ? col[3] : 0);
             }
@@ -1976,14 +1977,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             uint32_t *t = (uint32_t *)(m + ST_BG_TASK);
             t[0] = sbase + ST_BG_USC2;
             t[1] = 0x10;
-            const uint16_t eot2[] = { getenv("G4P_EOTEMIT") ? (uint16_t)strtoul(getenv("G4P_EOTEMIT"), NULL, 16) : emit0,
+            const uint16_t eot2[] = { g4p_opt(EOTEMIT) ? (uint16_t)strtoul(g4p_opt(EOTEMIT), NULL, 16) : emit0,
                                       0x0900, 0x8200, 0x8000 };
             memcpy(m + ST_EOT_USC, eot2, sizeof(eot2));
             rgba8 = true;
          }
-         if ((dbg && strstr(dbg, "dumpcmd")) || (!col && getenv("G4P_WSIDBG")))
+         if ((dbg && strstr(dbg, "dumpcmd")) || (!col && g4p_opt(WSIDBG)))
             mesa_loge("g4p: clear colour DMA from %#" PRIx64 " ctl %08x: %08x", src, mbg[2], col ? *col : 0xdeadbeef);
-      } else if (getenv("G4P_WSIDBG")) {
+      } else if (g4p_opt(WSIDBG)) {
          mesa_loge("g4p: background data %#x not readable (pds_bgnd %016" PRIx64 " %016" PRIx64 ")", bg_data, pds_bgnd[0],
                    pds_bgnd[1]);
       }
@@ -2019,9 +2020,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * rg8 / r16f). (The PBE page's format word 0 does not change the store.)
        */
       uint32_t slot = tf0.slot ? tf0.slot : bgra ? G4P_SLOT_BGRA : G4P_SLOT_RGBA;
-      if (getenv("G4P_SLOTWORD"))
-         slot = (uint32_t)strtoul(getenv("G4P_SLOTWORD"), NULL, 16);
-      if (getenv("G4P_WSIDBG"))
+      if (g4p_opt(SLOTWORD))
+         slot = (uint32_t)strtoul(g4p_opt(SLOTWORD), NULL, 16);
+      if (g4p_opt(WSIDBG))
          mesa_loge("g4p: target format %d: %u output registers, slot %08x, format word %08x", fmt0, fmt_regs, slot,
                    fmt_word);
       if (rgba8)
@@ -2042,8 +2043,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       }
       pixel_output_ctrl = rgba8 ? fmt_regs : 2;
       /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */
-      if ((rgba8 && fmt_regs > 2) || getenv("G4P_3CC")) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
-         w32(td, 0x3cc, getenv("G4P_3CC") ? (uint32_t)strtoul(getenv("G4P_3CC"), NULL, 16) : 0x1fd);
+      if ((rgba8 && fmt_regs > 2) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
+         w32(td, 0x3cc, g4p_opt(3CC) ? (uint32_t)strtoul(g4p_opt(3CC), NULL, 16) : 0x1fd);
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
    } else {
       w32(td, 0x5f4, eot_data ? sbase + ST_EOT_CODE : 0);
@@ -2116,7 +2117,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                unsigned k = 1 + ((b >> 28) & 1) + ((b >> 27) & 1) + 3 * ((b >> 26) & 1);
                if ((b >> 26) & 1)
                   vs_outputs = ms[i + k - 2] & 0xff;
-               if (getenv("G4P_WSIDBG"))
+               if (g4p_opt(WSIDBG))
                   mesa_loge("g4p: VDM state %08x: vs outputs %u (words %u)", b, vs_outputs, k);
                /* our chunks go in before the draw's vertex state */
                const uint32_t c_out2[] = { 0x00020000, vs_outputs << 24 | 0x00010000 };
@@ -2212,14 +2213,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x684, sbase + ST_T40);
    w32(td, 0x688, sbase + ST_PBK);
    w32(td, 0x3d4, sbase + ST_HLT);
-   w32(td, 0x6a0, getenv("G4P_POC") ? (uint32_t)strtoul(getenv("G4P_POC"), NULL, 0) : pixel_output_ctrl);
+   w32(td, 0x6a0, g4p_opt(POC) ? (uint32_t)strtoul(g4p_opt(POC), NULL, 0) : pixel_output_ctrl);
    w32(td, 0x858, 1);
    w32(td, 0x87c, 0x10);
    w32(td, 0x8a0, 0x22b);
 
    /* debugging (2026-11-28): G4P_TDDUMP=FILE appends each render's 3D / TA command words and the static area */
-   if (getenv("G4P_TDDUMP")) {
-      FILE *f = fopen(getenv("G4P_TDDUMP"), "a");
+   if (g4p_opt(TDDUMP)) {
+      FILE *f = fopen(g4p_opt(TDDUMP), "a");
       if (f) {
          const uint32_t *sm = (const uint32_t *)to_g4p_ws(ws)->static_map;
          fprintf(f, "render\n");
@@ -2327,9 +2328,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
     */
    static int render_timeout_ok = 1;
    struct drm_apple_g4p_submit_render s = { .ta_cmd = (uintptr_t)ta, .td_cmd = (uintptr_t)td };
-   if (render_timeout_ok && getenv("G4P_RENDER_TIMEOUT")) {
+   if (render_timeout_ok && g4p_opt(RENDER_TIMEOUT)) {
       s.flags = APPLE_G4P_RENDER_TIMEOUT;
-      s.timeout_ms = (uint32_t)atoi(getenv("G4P_RENDER_TIMEOUT"));
+      s.timeout_ms = (uint32_t)atoi(g4p_opt(RENDER_TIMEOUT));
       int ret;
       do
          ret = ioctl(ws->render_fd, DRM_IOCTL_APPLE_G4P_SUBMIT_RENDER, &s);
@@ -2345,7 +2346,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          goto render_done;
       }
    }
-   if (getenv("G4P_TDDUMP")) { /* debug: the TA / 3D command words, for diffing two renders */
+   if (g4p_opt(TDDUMP)) { /* debug: the TA / 3D command words, for diffing two renders */
       for (unsigned i = 0; i < ARRAY_SIZE(ta); i += 8)
          mesa_loge("g4p: ta %03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, ta[i], ta[i + 1], ta[i + 2],
                    ta[i + 3], ta[i + 4], ta[i + 5], ta[i + 6], ta[i + 7]);
@@ -2357,8 +2358,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    if (result != VK_SUCCESS)
       return result;
 render_done:
-   if (getenv("G4P_WATCHVA")) { /* debug (9.69): which job changes 16 bytes at a GPU address */
-      const uint32_t *w = g4p_cpu_ptr(to_g4p_ws(ws), strtoull(getenv("G4P_WATCHVA"), NULL, 0));
+   if (g4p_opt(WATCHVA)) { /* debug (9.69): which job changes 16 bytes at a GPU address */
+      const uint32_t *w = g4p_cpu_ptr(to_g4p_ws(ws), strtoull(g4p_opt(WATCHVA), NULL, 0));
       if (w)
          mesa_loge("g4p watch: after render (stream %#" PRIx64 "): %08x %08x %08x %08x", vdm_stream, w[0], w[1], w[2],
                    w[3]);
@@ -2375,7 +2376,7 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
 {
    struct pvr_winsys *ws = ctx->ws;
    struct g4p_winsys *g = to_g4p_ws(ws);
-   const char *dbg = getenv("G4P_DEBUG");
+   const char *dbg = g4p_opt(DEBUG);
    const bool dump = dbg && strstr(dbg, "cdm");
    /* job image (g4p_boot.c C8): header {magic, version 1, flags, timeout_ms}, one STREAM record {2, 0, len} */
    uint32_t img[4 + 3 + G4P_CDM_STREAM_MAX / 4] = { 0x4a503447, 1, 0, 1000, 2, 0, 0 };
@@ -2439,21 +2440,21 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
          len = (w[0] & (1U << 29)) ? 6 : 7;
       }
       const unsigned cdm_max =
-         getenv("G4P_CDMMAX") ? MIN2(strtoul(getenv("G4P_CDMMAX"), NULL, 0), G4P_CDM_STREAM_MAX) : G4P_CDM_STREAM_MAX;
+         g4p_opt(CDMMAX) ? MIN2(strtoul(g4p_opt(CDMMAX), NULL, 0), G4P_CDM_STREAM_MAX) : G4P_CDM_STREAM_MAX;
       /*
        * 9.69: longer than one job image: a STREAM_LINK to the rest of Mesa's stream where it is (GPU memory the job
        * reaches like its kernels' code and data): the CDM follows it to the stream's own links and terminate. The
        * split into several jobs (G4P_CDMSPLIT=1) left every job after the first unstarted (stamp 0, a 1 s timeout,
        * GLES3.1 precision compute cases).
        */
-      if (4 * (n + len + 2) > cdm_max && !getenv("G4P_CDMSPLIT") && !drop) {
+      if (4 * (n + len + 2) > cdm_max && !g4p_opt(CDMSPLIT) && !drop) {
          out[n++] = 1U << 30 | ((uint32_t)(va >> 32) & 0xff); /* STREAM_LINK0 */
          out[n++] = (uint32_t)va & ~3U;                      /* STREAM_LINK1 */
          if (dump)
             mesa_loge("g4p: cdm stream linked to %#" PRIx64 " after %u dwords", va, n);
          break;
       }
-      if (getenv("G4P_CDMSPLIT") && 4 * (n + len + 1 + last_kernel_len) > cdm_max) {
+      if (g4p_opt(CDMSPLIT) && 4 * (n + len + 1 + last_kernel_len) > cdm_max) {
          /*
           * 9.69: longer than one job image (the kernel's G4P_JOB_STREAM_MAX): this chunk ends with a terminate record
           * and runs to completion first (stronger ordering than the stream's own), then collection continues
@@ -2528,8 +2529,8 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
     */
    if (info->flags.apple_long_job)
       img[3] = 10000;
-   if (getenv("G4P_CSTIMEOUT"))
-      img[3] = (uint32_t)CLAMP(atoi(getenv("G4P_CSTIMEOUT")), 100, 10000);
+   if (g4p_opt(CSTIMEOUT))
+      img[3] = (uint32_t)CLAMP(atoi(g4p_opt(CSTIMEOUT)), 100, 10000);
    if (dump)
       mesa_loge("g4p: cdm %" PRIu64 " workgroups, timeout %u ms", wgs, img[3]);
 
@@ -2838,7 +2839,7 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    g->base.display_fd = display_fd;
    if (display_fd >= 0 && g4p_wsi_display_fd < 0)
       g4p_wsi_display_fd = display_fd;
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: render fd %d, display fd %d", render_fd, display_fd);
    g->base.alloc = alloc;
    g->base.page_size = getpagesize();
@@ -2873,7 +2874,7 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
     * through the layered geometry clear (TA did not finish: CTS image_clearing multiple_layers / cube_layers hung).
     * Without it Mesa's non-RTA paths apply (deferred transfer clears of the other layers). G4P_RTA=1: keep it.
     */
-   if (!getenv("G4P_RTA"))
+   if (!g4p_opt(RTA))
       g->dev_info.features.has_gs_rta_support = false;
 
    result = g4p_heap_init(g, &g->pds_heap, G4P_CODE_BASE, G4P_STATIC_VA + G4P_STATIC_SIZE, G4P_PDS_END);

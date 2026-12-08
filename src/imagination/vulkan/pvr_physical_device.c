@@ -301,14 +301,14 @@ static void pvr_physical_device_get_supported_features(
        * apple-g4p (2026-12-06): double precision in software (pvr_fp64.c): tess_io with_f64 10 / 10, the feature
        * sample's fp64 cases pass, none crashed. G4P_NOF64=1: off.
        */
-      .shaderFloat64 = getenv("G4P_NOF64") == NULL,
+      .shaderFloat64 = g4p_opt(NOF64) == NULL,
       /*
        * apple-g4p (2026-12-06): 64-bit integers, lowered to 32-bit pairs (nir_lower_int64): tess_io with_i64 10 / 10,
        * the feature sample's int64 cases pass. G4P_NOINT64=1: off.
        */
-      .shaderInt64 = getenv("G4P_NOINT64") == NULL,
+      .shaderInt64 = g4p_opt(NOINT64) == NULL,
       /* apple-g4p (2026-12-06): G4P_INT16=1 (experiment): 16-bit integers, widened to 32 bits */
-      .shaderInt16 = getenv("G4P_INT16") != NULL,
+      .shaderInt16 = g4p_opt(INT16) != NULL,
       .shaderResourceResidency = false,
       .shaderResourceMinLod = false,
       .sparseBinding = false,
@@ -327,7 +327,7 @@ static void pvr_physical_device_get_supported_features(
       .storageBuffer16BitAccess = false,
       .uniformAndStorageBuffer16BitAccess = false,
       .storagePushConstant16 = false,
-      .storageInputOutput16 = getenv("G4P_INT16") != NULL, /* apple-g4p (2026-12-06, experiment) */
+      .storageInputOutput16 = g4p_opt(INT16) != NULL, /* apple-g4p (2026-12-06, experiment) */
       .variablePointers = false,
       .protectedMemory = false,
       .samplerYcbcrConversion = true,
@@ -340,7 +340,7 @@ static void pvr_physical_device_get_supported_features(
       .storagePushConstant8 = false,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
-      .shaderFloat16 = getenv("G4P_F16") != NULL, /* apple-g4p (2026-12-06, experiment): computed in 32 bits */
+      .shaderFloat16 = g4p_opt(F16) != NULL, /* apple-g4p (2026-12-06, experiment): computed in 32 bits */
       .shaderInt8 = false,
       .descriptorIndexing = false,
       .shaderInputAttachmentArrayDynamicIndexing = true,
@@ -619,7 +619,7 @@ static void pvr_physical_device_get_supported_features(
     * emulation) bring-up: pipeline creation compiles and A8-encodes every emulation variant, logs them and then
     * fails (pvr_arch_pipeline.c pvr_poly_pipeline_check). Not by default.
     */
-   if (getenv("G4P_POLYPIPE")) {
+   if (g4p_opt(POLYPIPE)) {
       features->geometryShader = true;
       features->tessellationShader = true;
    }
@@ -658,7 +658,7 @@ static bool pvr_physical_device_get_properties(
     * sample only
     */
    const uint32_t max_multisample =
-      pdevice->ws->features.apple_usc && getenv("G4P_NOMSAA") ? 1 : PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4);
+      pdevice->ws->features.apple_usc && g4p_opt(NOMSAA) ? 1 : PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4);
 
    UNUSED const uint32_t sub_pixel_precision =
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
@@ -1089,7 +1089,7 @@ static bool pvr_physical_device_get_properties(
    };
 
    /* apple-g4p (2026-12-02): G4P_POLYPIPE=1 (G4P_POLYGS=1): the Vulkan minimum limits of geometry shaders and tessellation */
-   if (getenv("G4P_POLYPIPE") || pvr_apple_polygs() || pvr_apple_polytess()) {
+   if (g4p_opt(POLYPIPE) || pvr_apple_polygs() || pvr_apple_polytess()) {
       properties->maxTessellationGenerationLevel = 64U;
       properties->maxTessellationPatchSize = 32U;
       properties->maxTessellationControlPerVertexInputComponents = 64U;
@@ -1549,7 +1549,7 @@ VkResult pvr_CreateDevice(VkPhysicalDevice physicalDevice,
                          pAllocator,
                          pDevice);
 
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p sync: device created %p (%d)", (void *)*pDevice, result);
    return result;
 }
@@ -1561,7 +1561,7 @@ void pvr_DestroyDevice(VkDevice _device,
    /* vkDestroyDevice(VK_NULL_HANDLE) is valid and does nothing (robustness2 does it after a failed device) */
    if (!device)
       return;
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p sync: device destroyed %p", (void *)device);
 
    enum pvr_device_arch arch = device->pdevice->dev_info.ident.arch;
@@ -1578,6 +1578,7 @@ pvr_physical_device_setup_formats(struct pvr_physical_device *const pdevice)
 /* Leave this at the very end, to avoid leakage of HW-defs here */
 #define PVR_BUILD_ARCH_ROGUE
 #include "pvr_border.h"
+#include "common/pvr_apple_options.h"
 
 static unsigned
 get_custom_border_color_samplers(const struct pvr_device_info *dev_info)

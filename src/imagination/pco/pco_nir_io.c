@@ -22,6 +22,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include "common/pvr_apple_options.h"
 
 static inline bool is_inline_ubo(unsigned desc_set,
                                  unsigned binding,
@@ -126,7 +127,7 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 static unsigned apple_ubo_max_dw(mesa_shader_stage stage)
 {
    const bool fs = stage == MESA_SHADER_FRAGMENT;
-   const char *e = getenv(fs ? "G4P_FSUBOMAX" : "G4P_VSUBOMAX");
+   const char *e = fs ? g4p_opt(FSUBOMAX) : g4p_opt(VSUBOMAX);
    return e ? (unsigned)atoi(e) : fs ? 256 : 128;
 }
 static bool apple_ubo_scan(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)

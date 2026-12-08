@@ -37,6 +37,7 @@
 #include "pvr_tex_state.h"
 #include "pvr_utrace.h"
 #include "util/os_misc.h"
+#include "common/pvr_apple_options.h"
 
 #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
 #define PVR_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
@@ -1002,7 +1003,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       mesa_loge("g4p: vk_meta init failed, transfers stay on the CPU");
 
    /* apple-g4p (2026-12-02): G4P_POLYCHECK=1: compile / encode the poly driver kernels, log each (once a process) */
-   if (getenv("G4P_POLYCHECK") || getenv("G4P_POLYPREBUILD"))
+   if (g4p_opt(POLYCHECK) || g4p_opt(POLYPREBUILD))
       pvr_arch_poly_check_kernels(device);
 
    *pDevice = pvr_device_to_handle(device);

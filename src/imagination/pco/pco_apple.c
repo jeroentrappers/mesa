@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "common/pvr_apple_options.h"
 
 /*
  * Highest register for the operand forms used here. (The r8 hang of 9.27 was the vertex register window, sized by
@@ -134,7 +135,7 @@ static void emit(struct apple_enc *e, const uint16_t *w, unsigned n)
 /* apple-g4p (2026-12-07): G4P_SMPDBG=1 names the sample encoder's refusing line */
 #define SMP_FAIL()                                                                     \
    do {                                                                                \
-      if (getenv("G4P_SMPDBG"))                                                        \
+      if (g4p_opt(SMPDBG))                                                        \
          mesa_loge("pco/apple: smp refused at pco_apple.c:%d", __LINE__);              \
       return false;                                                                    \
    } while (0)
@@ -152,7 +153,7 @@ static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
    if (!e->failed && !e->shader->is_internal) {
       mesa_loge("pco/apple: %s (%u) not encodable yet: %s shader '%s' left in Rogue encoding (does not run on the A8)",
                 what, arg, _mesa_shader_stage_to_abbrev(e->shader->stage), e->shader->name ? e->shader->name : "");
-      if (cur_igrp && getenv("G4P_WSIDBG")) {
+      if (cur_igrp && g4p_opt(WSIDBG)) {
          fflush(stdout);
          pco_print_igrp(e->shader, cur_igrp);
          fflush(stdout);
@@ -164,7 +165,7 @@ static void unsupported(struct apple_enc *e, const char *what, unsigned arg)
     * G4P_FORMGATE=1: no recompile with fewer temporaries after a form refusal other than tst / ld. Off: a retry
     * also fixes smp refusals (opaque_type_indexing uniform.compute.sampler2dshadow: smp, then encoded at 8 fewer).
     */
-   if (!e->failed && strcmp(what, "tst") && strcmp(what, "ld") && getenv("G4P_FORMGATE"))
+   if (!e->failed && strcmp(what, "tst") && strcmp(what, "ld") && g4p_opt(FORMGATE))
       e->shader->data.common.apple_form_refusal = true;
    e->failed = true;
 }
@@ -180,7 +181,7 @@ static void enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    uint16_t w[8];
    unsigned n = 0;
 
-   if (getenv("G4P_MOVALU") && (dst & 0xfe00) == 0 && (dst & 0xff) / 2 < 32) {
+   if (g4p_opt(MOVALU) && (dst & 0xfe00) == 0 && (dst & 0xff) / 2 < 32) {
       /* experiment (9.64): the immediate through ALU forms only: d = d ^ d; d = imm | d */
       const unsigned r = (dst & 0xff) / 2;
       EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(r << 2 | (0x01 | r << 2) << 8), 0x00c6);
@@ -199,7 +200,7 @@ static void enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    }
    w[n++] = 0x0154;
    w[n++] = 0x0038;
-   if (getenv("G4P_MOVWAIT")) /* experiment (9.64): a wait after each immediate move */
+   if (g4p_opt(MOVWAIT)) /* experiment (9.64): a wait after each immediate move */
       w[n++] = 0x004d;
    emit(e, w, n);
 }
@@ -359,7 +360,7 @@ static bool enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
     * DMA'd anywhere past sh255 reads the register file's power-on pattern, every placement, no fault. G4P_SH512=1:
     * the probe's n up to 511 (n >> 5 in bits 4:1), for re-measuring only.
     */
-   if (n >= (getenv("G4P_SH512") ? 512u : 256u))
+   if (n >= (g4p_opt(SH512) ? 512u : 256u))
       return false;
    EMIT(e, 0x0198, dst, (uint16_t)(0x0181 | (n & 31) << 2), (uint16_t)(0x4100 | (n >> 5) << 1), 0x0154, 0x0038);
    return true;
@@ -455,7 +456,7 @@ static unsigned grp_lo(struct apple_enc *e)
  */
 static unsigned borrow_max(struct apple_enc *e)
 {
-   return e->cs || getenv("G4P_BORROW4") ? 4 : 6;
+   return e->cs || g4p_opt(BORROW4) ? 4 : 6;
 }
 
 static unsigned borrow_scratch(struct apple_enc *e)
@@ -467,7 +468,7 @@ static unsigned borrow_scratch(struct apple_enc *e)
     * 857 compute / SSBO sample cases none lost
     */
    if (!e->cur_igrp || e->borrow_n >= borrow_max(e) ||
-       getenv("G4P_NOBORROW"))
+       g4p_opt(NOBORROW))
       return ~0U;
    for (unsigned r = APPLE_MAX_REG + 1; r-- > 0;) {
       /* 2026-11-28: nor a scratch register this group already has (r >= grp_scratch, below nscratch) */
@@ -489,7 +490,7 @@ static unsigned borrow_scratch(struct apple_enc *e)
          continue;
       const unsigned h = high_scratch(e) + 1 + e->borrow_n;
       e->max_temp = MAX2(e->max_temp, h + 1);
-      if (getenv("G4P_BORROWDBG"))
+      if (g4p_opt(BORROWDBG))
          mesa_loge("pco/apple: borrow r%u -> home r%u (cs %d, grp_scratch %u, nscratch %u, at %u)", r, h, e->cs,
                    e->grp_scratch, e->nscratch, (unsigned)e->buf->size);
       enc_alu2(e, reg_word(e, h), r, r, ALU_OR);
@@ -531,7 +532,7 @@ static void enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r);
 static void fs_mask_op(struct apple_enc *e, uint16_t op, bool imm_src, bool last);
 static unsigned fsst_variant(struct apple_enc *e)
 {
-   const char *g = getenv("G4P_FSSTGUARD");
+   const char *g = g4p_opt(FSSTGUARD);
    if (!e->fs)
       return 0;
    /* FSST_DEFAULT: the variant without the variable (5 since 2026-12-02: measured on the phone); G4P_FSSTGUARD=0: none */
@@ -570,7 +571,7 @@ static bool fsst_guard_begin(struct apple_enc *e)
          /* no room for it in the prologue: read before this store, into a pair of this group (scratch or borrowed) */
          c = scratch_pair(e);
          if (c == ~0U || c + 1 > APPLE_MAX_REG) {
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("pco/apple: G4P_FSSTGUARD=5: no register pair for the coverage, store unguarded");
             return false;
          }
@@ -584,11 +585,11 @@ static bool fsst_guard_begin(struct apple_enc *e)
        * (0x0100 | 4 m + 2, bit 7 the last-read flag) reads another register: the three hangs of 2026-12-01.
        * Inside an if, the program's mask (nested), below r32 only.
        */
-      if (e->fs_depth == 0 && !getenv("G4P_FSSTGUARDOLDMASK")) {
+      if (e->fs_depth == 0 && !g4p_opt(FSSTGUARDOLDMASK)) {
          e->fsst_mask = c + 1;
          EMIT(e, 0x01c8, (uint16_t)(0x0100 | (2 * (c + 1) + 1)), 0x0101, 0x0120, 0x46d1);
       } else {
-         if (e->fs_mask > APPLE_MAX_REG && !getenv("G4P_FSSTGUARDOLDMASK"))
+         if (e->fs_mask > APPLE_MAX_REG && !g4p_opt(FSSTGUARDOLDMASK))
             return false;
          fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
       }
@@ -601,7 +602,7 @@ static bool fsst_guard_begin(struct apple_enc *e)
          return false;
       const unsigned cov = borrow_scratch(e), zero = borrow_scratch(e), t = borrow_scratch(e);
       if (cov == ~0U || zero == ~0U || t == ~0U) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: G4P_FSSTGUARD=7: no registers to borrow, store unguarded");
          return false;
       }
@@ -642,7 +643,7 @@ static bool fsst_apple_form(struct apple_enc *e, unsigned data, unsigned pair)
    if (v != 3 && v != 4)
       return false;
    if (data > APPLE_MAX_REG || (pair & 1) || pair > 62) {
-      if (getenv("G4P_WSIDBG"))
+      if (g4p_opt(WSIDBG))
          mesa_loge("pco/apple: Apple fragment store form: data r%u pair r%u out of its fields, the 2110 form", data,
                    pair);
       return false;
@@ -661,7 +662,7 @@ static unsigned scratch_pair(struct apple_enc *e)
       return p;
    }
    if (!e->cur_igrp || e->borrow_n + 2 > borrow_max(e) ||
-       getenv("G4P_NOBORROW"))
+       g4p_opt(NOBORROW))
       return ~0U;
    for (unsigned r = APPLE_MAX_REG; r-- > 0;) {
       bool skip = false;
@@ -702,7 +703,7 @@ static unsigned reload_scratch(struct apple_enc *e)
    if (e->cs && e->cur_igrp) {
       /* 2026-11-28: not in a group whose store / atomic uses r0..r2 itself (pack / select scratch called this
        * directly, without new_scratch's check: they clobbered the store's address / data) */
-      if (cs_group_owns_low(e->cur_igrp) && !getenv("G4P_CSLOWSCALL"))
+      if (cs_group_owns_low(e->cur_igrp) && !g4p_opt(CSLOWSCALL))
          return borrow_scratch(e);
       /*
        * 2026-11-28: not r0 (r1..r4 only). tools/gl/g4pcsprobe on the phone: with r0 among the scratch, fract hung
@@ -710,7 +711,7 @@ static unsigned reload_scratch(struct apple_enc *e)
        * exclusion does not help. r0 is the invocation index at entry (copied to r5 by the
        * prologue); a write to it later is not safe (cause unknown). G4P_CSLOWMASK=m: the registers of m's bits.
        */
-      const unsigned lowmask = getenv("G4P_CSLOWMASK") ? strtoul(getenv("G4P_CSLOWMASK"), NULL, 0) : 0x1e;
+      const unsigned lowmask = g4p_opt(CSLOWMASK) ? strtoul(g4p_opt(CSLOWMASK), NULL, 0) : 0x1e;
       /*
        * 2026-12-02: nor a register the group itself reads or writes (Vulkan ssbo.layout: a 16-word load into r0..r15
        * from r1:r2 was handed r1 as its address step).
@@ -726,7 +727,7 @@ static unsigned reload_scratch(struct apple_enc *e)
    }
    if (!e->shader->data.common.spilled_temps || !e->cur_igrp)
       return borrow_scratch(e);
-   if (getenv("G4P_RELOADDBG"))
+   if (g4p_opt(RELOADDBG))
       mesa_loge("pco/apple: reload scratch in a group of op %u (taken %x)", e->cur_igrp->instrs[0] ?
                 e->cur_igrp->instrs[0]->op : 999, e->reload_taken);
    for (unsigned k = 0; k < 3; k++) {
@@ -770,14 +771,14 @@ static unsigned reload_scratch(struct apple_enc *e)
  */
 static bool is_samp_num(struct apple_enc *e, pco_ref ref)
 {
-   return e->fs && getenv("G4P_PERSAMPLE") && pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SPEC &&
+   return e->fs && g4p_opt(PERSAMPLE) && pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SPEC &&
           pco_ref_get_reg_index(ref) == PCO_SR_SAMP_NUM && !ref_has_mods(ref);
 }
 
 static void enc_samp_num(struct apple_enc *e, uint16_t dst)
 {
    unsigned w2 = 0x0119, w3 = 0x0110;
-   const char *v = getenv("G4P_SAMPIDSRC");
+   const char *v = g4p_opt(SAMPIDSRC);
    if (v)
       sscanf(v, "%x:%x", &w2, &w3);
    EMIT(e, 0x0198, dst, (uint16_t)w2, (uint16_t)w3, 0x0154, 0x0038);
@@ -851,7 +852,7 @@ static uint16_t dst_word(struct apple_enc *e, pco_ref ref)
    }
    /* G4P_POOFF=n (limit probe P4): pixel outputs n registers further up (the end of tile reads them via G4P_PB20) */
    if (pco_ref_is_reg(ref) && pco_ref_get_reg_class(ref) == PCO_REG_CLASS_PIXOUT && pco_ref_get_reg_index(ref) < 64)
-      return 0x0100 | 2 * (pco_ref_get_reg_index(ref) + (getenv("G4P_POOFF") ? atoi(getenv("G4P_POOFF")) : 0));
+      return 0x0100 | 2 * (pco_ref_get_reg_index(ref) + (g4p_opt(POOFF) ? atoi(g4p_opt(POOFF)) : 0));
    return 0;
 }
 
@@ -883,13 +884,13 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
        * constant on Linux. The iterate by default: Vulkan negative_viewport_height 32 / 32 pass on the phone (special 24:
        * 8 / 32; G4P_FACEINV fails 24, so the value's sense is right as is). G4P_FACE=1: special 24;
        */
-      if (!getenv("G4P_FACE") || getenv("G4P_FACE")[0] != '1') {
+      if (!g4p_opt(FACE) || g4p_opt(FACE)[0] != '1') {
          EMIT(e, 0x0918, dst, 0x0100, 0x0080);
          EMIT(e, 0x004d);
       } else {
          EMIT(e, 0x0198, dst, 0x0131, 0x0110, 0x0154, 0x0038);
       }
-      if (getenv("G4P_FACEINV")) {
+      if (g4p_opt(FACEINV)) {
          const unsigned one = new_scratch(e);
          if (e->failed)
             return false;
@@ -929,7 +930,7 @@ static bool enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
        */
       if (!e->tile_loaded) {
          /* the dword count as the emit's (9.69: a fixed 211c loaded half of a 4-dword RGBA32F pixel for blending) */
-         EMIT(e, e->emit_word && !getenv("G4P_TILELD2") ? (uint16_t)((e->emit_word & 0xf000) | 0x11c) : 0x211c,
+         EMIT(e, e->emit_word && !g4p_opt(TILELD2) ? (uint16_t)((e->emit_word & 0xf000) | 0x11c) : 0x211c,
               0x2900, 0x0200, 0x004d);
          e->tile_loaded = true;
       }
@@ -1069,7 +1070,7 @@ static unsigned new_scratch(struct apple_enc *e)
          return b;
       }
    }
-   if (r > APPLE_MAX_REG && getenv("G4P_WSIDBG") && cur_igrp) {
+   if (r > APPLE_MAX_REG && g4p_opt(WSIDBG) && cur_igrp) {
       char ops[160] = "";
       for (unsigned p = 0; p < ARRAY_SIZE(cur_igrp->instrs); p++)
          if (cur_igrp->instrs[p] && strlen(ops) + 24 < sizeof(ops))
@@ -1236,14 +1237,14 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          return !e->failed;
       }
       const unsigned rd = hw_reg(e, group_src(igrp, igrp->dests.w[0]));
-      if (!getenv("G4P_IMADDCHAIN") && rd <= APPLE_MAX_REG && rd != ra && rd != c) {
+      if (!g4p_opt(IMADDCHAIN) && rd <= APPLE_MAX_REG && rd != ra && rd != c) {
          /* no scratch: the constant into the destination (a different register from both sources) */
          enc_mov_imm(e, REG(rd), m);
          enc_alu2(e, REG(rd), rd, ra, ALU_IMUL);
          enc_alu2(e, REG(rd), rd, c, ALU_IADD);
          return !e->failed;
       }
-      if (!getenv("G4P_IMADDCHAIN")) {
+      if (!g4p_opt(IMADDCHAIN)) {
          /*
           * the constant into one scratch register and the full 32 x 32 multiply (00a2, A8-GPU-MODEL 11: the low 32
           * bits), then the add: one scratch register instead of the shift / add chain's two (fragment programs with
@@ -1281,7 +1282,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          return !e->failed;
       }
       if (!d0 || !d1 || lo == ~0U || hi == ~0U || x == ~0U || !pco_ref_is_null(instr->src[3])) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: add64_32 refused: d %x %x lo %x hi %x x %x carry %d (x class %d index %u)", d0, d1, lo, hi,
                       x, !pco_ref_is_null(instr->src[3]),
                       pco_ref_is_reg(group_src(igrp, instr->src[2])) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[2])) : -1,
@@ -1293,7 +1294,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * destination may then overwrite lo / x, both consumed)
        */
       const unsigned d0r = hw_reg(e, igrp->dests.w[0]);
-      if (d0r != hi && d0r <= APPLE_MAX_REG && !getenv("G4P_ADD64SC")) {
+      if (d0r != hi && d0r <= APPLE_MAX_REG && !g4p_opt(ADD64SC)) {
          enc_alu2(e, d0, lo, x, ALU_IADD);
          enc_alu2(e, d1, hi, hi, ALU_OR);
          return !e->failed;
@@ -1311,7 +1312,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       if (pco_instr_get_mod(instr, PCO_OP_MOD_S) || !pco_ref_is_null(instr->src[4]) ||
           pco_ref_is_null(igrp->dests.w[0]) || pco_ref_is_null(igrp->dests.w[1])) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: imadd64 refused: s %u src4 %d d0 %d d1 %d", pco_instr_get_mod(instr, PCO_OP_MOD_S),
                       !pco_ref_is_null(instr->src[4]), pco_ref_is_null(igrp->dests.w[0]),
                       pco_ref_is_null(igrp->dests.w[1]));
@@ -1321,7 +1322,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       const unsigned ra = int_src(e, group_src(igrp, instr->src[0])), rb = int_src(e, group_src(igrp, instr->src[1]));
       const unsigned lo = int_src(e, group_src(igrp, instr->src[2])), hi = int_src(e, group_src(igrp, instr->src[3]));
       if (!d0 || !d1 || ra == ~0U || rb == ~0U || lo == ~0U || hi == ~0U) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: imadd64 refused: d %x %x a %x b %x c %x %x (classes %d %d %d %d)", d0, d1, ra, rb, lo, hi,
                       pco_ref_is_reg(instr->src[0]) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[0])) : -1,
                       pco_ref_is_reg(instr->src[1]) ? (int)pco_ref_get_reg_class(group_src(igrp, instr->src[1])) : -1,
@@ -1396,7 +1397,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       /* 9.69: up to 16 words (UBO matrix arrays load 8; each word is its own load, so no hardware limit at 4) */
       if (!ref_const(instr->src[1], &k) || !k || k > 16 || d == ~0U || d + k > APPLE_MAX_REG + 1 ||
           ref_has_mods(addr) || lo == ~0U || lo + 1 > APPLE_MAX_REG) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: ld refused: count %u dest r%d (class %d) addr r%d (class %d)", k, (int)d,
                       pco_ref_is_reg(dref) ? (int)pco_ref_get_reg_class(dref) : -1, (int)lo,
                       pco_ref_is_reg(addr) ? (int)pco_ref_get_reg_class(addr) : -1);
@@ -1416,7 +1417,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          four = new_scratch(e);
          if (e->failed || base == ~0U || t == ~0U || four == ~0U || four == base || four == base + 1 ||
              four == t || four == t + 1) {
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("pco/apple: ld scratch: failed %d base r%u t r%u four r%u", e->failed, base, t, four);
             return false;
          }
@@ -1460,7 +1461,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * scratch registers named by the address field (0x6000 | 2 a), the fragment bank-1 words (W0 bit 10 and the
        * destination's bit 10 clear: as the fragment load, iOS 8110)
        */
-      if (e->fs && getenv("G4P_FSATOM") && aop != PCO_ATOM_OP_CMPXCHG && aop <= PCO_ATOM_OP_XOR && d <= APPLE_MAX_REG &&
+      if (e->fs && g4p_opt(FSATOM) && aop != PCO_ATOM_OP_CMPXCHG && aop <= PCO_ATOM_OP_XOR && d <= APPLE_MAX_REG &&
           lo + 2 <= APPLE_MAX_REG && !ref_has_mods(ad)) {
          const unsigned a3 = e->nscratch;
          if (a3 + 3 > APPLE_MAX_REG + 1)
@@ -1482,7 +1483,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * scratch registers named by the address field (0x6000 | 2 a, as the fragment probe above): r0..r2 are not the
        * encoder's in vertex programs.
        */
-      if (e->shader->stage == MESA_SHADER_VERTEX && getenv("G4P_VSATOM") && aop != PCO_ATOM_OP_CMPXCHG &&
+      if (e->shader->stage == MESA_SHADER_VERTEX && g4p_opt(VSATOM) && aop != PCO_ATOM_OP_CMPXCHG &&
           aop <= PCO_ATOM_OP_XOR && d <= APPLE_MAX_REG && lo + 2 <= APPLE_MAX_REG && !ref_has_mods(ad)) {
          const unsigned a3 = e->nscratch;
          if (a3 + 3 > APPLE_MAX_REG + 1)
@@ -1499,7 +1500,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             e->kmask &= ~(1ull << d);
          return true;
       }
-      if (!e->cs || getenv("G4P_NOATOMIC") || aop == PCO_ATOM_OP_CMPXCHG || aop > PCO_ATOM_OP_XOR || d == ~0U ||
+      if (!e->cs || g4p_opt(NOATOMIC) || aop == PCO_ATOM_OP_CMPXCHG || aop > PCO_ATOM_OP_XOR || d == ~0U ||
           d > APPLE_MAX_REG || lo == ~0U || lo + 2 > APPLE_MAX_REG || ref_has_mods(ad))
          return false;
       enc_alu2(e, REG(0), lo, lo, ALU_OR);
@@ -1527,7 +1528,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * per word at address + 4 c (no carry, as add64_32)
        */
       if (!ref_const(instr->src[3], &count) || !count || count > 16 || !ref_const(instr->src[1], &size) || size != 2) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: st refused: count %u size %u", count, size);
          return false;
       }
@@ -1550,7 +1551,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           !ref_has_mods(addr)) {
          const unsigned p = scratch_pair(e);
          if (p == ~0U) {
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("pco/apple: st pair: no scratch pair (address r%u, nscratch %u)", lo, e->nscratch);
             return false;
          }
@@ -1571,7 +1572,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             const unsigned data =
                int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
             if (data == ~0U || data == p || data == p + 1) {
-               if (getenv("G4P_WSIDBG"))
+               if (g4p_opt(WSIDBG))
                   mesa_loge("pco/apple: st pair: data word %u r%d (pair r%u)", c, (int)data, p);
                return false;
             }
@@ -1580,14 +1581,14 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             const bool guard = fsst_guard_begin(e);
             if (!fsst_apple_form(e, data, p))
                EMIT(e, e->fs ? 0x2110 : 0x2510, (uint16_t)((e->fs ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * p), 0x4020);
-            if (e->fs && !getenv("G4P_FSSTNOWAIT"))
+            if (e->fs && !g4p_opt(FSSTNOWAIT))
                EMIT(e, 0x004d); /* the store done before anything else (a 3D job hung without, 2026-11-28) */
             fsst_guard_end(e, guard);
          }
          return !e->failed;
       }
       if (lo == ~0U || lo + 1 > APPLE_MAX_REG || ref_has_mods(addr)) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: st refused: address class %d index %u",
                       pco_ref_is_reg(addr) ? (int)pco_ref_get_reg_class(addr) : -1,
                       pco_ref_is_reg(addr) ? pco_ref_get_reg_index(addr) : 0);
@@ -1613,7 +1614,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             t = scratch_pair(e);
             four = t == ~0U ? ~0U : new_scratch(e);
             if (e->failed || t == ~0U || t + 1 > APPLE_MAX_REG || four > APPLE_MAX_REG) {
-               if (getenv("G4P_WSIDBG"))
+               if (g4p_opt(WSIDBG))
                   mesa_loge("pco/apple: st refused: scratch pair r%d, four r%d (failed %d)", (int)t, (int)four,
                             e->failed);
                return false;
@@ -1624,7 +1625,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             const unsigned data =
                int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
             if (data == ~0U) {
-               if (getenv("G4P_WSIDBG"))
+               if (g4p_opt(WSIDBG))
                   mesa_loge("pco/apple: st refused: data word %u", c);
                return false;
             }
@@ -1637,7 +1638,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             const bool guard = fsst_guard_begin(e);
             if (!fsst_apple_form(e, data, a))
                EMIT(e, e->fs ? 0x2110 : 0x2510, (uint16_t)((e->fs ? 0x0100 : 0x0500) | 2 * data), (uint16_t)(0x8100 | 2 * a), 0x4020);
-            if (e->fs && !getenv("G4P_FSSTNOWAIT"))
+            if (e->fs && !g4p_opt(FSSTNOWAIT))
                EMIT(e, 0x004d);
             fsst_guard_end(e, guard);
          }
@@ -1651,7 +1652,7 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          const unsigned data =
             int_src(e, count > 1 && pco_ref_is_reg(dref) ? pco_ref_offset(pco_ref_chans(dref, 1), c) : dref);
          if (data == ~0U) {
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("pco/apple: st refused: data class %d", pco_ref_is_reg(dref) ? (int)pco_ref_get_reg_class(dref) : -1);
             return false;
          }
@@ -1715,7 +1716,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           pco_ref_get_reg_class(cf) != PCO_REG_CLASS_COEFF || !pco_ref_is_reg(w) ||
           pco_ref_get_reg_class(w) != PCO_REG_CLASS_COEFF || pco_ref_get_reg_index(w) != 0 ||
           pco_ref_get_reg_index(cf) > 0xff) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: fitr refused: stage %d k %u r %u mode %u sat %u cf %u", e->shader->stage, k, r,
                       pco_instr_get_mod(instr, PCO_OP_MOD_ITR_MODE), pco_instr_get_mod(instr, PCO_OP_MOD_SAT),
                       pco_ref_is_reg(cf) ? pco_ref_get_reg_index(cf) : ~0u);
@@ -1768,7 +1769,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             return !e->failed;
          }
          if (base + ((k + 1) & ~1u) > APPLE_MAX_REG + 1) {
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("pco/apple: fitr past r31: no scratch pair (r %u k %u scratch %u)", r, k, base);
             return false;
          }
@@ -1817,7 +1818,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             EMIT(e, 0x004d);
             enc_home_read(e, reg_word(e, r + c + 1), hv);
          } else {
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("pco/apple: fitr odd component: r %u c %u k %u kmask %d scratch %u", r, c, k,
                          r + c + 1 <= 63 ? (int)((e->kmask >> (r + c + 1)) & 1) : -1, e->nscratch);
             return false;
@@ -1844,7 +1845,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       const bool arr = pco_instr_get_mod(instr, PCO_OP_MOD_ARRAY);
       if (arr && (e->shader->stage != MESA_SHADER_FRAGMENT || dim != PCO_DIM_2D || lod != PCO_LOD_MODE_NORMAL)) {
-         if (getenv("G4P_SMPDBG"))
+         if (g4p_opt(SMPDBG))
             mesa_loge("smp arr refused: stage %d dim %u lod %u", e->shader->stage, dim, lod);
          SMP_FAIL();
       }
@@ -1885,15 +1886,15 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       const bool fs_stage = e->shader->stage == MESA_SHADER_FRAGMENT;
       const bool xbias = fs_stage && lod == PCO_LOD_MODE_BIAS && !tao && !arr &&
-                         (cube || getenv("G4P_SMPBIAS2D"));
+                         (cube || g4p_opt(SMPBIAS2D));
       const bool xgrad = fs_stage && lod == PCO_LOD_MODE_GRADIENTS && !tao && !arr &&
-                         (cube || getenv("G4P_SMPGRAD2D"));
+                         (cube || g4p_opt(SMPGRAD2D));
       if (cube && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX) ||
                    (e->shader->stage == MESA_SHADER_FRAGMENT && lod != PCO_LOD_MODE_NORMAL &&
                     lod != PCO_LOD_MODE_REPLACE && !xbias && !xgrad) ||
                    (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_REPLACE && !xbias && !xgrad) || tao || arr ||
                    dim != PCO_DIM_3D)) {
-         if (getenv("G4P_SMPDBG"))
+         if (g4p_opt(SMPDBG))
             mesa_loge("smp cube refused: stage %d dim %u lod %u tao %d arr %d", e->shader->stage, dim, lod, tao, arr);
          SMP_FAIL();
       }
@@ -1901,21 +1902,21 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                   dim != PCO_DIM_2D ||
                   (lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE) ||
                   coords + 5 > APPLE_MAX_REG + 1)) {
-         if (getenv("G4P_SMPDBG"))
+         if (g4p_opt(SMPDBG))
             mesa_loge("smp tao refused: stage %d dim %u lod %u coords r%u", e->shader->stage, dim, lod, coords);
          SMP_FAIL();
       }
       if (tao)
          e->max_temp = MAX2(e->max_temp, coords + 5);
       if (!ref_const(instr->src[5], &k) || !k || k > 4 || tex == ~0U || tex % 4 || tex > 0x7c || smp == ~0U ||
-          smp % 4 || smp > (getenv("G4P_SMP44") ? 44u : 60u) || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
+          smp % 4 || smp > (g4p_opt(SMP44) ? 44u : 60u) || coords > APPLE_MAX_REG || r + 4 > APPLE_MAX_REG + 1 ||
           (!pco_ref_is_null(group_src(igrp, instr->src[4])) && lod != PCO_LOD_MODE_BIAS) ||
           (dim != PCO_DIM_2D && dim != PCO_DIM_3D) ||
           (lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_BIAS && lod != PCO_LOD_MODE_REPLACE && !xgrad) ||
           (xgrad && coords + (cube || dim == PCO_DIM_3D ? 9 : 6) > APPLE_MAX_REG + 1) ||
           pco_instr_get_mod(instr, PCO_OP_MOD_PROJ) ||
           pco_instr_get_mod(instr, PCO_OP_MOD_INTEGER) || pco_instr_get_mod(instr, PCO_OP_MOD_F16)) {
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("pco/apple: smp refused: stage %d chans %u tex sh%u smp sh%u coords r%u dst r%u dim %u lod %u "
                       "lod src %d proj %u int %u f16 %u", e->shader->stage, ref_const(instr->src[5], &k) ? k : 99, tex,
                       smp, coords, r, dim, lod, !pco_ref_is_null(group_src(igrp, instr->src[4])),
@@ -1965,7 +1966,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * null descriptor and lost the job, where refused they failed
        */
       if (vtx && tao && e->nscratch + 4 > APPLE_MAX_REG + 1 && e->shader->stage == MESA_SHADER_COMPUTE &&
-          getenv("G4P_TAOINPLACE")) {
+          g4p_opt(TAOINPLACE)) {
          /*
           * no four scratch registers (compute programs short of registers: Vulkan robustness2 2d_array.comp): the
           * address moved down over the level in the coordinate vector itself (built for the sample, dead after)
@@ -2081,7 +2082,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          e->max_temp = MAX2(e->max_temp, lsc + 1);
          rs = lsc;
       }
-      if (getenv("G4P_WSIDBG") && (rs > APPLE_MAX_REG || !dst))
+      if (g4p_opt(WSIDBG) && (rs > APPLE_MAX_REG || !dst))
          mesa_loge("pco/apple: unpck source r%u (shared %u, scratch %u) dst %04x", rs, shs, e->nscratch, dst);
       if (fmt == PCO_PCK_FMT_F16F16 && dst && rs <= APPLE_MAX_REG && igrp->hdr.rpt <= 2 &&
           !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
@@ -2112,7 +2113,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       if (rs == ~0U && e->fs && e->pos_reg && pco_ref_is_reg(ps) && pco_ref_get_reg_class(ps) == PCO_REG_CLASS_SPEC &&
           (pco_ref_get_reg_index(ps) == PCO_SR_X_P || pco_ref_get_reg_index(ps) == PCO_SR_Y_P))
          rs = e->pos_reg + (pco_ref_get_reg_index(ps) == PCO_SR_Y_P);
-      if (getenv("G4P_WSIDBG"))
+      if (g4p_opt(WSIDBG))
          mesa_loge("pco/apple: pck fmt %u rpt %u dst %04x class %d chans %u roundzero %u scale %u src class %d index %u", fmt,
                    igrp->hdr.rpt, dst, pco_ref_is_reg(igrp->dests.w[0]) ? (int)pco_ref_get_reg_class(igrp->dests.w[0]) : -1,
                    pco_ref_get_chans(igrp->srcs.s[2]),
@@ -2182,12 +2183,12 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        */
       const unsigned nh = MAX2(igrp->hdr.rpt, 1u);
       if (pco_instr_get_mod(instr, PCO_OP_MOD_PCK_FMT) != PCO_PCK_FMT_F16F16 ||
-          nh > 2 || (pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && !getenv("G4P_F16")) ||
+          nh > 2 || (pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && !g4p_opt(F16)) ||
           pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) || !dst || rs + nh - 1 > APPLE_MAX_REG ||
           pco_ref_get_chans(igrp->srcs.s[2]) < nh)
          return false;
       /* halves: dest word 0x?3xx | 2d (+1 for the high half), the 16-bit index of the 32-bit register d */
-      if (getenv("G4P_PCKDELAY") && e->nscratch <= APPLE_MAX_REG) {
+      if (g4p_opt(PCKDELAY) && e->nscratch <= APPLE_MAX_REG) {
          /* experiment (9.64): one unrelated instruction between the producer and the pack */
          enc_mov_imm(e, reg_word(e, e->nscratch), 0);
          e->max_temp = MAX2(e->max_temp, e->nscratch + 1);
@@ -2231,7 +2232,7 @@ static bool enc_mem_home(struct apple_enc *e, pco_igrp *igrp, unsigned ms, unsig
    for (unsigned k = 0; k < 2; k++) /* an index register's copy in r0..r2 would be overwritten */
       ok &= !(e->idx_val[k] && e->idx_val[k] - 1 < 3);
    if (!ok) {
-      if (getenv("G4P_WSIDBG"))
+      if (g4p_opt(WSIDBG))
          mesa_loge("pco/apple: memory home move refused: slot %d / %d, register r%d, rpt %u", (int)ms, (int)md, (int)v,
                    igrp->hdr.rpt);
       unsupported(e, "memory home move", 0);
@@ -2254,7 +2255,7 @@ static bool enc_mem_home(struct apple_enc *e, pco_igrp *igrp, unsigned ms, unsig
    }
    EMIT(e, 0x004d);
    /* G4P_MHWAITALL=1 (experiment, 2026-12-05): every wait group after a memory home move (store ordering) */
-   for (unsigned g = 1; g < 8 && getenv("G4P_MHWAITALL"); g++)
+   for (unsigned g = 1; g < 8 && g4p_opt(MHWAITALL); g++)
       EMIT(e, (uint16_t)(0x004d | g << 9));
    e->kmask &= ~7ull;
    e->max_temp = MAX2(e->max_temp, MAX2(e->mem_base + 2, v + 1));
@@ -2639,7 +2640,7 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
    e->max_temp = MAX2(e->max_temp, MAX2(nxt, MAX2(tt == ~0U ? 0 : tt, cmpd) + 1));
    const unsigned first = inv ? regy : regx, second = inv ? regx : regy;
    const unsigned ca = swap ? regb : rega, cb = swap ? rega : regb;
-   if (getenv("G4P_SELDBG"))
+   if (g4p_opt(SELDBG))
       mesa_loge("pco/apple: select type %u cond %u (as %u) unary %d za %d zb %d op %04x swap %d inv %d a r%u b r%u x r%u "
                 "y r%u", type, cond, c, unary, za, zb, op, swap, inv, rega, regb, regx, regy);
    if (e->fs) {
@@ -2650,7 +2651,7 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
        * the compare-write wrote D), then copied to the destination.
        */
       const unsigned code = op & 0xff;
-      if (getenv("G4P_WSIDBG"))
+      if (g4p_opt(WSIDBG))
          mesa_logi("pco/apple: fragment select pair code %02x", code);
       /*
        * in this form code 5d is a > b, strict (brkosebay's FGT): glmark2 terrain's step() was wrong where the operands
@@ -2678,7 +2679,7 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
       return true;
    }
-   if (e->fs || (!e->cs && getenv("G4P_VSMASK"))) {
+   if (e->fs || (!e->cs && g4p_opt(VSMASK))) {
       /*
        * fragment: the predicated move does not take in fragment programs (9.47); the mask does: t = second;
        * compare; push (the predicate lanes); t = first; pop
@@ -2796,7 +2797,7 @@ static bool enc_depthf_group(struct apple_enc *e, pco_igrp *igrp)
     * first. G4P_NODEPTHFCONST=1: refused as before.
     */
    uint32_t kv;
-   if (r == ~0U && !getenv("G4P_NODEPTHFCONST")) {
+   if (r == ~0U && !g4p_opt(NODEPTHFCONST)) {
       const pco_ref ks = pco_ref_is_reg(group_src(igrp, be->src[1])) ? group_src(igrp, be->src[1]) : igrp->srcs.s[0];
       if (pco_ref_is_reg(ks) && pco_ref_get_reg_class(ks) == PCO_REG_CLASS_CONST && !ref_has_mods(ks) &&
           pco_const_reg_value(pco_ref_get_reg_index(ks), &kv)) {
@@ -2877,7 +2878,7 @@ static void enc_jump_back(struct apple_enc *e, unsigned start);
  */
 static unsigned shm_doublings(void)
 {
-   return getenv("G4P_SHMDW") ? 0 : getenv("G4P_SHMX4") ? 2 : 1;
+   return g4p_opt(SHMDW) ? 0 : g4p_opt(SHMX4) ? 2 : 1;
 }
 
 /* whether a shader holds a shared-memory atomic group (pco's iadd32 / xchg / cmpxchg / min / max / logical .atomic) */
@@ -3143,7 +3144,7 @@ static bool enc_tgbarrier(struct apple_enc *e)
       return false;
    if (tasks == 1) /* not reached (pco removes barriers of one task), but harmless: lanes of a task run together */
       return true;
-   if (getenv("G4P_TGBARPROBE")) {
+   if (g4p_opt(TGBARPROBE)) {
       /*
        * 2026-12-02: a probe that cannot hang (no loop, no sleep): lane 0 of each task makes one LL / SC arrival on
        * the barrier word, then reads the word back (plain 1516 load, as Apple's msread kernel), and stores what it
@@ -3168,7 +3169,7 @@ static bool enc_tgbarrier(struct apple_enc *e)
       EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
       EMIT(e, 0x004d);
       enc_alu2(e, REG(px), CS_LID, CS_LID, ALU_OR);
-      if (!getenv("G4P_TGBARNORESV")) { /* cs-v4: the shader's t[] starts after the reserved words (pco_nir_sync.c) */
+      if (!g4p_opt(TGBARNORESV)) { /* cs-v4: the shader's t[] starts after the reserved words (pco_nir_sync.c) */
          enc_mov_imm(e, REG(py), form == 2 ? 4 : 2);
          enc_alu2(e, REG(px), px, py, ALU_IADD);
       }
@@ -3179,7 +3180,7 @@ static bool enc_tgbarrier(struct apple_enc *e)
       enc_alu2(e, REG(px), px, py, ALU_IADD);
       EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * pq), (uint16_t)(0x8000 | 2 * px), 0x004d);
       /* then G4P_TGBARPROBE more plain reads in a row (no branch), the last one stored at lid + 2 */
-      const unsigned nrd = MIN2((unsigned)atoi(getenv("G4P_TGBARPROBE")), 512);
+      const unsigned nrd = MIN2((unsigned)atoi(g4p_opt(TGBARPROBE)), 512);
       for (unsigned k = 0; k < nrd; k++) {
          EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
          EMIT(e, 0x004d);
@@ -3246,10 +3247,10 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
    }
    if (enc_discard_group(e, igrp) || enc_depthf_group(e, igrp) || enc_minmax_group(e, igrp) || enc_movc_group(e, igrp) || enc_dual_move_group(e, igrp))
       return;
-   if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && getenv("G4P_WSIDBG"))
+   if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && g4p_opt(WSIDBG))
       mesa_loge("pco/apple: select not encoded: fs %d fs_mask %u nscratch %u grp_scratch %u dst %04x", e->fs,
                 e->fs_mask, e->nscratch, e->grp_scratch, dst_word(e, igrp->dests.w[0]));
-   if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && getenv("G4P_SELDBG")) {
+   if (igrp->instrs[PCO_OP_PHASE_2_MOV] && igrp->instrs[PCO_OP_PHASE_2_MOV]->op == PCO_OP_MOVC && g4p_opt(SELDBG)) {
       const pco_instr *tt = igrp->instrs[PCO_OP_PHASE_2_TST], *mm = igrp->instrs[PCO_OP_PHASE_2_MOV];
       for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++)
          if (igrp->instrs[ph])
@@ -3356,7 +3357,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                for (unsigned k = 0; k < shm_doublings(); k++)
                   enc_alu2(e, REG(a), a, a, ALU_IADD);
                unsigned aw = a;
-               if (getenv("G4P_SHMR4")) { /* experiment: the corpus words with the address in r4 */
+               if (g4p_opt(SHMR4)) { /* experiment: the corpus words with the address in r4 */
                   enc_alu2(e, REG(4), a, a, ALU_OR);
                   aw = 4;
                }
@@ -3367,7 +3368,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                      return;
                   }
                   EMIT(e, 0x1514, (uint16_t)(0x0500 | 2 * dv),
-                       (uint16_t)(0x8000 | 2 * aw | (getenv("G4P_SHMHI") ? 1 : 0)), 0x004d);
+                       (uint16_t)(0x8000 | 2 * aw | (g4p_opt(SHMHI) ? 1 : 0)), 0x004d);
                } else {
                   const unsigned d = hw_reg(e, dr);
                   if (d == ~0U || d > APPLE_MAX_REG) {
@@ -3376,7 +3377,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   }
                   e->max_temp = MAX2(e->max_temp, d + 1);
                   EMIT(e, 0x1515, (uint16_t)(0x0500 | 2 * d),
-                       (uint16_t)(getenv("G4P_SHMFMTL") ? (0x0001 | aw << 2) : (2 * aw)), 0x024d);
+                       (uint16_t)(g4p_opt(SHMFMTL) ? (0x0001 | aw << 2) : (2 * aw)), 0x024d);
                }
                if (e->failed)
                   return;
@@ -3454,9 +3455,9 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             return;
          }
          if (igrp->hdr.end && e->shader->stage == MESA_SHADER_FRAGMENT) {
-            if (getenv("G4P_TAP") && !e->shader->is_internal) {
+            if (g4p_opt(TAP) && !e->shader->is_internal) {
                /* debug (9.64): the outputs replaced by hardware register G4P_TAP as f16 (all four channels) */
-               unsigned t = atoi(getenv("G4P_TAP"));
+               unsigned t = atoi(g4p_opt(TAP));
                if (t > APPLE_MAX_REG && t < 128 && e->nscratch <= APPLE_MAX_REG) {
                   enc_home_read(e, reg_word(e, e->nscratch), t);
                   t = e->nscratch;
@@ -3531,7 +3532,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                   const unsigned rb = src_to_reg(e, b, sc);
                   if (rb <= APPLE_MAX_REG) {
                      e->max_temp = MAX2(e->max_temp, rb == sc ? sc + 1 : sc);
-                     if (getenv("G4P_WSIDBG"))
+                     if (g4p_opt(WSIDBG))
                         mesa_logi("pco/apple: literal %s %08x fs %d", instr->op == PCO_OP_FADD ? "fadd" : "fmul", kv, e->fs);
                      enc_alu_lit(e, dst, kv, rb, (instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat, negb);
                      break;
@@ -3580,7 +3581,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
             if (r[i] == sc)
                sc++;
             if (r[i] == ~0U) {
-               if (getenv("G4P_WSIDBG")) {
+               if (g4p_opt(WSIDBG)) {
                   const pco_ref q = group_src(igrp, instr->src[i]);
                   mesa_loge("pco/apple: alu source %u: type %u class %u index %u mods %u%u%u%u%u elem %x scratch %u", i,
                             q.type, pco_ref_is_reg(q) ? pco_ref_get_reg_class(q) : 99,
@@ -3728,7 +3729,7 @@ static void enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
           */
          if (igrp->hdr.end && e->fs) {
             if (e->fs_noout && !e->tile_loaded) {
-               EMIT(e, !getenv("G4P_TILELD2") ? (uint16_t)((e->emit_word & 0xf000) | 0x11c) : 0x211c, 0x2900, 0x0200,
+               EMIT(e, !g4p_opt(TILELD2) ? (uint16_t)((e->emit_word & 0xf000) | 0x11c) : 0x211c, 0x2900, 0x0200,
                     0x004d);
                e->tile_loaded = true;
             }
@@ -4133,7 +4134,7 @@ static void enc_skip_patch(struct apple_enc *e, unsigned at)
  */
 static unsigned apple_if_depth_max(bool cs)
 {
-   const char *v = getenv("G4P_IFDEPTH");
+   const char *v = g4p_opt(IFDEPTH);
    return v ? (unsigned)atoi(v) : cs ? 24 : 7;
 }
 
@@ -4244,7 +4245,7 @@ static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
     * descriptorset_random frag: scratch from r29, the previous group had taken up to r31: "fragment control-flow
     * scratch (32)". G4P_CFSCRATCHOLD=1: as before.
     */
-   if (!e->ring_blocks && !e->cs && !getenv("G4P_CFSCRATCHOLD")) {
+   if (!e->ring_blocks && !e->cs && !g4p_opt(CFSCRATCHOLD)) {
       unsigned b = e->grp_scratch;
       while (c != ~0U && (b == c || b + 1 == c))
          b++;
@@ -4254,7 +4255,7 @@ static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
 
    e->cf_borrow = 0;
    if (sc + 2 > APPLE_MAX_REG + 1) {
-      if (getenv("G4P_CFBORROW")) {
+      if (g4p_opt(CFBORROW)) {
          for (unsigned r = APPLE_MAX_REG - 1; r >= 1; r--) {
             bool skip = false;
             for (unsigned q = r; q <= r + 1 && !skip; q++)
@@ -4482,7 +4483,7 @@ static void enc_cf_list(struct apple_enc *e, struct list_head *list, unsigned sc
                if (pco_ref_is_idx_reg(r) &&
                    (r.reg_class == PCO_REG_CLASS_SHARED || r.reg_class == PCO_REG_CLASS_COEFF) &&
                    r.idx_reg.num < 2 && idxv[r.idx_reg.num] &&
-                   (getenv("G4P_SH512") || r.idx_reg.offset + idxk[r.idx_reg.num] < 256)) {
+                   (g4p_opt(SH512) || r.idx_reg.offset + idxk[r.idx_reg.num] < 256)) {
                   pco_ref d = pco_ref_hwreg(r.idx_reg.offset + idxk[r.idx_reg.num], r.reg_class);
                   d.chans = r.chans;
                   d.flr = r.flr, d.abs = r.abs, d.neg = r.neg, d.oneminus = r.oneminus, d.clamp = r.clamp;
@@ -4700,7 +4701,7 @@ static bool apple_map_homes(struct apple_enc *e, pco_shader *shader, unsigned ca
       free(slot_until);
    }
    e->home_mapped = true;
-   if (getenv("G4P_WSIDBG") && nidx > PCO_APPLE_MAX_HOMES)
+   if (g4p_opt(WSIDBG) && nidx > PCO_APPLE_MAX_HOMES)
       mesa_loge("pco/apple: %u home indices share %u registers above r31", nidx, e->nhomes);
    return true;
 }
@@ -4797,7 +4798,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
                used |= BITFIELD_RANGE(start, regs);
          }
       }
-      if (ntargets > 1 && !mrt2 && !shader->is_internal && !getenv("G4P_MRT")) {
+      if (ntargets > 1 && !mrt2 && !shader->is_internal && !g4p_opt(MRT)) {
          for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
             if (shader->data.fs.outputs[i].count)
                mesa_loge("pco/apple: output %u: start %u count %u format %s (%u regs)", i - FRAG_RESULT_DATA0,
@@ -4807,11 +4808,11 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          mesa_loge("pco/apple: %u colour targets: not encodable yet (one only)", ntargets);
          e.failed = true;
       }
-      if (getenv("G4P_EMIT2"))
+      if (g4p_opt(EMIT2))
          npo = 2;
       e.emit_word = (uint16_t)(npo << 12 | 0x11c);
    }
-   e.home_skip = getenv("G4P_HOMESKIP") ? atoi(getenv("G4P_HOMESKIP")) : 0;
+   e.home_skip = g4p_opt(HOMESKIP) ? atoi(g4p_opt(HOMESKIP)) : 0;
    /*
     * 2026-12-01: compute homes that do not fit the registers go to memory (mapped again below, once the registers
     * left above the scratch are known). 81 homes + 38 memory words hung robustness2 on the phone (2026-12-01); with
@@ -4821,9 +4822,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
     * (tools: compare against the all-register encoding).
     */
    bool mem_homes = false;
-   const bool mem_ok = e.cs && !getenv("G4P_NOMEMHOMES") && !getenv("G4P_NOHOMEREUSE");
-   if (shader->data.common.spilled_temps && !getenv("G4P_NOHOMEREUSE")) {
-      if (mem_ok && getenv("G4P_MEMHOMECAP"))
+   const bool mem_ok = e.cs && !g4p_opt(NOMEMHOMES) && !g4p_opt(NOHOMEREUSE);
+   if (shader->data.common.spilled_temps && !g4p_opt(NOHOMEREUSE)) {
+      if (mem_ok && g4p_opt(MEMHOMECAP))
          mem_homes = true;
       else if (!apple_map_homes(&e, shader, PCO_APPLE_MAX_HOMES, false)) {
          if (mem_ok)
@@ -4833,7 +4834,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       }
    }
    if (e.cs) {
-      if (getenv("G4P_REGDBG"))
+      if (g4p_opt(REGDBG))
          mesa_loge("pco/apple: compute: nscratch %u nvtx %u temps %u spilled %u", e.nscratch, e.nvtx,
                    shader->data.common.temps, shader->data.common.spilled_temps);
       e.nscratch = CS_TEMPS + (e.nscratch - e.nvtx);
@@ -4870,7 +4871,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          cur_igrp = NULL; /* no group yet (a previous shader's would be printed) */
          unsupported(&e, "compute frame mask register above r31", e.cs_scratch - 1);
       }
-      if (getenv("G4P_REGDBG"))
+      if (g4p_opt(REGDBG))
          mesa_loge("pco/apple: compute: frame %d, mask register r%u", e.cs_frame, e.cs_scratch - 1);
    }
    e.fs = shader->stage == MESA_SHADER_FRAGMENT;
@@ -4886,7 +4887,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
             fs_base = MAX2(fs_base, o->start + o->count);
       }
       fs_base = MIN2(fs_base, FS_TEMPS);
-      if (getenv("G4P_FSBASE8"))
+      if (g4p_opt(FSBASE8))
          fs_base = FS_TEMPS;
       e.nscratch = fs_base + (e.nscratch - e.nvtx);
       e.nvtx = fs_base;
@@ -4966,12 +4967,12 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        * destinations, the disassembler reads it as a flag) or the instance allocation is limited is open.
        * G4P_MEMREGS=n: the register ceiling (128 = the 2026-12-01 layout).
        */
-      const unsigned regmax = MIN2(getenv("G4P_MEMREGS") ? (unsigned)atoi(getenv("G4P_MEMREGS")) : 64u, 128u);
+      const unsigned regmax = MIN2(g4p_opt(MEMREGS) ? (unsigned)atoi(g4p_opt(MEMREGS)) : 64u, 128u);
       e.mem_regmax = regmax;
       const pco_range *si = &shader->data.common.spill_info;
       unsigned cap = 32 + e.home_skip + 2 + 6 < regmax ? regmax - (32 + e.home_skip + 2 + 6) : 0;
-      if (getenv("G4P_MEMHOMECAP"))
-         cap = MIN2(cap, (unsigned)atoi(getenv("G4P_MEMHOMECAP")));
+      if (g4p_opt(MEMHOMECAP))
+         cap = MIN2(cap, (unsigned)atoi(g4p_opt(MEMHOMECAP)));
       if (si->count < 2 || si->start + 1 >= 256 || !apple_map_homes(&e, shader, cap, true)) {
          mesa_loge("pco/apple: home reuse failed: more than %u values live above r31 at once (memory homes: spill info "
                    "%u+%u)", cap, si->start, si->count);
@@ -4980,12 +4981,12 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          e.mem_base = 32 + e.home_skip + e.nhomes;
          e.nhomes += 2;
          e.max_temp = MAX2(e.max_temp, e.mem_base + 2);
-         if (getenv("G4P_WSIDBG") || getenv("G4P_REGDBG"))
+         if (g4p_opt(WSIDBG) || g4p_opt(REGDBG))
             mesa_loge("pco/apple: compute: %u home registers from r%u, %u words in memory per invocation (address in r%u, "
                       "ceiling r%u)", e.nhomes - 2, 32 + e.home_skip, e.mem_slots, e.mem_base, regmax - 1);
       }
    }
-   if (getenv("G4P_REGDBG"))
+   if (g4p_opt(REGDBG))
       mesa_loge("pco/apple: stage %d: nvtx %u, ring %u x %u, group scratch from r%u, RA temps %u, homes from r%u", shader->stage,
                 e.nvtx, e.ring_base, e.ring_blocks, e.nscratch, shader->data.common.temps, 32 + e.home_skip);
    if (!e.cs && 32 + e.home_skip + (e.home_mapped ? e.nhomes : MIN2(shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES)) > 128)
@@ -4998,7 +4999,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          e.failed = true;
       }
       e.max_temp = MAX2(e.max_temp, e.vin_home + e.vin_total - PCO_APPLE_VIN_KEEP);
-      if (getenv("G4P_REGDBG"))
+      if (g4p_opt(REGDBG))
          mesa_loge("pco/apple: vertex inputs %u..%u relocated to r%u..", PCO_APPLE_VIN_KEEP, e.vin_total - 1, e.vin_home);
    }
 
@@ -5047,7 +5048,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        * input 12 went to vin_home = r32 before input 32 was read there, so inputs 32.. read inputs 12.. (a8diff:
        * GLES3 transform_feedback.* with 33+ input registers, o30 = vi12 instead of vi32). G4P_VINUP=1: upwards.
        */
-      if (getenv("G4P_VINUP")) {
+      if (g4p_opt(VINUP)) {
          for (unsigned i = PCO_APPLE_VIN_KEEP; e.vin_home && i < e.vin_total; i++)
             enc_alu2_wide(&e, reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP), i, i, ALU_OR);
       } else {
@@ -5146,9 +5147,9 @@ stand_in:
    }
    /* the registers the program uses, for the USC allocation */
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);
-   if (getenv("G4P_MINTEMPS") && shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal) /* experiment: pad the allocation */
-      shader->data.common.temps = MAX2(shader->data.common.temps, (unsigned)atoi(getenv("G4P_MINTEMPS")));
-   if (getenv("G4P_REGDBG"))
+   if (g4p_opt(MINTEMPS) && shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal) /* experiment: pad the allocation */
+      shader->data.common.temps = MAX2(shader->data.common.temps, (unsigned)atoi(g4p_opt(MINTEMPS)));
+   if (g4p_opt(REGDBG))
       mesa_loge("pco/apple: stage %d uses %u registers (highest home r%u)", shader->stage, shader->data.common.temps,
                 e.home_mapped ? 31 + e.nhomes : 0);
    /* fragment shaders: with 0 temporaries the pixel task does not run; iOS's kicks allocate 8 (9.27) */
@@ -5161,7 +5162,7 @@ stand_in:
     * G4P_CODEDUMP=FILE: append the program as a JSON line {"name", "stage", "usc": hex}, the format of the iOS
     * capture corpus, for tools/g4pisa/a8isa.py (our encodings checked against Apple's)
     */
-   const char *dump = getenv("G4P_CODEDUMP");
+   const char *dump = g4p_opt(CODEDUMP);
    if (dump) {
       /* one write() per line on an O_APPEND file: Zink compiles on several threads, stdio lines interleaved */
       const char *nm = shader->name ? shader->name : "?";
@@ -5192,7 +5193,7 @@ stand_in:
          }
          /* G4P_CODEDUMP_MARK=1: the program's sequence number on stderr, so a log interleaving the test's case names
           * maps each dump line to its case (tools/g4pisa/casemap.py) */
-         if (getenv("G4P_CODEDUMP_MARK"))
+         if (g4p_opt(CODEDUMP_MARK))
             fprintf(stderr, "g4p codedump %d.%u\n", (int)getpid(), seq);
          free(line);
       }

@@ -31,6 +31,7 @@
 #include "vk_util.h"
 #include "nir/nir_format_convert.h"
 #include "util/format/u_format.h"
+#include "common/pvr_apple_options.h"
 
 /*
  * Driver kernels
@@ -378,7 +379,7 @@ static void pvr_poly_specialise(nir_shader *nir, nir_def *params, const struct p
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(progress, nir, nir_shader_intrinsics_pass, pvr_poly_specialise_load, nir_metadata_control_flow, &st);
-   if (getenv("G4P_POLYDBG"))
+   if (g4p_opt(POLYDBG))
       mesa_loge("g4p poly: kernel %s: mode %u partitioning %u points %u%s", nir->info.name, spec->mode,
                 spec->partitioning, spec->points, progress ? "" : " (no field reads found)");
    NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -412,7 +413,7 @@ static bool pvr_poly_build_spirv(nir_builder *b, const struct pvr_poly_kernel *k
     * the tessellators' loops stay loops (G4P_POLYUNROLL=1: unrolled): unrolled, the quad tessellator's edge loops
     * repeat the stitching code (2026-12-04, writing pass, integer: 379 -> 330 spills, 463 -> 433 KB, 48 -> 31 s)
     */
-   if (!getenv("G4P_POLYUNROLL")) {
+   if (!g4p_opt(POLYUNROLL)) {
       nir_foreach_function_impl (impl, nir) {
          nir_foreach_block (block, impl) {
             nir_cf_node *parent = block->cf_node.parent;
@@ -518,7 +519,7 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const struct pvr_poly_kernel_s
    bool compute = true;
    NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, pvr_poly_lower_sysvals, nir_metadata_control_flow, &compute);
    pvr_poly_lower_memory(b.shader);
-   if (getenv("G4P_POLYNIRDUMP"))
+   if (g4p_opt(POLYNIRDUMP))
       nir_print_shader(b.shader, stderr);
    return b.shader;
 }
@@ -667,7 +668,7 @@ static bool pvr_poly_lower_vs_input(nir_builder *b, nir_intrinsic_instr *intr, v
    nir_def *stride_pc = pvr_poly_load_pc(b, 32, PVR_POLY_PC_VBO_STRIDE + 4 * (s->slot[binding] - 1));
    const unsigned comp = nir_intrinsic_component(intr);
    const unsigned nc = intr->def.num_components;
-   const bool plain = fmt != PIPE_FORMAT_NONE && !getenv("G4P_POLY_RAWVBO") &&
+   const bool plain = fmt != PIPE_FORMAT_NONE && !g4p_opt(POLY_RAWVBO) &&
                       (util_format_description(fmt)->layout == UTIL_FORMAT_LAYOUT_PLAIN ||
                        fmt == PIPE_FORMAT_R11G11B10_FLOAT || fmt == PIPE_FORMAT_R9G9B9E5_FLOAT) &&
                       comp + nc <= 4;
@@ -1225,7 +1226,7 @@ gl_varying_slot pvr_poly_link_fs_layer(nir_shader *rast, nir_shader *fs)
    if (!nir_find_variable_with_location(fs, nir_var_system_value, SYSTEM_VALUE_LAYER_ID) &&
        !BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_LAYER_ID) && !pvr_poly_reads_layer_id(fs))
       return VARYING_SLOT_MAX;
-   const bool dbg = getenv("G4P_LAYERDBG") != NULL;
+   const bool dbg = g4p_opt(LAYERDBG) != NULL;
    /*
     * 2026-12-07: the FS reads the render's layer from its own push constants (PVR_POLY_PC_LAYER, rewritten before
     * each replayed render as the rast VS's): a layered GS draws one layer a render, so the FS's gl_Layer is that
@@ -1235,7 +1236,7 @@ gl_varying_slot pvr_poly_link_fs_layer(nir_shader *rast, nir_shader *fs)
     * a high / low float pair, apple_split_int_flat). Costs the FS the push constants up to PVR_POLY_PC_LAYER in
     * shared registers.
     */
-   if (!getenv("G4P_FSLAYERVAR")) {
+   if (!g4p_opt(FSLAYERVAR)) {
       NIR_PASS(_, fs, nir_lower_system_values);
       NIR_PASS(_, fs, nir_shader_intrinsics_pass, pvr_poly_fs_layer_pc, nir_metadata_control_flow, NULL);
       nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
@@ -1619,10 +1620,10 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    if (tes && !gs) {
       nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
       /* G4P_TESPASSALL=1 (test): the passthrough GS behind every TES */
-      if (tes->info.writes_memory || pvr_poly_force_tes_passthrough || getenv("G4P_TESPASSALL")) {
+      if (tes->info.writes_memory || pvr_poly_force_tes_passthrough || g4p_opt(TESPASSALL)) {
          gs = pvr_poly_passthrough_gs_for(tes, tcs);
          gs_passthrough = true;
-         if (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG"))
+         if (g4p_opt(POLYDBG) || g4p_opt(WSIDBG))
             mesa_loge("g4p poly: the TES writes memory: a passthrough GS behind it (TES as compute)");
       }
    }
@@ -1809,7 +1810,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                prims += k >= (int)n ? k - ((int)n - 1) : 0;
             }
             ralloc_free(c);
-            if (getenv("G4P_POLYDBG"))
+            if (g4p_opt(POLYDBG))
                mesa_loge("g4p poly: GS xfb: %d primitives per invocation (invocations %u, streams %#x)", prims,
                          invocations, gs->info.gs.active_stream_mask);
             /* one stream (all emits counted together), one invocation */
@@ -1836,7 +1837,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
       }
 
       if (count) {
-         if (!getenv("G4P_GSKEEPWRITES"))
+         if (!g4p_opt(GSKEEPWRITES))
             pvr_poly_strip_user_writes(count);
          pvr_poly_make_compute(count, 1);
          pvr_poly_fold_static_state(count, &st);
@@ -1852,7 +1853,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          const gl_varying_slot slot = pvr_poly_primitive_id_slot(rast->info.outputs_written);
          const bool writes_prim_id = (rast->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) && slot != VARYING_SLOT_MAX;
 
-         if (!getenv("G4P_GSKEEPWRITES"))
+         if (!g4p_opt(GSKEEPWRITES))
             pvr_poly_strip_user_writes(rast);
          pvr_poly_move_primitive_id_output(rast, slot);
          NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);

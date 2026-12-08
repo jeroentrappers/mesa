@@ -21,6 +21,7 @@
 #include "pvr_common.h"
 #include "vk_format.h"
 #include "common/pvr_apple_mrt.h"
+#include "common/pvr_apple_options.h"
 
 struct pvr_device;
 
@@ -151,7 +152,7 @@ static inline bool pvr_apple_mrt_ok(const VkFormat *f, unsigned n, bool load)
 {
    unsigned regs = 0;
    /* loads of several targets: Mesa's load-op program (winsys), G4P_MRTLOAD=1 while untested */
-   if ((load && !getenv("G4P_MRTLOAD")) || n > 4)
+   if ((load && !g4p_opt(MRTLOAD)) || n > 4)
       return false;
    for (unsigned i = 0; i < n; i++) {
       if (!pvr_apple_mrt_regs(f[i]))

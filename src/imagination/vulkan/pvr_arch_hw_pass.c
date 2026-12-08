@@ -43,6 +43,7 @@
 #include "vk_alloc.h"
 #include "vk_format.h"
 #include "vk_log.h"
+#include "common/pvr_apple_options.h"
 
 struct pvr_render_int_subpass {
    /* Points to the input subpass. This is set to NULL when the subpass is
@@ -1279,7 +1280,7 @@ static VkResult pvr_close_render(const struct pvr_device *device,
             } else if (resolve_src->remaining_count == 0U) {
                eot_attach->resolve_type = PVR_RESOLVE_TYPE_PBE;
                hw_render->pbe_emits++;
-            } else if (pvr_apple_f16_outputs && !getenv("G4P_PBERESOLVE2")) {
+            } else if (pvr_apple_f16_outputs && !g4p_opt(PBERESOLVE2)) {
                /*
                 * apple-g4p (2026-11-30): the multisampled source is stored too: resolved by a transfer from it.
                 * Apple's 4x end of tile is captured resolving only (re/MSAA-A8.md); a store and a resolve emit in one

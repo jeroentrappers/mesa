@@ -54,6 +54,7 @@
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_util.h"
+#include "common/pvr_apple_options.h"
 
 uint32_t pvr_get_pbe_accum_format_size_in_bytes(VkFormat vk_format)
 {
@@ -797,7 +798,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
     * past the image: the slice was counted twice in the target address (pvr_arch_cmd_buffer.c pvr_setup_pbe_state),
     * the overrun corrupted the next buffer (a VDM stream).
     */
-   const bool apple_3drt_ok = (!getenv("G4P_3DRT8") || info->format == VK_FORMAT_R8G8B8A8_UNORM ||
+   const bool apple_3drt_ok = (!g4p_opt(3DRT8) || info->format == VK_FORMAT_R8G8B8A8_UNORM ||
                                info->format == VK_FORMAT_B8G8R8A8_UNORM || info->format == VK_FORMAT_R8G8B8A8_SRGB ||
                                info->format == VK_FORMAT_B8G8R8A8_SRGB ||
                                /* Zink's decoded ASTC / ETC 3D textures: RGBA8's layout */
@@ -910,7 +911,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       /* Default value is the minimum value found in all existing cores. */
       /* apple-g4p: one sample only (see pvr_physical_device.c, 9.69) */
       const uint32_t max_multisample =
-         pdevice->ws->features.apple_usc && getenv("G4P_NOMSAA") ? 1
+         pdevice->ws->features.apple_usc && g4p_opt(NOMSAA) ? 1
                                                                : PVR_GET_FEATURE_VALUE(&pdevice->dev_info, max_multisample, 4);
 
       /*
@@ -992,7 +993,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    return VK_SUCCESS;
 
 err_unsupported_format:
-   if (getenv("G4P_FMTDBG")) /* apple-g4p (9.69): which image shapes are refused */
+   if (g4p_opt(FMTDBG)) /* apple-g4p (9.69): which image shapes are refused */
       mesa_loge("g4p: image format %d type %d tiling %d usage %#x flags %#x: not supported", info->format, info->type,
                 info->tiling, info->usage, info->flags);
    /* From the Vulkan 1.0.42 spec:

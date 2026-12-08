@@ -55,6 +55,7 @@
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_sync.h"
+#include "common/pvr_apple_options.h"
 
 #define PVR_TRANSFER_MAX_PASSES 10U
 #define PVR_TRANSFER_MAX_CLIP_RECTS 4U
@@ -6075,18 +6076,6 @@ static uint64_t apple_texel3(const struct pvr_transfer_cmd_surface *surf, uint32
 }
 
 
-/*
- * apple-g4p (2026-12-03): environment switches read once (apple_texel() runs per texel: two getenv() scans of the whole
- * environment for each, on a 1024x1024 transfer about two million; tools/glperf upload 18.8 MB/s)
- */
-static bool apple_env_once(const char *name, int *cache)
-{
-   if (*cache < 0)
-      *cache = getenv(name) != NULL;
-   return *cache;
-}
-static int apple_env_3dslices = -1, apple_env_twxy = -1;
-
 /* the 16 low bits of v moved to the even bit positions (Morton interleave) */
 static inline uint64_t apple_spread16(uint32_t v)
 {
@@ -6100,7 +6089,7 @@ static inline uint64_t apple_spread16(uint32_t v)
 
 static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_t x, uint32_t y)
 {
-   if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !apple_env_once("G4P_3DSLICES", &apple_env_3dslices))
+   if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(3DSLICES))
       return apple_texel3(surf, x, y, (uint32_t)surf->z_position);
    /*
     * 2026-11-28: a multisampled (linear) surface keeps each pixel's samples next to each other in sample order,
@@ -6115,7 +6104,7 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
    /* the larger dimension's bits above the square part (from the unswapped coordinates: a tall image took x's) */
    const uint64_t extra = (uint64_t)(lw > lh ? x >> lm : y >> lm) << (2 * lm);
    /* the A8's order (9.69, g4pvk TRI=5: exact only so): y in the even bits; G4P_TWXY=1 the other way */
-   if (!apple_env_once("G4P_TWXY", &apple_env_twxy)) {
+   if (!g4p_opt(TWXY)) {
       const uint32_t t = x;
       x = y;
       y = t;
@@ -6128,7 +6117,7 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
 /* 2026-12-02: 3D sources whose slices the CPU blit can address from the pointer apple_surface_ptr() gave */
 static bool apple_texel_z_ok(const struct pvr_transfer_cmd_surface *surf)
 {
-   return (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_3DSLICES")) ||
+   return (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(3DSLICES)) ||
           (surf->mem_layout == PVR_MEMLAYOUT_LINEAR && surf->apple_z_set);
 }
 
@@ -6172,7 +6161,7 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
     * the whole surface must lie in the mapping (9.69: a surface larger than its buffer overwrote the heap next to a
     * mapping and zeroed the device's allocator under Zink)
     */
-   const bool t3m = t3 && !getenv("G4P_3DSLICES"); /* the measured 3D order: the whole level, apple_texel3() */
+   const bool t3m = t3 && !g4p_opt(3DSLICES); /* the measured 3D order: the whole level, apple_texel3() */
    const uint64_t extent = t3m ? apple_slice_texels(surf) * util_next_power_of_two(MAX2(surf->depth, 4)) * slot
                            : t3 ? apple_slice_texels(surf) * slot
                            : surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED
@@ -6183,7 +6172,7 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
    const uint64_t slice = t3m ? 0
                           : t3 ? (uint64_t)(uint32_t)surf->z_position * apple_slice_texels(surf) * slot
                           : surf->depth > 1 ? (uint64_t)(uint32_t)surf->z_position * surf->height * surf->stride * slot : 0;
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p xfer: va %" PRIx64 " ptr %p avail %" PRIu64 " extent %" PRIu64 " %ux%u stride %u bpp %u layout %d",
                 surf->dev_addr.addr, (void *)p, avail, extent, surf->width, surf->height, surf->stride, *bpp,
                 surf->mem_layout);
@@ -6231,11 +6220,11 @@ static const uint8_t *apple_stage_source(const struct pvr_transfer_cmd_surface *
  */
 static void apple_tex3d_probe(const struct pvr_transfer_cmd_surface *surf, uint8_t *dst, uint32_t bpp)
 {
-   if (!getenv("G4P_TEX3DPROBE") || surf->mem_layout != PVR_MEMLAYOUT_3DTWIDDLED || bpp != 4 || !dst)
+   if (!g4p_opt(TEX3DPROBE) || surf->mem_layout != PVR_MEMLAYOUT_3DTWIDDLED || bpp != 4 || !dst)
       return;
    const uint64_t n = apple_slice_texels(surf);
    /* the measured order (apple_surface_ptr: the level's base): slice z's share of the indices at their own place */
-   const uint64_t at = getenv("G4P_3DSLICES") ? 0 : (uint64_t)(uint32_t)surf->z_position * n;
+   const uint64_t at = g4p_opt(3DSLICES) ? 0 : (uint64_t)(uint32_t)surf->z_position * n;
    for (uint64_t i = 0; i < n; i++) {
       const uint32_t v = (uint32_t)((uint64_t)(uint32_t)surf->z_position * n + i);
       memcpy(dst + (at + i) * 4, &v, 4);
@@ -6321,7 +6310,7 @@ static bool apple_addr_init(struct apple_addr *a, const struct pvr_transfer_cmd_
    a->lh = util_logbase2(h);
    a->lm = MIN2(a->lw, a->lh);
    a->m = a->lm >= 16 ? 0xffffu : (1u << a->lm) - 1;
-   a->xy = apple_env_once("G4P_TWXY", &apple_env_twxy);
+   a->xy = g4p_opt(TWXY) != NULL;
    return true;
 }
 
@@ -6355,7 +6344,7 @@ static inline void apple_copy_texel(uint8_t *d, const uint8_t *s, unsigned n)
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
    struct apple_dst_stage st = { 0 };
-   const int64_t t0 = getenv("G4P_XFERTIME") ? os_time_get_nano() : 0;
+   const int64_t t0 = g4p_opt(XFERTIME) ? os_time_get_nano() : 0;
    apple_t_src = apple_t_dstin = 0;
    const bool done = apple_cpu_transfer_staged(device, cmd, &st);
    const int64_t t1 = t0 ? os_time_get_nano() : 0;
@@ -6374,7 +6363,7 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
 static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pvr_transfer_cmd *cmd,
                                       struct apple_dst_stage *st)
 {
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p xfer: device %p flags %#x sources %u scissor %d,%d %ux%u", (void *)device, cmd->flags,
                 cmd->source_count, cmd->scissor.offset.x, cmd->scissor.offset.y, cmd->scissor.extent.width,
                 cmd->scissor.extent.height);
@@ -6434,7 +6423,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
          for (unsigned i = 0; i < 4; i++)
             c[i] = cmd->clear_color[i].ui;
          util_format_pack_rgba(dpf, texel, c, 1);
-      } else if (util_format_is_scaled(dpf) && !getenv("G4P_SCALEDCLEARF")) {
+      } else if (util_format_is_scaled(dpf) && !g4p_opt(SCALEDCLEARF)) {
          /*
           * 2026-12-02: USCALED / SSCALED clear values come as integers (the CTS gives them in uint32 / int32, its
           * channel class for scaled is integer, and checks the stored integers); G4P_SCALEDCLEARF=1: as floats
@@ -6476,7 +6465,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
     */
    const bool zs_dst = dpf == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && dbpp == 8, zs_src = spf == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && sbpp == 8;
    int zs_off = -1, zs_len = 0, zs_soff = 0;
-   if (getenv("G4P_ZSDBG"))
+   if (g4p_opt(ZSDBG))
       mesa_loge("g4p zs: %s -> %s, bpp %u -> %u, flags %#x", util_format_name(spf), util_format_name(dpf), sbpp, dbpp,
                 cmd->flags);
    if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) && zs_dst) {
@@ -6679,27 +6668,27 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                                       struct vk_sync *signal_sync)
 {
    if (ctx->device->ws->features.apple_usc && ctx->device->ws->ops->apple_cpu_ptr) {
-      if (getenv("G4P_SYNCDBG")) {
+      if (g4p_opt(SYNCDBG)) {
          volatile char probe;
          mesa_loge("g4p xfer: entry, stack %p device %p allocator free %p", (void *)&probe, (void *)ctx->device,
                    (void *)ctx->device->vk.alloc.pfnFree);
       }
       struct pvr_winsys_transfer_submit_info info = { .wait = wait_sync };
-      if (getenv("G4P_SYNCDBG"))
+      if (g4p_opt(SYNCDBG))
          mesa_loge("g4p xfer: info at %p size %zu, allocator free %p", (void *)&info, sizeof(info),
                    (void *)ctx->device->vk.alloc.pfnFree);
-      if (getenv("G4P_SYNCDBG"))
+      if (g4p_opt(SYNCDBG))
          mesa_loge("g4p layout (transfer): vk_device.alloc %zu pvr_device %zu vk_device %zu transfer_ctx.device %zu",
                    offsetof(struct vk_device, alloc), sizeof(struct pvr_device), sizeof(struct vk_device),
                    offsetof(struct pvr_transfer_ctx, device));
-      if (getenv("G4P_SYNCDBG"))
+      if (g4p_opt(SYNCDBG))
          mesa_loge("g4p xfer: before wait, ctx %p device %p allocator free %p", (void *)ctx, (void *)ctx->device,
                    (void *)ctx->device->vk.alloc.pfnFree);
       VkResult result = ctx->device->ws->ops->transfer_submit(ctx->ws_ctx, &info, &ctx->device->pdevice->dev_info,
                                                              NULL);
       if (result != VK_SUCCESS)
          return result;
-      if (getenv("G4P_SYNCDBG"))
+      if (g4p_opt(SYNCDBG))
          mesa_loge("g4p xfer: after wait, device allocator free %p", (void *)ctx->device->vk.alloc.pfnFree);
       list_for_each_entry (struct pvr_transfer_cmd, transfer_cmd, sub_cmd->transfer_cmds, link) {
          if (!apple_cpu_transfer(ctx->device, transfer_cmd))
@@ -6707,16 +6696,16 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                       transfer_cmd->flags, transfer_cmd->source_count,
                       transfer_cmd->source_count ? transfer_cmd->sources[0].surface.vk_format : 0,
                       transfer_cmd->dst.vk_format, transfer_cmd->dst.mem_layout);
-         if (getenv("G4P_WATCHVA")) { /* debug (9.69): which job changes 16 bytes at a GPU address */
+         if (g4p_opt(WATCHVA)) { /* debug (9.69): which job changes 16 bytes at a GPU address */
             uint64_t avail = 0;
-            const uint32_t *w = ctx->device->ws->ops->apple_cpu_ptr(ctx->device->ws, strtoull(getenv("G4P_WATCHVA"), NULL, 0), &avail);
+            const uint32_t *w = ctx->device->ws->ops->apple_cpu_ptr(ctx->device->ws, strtoull(g4p_opt(WATCHVA), NULL, 0), &avail);
             if (w && avail >= 16)
                mesa_loge("g4p watch: after CPU transfer to %#" PRIx64 " %ux%u z %d (fmt %d): %08x %08x %08x %08x",
                          transfer_cmd->dst.dev_addr.addr, transfer_cmd->dst.width, transfer_cmd->dst.height,
                          (int)transfer_cmd->dst.z_position, transfer_cmd->dst.vk_format, w[0], w[1], w[2], w[3]);
          }
       }
-      if (getenv("G4P_SYNCDBG"))
+      if (g4p_opt(SYNCDBG))
          mesa_loge("g4p xfer: after CPU work, device allocator free %p", (void *)ctx->device->vk.alloc.pfnFree);
       info.wait = NULL;
       return ctx->device->ws->ops->transfer_submit(ctx->ws_ctx, &info, &ctx->device->pdevice->dev_info,
@@ -6795,13 +6784,13 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
    struct pvr_winsys *ws = device->ws;
    for (uint32_t i = 0; i < job->apple_tbcopy_count; i++) {
       const struct pvr_apple_tbcopy *c = &job->apple_tbcopy[i];
-      if (getenv("G4P_TBDBG"))
+      if (g4p_opt(TBDBG))
          mesa_loge("g4p tb %s: tile buffer %u offset %u -> %#" PRIx64 " %ux%u format %d clear %d", in ? "in" : "out",
                    c->tile_buffer, c->offset_dw, c->addr, c->width, c->height, c->format, c->clear);
       const uint32_t bpp = vk_format_get_blocksize(c->format);
       const struct util_format_description *d = vk_format_description(c->format);
       /* 2026-11-30: any whole-word format (16-bit channels are packed pairs in the registers, as in memory); G4P_TB32ONLY=1: 32-bit channels only */
-      if (!d || (getenv("G4P_TB32ONLY") && d->block.bits / MAX2(d->nr_channels, 1) != 32) || bpp > 16 ||
+      if (!d || (g4p_opt(TB32ONLY) && d->block.bits / MAX2(d->nr_channels, 1) != 32) || bpp > 16 ||
           c->tile_buffer >= device->tile_buffer_state.buffer_count || c->offset_dw * 4 + bpp > 32) {
          mesa_logw_once("apple-g4p: tile-buffer target format %d not copied out", c->format);
          continue;
@@ -6814,7 +6803,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
       const enum pipe_format pf = vk_format_to_pipe_format(c->format);
       const struct util_format_description *pd = util_format_description(pf);
       const int fc = util_format_get_first_non_void_channel(pf);
-      const bool f16pairs = !getenv("G4P_TBRAW") && pd && fc >= 0 && !util_format_is_pure_integer(pf) &&
+      const bool f16pairs = !g4p_opt(TBRAW) && pd && fc >= 0 && !util_format_is_pure_integer(pf) &&
                             pd->layout == UTIL_FORMAT_LAYOUT_PLAIN && pd->channel[fc].size <= 16 &&
                             pd->channel[fc].type != UTIL_FORMAT_TYPE_FLOAT && pd->block.bits != 16 * (pd->nr_channels >= 3);
       const enum pipe_format lin = util_format_linear(pf);
@@ -6839,9 +6828,9 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
       bool tb_first = true; /* the first copy of this tile buffer (later ones would wipe the earlier copy-ins) */
       for (uint32_t j = 0; j < i; j++)
          tb_first &= job->apple_tbcopy[j].tile_buffer != c->tile_buffer;
-      if (getenv("G4P_TBDBG") && getenv("G4P_TBFILL") && in && tb_first)
+      if (g4p_opt(TBDBG) && g4p_opt(TBFILL) && in && tb_first)
          memset((uint8_t *)src, 0xa5, tb_bytes);
-      if (getenv("G4P_TBDBG") && getenv("G4P_TBFILL") && !in) {
+      if (g4p_opt(TBDBG) && g4p_opt(TBFILL) && !in) {
          const uint32_t *w = (const uint32_t *)src;
          uint64_t nw = 0, first[8], last = 0;
          for (uint64_t k = 0; k < tb_bytes / 4; k++) {
@@ -6896,7 +6885,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                       (unsigned)((px >> 9) % 32));
          }
       }
-      if (getenv("G4P_TBDBG") && !in) {
+      if (g4p_opt(TBDBG) && !in) {
          const uint32_t *w = (const uint32_t *)src, *t = (const uint32_t *)dst;
          mesa_loge("g4p tb out %u: buffer words %08x %08x %08x %08x | %08x %08x; target %08x %08x %08x %08x", i, w[0],
                    w[1], w[2], w[3], w[8], w[9], t[0], t[1], t[2], t[3]);
@@ -6929,7 +6918,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                continue;
             }
             if (so + bpp <= savail && dofs + bpp <= davail) {
-               if (in && getenv("G4P_TBFILL"))
+               if (in && g4p_opt(TBFILL))
                   memset((uint8_t *)src + so, 0xa5, bpp); /* debug: tells a store that did not land from one of 0 */
                else if (in && c->clear)
                   memcpy((uint8_t *)src + so, c->clear_raw, bpp);

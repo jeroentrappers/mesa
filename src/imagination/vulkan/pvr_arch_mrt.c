@@ -25,6 +25,7 @@
 #include "vulkan/vulkan_core.h"
 #include "vulkan/runtime/vk_graphics_state.h"
 #include "vulkan/runtime/vk_image.h"
+#include "common/pvr_apple_options.h"
 
 /* Which parts of the output registers/a tile buffer are currently allocated. */
 struct pvr_mrt_alloc_mask {
@@ -119,7 +120,7 @@ void pvr_arch_init_mrt_desc(VkFormat format, struct usc_mrt_desc *desc)
    }
 
    desc->intermediate_size = DIV_ROUND_UP(pixel_size_in_bits, CHAR_BIT);
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: mrt desc: format %u, %u bits", format, pixel_size_in_bits);
 
    pixel_size_in_chunks = DIV_ROUND_UP(pixel_size_in_bits, 32U);

@@ -27,6 +27,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include "common/pvr_apple_options.h"
 
 struct state {
    pco_data *data;
@@ -891,7 +892,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        * (re/MSAA-A8.md section 3): sample s is fetched as nibble s of the value (read right to left: G4P_MSPERM=3210 is the identity, 0123 reverses), to find
        * the order that matches the rasterizer's positions (GLES3.1 texture.multisample.samples_4.sample_position)
        */
-      const char *perm = ctx->apple_usc ? getenv("G4P_MSPERM") : NULL;
+      const char *perm = ctx->apple_usc ? g4p_opt(MSPERM) : NULL;
       if (perm && params.ms_index->bit_size == 32) {
          const uint32_t pv = (uint32_t)strtoul(perm, NULL, 16);
          params.ms_index = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, pv), nir_ishl_imm(b, nir_iand_imm(b, params.ms_index, 7), 2)), 15);
@@ -1594,7 +1595,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * before. G4P_FMTLESSCSLOOP=1: in compute loops too.
     */
    const bool apple_cs_loop = b->shader->info.stage == MESA_SHADER_COMPUTE && apple_instr_in_loop(&intr->instr) &&
-                              !getenv("G4P_FMTLESSCSLOOP");
+                              !g4p_opt(FMTLESSCSLOOP);
    const bool apple_fmtless_mem =
       ctx->apple_usc && !msaa && write_data &&
       !apple_cs_loop &&
@@ -1611,7 +1612,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       ctx->apple_usc && !msaa && !apple_cs_loop &&
       intr->intrinsic == nir_intrinsic_image_deref_load && format == PIPE_FORMAT_NONE &&
       ((image_dim == GLSL_SAMPLER_DIM_1D) ||
-       (b->shader->info.stage != MESA_SHADER_FRAGMENT && getenv("G4P_FMTLESSLDMEM") &&
+       (b->shader->info.stage != MESA_SHADER_FRAGMENT && g4p_opt(FMTLESSLDMEM) &&
         (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
          image_dim == GLSL_SAMPLER_DIM_BUF)));
 

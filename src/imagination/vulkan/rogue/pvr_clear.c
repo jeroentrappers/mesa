@@ -37,6 +37,7 @@
 #include "pvr_usc.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
+#include "common/pvr_apple_options.h"
 
 #define PVR_STATIC_CLEAR_PDS_STATE_COUNT          \
    (pvr_cmd_length(TA_STATE_PDS_SHADERBASE) +     \
@@ -508,7 +509,7 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
 
    precomp_data = (pco_precomp_data *)pco_usclib_common[VS_PASSTHROUGH_COMMON];
    unsigned apple_vs_temps = 0;
-   if (device->ws->features.apple_usc && !getenv("G4P_PRECOMPVS")) {
+   if (device->ws->features.apple_usc && !g4p_opt(PRECOMPVS)) {
       /* apple-g4p (9.69): encoded for the A8 at run time (the precompiled passthrough is Rogue code: clears
        * drawn as geometry hung the GPU) */
       pco_shader *vs = pvr_uscgen_vs_passthrough(device->pdevice->pco_ctx);

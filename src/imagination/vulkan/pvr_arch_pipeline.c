@@ -85,6 +85,7 @@
 #include "vk_util.h"
 #include "vulkan/runtime/vk_pipeline.h"
 #include "vulkan/vulkan_core.h"
+#include "common/pvr_apple_options.h"
 
 /*****************************************************************************
    PDS functions
@@ -102,14 +103,14 @@ static bool pvr_apple_stub_refused(const struct pvr_device *device, pco_shader *
     * opt-in (G4P_REFUSEPIPE=1, the Vulkan CTS runs): Zink does not expect a pipeline to fail and crashes, so GL keeps
     * the stand-in (wrong pixels, no hang since the emit word and target count are right)
     */
-   if (!device->ws->features.apple_usc || !pco_shader_data(shader)->common.apple_stub || !getenv("G4P_REFUSEPIPE"))
+   if (!device->ws->features.apple_usc || !pco_shader_data(shader)->common.apple_stub || !g4p_opt(REFUSEPIPE))
       return false;
    mesa_loge("apple-g4p: pipeline not created: a shader is not encodable for the A8 yet");
    /*
     * apple-g4p (2026-12-06): G4P_REFUSEABORT=1 (full-suite shim triage): the refusal ends the process with its reason,
     * so deqp-runner records it as a crash with the log (on the shim every image comparison fails anyway)
     */
-   if (getenv("G4P_REFUSEABORT")) {
+   if (g4p_opt(REFUSEABORT)) {
       fprintf(stderr, "G4P-REFUSED: %s\n", pco_apple_refusal[0] ? pco_apple_refusal : "(no reason recorded)");
       abort();
    }
@@ -636,9 +637,9 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       }
    }
 
-   if (getenv("G4P_SHDBG")) /* apple-g4p: the stage's shared-register count (what the hardware allocates) */
+   if (g4p_opt(SHDBG)) /* apple-g4p: the stage's shared-register count (what the hardware allocates) */
       mesa_loge("g4p sh: stage %d shareds %u", stage, data->common.shareds);
-   if (getenv("G4P_SHDBG"))
+   if (g4p_opt(SHDBG))
       for (unsigned ds = 0; ds < PVR_MAX_DESCRIPTOR_SETS; ds++) {
          const pco_descriptor_set_data *d = &data->common.desc_sets[ds];
          if (d->range.count)
@@ -648,7 +649,7 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
                mesa_loge("g4p sh:   binding %u sh%u+%u (stride %u)%s", b, d->bindings[b].range.start,
                          d->bindings[b].range.count, d->bindings[b].range.stride, d->bindings[b].used ? " used" : "");
       }
-   if (getenv("G4P_SHDBG")) { /* apple-g4p: the stage's shared-register DMA plan */
+   if (g4p_opt(SHDBG)) { /* apple-g4p: the stage's shared-register DMA plan */
       for (unsigned i = 0; i < program.descriptor_set_count; i++)
          mesa_loge("g4p sh: stage %d set %u -> sh%u..%u", stage, program.descriptor_sets[i].descriptor_set,
                    program.descriptor_sets[i].destination,
@@ -954,7 +955,7 @@ pvr_compute_state_save(struct pvr_compute_pipeline *compute_pipeline,
  */
 static unsigned pvr_apple_retry_rounds(void)
 {
-   const char *s = getenv("G4P_RETRYROUNDS");
+   const char *s = g4p_opt(RETRYROUNDS);
    return s ? (unsigned)atoi(s) : 40u;
 }
 
@@ -1022,7 +1023,7 @@ static VkResult pvr_compute_pipeline_compile(
    for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
                           !pco_shader_data(cs)->common.apple_form_refusal &&
                           pco_shader_data(cs)->common.apple_spill_rounds <= pvr_apple_retry_rounds() && cut <= 8 &&
-                          !getenv("G4P_NORETRY");
+                          !g4p_opt(NORETRY);
         cut += 4) {
       pco_apple_temp_cut = cut;
       ralloc_free(cs);
@@ -1482,7 +1483,7 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
 
    uint64_t varyings_used = fs->info.inputs_read &
                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: FS inputs_read %#" PRIx64 ", varyings used %#" PRIx64, (uint64_t)fs->info.inputs_read, varyings_used);
    pco_vs_data *vs_data = &gfx_pipeline->vs_data.vs;
    pco_fs_data *fs_data = &gfx_pipeline->fs_data.fs;
@@ -1623,7 +1624,7 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
          douti_src.size = ROGUE_PDSINST_DOUTI_SIZE_1D + count - 1;
       }
 
-      if (getenv("G4P_WSIDBG"))
+      if (g4p_opt(WSIDBG))
          mesa_loge("g4p: varying %u: vs out %u..+%u (offset %u), cf %u..+%u, interp %u", varying,
                    vtxout_range->start, vtxout_range->count, vtxout, cf_range->start, cf_range->count,
                    var->data.interpolation);
@@ -1645,7 +1646,7 @@ static void set_var(pco_range *allocation_list,
       .start = to,
       .count = slots * dwords_each,
    };
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: set_var location %d: %u slots x %u dwords at %u", var->data.location, slots, dwords_each, to);
 }
 
@@ -2573,7 +2574,7 @@ static void pvr_setup_descriptors(pco_data *data,
        * moved a set of GLES3 texture.units.8_units.only_2d_array.5 / only_3d.5 to memory (then refused).
        * G4P_DESCRESV=n: a flat reserve.
        */
-      const unsigned resv = getenv("G4P_DESCRESV") ? atoi(getenv("G4P_DESCRESV"))
+      const unsigned resv = g4p_opt(DESCRESV) ? atoi(g4p_opt(DESCRESV))
                                                    : 8 + (data->common.uses.ia_sampler ? 7 : 0) +
                                                         (data->common.uses.point_sampler ? 7 : 0) +
                                                         (data->common.scratch ? 3 : 0);
@@ -2596,7 +2597,7 @@ static void pvr_setup_descriptors(pco_data *data,
          /* compute: the workgroup count, three dwords (the dwords before it are skipped: apple_pc_skip) */
          need += pc / 4 + (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs ? 3 : 0);
       }
-      while (need > 256 || getenv("G4P_DESCMEM")) {
+      while (need > 256 || g4p_opt(DESCMEM)) {
          /*
           * sets whose texture state is all in the low copies first; then (the stage does not fit in any case: it
           * would be refused) the others, whose samples of uncopied state are then refused alone
@@ -2611,10 +2612,10 @@ static void pvr_setup_descriptors(pco_data *data,
             break;
          apple_mem[big] = true;
          need -= size[big] - 2;
-         if (getenv("G4P_WSIDBG") || getenv("G4P_SHDBG"))
+         if (g4p_opt(WSIDBG) || g4p_opt(SHDBG))
             mesa_loge("apple-g4p: stage %d descriptor set %u (%u dwords) kept in memory", stage, big, size[big]);
       }
-      if (getenv("G4P_SHDBG"))
+      if (g4p_opt(SHDBG))
          mesa_loge("apple-g4p: stage %d shareds estimate %u (before the descriptors %u)", stage, need,
                    data->common.shareds);
    }
@@ -2680,8 +2681,8 @@ static void pvr_setup_descriptors(pco_data *data,
 
    /* apple-g4p (9.60): uniform buffer contents for the fragment shader's constant-offset loads */
    /* limit probe (re/A8-GPU-MODEL.md shared registers): the buffers n shareds further up */
-   if (data->common.apple_fs_ubo && getenv("G4P_UBOSHPAD"))
-      data->common.shareds += atoi(getenv("G4P_UBOSHPAD"));
+   if (data->common.apple_fs_ubo && g4p_opt(UBOSHPAD))
+      data->common.shareds += atoi(g4p_opt(UBOSHPAD));
    /*
     * 2026-11-27: a buffer that would take the shareds past 256 (the sampler / image copies are already counted: they
     * come first) less a reserve for what is allocated after it stays in memory (fragment loads work since
@@ -2697,7 +2698,7 @@ static void pvr_setup_descriptors(pco_data *data,
             continue;
          if (data->common.shareds + binding_data->apple_ubo_dw * MAX2(binding_data->apple_ubo_elems, 1) + ubo_reserve >
                 256) {
-            if (getenv("G4P_WSIDBG"))
+            if (g4p_opt(WSIDBG))
                mesa_loge("apple-g4p: uniform buffer %u.%u (%u dwords) left in memory: %u shareds + %u reserved",
                          desc_set, binding, binding_data->apple_ubo_dw, data->common.shareds, ubo_reserve);
             binding_data->apple_ubo_dw = 0;
@@ -2800,7 +2801,7 @@ static void pvr_setup_descriptors(pco_data *data,
          .start = data->common.shareds - data->common.apple_pc_skip,
          .count = count,
       };
-      if (getenv("G4P_XFBDBG"))
+      if (g4p_opt(XFBDBG))
          mesa_loge("g4p: stage %d push constants: used %u -> shareds %u + %u", stage, data->common.push_consts.used,
                    data->common.push_consts.range.start, count);
 
@@ -2888,7 +2889,7 @@ pvr_preprocess_shader_data(pco_data *data,
          if (pvr_apple_f16_outputs && data->fs.z_replicate != ~0u &&
              !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) &&
              !nir_find_variable_with_location(nir, nir_var_shader_out, data->fs.z_replicate) &&
-             !getenv("G4P_NOZREPFC")) {
+             !g4p_opt(NOZREPFC)) {
             nir_function_impl *impl = nir_shader_get_entrypoint(nir);
             nir_builder b = nir_builder_at(nir_after_impl(impl));
             nir_variable *v =
@@ -3011,7 +3012,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                if (intr->intrinsic != nir_intrinsic_load_smp_state_pco)
                   continue;
                if (nir_intrinsic_flags(intr) || !nir_src_is_const(intr->src[0])) {
-                  if (getenv("G4P_WSIDBG"))
+                  if (g4p_opt(WSIDBG))
                      mesa_loge("apple-g4p: stage %d sampler state %u/%u not low: flags %#x, index %s", nir->info.stage,
                                nir_intrinsic_desc_set(intr), nir_intrinsic_binding(intr), nir_intrinsic_flags(intr),
                                nir_src_is_const(intr->src[0]) ? "constant" : "dynamic");
@@ -3063,16 +3064,16 @@ static void pvr_postprocess_shader_data(pco_data *data,
             }
          }
       }
-      if (getenv("G4P_WSIDBG") && !cs_low)
+      if (g4p_opt(WSIDBG) && !cs_low)
          mesa_loge("apple-g4p: stage %d samplers low: ok %d, %u shareds before, %u samplers, %u images", nir->info.stage,
                    ok, data->common.shareds, data->common.apple_smp_count, data->common.apple_img_count);
-      for (unsigned u = 0; getenv("G4P_WSIDBG") && u < data->common.apple_smp_count; u++)
+      for (unsigned u = 0; g4p_opt(WSIDBG) && u < data->common.apple_smp_count; u++)
          mesa_loge("apple-g4p:   low sampler %u: %u/%u[%u] from dword %u", u, data->common.apple_smp[u].set,
                    data->common.apple_smp[u].binding, data->common.apple_smp[u].elem, data->common.apple_smp[u].src_dw);
-      if (getenv("G4P_WSIDBG") && cs_low)
+      if (g4p_opt(WSIDBG) && cs_low)
          mesa_loge("apple-g4p: compute samplers low: ok %d, %u shareds before, %u samplers, %u images", ok,
                    data->common.shareds, data->common.apple_smp_count, data->common.apple_img_count);
-      if ((!ok || data->common.shareds) && data->common.apple_smp_count && getenv("G4P_WSIDBG"))
+      if ((!ok || data->common.shareds) && data->common.apple_smp_count && g4p_opt(WSIDBG))
          mesa_loge("apple-g4p: stage %d samplers not moved low (%s, %u shareds before)", nir->info.stage,
                    ok ? "ok" : "more than four or dynamic", data->common.shareds);
       if (!ok || data->common.shareds)
@@ -3102,7 +3103,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
          const unsigned field_max = slot < 32 ? 32 - slot : 0;
          const unsigned pds_max = 64 - MIN2(64u, 2 * PVR_MAX_DESCRIPTOR_SETS + data->common.apple_smp_count + 16);
          unsigned img_max = MIN2(field_max, pds_max);
-         if (getenv("G4P_IMG16"))
+         if (g4p_opt(IMG16))
             img_max = MIN2(img_max, 16u);
          if (data->common.apple_img_count > img_max)
             data->common.apple_img_count = img_max;
@@ -3186,7 +3187,7 @@ static void pvr_early_init_shader_data(pco_data *data,
     */
    {
       const char *eng = device->vk.physical->instance->app_info.engine_name;
-      data->common.apple_null_tex_guard = (getenv("G4P_NULLGUARD") || !eng || strcmp(eng, "mesa zink"));
+      data->common.apple_null_tex_guard = (g4p_opt(NULLGUARD) || !eng || strcmp(eng, "mesa zink"));
    }
 
    data->common.image_2d_view_of_3d =
@@ -3493,18 +3494,18 @@ static void pvr_poly_compile_report(struct pvr_device *device,
       NIR_PASS(_, nir, nir_pvr_lower_ycbcr_tex, lookup_ycbcr_conversion, &ycbcr_state);
    }
    /* G4P_POLYNIR=1: the program as pco takes it (and as it leaves pco_postprocess_nir) */
-   if (getenv("G4P_POLYNIR")) {
+   if (g4p_opt(POLYNIR)) {
       fprintf(stderr, "g4p polycheck: %s %s NIR:\n", kind, name);
       nir_print_shader(nir, stderr);
    }
    pco_lower_nir(pco_ctx, nir, &data);
    pco_postprocess_nir(pco_ctx, nir, &data);
-   if (getenv("G4P_POLYNIR"))
+   if (g4p_opt(POLYNIR))
       nir_print_shader(nir, stderr);
    pvr_postprocess_shader_data(&data, nir, ci, layout, NULL);
 
    /* apple-g4p (2026-12-02): vectors spill in the emulation's compute programs too; G4P_POLY_NOVECSPILL=1: not */
-   pco_apple_vecspill_cs = !getenv("G4P_POLY_NOVECSPILL");
+   pco_apple_vecspill_cs = !g4p_opt(POLY_NOVECSPILL);
    pco_apple_refusal[0] = 0;
    s = pco_trans_nir(pco_ctx, nir, &data, mem_ctx);
    if (!s) {
@@ -3519,7 +3520,7 @@ static void pvr_poly_compile_report(struct pvr_device *device,
    for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(s)->common.apple_stub &&
                           !pco_shader_data(s)->common.apple_form_refusal &&
                           pco_shader_data(s)->common.apple_spill_rounds <= pvr_apple_retry_rounds() && cut <= 8 &&
-                          !getenv("G4P_NORETRY");
+                          !g4p_opt(NORETRY);
         cut += 4) {
       pco_apple_temp_cut = cut;
       pco_apple_refusal[0] = 0;
@@ -3606,14 +3607,14 @@ static bool pvr_poly_kernel_child(void *arg, unsigned k, int fd)
       return false;
    struct pvr_poly_kernel_info info;
    /* G4P_POLYCHECK_ONLY=name: that kernel only */
-   const char *only = getenv("G4P_POLYCHECK_ONLY");
+   const char *only = g4p_opt(POLYCHECK_ONLY);
    if (only && only[0] && strcmp(only, pvr_poly_kernel_name(k))) {
       close(fd);
       return true;
    }
    /* G4P_POLYCHECK_SPEC=mode,partitioning,points: a specialised tessellator */
    struct pvr_poly_kernel_spec spec = { 0 };
-   const char *sp = getenv("G4P_POLYCHECK_SPEC");
+   const char *sp = g4p_opt(POLYCHECK_SPEC);
    unsigned sm, spa, spt;
    if (sp && sscanf(sp, "%u,%u,%u", &sm, &spa, &spt) == 3 && sm < 2 && spa < 3)
       spec = (struct pvr_poly_kernel_spec){ .on = true, .mode = sm, .partitioning = spa, .points = !!spt };
@@ -3637,7 +3638,7 @@ void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device)
    static bool done;
 
    /* G4P_POLYPREBUILD=name[:mode,partitioning,points]: that driver kernel compiled into the prebuilt directory */
-   const char *pre = getenv("G4P_POLYPREBUILD");
+   const char *pre = g4p_opt(POLYPREBUILD);
    if (pre && pre[0] && !done) {
       char name[64];
       unsigned m, pa, pt;
@@ -3655,7 +3656,7 @@ void PVR_PER_ARCH(poly_check_kernels)(struct pvr_device *device)
       return;
    }
 
-   if (done || !getenv("G4P_POLYCHECK"))
+   if (done || !g4p_opt(POLYCHECK))
       return;
    done = true;
    pvr_poly_fork_each(device, pvr_poly_kernel_child, "kernel");
@@ -3809,7 +3810,7 @@ static VkResult pvr_poly_compute_create(struct pvr_device *device,
    }
    if (device->ws->features.apple_usc && cp->cs_data.common.apple_stub) {
       gfx_pipeline->apple_stub = true;
-      if (getenv("G4P_WSIDBG") || getenv("G4P_POLYDBG"))
+      if (g4p_opt(WSIDBG) || g4p_opt(POLYDBG))
          mesa_loge("g4p poly: pipeline %p %s is the stand-in (draws skipped)", (void *)gfx_pipeline, kind);
    }
 
@@ -3825,7 +3826,7 @@ static VkResult pvr_poly_compute_create(struct pvr_device *device,
       vk_free2(&device->vk.alloc, allocator, cp);
       return result;
    }
-   if (getenv("G4P_POLYDBG"))
+   if (g4p_opt(POLYDBG))
       mesa_loge("g4p poly: pipeline %p %s: %u bytes, temps %u, shareds %u, spilled %u%s", (void *)gfx_pipeline, kind,
                 bin_size, cp->cs_data.common.temps, cp->cs_data.common.shareds, cp->cs_data.common.spilled_temps,
                 cp->cs_data.common.apple_stub ? ", refused" : "");
@@ -3867,20 +3868,20 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
       };
       NIR_PASS(_, nir, nir_pvr_lower_ycbcr_tex, lookup_ycbcr_conversion, &ycbcr_state);
    }
-   if (getenv("G4P_POLYNIR")) {
+   if (g4p_opt(POLYNIR)) {
       fprintf(stderr, "g4p poly: pipeline %p %s NIR:\n", (void *)gfx_pipeline, kind);
       nir_print_shader(nir, stderr);
    }
    pco_lower_nir(pco_ctx, nir, &data);
    pco_postprocess_nir(pco_ctx, nir, &data);
    pvr_postprocess_shader_data(&data, nir, ci, layout, NULL);
-   if (getenv("G4P_POLYNIR")) {
+   if (g4p_opt(POLYNIR)) {
       fprintf(stderr, "g4p poly: pipeline %p %s NIR after pco:\n", (void *)gfx_pipeline, kind);
       nir_print_shader(nir, stderr);
    }
 
    /* vectors spill in the emulation's compute programs (as G4P_POLYCHECK measures them); G4P_POLY_NOVECSPILL=1: not */
-   pco_apple_vecspill_cs = !getenv("G4P_POLY_NOVECSPILL");
+   pco_apple_vecspill_cs = !g4p_opt(POLY_NOVECSPILL);
    pco_shader *cs = pco_trans_nir(pco_ctx, nir, &data, mem_ctx);
    if (cs) {
       pco_process_ir(pco_ctx, cs);
@@ -3889,7 +3890,7 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
    for (unsigned cut = 4; cs && device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
                           !pco_shader_data(cs)->common.apple_form_refusal &&
                           pco_shader_data(cs)->common.apple_spill_rounds <= pvr_apple_retry_rounds() && cut <= 8 &&
-                          !getenv("G4P_NORETRY");
+                          !g4p_opt(NORETRY);
         cut += 4) {
       pco_apple_temp_cut = cut;
       ralloc_free(cs);
@@ -3950,7 +3951,7 @@ static const char *pvr_poly_prebuilt_dir(void)
 
    if (!init) {
       init = true;
-      const char *env = getenv("G4P_POLYKERNELS");
+      const char *env = g4p_opt(POLYKERNELS);
       Dl_info info;
       if (env && !strcmp(env, "0")) {
          dir[0] = 0;
@@ -4088,7 +4089,7 @@ const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_de
    /* G4P_POLYSPEC=0: the generic tessellators */
    static int nospec = -1;
    if (nospec < 0)
-      nospec = getenv("G4P_POLYSPEC") && !strcmp(getenv("G4P_POLYSPEC"), "0");
+      nospec = g4p_opt(POLYSPEC) && !strcmp(g4p_opt(POLYSPEC), "0");
    if (nospec)
       spec = NULL;
    const unsigned s = pvr_poly_kernel_spec_index(spec);
@@ -4108,7 +4109,7 @@ const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_de
          ki = c.info;
          result = pvr_poly_compute_create(device, NULL, &pvr_apple_poly_kernel_layout, NULL, name, &c.data, c.bin,
                                           c.bin_size, &device->apple_poly_kernels[k][s]);
-         if (getenv("G4P_POLYDBG"))
+         if (g4p_opt(POLYDBG))
             mesa_loge("g4p poly: kernel %s (variant %u) prebuilt %s: %u bytes", name, s, hex, c.bin_size);
       } else {
          nir_shader *nir = pvr_poly_build_kernel(k, spec, &built_name, &ki);
@@ -4120,7 +4121,7 @@ const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_de
             pvr_poly_capture = NULL;
             if (result == VK_SUCCESS)
                pvr_poly_prebuilt_store(hex, &c);
-            if (getenv("G4P_POLYDBG") || os_time_get_nano() - t0 > 2000000000ll)
+            if (g4p_opt(POLYDBG) || os_time_get_nano() - t0 > 2000000000ll)
                mesa_loge("g4p poly: kernel %s (variant %u) compiled in %.1f s%s", name, s,
                          (os_time_get_nano() - t0) / 1e9,
                          pvr_poly_prebuilt_dir() ? "" : " (G4P_POLYKERNELS=0: not stored)");
@@ -4278,19 +4279,19 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    /* apple-g4p (2026-12-03): the FS's gl_Layer as a flat varying from the rast VS's gl_Layer (0 before) */
    if (nir_shaders[MESA_SHADER_FRAGMENT]) {
       const gl_varying_slot layer_slot = pvr_poly_link_fs_layer(rast, nir_shaders[MESA_SHADER_FRAGMENT]);
-      if (layer_slot != VARYING_SLOT_MAX && (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG")))
+      if (layer_slot != VARYING_SLOT_MAX && (g4p_opt(POLYDBG) || g4p_opt(WSIDBG)))
          mesa_loge("g4p poly: pipeline %p: FS gl_Layer from the rast VS at slot %d", (void *)gfx_pipeline,
                    (int)layer_slot);
    }
    /* G4P_POLYNIR=1: the rast VS and the FS as the graphics pipeline takes them */
-   if (getenv("G4P_POLYNIR")) {
+   if (g4p_opt(POLYNIR)) {
       fprintf(stderr, "g4p poly: pipeline %p rast VS / FS NIR:\n", (void *)gfx_pipeline);
       nir_print_shader(rast, stderr);
       if (nir_shaders[MESA_SHADER_FRAGMENT])
          nir_print_shader(nir_shaders[MESA_SHADER_FRAGMENT], stderr);
    }
 
-   if (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG"))
+   if (g4p_opt(POLYDBG) || g4p_opt(WSIDBG))
       mesa_loge("g4p poly: pipeline %p: GS mode %u shape %u max_indices %u count_words %u%s %d%s, VS outputs %#" PRIx64
                 ", %u vertex buffers, primitive ID slot %d, %u rast outputs as vec4%s",
                 (void *)gfx_pipeline, info.gs.mode, info.gs.shape, info.gs.max_indices, info.gs.count_words,
@@ -4535,7 +4536,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (apple_primid_prim != MESA_PRIM_COUNT && !nir_shaders[MESA_SHADER_GEOMETRY]) {
          nir_shaders[MESA_SHADER_GEOMETRY] = pvr_poly_vs_primid_gs(nir_shaders[MESA_SHADER_VERTEX],
                                                                    nir_shaders[MESA_SHADER_FRAGMENT], apple_primid_prim);
-         if (getenv("G4P_POLYDBG") || getenv("G4P_WSIDBG"))
+         if (g4p_opt(POLYDBG) || g4p_opt(WSIDBG))
             mesa_loge("g4p poly: pipeline %p: FS gl_PrimitiveID: a pass-through GS behind the VS", (void *)gfx_pipeline);
       }
       result = pvr_poly_pipeline_build(device, allocator, pCreateInfo, layout, state, gfx_pipeline, nir_shaders,
@@ -4547,11 +4548,11 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          if (!nir_shaders[stage])
             continue;
          pvr_early_init_shader_data(&shader_data[stage], nir_shaders[stage], pCreateInfo, device);
-         if (getenv("G4P_INDBG"))
+         if (g4p_opt(INDBG))
             mesa_loge("g4p indbg: stage %d before preprocess: in %#" PRIx64 " out %#" PRIx64, stage,
                       (uint64_t)nir_shaders[stage]->info.inputs_read, (uint64_t)nir_shaders[stage]->info.outputs_written);
          pco_preprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
-         if (getenv("G4P_INDBG"))
+         if (g4p_opt(INDBG))
             mesa_loge("g4p indbg: stage %d after preprocess: in %#" PRIx64 " out %#" PRIx64, stage,
                       (uint64_t)nir_shaders[stage]->info.inputs_read, (uint64_t)nir_shaders[stage]->info.outputs_written);
       }
@@ -4583,7 +4584,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                       producer_data,
                       &shader_data[stage]);
 
-      if (getenv("G4P_INDBG"))
+      if (g4p_opt(INDBG))
          mesa_loge("g4p indbg: stage %d after link: in %#" PRIx64 " out %#" PRIx64, stage,
                    (uint64_t)nir_shaders[stage]->info.inputs_read, (uint64_t)nir_shaders[stage]->info.outputs_written);
       producer = nir_shaders[stage];
@@ -4688,8 +4689,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
                              !pco_shader_data(*pco)->common.apple_form_refusal &&
                              pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() &&
-                             cut <= 8u && !getenv("G4P_NORETRY");
-           cut += getenv("G4P_RETRYSTEP4") ? 4 : 2) {
+                             cut <= 8u && !g4p_opt(NORETRY);
+           cut += g4p_opt(RETRYSTEP4) ? 4 : 2) {
          pco_apple_temp_cut = cut;
          ralloc_free(*pco);
          *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
@@ -4707,7 +4708,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       }
       if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub) {
          gfx_pipeline->apple_stub = true;
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("g4p: pipeline %p stage %d is the stand-in", (void *)gfx_pipeline, stage);
       }
       if (pvr_apple_stub_refused(device, *pco)) {
@@ -5066,7 +5067,7 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       case VK_SHADER_STAGE_GEOMETRY_BIT:
       case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
       case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
-         if (getenv("G4P_POLYPIPE") || (pvr_apple_polygs() && vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT) ||
+         if (g4p_opt(POLYPIPE) || (pvr_apple_polygs() && vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT) ||
              (pvr_apple_polytess() && vk_stage != VK_SHADER_STAGE_GEOMETRY_BIT)) {
             gfx_pipeline->stage_indices[gl_stage] = i;
             break;

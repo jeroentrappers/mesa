@@ -44,6 +44,7 @@
 #include "vk_log.h"
 #include "vk_render_pass.h"
 #include "vk_util.h"
+#include "common/pvr_apple_options.h"
 
 static inline bool pvr_subpass_has_msaa_input_attachment(
    struct pvr_render_subpass *subpass,
@@ -778,7 +779,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
     * apple-g4p (9.69): one colour target per subpass (no multiple-render-target end of tile yet: a render with
     * several hung the GPU and lost the device). G4P_MRT=1: create it anyway.
     */
-   if (device->ws->features.apple_usc && !getenv("G4P_MRT")) {
+   if (device->ws->features.apple_usc && !g4p_opt(MRT)) {
       for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
          uint32_t n = 0;
          VkFormat f[4];

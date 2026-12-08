@@ -12,6 +12,7 @@
 #include "pvr_device.h"
 #include "pvr_free_list.h"
 #include "util/log.h"
+#include "common/pvr_apple_options.h"
 
 static void pvr_rt_rgn_headers_data_fini(struct pvr_rt_dataset *rt_dataset)
 {
@@ -112,7 +113,7 @@ static bool pvr_rt_pool_log(void)
 {
    static int on = -1;
    if (on < 0)
-      on = getenv("G4P_RTCACHE_LOG") != NULL;
+      on = g4p_opt(RTCACHE_LOG) != NULL;
    return on;
 }
 

@@ -21,6 +21,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
 #include "pvr_ycbcr.h"
+#include "common/pvr_apple_options.h"
 
 static void pvr_adjust_non_compressed_view(const struct pvr_image *image,
                                            const struct pvr_image_plane *plane,
@@ -195,7 +196,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       info.layer_size = (uint64_t)ml->pitch * ml->height_pitch;
    }
 
-   if (getenv("G4P_VIEWDBG"))
+   if (g4p_opt(VIEWDBG))
       mesa_loge("g4p: view type %u fmt %u img %ux%ux%u levels %u: base %u count %u layer %u -> offset %#" PRIx64
                 " %ux%u stride %u base %u", iview->vk.view_type, pCreateInfo->format, image->vk.extent.width,
                 image->vk.extent.height, image->vk.extent.depth, image->vk.mip_levels, iview->vk.base_mip_level,

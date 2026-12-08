@@ -16,6 +16,7 @@
 #include "util/macros.h"
 
 #include <stdbool.h>
+#include "common/pvr_apple_options.h"
 
 static inline bool ref_needs_olchk(pco_ref ref)
 {
@@ -810,7 +811,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    (apple_homes && pco_ref_get_reg_class(r) == PCO_REG_CLASS_TEMP && pco_ref_get_reg_index(r) >= PCO_APPLE_HOME_BASE && \
     pco_ref_get_reg_index(r) < PCO_APPLE_HOME_BASE + PCO_APPLE_HOME_INDICES)
 
-   if (apple_homes && getenv("G4P_HOMEDBG")) {
+   if (apple_homes && g4p_opt(HOMEDBG)) {
       pco_foreach_instr_dest_hwreg (pd, instr)
          if (APPLE_HOME_REF(*pd) && pco_ref_get_reg_index(*pd) > ROGUE_MAX_REG_OFFSET)
             mesa_loge("pco/apple: home past r255 kept: %s dest r%u (spilled %u)", pco_op_info[instr->op].str,
@@ -859,7 +860,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    pco_ref idx_reg =
       pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
 
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("pco/legalize: class %d registers %u..%u through idx0 (op %s)", (int)hwreg_class, min_large_offset,
                 max_large_offset, pco_op_info[instr->op].str);
    pco_ref imm = pco_ref_imm32(min_large_offset);

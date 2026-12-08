@@ -73,6 +73,7 @@
 #include "vk_physical_device_properties.h"
 #include "vk_sampler.h"
 #include "vk_util.h"
+#include "common/pvr_apple_options.h"
 
 /** Gets the amount of memory to allocate per-core for a tile buffer. */
 static uint32_t
@@ -242,7 +243,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          const VkExportMemoryAllocateInfo *ex = (const void *)ext;
          if (device->ws->features.apple_usc && device->ws->display_fd >= 0 && ex->handleTypes)
             type = PVR_WINSYS_BO_TYPE_DISPLAY;
-         if (getenv("G4P_WSIDBG"))
+         if (g4p_opt(WSIDBG))
             mesa_loge("g4p: exportable allocation of %" PRIu64 " bytes, handle types %#x, display fd %d",
                       pAllocateInfo->allocationSize, ex->handleTypes, device->ws->display_fd);
          break;
@@ -780,7 +781,7 @@ bool pvr_g4p_gpuxfer(void)
 {
    static int on = -1;
    if (on < 0)
-      on = getenv("G4P_GPUXFER") != NULL && strcmp(getenv("G4P_GPUXFER"), "0") != 0;
+      on = g4p_opt(GPUXFER) != NULL && strcmp(g4p_opt(GPUXFER), "0") != 0;
    return on;
 }
 

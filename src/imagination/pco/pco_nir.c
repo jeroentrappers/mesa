@@ -19,6 +19,7 @@
 #include "pvr_limits.h"
 
 #include <stdio.h>
+#include "common/pvr_apple_options.h"
 
 /* TODO: Spill only if needed rather than requiring on a threshold. */
 /** Shared memory spill threshold (0.0f-1.0f). */
@@ -519,7 +520,7 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
       return false;
 
    /* apple-g4p (2026-12-08): at most four words an access (apple_mem_access_size_align) */
-   if (num_components > 4 && !getenv("G4P_MEMVEC16"))
+   if (num_components > 4 && !g4p_opt(MEMVEC16))
       return false;
 
    if (low->intrinsic == nir_intrinsic_load_ubo) {
@@ -958,7 +959,7 @@ static nir_mem_access_size_align apple_mem_access_size_align(nir_intrinsic_op in
     * spilled in compute). G4P_MEMVEC16=1: up to 16 as before.
     */
    return (nir_mem_access_size_align){
-      .num_components = MIN2(bytes / (bit_size / 8), getenv("G4P_MEMVEC16") ? NIR_MAX_VEC_COMPONENTS : 4),
+      .num_components = MIN2(bytes / (bit_size / 8), g4p_opt(MEMVEC16) ? NIR_MAX_VEC_COMPONENTS : 4),
       .bit_size = bit_size,
       .align = MIN2(align, bit_size / 8),
       .shift = nir_mem_access_shift_method_scalar,
@@ -1108,7 +1109,7 @@ static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *da
       return 0;
    t = nir_alu_type_get_base_type(t);
    /* apple-g4p (2026-12-06, G4P_F16=1 experiment): 16-bit float arithmetic in 32 bits too (shaderFloat16) */
-   if (t == nir_type_float && bits == 16 && getenv("G4P_F16"))
+   if (t == nir_type_float && bits == 16 && g4p_opt(F16))
       return 32;
    return t == nir_type_int || t == nir_type_uint ? 32 : 0;
 }
@@ -1555,7 +1556,7 @@ static bool apple_flat_needs_bits(nir_shader *consumer, nir_variable *in)
 {
    if (glsl_get_base_type(in->type) != GLSL_TYPE_FLOAT)
       return true;
-   if (getenv("G4P_FLATFLOATALL"))
+   if (g4p_opt(FLATFLOATALL))
       return true;
    nir_foreach_function_impl (impl, consumer) {
       nir_foreach_block (block, impl) {
@@ -2705,7 +2706,7 @@ static bool apple_smp_native_lod(nir_builder *b, nir_tex_instr *tex)
       return false;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
       return (tex->op == nir_texop_txb) || (tex->op == nir_texop_txd);
-   return tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->op == nir_texop_txd && getenv("G4P_SMPGRAD2D");
+   return tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->op == nir_texop_txd && g4p_opt(SMPGRAD2D);
 }
 
 /*
@@ -3221,7 +3222,7 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
    if (oi >= 0)
       nir_tex_instr_remove_src(tex, oi);
    const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   if (li >= 0 && getenv("G4P_TXFLOD0")) /* experiment: level 0 */
+   if (li >= 0 && g4p_opt(TXFLOD0)) /* experiment: level 0 */
       nir_src_rewrite(&tex->src[li].src, nir_imm_float(b, 0.0f));
    else if (li >= 0)
       nir_src_rewrite(&tex->src[li].src, nir_i2f32(b, tex->src[li].src.ssa));
@@ -3574,7 +3575,7 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
 static unsigned apple_zero_shared_begin(nir_shader *nir, nir_load_const_instr *bounds[3])
 {
    const unsigned wg = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
-   const bool split = wg <= ROGUE_MAX_INSTANCES_PER_TASK || (getenv("G4P_TGBARRIER") && !getenv("G4P_SHMZERONOBAR"));
+   const bool split = wg <= ROGUE_MAX_INSTANCES_PER_TASK || (g4p_opt(TGBARRIER) && !g4p_opt(SHMZERONOBAR));
    const unsigned lanes = split ? wg : ROGUE_MAX_INSTANCES_PER_TASK;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
@@ -3594,7 +3595,7 @@ static unsigned apple_zero_shared_begin(nir_shader *nir, nir_load_const_instr *b
       nir_break_if(&b, nir_uge(&b, k, rounds));
       nir_def *off = nir_iadd(&b, nir_imul_imm(&b, li, 4), nir_imul_imm(&b, k, 4 * lanes));
       /* cs-v5: and not below the barrier's reserved words (patched with the size, apple_zero_bound[2]) */
-      if (getenv("G4P_TGBARRIER")) {
+      if (g4p_opt(TGBARRIER)) {
          nir_def *resv = nir_imm_int(&b, APPLE_SHM_ZERO_PLACEHOLDER - 1); /* distinct from the other placeholders */
          bounds[2] = nir_def_as_load_const(resv);
          nir_push_if(&b, nir_iand(&b, nir_ult(&b, off, size), nir_uge(&b, off, resv)));
@@ -3740,10 +3741,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (apple_zero_bound[2]) {
          assert(apple_zero_bound[2]->value[0].u32 == APPLE_SHM_ZERO_PLACEHOLDER - 1);
          apple_zero_bound[2]->value[0].u32 =
-            data->cs.apple_tgbar_kick && !getenv("G4P_TGBARNORESV") ? (data->cs.apple_tgbar_kick == 2 ? 16 : 8) : 0;
+            data->cs.apple_tgbar_kick && !g4p_opt(TGBARNORESV) ? (data->cs.apple_tgbar_kick == 2 ? 16 : 8) : 0;
       }
    }
-   if (ctx->apple_usc && !getenv("G4P_NOSINKBUF"))
+   if (ctx->apple_usc && !g4p_opt(NOSINKBUF))
       NIR_PASS(_, nir, apple_sink_buffer_loads);
    /*
     * apple-g4p (2026-12-06): 64-bit memory accesses (shaderInt64 / soft-fp64 doubles in buffers) as 32-bit pairs:
@@ -3811,7 +3812,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * G4P_GPUXFER_NULLGUARD=1 (debugging the variant probe): guarded as before
     */
    const bool apple_meta = ctx->apple_usc && nir->info.internal && nir->info.name &&
-                           !strncmp(nir->info.name, "vk-meta-", 8) && !getenv("G4P_GPUXFER_NULLGUARD");
+                           !strncmp(nir->info.name, "vk-meta-", 8) && !g4p_opt(GPUXFER_NULLGUARD);
    if (data->common.null_descriptor && !apple_meta) {
       /*
        * apple-g4p (9.60): the guards (an if around every access, with copies) cost registers the A8 does not have
@@ -3834,7 +3835,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * every stage (2026-11-28: vertex / compute descriptor arrays at a dynamic index were refused too, imadd32 to idx0:
     * GLES3.1 opaque_type_indexing.sampler.{uniform,dynamically_uniform}.{vertex,compute}; G4P_DYNDESCFS=1: fragment only)
     */
-   if (ctx->apple_usc && (nir->info.stage == MESA_SHADER_FRAGMENT || !getenv("G4P_DYNDESCFS"))) {
+   if (ctx->apple_usc && (nir->info.stage == MESA_SHADER_FRAGMENT || !g4p_opt(DYNDESCFS))) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_desc, nir_metadata_control_flow, NULL);
       /* image / texture ops on descriptor arrays at a dynamic index: an if-ladder over the elements */
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_dyn_deref, nir_metadata_none, NULL);
@@ -3873,7 +3874,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_lower_vars_to_ssa); /* the fan loop's counter */
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dead_cf);
-      if (getenv("G4P_XFBDBG"))
+      if (g4p_opt(XFBDBG))
          nir_print_shader(nir, stderr);
    }
 
@@ -3905,7 +3906,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * gathers) of 2D arrays ran out of scratch registers with it (GLES3.1 texture.gather.offsets.*.2d_array.rgba8,
        * refused); G4P_GATHERBORDERALL=1: every shader
        */
-      bool border_emul = (apple_count_tg4_2d(nir) <= 2 || getenv("G4P_GATHERBORDERALL"));
+      bool border_emul = (apple_count_tg4_2d(nir) <= 2 || g4p_opt(GATHERBORDERALL));
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, &border_emul);
    }
    if (ctx->apple_usc)
@@ -3922,7 +3923,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txd_array, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_3d, nir_metadata_control_flow, NULL);
-   if (ctx->apple_usc && !getenv("G4P_1D"))
+   if (ctx->apple_usc && !g4p_opt(1D))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_1d, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txd_array, nir_metadata_control_flow, NULL);
@@ -3959,7 +3960,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * from the hardware, pco_apple.c) and runs at the FULL rate (pvr_arch_cmd_buffer.c); gl_SampleMask is then
        * Rogue's per-sample discard and gl_SampleMaskIn this sample's bit
        */
-      const bool apple_persample = ctx->apple_usc && !internal && getenv("G4P_PERSAMPLE") &&
+      const bool apple_persample = ctx->apple_usc && !internal && g4p_opt(PERSAMPLE) &&
                                    (nir->info.fs.uses_sample_shading ||
                                     nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK));
       if (apple_persample)
@@ -4153,7 +4154,7 @@ static bool apple_lower_unpack(nir_builder *b, nir_intrinsic_instr *intr, UNUSED
    if (intr->intrinsic != nir_intrinsic_unpack_pco)
       return false;
    const struct util_format_description *d = util_format_description(nir_intrinsic_format(intr));
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("pco/apple: unpack_pco %s, %u components", d->short_name, intr->def.num_components);
    const int c0 = util_format_get_first_non_void_channel(d->format);
    if (c0 < 0 || d->block.bits > 32 || d->nr_channels < 1 || d->nr_channels > 4)
@@ -4215,7 +4216,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
 
-   if (ctx->apple_usc && !getenv("G4P_UNPCK"))
+   if (ctx->apple_usc && !g4p_opt(UNPCK))
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_unpack, nir_metadata_control_flow, NULL);
    /* apple-g4p: again, for what the late passes made (umul_high from divisions by constants) */
    if (ctx->apple_usc)
@@ -4251,7 +4252,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
 
    /* G4P_PACKDBG=1 (debug): the uses of 64-bit packs left after the folds */
-   if (getenv("G4P_PACKDBG")) {
+   if (g4p_opt(PACKDBG)) {
       nir_foreach_function_impl (impl, nir) {
          nir_foreach_block (block, impl) {
             nir_foreach_instr (instr, block) {

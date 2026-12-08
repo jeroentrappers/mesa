@@ -27,6 +27,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include "common/pvr_apple_options.h"
 
 /** Per-fragment output pass state. */
 struct pfo_state {
@@ -583,7 +584,7 @@ static bool lower_pfo_load(nir_builder *b,
        */
       const bool ia = location == FRAG_RESULT_COLOR;
       const enum pipe_format ofmt =
-         ia ? (getenv("G4P_NOIAPACKED16") ? PIPE_FORMAT_NONE : state->fs->ia_formats[base])
+         ia ? (g4p_opt(NOIAPACKED16) ? PIPE_FORMAT_NONE : state->fs->ia_formats[base])
             : state->fs->output_formats[location];
       const struct util_format_description *odesc = util_format_description(ofmt);
       const bool apple_packed16 = state->fs->apple && (location >= FRAG_RESULT_DATA0 || ia) && odesc &&

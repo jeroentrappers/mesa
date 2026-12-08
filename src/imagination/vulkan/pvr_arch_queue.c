@@ -62,6 +62,7 @@
 #include "vk_sync.h"
 #include "vk_sync_dummy.h"
 #include "vk_util.h"
+#include "common/pvr_apple_options.h"
 
 static inline enum pvr_winsys_ctx_priority
 pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
@@ -238,23 +239,23 @@ static void pvr_update_job_syncs(struct pvr_device *device,
                                  struct vk_sync *new_signal_sync,
                                  enum pvr_job_type submitted_job_type)
 {
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p sync: type %d wait %p (%p) last %p (%p) new %p", submitted_job_type,
                 (void *)queue->next_job_wait_sync[submitted_job_type],
                 queue->next_job_wait_sync[submitted_job_type] ? (void *)queue->next_job_wait_sync[submitted_job_type]->type : NULL,
                 (void *)queue->last_job_signal_sync[submitted_job_type],
                 queue->last_job_signal_sync[submitted_job_type] ? (void *)queue->last_job_signal_sync[submitted_job_type]->type : NULL,
                 (void *)new_signal_sync);
-   if (getenv("G4P_SYNCDBG") && queue->next_job_wait_sync[submitted_job_type])
+   if (g4p_opt(SYNCDBG) && queue->next_job_wait_sync[submitted_job_type])
       mesa_loge("g4p sync: wait type %p syncobj %p dummy %p timeline %p finish %p",
                 (void *)queue->next_job_wait_sync[submitted_job_type]->type, (void *)&device->pdevice->ws->syncobj_type,
                 (void *)&vk_sync_dummy_type, (void *)&device->pdevice->ws->timeline_syncobj_type,
                 (void *)queue->next_job_wait_sync[submitted_job_type]->type->finish);
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p sync: device %p transfer ctx %p alloc %p free %p realloc %p user %p", (void *)device,
                 (void *)queue->transfer_ctx, (void *)device->vk.alloc.pfnAllocation,
                 (void *)device->vk.alloc.pfnFree, (void *)device->vk.alloc.pfnReallocation, device->vk.alloc.pUserData);
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p sync: device %p provider %p destroy %p create %p", (void *)&device->vk, (void *)device->vk.sync,
                 device->vk.sync ? (void *)device->vk.sync->destroy : NULL,
                 device->vk.sync ? (void *)device->vk.sync->create : NULL);
@@ -416,8 +417,8 @@ static VkResult pvr_apple_process_layers(struct pvr_device *device,
    uint32_t layers =
       MIN2(sub_cmd->apple_layers, util_dynarray_num_elements(&sub_cmd->apple_layer_jobs, struct pvr_apple_layer_job));
    /* debug (G4P_LAYERMAX=n): only the first n layers' renders */
-   if (getenv("G4P_LAYERMAX"))
-      layers = MIN2(layers, (uint32_t)atoi(getenv("G4P_LAYERMAX")));
+   if (g4p_opt(LAYERMAX))
+      layers = MIN2(layers, (uint32_t)atoi(g4p_opt(LAYERMAX)));
    const pvr_dev_addr_t ds_addr = job->ds.addr;
    struct pvr_apple_layer_job saved;
    VkResult result = VK_SUCCESS;
@@ -447,7 +448,7 @@ static VkResult pvr_apple_process_layers(struct pvr_device *device,
          **w = layer;
       __sync_synchronize();
 
-      if (getenv("G4P_WSIDBG") || getenv("G4P_LAYERDBG"))
+      if (g4p_opt(WSIDBG) || g4p_opt(LAYERDBG))
          mesa_loge("g4p layers: submit layer %u / %u: target %08x %08x, background %016" PRIx64 " %016" PRIx64
                    ", depth %#" PRIx64,
                    layer, layers, job->pbe_cs_words0[0], job->pbe_cs_words0[1],
@@ -490,7 +491,7 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       }
       const int64_t v = (int64_t)*(volatile const uint32_t *)cp->src + cp->bias;
       *cp->word = (uint32_t)MAX2(v, 0);
-      if (getenv("G4P_POLYDBG"))
+      if (g4p_opt(POLYDBG))
          mesa_loge("g4p poly: index count %u patched in before the render", *cp->word);
    }
    __sync_synchronize();
@@ -541,7 +542,7 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
       }
       if (groups > 65536u)
          mesa_logw_once("apple-g4p: a patched grid past 65536 groups was cut");
-      if (getenv("G4P_POLYDBG"))
+      if (g4p_opt(POLYDBG))
          mesa_loge("g4p poly: grid %u x %u x %u patched in before the pre-pass", x, y, z);
    }
    __sync_synchronize();
@@ -576,11 +577,11 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
    struct vk_sync *sync;
    VkResult result;
 
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p layout (queue): vk_device.alloc %zu pvr_device %zu vk_device %zu transfer_ctx.device %zu",
                 offsetof(struct vk_device, alloc), sizeof(struct pvr_device), sizeof(struct vk_device),
                 offsetof(struct pvr_transfer_ctx, device));
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p xfer: before sync create, allocator free %p", (void *)device->vk.alloc.pfnFree);
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
@@ -589,7 +590,7 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
                            &sync);
    if (result != VK_SUCCESS)
       return result;
-   if (getenv("G4P_SYNCDBG"))
+   if (g4p_opt(SYNCDBG))
       mesa_loge("g4p xfer: after sync create %p, allocator free %p", (void *)sync, (void *)device->vk.alloc.pfnFree);
 
    result = pvr_arch_transfer_job_submit(
@@ -1058,7 +1059,7 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
 
-      if (getenv("G4P_SYNCDBG") && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+      if (g4p_opt(SYNCDBG) && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
           queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG]) {
          const void *before = (void *)device->vk.alloc.pfnFree;
          vk_sync_wait(&device->vk, queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG], 0, VK_SYNC_WAIT_COMPLETE,
@@ -1066,7 +1067,7 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          mesa_loge("g4p sync: graphics job done: allocator free %p before the wait, %p after", before,
                    (void *)device->vk.alloc.pfnFree);
       }
-      if (getenv("G4P_SYNCDBG") && !device->vk.alloc.pfnFree)
+      if (g4p_opt(SYNCDBG) && !device->vk.alloc.pfnFree)
          mesa_loge("g4p sync: device allocator zeroed after sub-command type %d", sub_cmd->type);
 
       if (result != VK_SUCCESS)

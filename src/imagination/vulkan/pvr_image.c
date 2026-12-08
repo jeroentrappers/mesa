@@ -62,7 +62,7 @@ static void pvr_image_init_memlayout(struct pvr_image *image)
        * twiddled.
        */
       else if (image->vk.samples > 1 && vk_to_pvr_device(image->vk.base.device)->ws->features.apple_usc &&
-               !getenv("G4P_MSTWIDDLE"))
+               !g4p_opt(MSTWIDDLE))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
          image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;
@@ -383,7 +383,7 @@ void pvr_image_init(struct pvr_device *device,
    image->apple_wide = device->ws->features.apple_usc && image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
                        (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) && image->vk.samples == 1 &&
                        image->plane_count == 1 && pvr_apple_wide_pipe(vk_format_to_pipe_format(image->vk.format));
-   if (apple_twiddle && getenv("G4P_WSIDBG"))
+   if (apple_twiddle && g4p_opt(WSIDBG))
       mesa_loge("g4p: twiddled image %ux%u format %d", image->vk.extent.width, image->vk.extent.height, image->vk.format);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    /*
@@ -541,6 +541,7 @@ void pvr_GetDeviceImageSubresourceLayout(
 /* Leave this at the very end, to avoid leakage of HW-defs here */
 #define PVR_BUILD_ARCH_ROGUE
 #include "pvr_csb.h"
+#include "common/pvr_apple_options.h"
 
 static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info)
 {

@@ -23,6 +23,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include "common/pvr_apple_options.h"
 
 /** Translation context. */
 typedef struct _trans_ctx {
@@ -806,7 +807,7 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
     * them into their targets after the render (pvr_arch_queue.c)
     */
    const bool apple_tb = tctx->pco_ctx->apple_usc;
-   if (apple_tb && getenv("G4P_TBDBG"))
+   if (apple_tb && g4p_opt(TBDBG))
       mesa_loge("g4p tb store: location %u tile buffer %u component %u (offset %u) chans %u", location,
                 tile_buffer_id, component, range->offset, pco_ref_get_chans(src));
    if (apple_tb)
@@ -1263,7 +1264,7 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
     * G4P_NOSHSEL=1: off.
     */
    if (tctx->pco_ctx->apple_usc && !coeffs && range->count <= 64 && range->count >= chans &&
-       !getenv("G4P_NOSHSEL")) {
+       !g4p_opt(NOSHSEL)) {
       const unsigned n = range->count - chans + 1; /* possible offsets 0 .. n - 1 */
       pco_ref cmp[64];
       for (unsigned i = 1; i < n; i++) {
@@ -1610,7 +1611,7 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
        * apple_dyn_word) instead of moves from the virtual range (Vulkan descriptorset_random.sets4.*.iublimitlow.*:
        * sh1036.. through idx0, "mbyp form"). G4P_NOIUBMEM=1: off.
        */
-      if (tctx->pco_ctx->apple_usc && sh_index >= PCO_APPLE_DESC_VIRT_BASE && !getenv("G4P_NOIUBMEM")) {
+      if (tctx->pco_ctx->apple_usc && sh_index >= PCO_APPLE_DESC_VIRT_BASE && !g4p_opt(NOIUBMEM)) {
          const unsigned ds = (sh_index - PCO_APPLE_DESC_VIRT_BASE) / PCO_APPLE_DESC_VIRT_SPAN;
          assert(ds < ARRAY_SIZE(common->desc_sets));
          const pco_descriptor_set_data *d = &common->desc_sets[ds];
@@ -2352,7 +2353,7 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
             return pco_ref_hwreg_vec(common->apple_smp[u].start + start_comp, PCO_REG_CLASS_SHARED, chans);
          }
       }
-      if (common->apple_smp_count && getenv("G4P_WSIDBG")) {
+      if (common->apple_smp_count && g4p_opt(WSIDBG)) {
          mesa_loge("pco/apple: sampler state %u/%u[%u] not among the %u low ones (first %u/%u[%u])", desc_set, binding,
                    elem, common->apple_smp_count, common->apple_smp[0].set, common->apple_smp[0].binding,
                    common->apple_smp[0].elem);

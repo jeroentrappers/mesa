@@ -43,6 +43,7 @@
 #include "pvr_g4p_meta.h"
 #include "pvr_image.h"
 #include "pvr_physical_device.h"
+#include "common/pvr_apple_options.h"
 
 #define G4P_META_TILE 32
 
@@ -50,7 +51,7 @@ static bool g4p_meta_log_on(void)
 {
    static int on = -1;
    if (on < 0)
-      on = getenv("G4P_GPUXFER_LOG") != NULL;
+      on = g4p_opt(GPUXFER_LOG) != NULL;
    return on;
 }
 
@@ -234,7 +235,7 @@ static VkFormat g4p_meta_uint_format(uint32_t bpp)
 /* G4P_GPUXFER_SKIP=blit,copy,b2i,i2b,clear: those operations stay on the CPU (bisecting) */
 static bool g4p_meta_skip(const char *op)
 {
-   const char *skip = getenv("G4P_GPUXFER_SKIP");
+   const char *skip = g4p_opt(GPUXFER_SKIP);
    return skip && strstr(skip, op);
 }
 
@@ -296,13 +297,13 @@ static const char *g4p_meta_dst_rect_refusal(const struct pvr_image *dst, uint32
     * remaining_array_layers, 6-layer generate_mipmaps): a destination with more than one layer stays on the CPU
     * (G4P_GPUXFER_ARRAYS=1: rendered)
     */
-   if (dst->vk.array_layers > 1 && !getenv("G4P_GPUXFER_ARRAYS"))
+   if (dst->vk.array_layers > 1 && !g4p_opt(GPUXFER_ARRAYS))
       return "destination is an array image (G4P_GPUXFER_ARRAYS=1 allows)";
    if (w < G4P_META_TILE || h < G4P_META_TILE)
       return "destination level smaller than a tile";
    if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0 || (uint32_t)x1 > w || (uint32_t)y1 > h)
       return "empty or out-of-level destination rectangle";
-   if (!getenv("G4P_GPUXFER_ANYRECT") &&
+   if (!g4p_opt(GPUXFER_ANYRECT) &&
        (x0 % G4P_META_TILE || y0 % G4P_META_TILE || ((uint32_t)x1 != w && x1 % G4P_META_TILE) ||
         ((uint32_t)y1 != h && y1 % G4P_META_TILE)))
       return "destination rectangle not whole tiles (G4P_GPUXFER_ANYRECT=1 allows)";
@@ -455,7 +456,7 @@ bool pvr_g4p_meta_blit(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2
     * GLES3 / 3.1 integer read-backs (glReadPixels RGBA_INTEGER blits into RGBA32UI / SI), 230 cases. G4P_GPUXFER_INTBLIT=1:
     * on the GPU anyway (debugging)
     */
-   if (vk_format_is_int(src->vk.format) && !getenv("G4P_GPUXFER_INTBLIT")) {
+   if (vk_format_is_int(src->vk.format) && !g4p_opt(GPUXFER_INTBLIT)) {
       why = "integer source (rows read wrong on the A8 through the meta blit)";
       goto cpu;
    }
@@ -653,7 +654,7 @@ bool pvr_g4p_meta_copy_buffer_to_image(struct pvr_cmd_buffer *cmd_buffer, const 
     * long runs ("render did not finish": GLES3.1 copy_image.mixed, 8..16 of 358 cases, none alone); with them on the
     * CPU 358 / 358 pass, and 32-bit uploads never failed. G4P_GPUXFER_WIDEB2I=1: on the GPU anyway (debugging)
     */
-   if (vk_format_get_blocksize(img->vk.format) > 4 && !getenv("G4P_GPUXFER_WIDEB2I")) {
+   if (vk_format_get_blocksize(img->vk.format) > 4 && !g4p_opt(GPUXFER_WIDEB2I)) {
       why = "texel wider than 32 bits (device lost on the A8 in long runs)";
       goto cpu;
    }
@@ -909,7 +910,7 @@ bool pvr_g4p_meta_copy_image_to_buffer(struct pvr_cmd_buffer *cmd_buffer, const 
     * workgroups faulted on the phone (each job ran to its winsys deadline: glReadPixels 1024^2 2.7 MB/s); the 1D grid
     * below passes (vk-xfer-all as the CPU path, glReadPixels 1024^2 165 MB/s against 137 on the CPU)
     */
-   if (getenv("G4P_GPUXFER_NOI2B")) {
+   if (g4p_opt(GPUXFER_NOI2B)) {
       g4p_meta_log("image -> buffer CPU: G4P_GPUXFER_NOI2B=1");
       return false;
    }

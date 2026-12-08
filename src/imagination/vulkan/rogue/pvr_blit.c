@@ -58,6 +58,7 @@
 #include "vk_command_pool.h"
 #include "vk_format.h"
 #include "vk_log.h"
+#include "common/pvr_apple_options.h"
 
 /* TODO: Investigate where this limit comes from. */
 #define PVR_MAX_TRANSFER_SIZE_IN_TEXELS 2048U
@@ -340,7 +341,7 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
    if (pBlitImageInfo->filter == VK_FILTER_LINEAR)
       filter = PVR_FILTER_LINEAR;
 
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: blit image %d -> %d, %u regions, src %dx%d dst %dx%d", src->vk.format, dst->vk.format,
                 pBlitImageInfo->regionCount,
                 pBlitImageInfo->pRegions[0].srcOffsets[1].x - pBlitImageInfo->pRegions[0].srcOffsets[0].x,
@@ -966,7 +967,7 @@ static bool apple_img_span(const struct pvr_image *img,
     * (on the laptop's no-op drm-shim the compute jobs do not run, the CPU path does: copy / blit / clear results
     * there become meaningful for linear images too)
     */
-   if (getenv("G4P_CPUXFER"))
+   if (g4p_opt(CPUXFER))
       return false;
    if (img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 ||
        vk_format_is_compressed(img->vk.format) || vk_format_is_depth_or_stencil(img->vk.format) ||
@@ -1054,7 +1055,7 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: copy image %d -> %d, %u regions, first %ux%u", src->vk.format, dst->vk.format,
                 pCopyImageInfo->regionCount, pCopyImageInfo->pRegions[0].extent.width,
                 pCopyImageInfo->pRegions[0].extent.height);
@@ -1674,12 +1675,12 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
    uint32_t packed = 0;
 
    if (!cmd_buffer->device->ws->features.apple_usc || vk_format_get_blocksize(img->vk.format) != 4 ||
-       getenv("G4P_CPUXFER") /* apple_img_span */ || img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 || vk_format_is_compressed(img->vk.format) ||
+       g4p_opt(CPUXFER) /* apple_img_span */ || img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 || vk_format_is_compressed(img->vk.format) ||
        vk_format_is_depth_or_stencil(img->vk.format) || img->vk.image_type == VK_IMAGE_TYPE_3D)
       return false;
    if (util_format_is_pure_integer(pf)) {
       util_format_pack_rgba(pf, &packed, color->uint32, 1);
-   } else if (util_format_is_scaled(pf) && !getenv("G4P_SCALEDCLEARF")) {
+   } else if (util_format_is_scaled(pf) && !g4p_opt(SCALEDCLEARF)) {
       /* USCALED / SSCALED: integer clear values, as the CPU fill (pvr_arch_job_transfer.c apple_cpu_transfer) */
       const struct util_format_description *d = util_format_description(pf);
       const bool sgn = d->channel[util_format_get_first_non_void_channel(pf)].type == UTIL_FORMAT_TYPE_SIGNED;
@@ -1721,7 +1722,7 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_image, image, _image);
 
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: ClearColorImage: format %u, %u ranges", image->vk.format, rangeCount);
    for (uint32_t i = 0; i < rangeCount; i++) {
       VkResult apple_result;
@@ -1807,7 +1808,7 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
     * apple-g4p: the transfer queue's fragment programs are not encodable for the A8 yet; word-aligned buffer copies
     * and fills run as compute jobs instead
     */
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_CPUXFER") /* apple_img_span */ &&
+   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(CPUXFER) /* apple_img_span */ &&
        !((src_addr.addr + src_offset) & 3) && !((dst_addr.addr + dst_offset) & 3) && !(size & 3)) {
       return pvr_arch_apple_buffer_op(cmd_buffer,
                                       is_fill ? PVR_DEV_ADDR_INVALID
@@ -2966,7 +2967,7 @@ bool pvr_clear_attachments_render_init_layers(struct pvr_cmd_buffer *cmd_buffer,
                                               const VkClearAttachment *attachment,
                                               const VkClearRect *rect)
 {
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: render-init clear of layers %u+%u: layer 0 by background, the rest deferred",
                 rect->baseArrayLayer, rect->layerCount);
    VkResult result = pvr_add_deferred_rta_clear(cmd_buffer, attachment, rect, true);
@@ -2991,7 +2992,7 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
    struct pvr_render_pass_info *pass_info = &state->render_pass_info;
    struct pvr_sub_cmd_gfx *sub_cmd = &state->current_sub_cmd->gfx;
 
-   if (getenv("G4P_WSIDBG") && cmd_buffer->device->ws->features.apple_usc)
+   if (g4p_opt(WSIDBG) && cmd_buffer->device->ws->features.apple_usc)
       mesa_loge("g4p: clear as load op? empty %d, full screen %u; area %d,%d %ux%u, rect %d,%d %ux%u layers %u+%u",
                 sub_cmd->empty_cmd, pvr_get_max_layers_covering_target(pass_info->render_area, 0, rectCount, pRects),
                 pass_info->render_area.offset.x, pass_info->render_area.offset.y, pass_info->render_area.extent.width,
@@ -3011,7 +3012,7 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
    struct pvr_renderpass_hwsetup_render *hw_render =
       pvr_arch_pass_info_get_hw_render(pass_info, sub_cmd->hw_render_idx);
    struct pvr_load_op_state *ls = hw_render ? hw_render->load_op_state : NULL;
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: clear as load op: hw_render %p, load op state %p (%u), dynamic %d", (void *)hw_render,
                 (void *)ls, ls ? ls->load_op_count : 0, state->current_sub_cmd->is_dynamic_render);
    if (!ls || !ls->load_op_count)
@@ -3142,7 +3143,7 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
                               const VkClearRect *pRects)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: split clear? saved rendering %d, level %d, flags %#x, %u attachments, %u rects",
                 state->apple_ri.valid, cmd_buffer->vk.level, state->apple_ri.info.flags, attachmentCount, rectCount);
    /*
@@ -3275,7 +3276,7 @@ static bool pvr_apple_sec_clear_defer(struct pvr_cmd_buffer *cmd_buffer, uint32_
    memcpy(p, pAttachments, attachmentCount * sizeof(*pAttachments));
    p += attachmentCount * sizeof(*pAttachments);
    memcpy(p, pRects, rectCount * sizeof(*pRects));
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: secondary clear kept for the primary: %u attachments, %u rects", attachmentCount, rectCount);
    return true;
 }
@@ -3298,7 +3299,7 @@ void pvr_rogue_apple_sec_clears_execute(struct pvr_cmd_buffer *cmd_buffer, const
       p += hdr.attachment_count * sizeof(*att);
       const VkClearRect *rects = (const VkClearRect *)p;
       p += hdr.rect_count * sizeof(*rects);
-      if (getenv("G4P_WSIDBG"))
+      if (g4p_opt(WSIDBG))
          mesa_loge("g4p: secondary clear in the primary: %u attachments, %u rects", hdr.attachment_count,
                    hdr.rect_count);
       if (!cmd_buffer->state.current_sub_cmd || cmd_buffer->state.current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS)
@@ -3320,7 +3321,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
-   if (getenv("G4P_WSIDBG"))
+   if (g4p_opt(WSIDBG))
       mesa_loge("g4p: ClearAttachments: %u attachments, %u rects, first %ux%u", attachmentCount, rectCount,
                 rectCount ? pRects[0].rect.extent.width : 0, rectCount ? pRects[0].rect.extent.height : 0);
    if (pvr_apple_sec_clear_defer(cmd_buffer, attachmentCount, pAttachments, rectCount, pRects))
@@ -3330,7 +3331,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
     * only, other layers skipped with a warning. G4P_LAYERS=1 keeps them.
     */
    VkClearRect apple_rects[16];
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_LAYERS")) {
+   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(LAYERS)) {
       /* 2026-11-30: a clear of layers past 0 goes by render split, every layer filled by transfer */
       bool layered = false;
       for (uint32_t i = 0; i < rectCount; i++)
@@ -3359,7 +3360,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
             for (uint32_t i = 0; i < rectCount; i++) {
                if (!pRects[i].baseArrayLayer && pRects[i].layerCount <= 1)
                   continue;
-               if (getenv("G4P_WSIDBG"))
+               if (g4p_opt(WSIDBG))
                   mesa_loge("g4p: deferred layer clear: rect %u layers %u+%u, view mask %#x", i, pRects[i].baseArrayLayer,
                             pRects[i].layerCount, hw_render->view_mask);
                VkResult r = pvr_add_deferred_rta_clear(cmd_buffer, ca, &pRects[i], false);
@@ -3371,7 +3372,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
          }
       }
    }
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_LAYERS")) {
+   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(LAYERS)) {
       uint32_t n = 0;
       bool dropped = false;
       for (uint32_t i = 0; i < rectCount; i++) {
@@ -3400,7 +3401,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
     * skipped by default again: the GL crash after a skipped clear was the musl thread-stack overflow (c11), and the
     * geometry clear hangs the A8 (GLES2 fragment_ops.depth_stencil: scissored clears; 621 tests run, none hang)
     */
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_GEOMCLEAR") &&
+   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(GEOMCLEAR) &&
        apple_split_clear(cmd_buffer, commandBuffer, attachmentCount, pAttachments, rectCount, pRects))
       return;
    /*

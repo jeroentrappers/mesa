@@ -37,6 +37,7 @@
 #include "pvr_spm.h"
 #include "pvr_usc.h"
 #include "pvr_winsys.h"
+#include "common/pvr_apple_options.h"
 
 typedef struct _pco_ctx pco_ctx;
 typedef struct _pdsc_program pdsc_program;
@@ -334,13 +335,13 @@ void PVR_PER_ARCH(apple_poly_kernels_finish)(struct pvr_device *device);
  */
 static inline bool pvr_apple_polygs(void)
 {
-   return !getenv("G4P_NOPOLYGS");
+   return !g4p_opt(NOPOLYGS);
 }
 
 /* apple-g4p (2026-12-04, M6): tessellation through poly (VS + TCS + TES, no GS yet); G4P_POLYTESS=1 while in bring-up */
 static inline bool pvr_apple_polytess(void)
 {
-   return getenv("G4P_POLYTESS") != NULL;
+   return g4p_opt(POLYTESS) != NULL;
 }
 
 #endif /* PVR_DEVICE_H */

@@ -38,6 +38,7 @@
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_log.h"
+#include "common/pvr_apple_options.h"
 
 static enum ROGUE_TEXSTATE_SWIZ pvr_get_hw_swizzle(VkComponentSwizzle comp,
                                                    enum pipe_swizzle swz)
@@ -175,7 +176,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     */
 
    /* apple-g4p (9.69): 1D views as 2D of height 1 (linear rows; the shaders' 1D ops are made 2D, pco_nir.c) */
-   const bool apple_1d = device->ws->features.apple_usc && !getenv("G4P_1D") &&
+   const bool apple_1d = device->ws->features.apple_usc && !g4p_opt(1D) &&
                          (info->type == VK_IMAGE_VIEW_TYPE_1D || info->type == VK_IMAGE_VIEW_TYPE_1D_ARRAY);
    if (info->type == VK_IMAGE_VIEW_TYPE_1D && !apple_1d &&
        info->mem_layout == PVR_MEMLAYOUT_LINEAR) {
@@ -187,7 +188,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       mem_layout = info->mem_layout;
    }
 
-   if (getenv("G4P_TEXDBG"))
+   if (g4p_opt(TEXDBG))
       mesa_loge("g4p: tex state: type %u format %u (as %u, kind %u) %ux%ux%u layout %u stride %u levels %u "
                 "base %u type %u swz %u%u%u%u", info->tex_state_type, info->format, apple_tex_format, apple_int_kind,
                 info->extent.width, info->extent.height, info->extent.depth, info->mem_layout, info->stride,
@@ -449,7 +450,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    /* apple-g4p (2026-12-01): the memory form for formatless stores (common/pvr_apple_wide.h), bits 9..20 */
    if (device->ws->features.apple_usc && !ycbcr)
       state->meta[PCO_IMAGE_META_PCK_INFO] |= pvr_apple_fmtless_info(vk_format_to_pipe_format(info->format));
-   if (getenv("G4P_TEXDBG")) /* the state words as the iOS captures print them (tools/g4pisa/texcap.py) */
+   if (g4p_opt(TEXDBG)) /* the state words as the iOS captures print them (tools/g4pisa/texcap.py) */
       mesa_loge("g4p: tex state type %d layout %d: %08x %08x %08x %08x meta %08x %08x", info->type, mem_layout,
                 (uint32_t)state->words[0], (uint32_t)(state->words[0] >> 32), (uint32_t)state->words[1],
                 (uint32_t)(state->words[1] >> 32), state->meta[PCO_IMAGE_META_LAYER_SIZE],
