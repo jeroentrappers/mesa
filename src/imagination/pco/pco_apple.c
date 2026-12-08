@@ -866,6 +866,91 @@ static bool apple_cs_padded(pco_shader *shader)
    return n > 32 && n % 32;
 }
 
+/*
+ * G4P_CODEDUMP=FILE: append the program as a JSON line {"name", "stage", "usc":
+ * hex}, the format of the iOS capture corpus, for tools/g4pisa/a8isa.py (our
+ * encodings checked against Apple's)
+ */
+static void apple_code_dump(const pco_shader *shader,
+                            const struct apple_enc *e,
+                            const char *dump)
+{
+   /* one write() per line on an O_APPEND file: Zink compiles on several
+    * threads, stdio lines interleaved */
+   const char *nm = shader->name ? shader->name : "?";
+   const size_t cap = strlen(nm) + 128 + 2 * shader->binary.size;
+   char *line = malloc(cap);
+   if (line) {
+      static uint32_t dump_seq;
+      const uint32_t seq = p_atomic_inc_return(&dump_seq);
+      size_t n = (size_t)snprintf(
+         line,
+         cap,
+         "{\"name\": \"%s\", \"stage\": %d, \"seq\": \"%d.%u\", \"usc\": \"",
+         nm,
+         shader->stage,
+         (int)getpid(),
+         seq);
+      const uint8_t *b8 = shader->binary.data;
+      for (unsigned i = 0; i < shader->binary.size && n + 3 < cap; i++)
+         n += (size_t)snprintf(line + n, cap - n, "%02x", b8[i]);
+      n += (size_t)snprintf(line + n, cap - n, "\"");
+      /* the coefficient-register layout (the emulator: a8diff.py) */
+      if (shader->stage == MESA_SHADER_COMPUTE)
+         n += (size_t)snprintf(
+            line + n,
+            cap - n,
+            ", \"shmem\": [%u, %u], \"wgid\": [%u, %u], \"spill\": [%u, %u, %u]",
+            shader->data.cs.shmem.start,
+            shader->data.cs.shmem.count,
+            shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start,
+            shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count,
+            shader->data.common.spill_info.start,
+            shader->data.common.apple_spill_group_bytes,
+            e->mem_slots);
+      n += (size_t)snprintf(line + n, cap - n, "}\n");
+      const int fd = open(dump, O_WRONLY | O_APPEND | O_CREAT, 0644);
+      if (fd >= 0) {
+         if (write(fd, line, n) < 0)
+            mesa_loge("pco/apple: G4P_CODEDUMP write failed");
+         close(fd);
+      }
+      /* G4P_CODEDUMP_MARK=1: the program's sequence number on stderr, so a
+       * log interleaving the test's case names maps each dump line to its
+       * case (tools/g4pisa/casemap.py) */
+      if (g4p_opt(CODEDUMP_MARK))
+         fprintf(stderr, "g4p codedump %d.%u\n", (int)getpid(), seq);
+      free(line);
+   }
+}
+
+/*
+ * The stand-in for a program the encoder refused: a minimal valid A8 program
+ * instead (9.69: the draw or dispatch then gives wrong results, which the
+ * caller sees, but the GPU never runs non-A8 code; under the Vulkan CTS that
+ * hung the GPU and lost the device each time). Vertex: r0 to output 0 with end
+ * (8.99); fragment: emit the pixel, end (9.08); compute: end.
+ */
+static void apple_emit_stand_in(pco_shader *shader, struct apple_enc *e)
+{
+   util_dynarray_fini(&shader->binary);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.apple_stub = true;
+   shader->data.common.apple_spill_group_bytes = 0;
+   if (shader->stage == MESA_SHADER_VERTEX) {
+      EMIT(e, 0x155e, 0xc100, 0x0000);
+   } else if (shader->stage == MESA_SHADER_FRAGMENT) {
+      /* the emit word of this shader's outputs (a fixed 211c hung renders of
+       * 1- / 4-dword targets) */
+      EMIT(e, e->emit_word ? e->emit_word : 0x211c, 0x0900, 0x8200, A8_END);
+   } else {
+      /* compute: the end word at a 64-byte boundary (8.62) */
+      apple_enc_jump_to_block_end(e);
+      EMIT(e, A8_END);
+   }
+   shader->data.common.temps = MAX2(shader->data.common.temps, 8);
+}
+
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 {
    struct apple_enc e = { .buf = &shader->binary,
@@ -1418,31 +1503,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
 stand_in:
    if (e.failed) {
-      util_dynarray_fini(&shader->binary);
-      util_dynarray_init(&shader->binary, shader);
-      shader->data.common.apple_stub = true;
-      shader->data.common.apple_spill_group_bytes = 0;
-      /* the old way: pco then encodes for Rogue (it does not run on the A8 and
-       * hangs it) */
-      /*
-       * 9.69: a minimal valid A8 program instead (the draw / dispatch then
-       * gives wrong results, which the caller sees, but the GPU never runs
-       * non-A8 code: under the Vulkan CTS that hung the GPU and lost the device
-       * each time). Vertex: r0 to output 0 with end (8.99); fragment: emit the
-       * pixel, end (9.08); compute: end.
-       */
-      if (shader->stage == MESA_SHADER_VERTEX) {
-         EMIT(&e, 0x155e, 0xc100, 0x0000);
-      } else if (shader->stage == MESA_SHADER_FRAGMENT) {
-         /* the emit word of this shader's outputs (a fixed 211c hung renders of
-          * 1- / 4-dword targets) */
-         EMIT(&e, e.emit_word ? e.emit_word : 0x211c, 0x0900, 0x8200, A8_END);
-      } else {
-         /* compute: the end word at a 64-byte boundary (8.62) */
-         apple_enc_jump_to_block_end(&e);
-         EMIT(&e, A8_END);
-      }
-      shader->data.common.temps = MAX2(shader->data.common.temps, 8);
+      apple_emit_stand_in(shader, &e);
       return;
    }
    /*
@@ -1476,61 +1537,8 @@ stand_in:
    while (shader->binary.size % 64)
       util_dynarray_append_typed(&shader->binary, uint16_t, 0x0000);
 
-   /*
-    * G4P_CODEDUMP=FILE: append the program as a JSON line {"name", "stage",
-    * "usc": hex}, the format of the iOS capture corpus, for
-    * tools/g4pisa/a8isa.py (our encodings checked against Apple's)
-    */
-   const char *dump = g4p_opt(CODEDUMP);
-   if (dump) {
-      /* one write() per line on an O_APPEND file: Zink compiles on several
-       * threads, stdio lines interleaved */
-      const char *nm = shader->name ? shader->name : "?";
-      const size_t cap = strlen(nm) + 128 + 2 * shader->binary.size;
-      char *line = malloc(cap);
-      if (line) {
-         static uint32_t dump_seq;
-         const uint32_t seq = p_atomic_inc_return(&dump_seq);
-         size_t n = (size_t)snprintf(
-            line,
-            cap,
-            "{\"name\": \"%s\", \"stage\": %d, \"seq\": \"%d.%u\", \"usc\": \"",
-            nm,
-            shader->stage,
-            (int)getpid(),
-            seq);
-         const uint8_t *b8 = shader->binary.data;
-         for (unsigned i = 0; i < shader->binary.size && n + 3 < cap; i++)
-            n += (size_t)snprintf(line + n, cap - n, "%02x", b8[i]);
-         n += (size_t)snprintf(line + n, cap - n, "\"");
-         /* the coefficient-register layout (the emulator: a8diff.py) */
-         if (shader->stage == MESA_SHADER_COMPUTE)
-            n += (size_t)snprintf(
-               line + n,
-               cap - n,
-               ", \"shmem\": [%u, %u], \"wgid\": [%u, %u], \"spill\": [%u, %u, %u]",
-               shader->data.cs.shmem.start,
-               shader->data.cs.shmem.count,
-               shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start,
-               shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count,
-               shader->data.common.spill_info.start,
-               shader->data.common.apple_spill_group_bytes,
-               e.mem_slots);
-         n += (size_t)snprintf(line + n, cap - n, "}\n");
-         const int fd = open(dump, O_WRONLY | O_APPEND | O_CREAT, 0644);
-         if (fd >= 0) {
-            if (write(fd, line, n) < 0)
-               mesa_loge("pco/apple: G4P_CODEDUMP write failed");
-            close(fd);
-         }
-         /* G4P_CODEDUMP_MARK=1: the program's sequence number on stderr, so a
-          * log interleaving the test's case names maps each dump line to its
-          * case (tools/g4pisa/casemap.py) */
-         if (g4p_opt(CODEDUMP_MARK))
-            fprintf(stderr, "g4p codedump %d.%u\n", (int)getpid(), seq);
-         free(line);
-      }
-   }
+   if (g4p_opt(CODEDUMP))
+      apple_code_dump(shader, &e, g4p_opt(CODEDUMP));
 
    if (pco_should_print_binary(shader))
       pco_print_binary(shader, stdout, "after Apple encoding");
