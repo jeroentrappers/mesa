@@ -26,7 +26,7 @@ void apple_enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    if (g4p_opt(MOVALU) && (dst & 0xfe00) == 0 && (dst & 0xff) / 2 < 32) {
       /* experiment (9.64): the immediate through ALU forms only: d = d ^ d; d = imm | d */
       const unsigned r = (dst & 0xff) / 2;
-      EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(r << 2 | (0x01 | r << 2) << 8), 0x00c6);
+      EMIT(e, A8_ALU2_W0(e->fs), dst, (uint16_t)(r << 2 | (0x01 | r << 2) << 8), 0x00c6);
       apple_enc_alu_lit(e, dst, imm, r, 0x00ce, false);
       return;
    }
@@ -80,11 +80,11 @@ void apple_enc_alu2(struct apple_enc *e, uint16_t dst, unsigned ra, unsigned rb,
     * large fragment programs went to wrong addresses (GLES3 fragment_out ivec4 > 128 bits).
     */
    if ((ra > APPLE_MAX_REG || rb > APPLE_MAX_REG) && ra < 256 && rb < 256) {
-      EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(0x0101 | (ra & 31) << 2 | (rb & 31) << 10),
+      EMIT(e, A8_ALU2_W0(e->fs), dst, (uint16_t)(0x0101 | (ra & 31) << 2 | (rb & 31) << 10),
            (uint16_t)(0x0100 | (ra >> 5) << 1 | (rb >> 5) << 9), op);
       return;
    }
-   EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), op);
+   EMIT(e, A8_ALU2_W0(e->fs), dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), op);
 }
 
 /*
@@ -100,7 +100,7 @@ bool apple_enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
     */
    if (n >= (g4p_opt(SH512) ? 512u : 256u))
       return false;
-   EMIT(e, 0x0198, dst, (uint16_t)(0x0181 | (n & 31) << 2), (uint16_t)(0x4100 | (n >> 5) << 1), 0x0154, 0x0038);
+   EMIT(e, 0x0198, dst, (uint16_t)(0x0181 | (n & 31) << 2), (uint16_t)(0x4100 | (n >> 5) << 1), A8_MOV_TAIL);
    return true;
 }
 
@@ -115,7 +115,7 @@ void apple_enc_alu2_wide(struct apple_enc *e, uint16_t dst, unsigned ra, unsigne
       apple_enc_alu2(e, dst, ra, rb, op);
       return;
    }
-   EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(0x0101 | (ra & 31) << 2 | (rb & 31) << 10),
+   EMIT(e, A8_ALU2_W0(e->fs), dst, (uint16_t)(0x0101 | (ra & 31) << 2 | (rb & 31) << 10),
         (uint16_t)(0x0100 | (ra >> 5) << 1 | (rb >> 5) << 9), op);
 }
 
@@ -150,7 +150,7 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
          EMIT(e, 0x0918, dst, 0x0100, 0x0080);
          EMIT(e, A8_WAIT(0));
       } else {
-         EMIT(e, 0x0198, dst, 0x0131, 0x0110, 0x0154, 0x0038);
+         EMIT(e, 0x0198, dst, 0x0131, 0x0110, A8_MOV_TAIL);
       }
       if (g4p_opt(FACEINV)) {
          const unsigned one = apple_new_scratch(e);
@@ -168,7 +168,7 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
             return false;
          apple_enc_home_read(e, dst, r); /* from a home above r31 */
       } else if (e->fs && (dst & 0xff) / 2 <= APPLE_MAX_REG) {
-         EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), 0x0154, 0x0038); /* bank-1 move (9.33) */
+         EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), A8_MOV_TAIL); /* bank-1 move (9.33) */
       } else {
          apple_enc_alu2(e, dst, r, r, ALU_OR); /* also into a home above r31: the OR's destination reaches r127 */
       }
@@ -181,7 +181,7 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
    if (e->fs && e->pos_reg && pco_ref_get_reg_class(src) == PCO_REG_CLASS_SPEC &&
        (pco_ref_get_reg_index(src) == PCO_SR_X_P || pco_ref_get_reg_index(src) == PCO_SR_Y_P)) {
       const unsigned r = e->pos_reg + (pco_ref_get_reg_index(src) == PCO_SR_Y_P);
-      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), 0x0154, 0x0038);
+      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), A8_MOV_TAIL);
       return true;
    }
    if (e->fs && pco_ref_get_reg_class(src) == PCO_REG_CLASS_PIXOUT && pco_ref_get_reg_index(src) < 8) {
@@ -196,7 +196,7 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
               0x2900, 0x0200, A8_WAIT(0));
          e->tile_loaded = true;
       }
-      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | pco_ref_get_reg_index(src) << 2), 0x0154, 0x0038);
+      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | pco_ref_get_reg_index(src) << 2), A8_MOV_TAIL);
       return true;
    }
    if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_SHARED)
@@ -786,7 +786,7 @@ bool apple_enc_minmax_group(struct apple_enc *e, pco_igrp *igrp)
       return false;
    if (!e->ring_blocks)
       e->nscratch = MAX2(e->nscratch, sc + 2);
-   EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), opw, 0x0008);
+   EMIT(e, A8_ALU2_W0(e->fs), dst, (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8), opw, 0x0008);
    return true;
 }
 
@@ -1105,7 +1105,7 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       /* straight into the destination when it is none of the operands (9.63), else through t */
       if (dhw != ~0U && dhw < 128 && dhw != ca && dhw != cb && dhw != first && dhw != second) {
          EMIT(e, 0x019a, dst, (uint16_t)(pa << 2 | (0x01 | pb << 2) << 8), (uint16_t)(0x0100 | pt << 2), cw);
-         EMIT(e, 0x01f8, dst, (uint16_t)(0x0100 | pf << 2), 0x0154, 0x0038);
+         EMIT(e, 0x01f8, dst, (uint16_t)(0x0100 | pf << 2), A8_MOV_TAIL);
          return true;
       }
       if (tt == ~0U && (tt = nxt <= APPLE_MAX_REG ? nxt : apple_reload_scratch(e)) > APPLE_MAX_REG)
@@ -1113,8 +1113,8 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       e->max_temp = MAX2(e->max_temp, tt + 1);
       EMIT(e, 0x019a, apple_reg_word(e, tt), (uint16_t)(pa << 2 | (0x01 | pb << 2) << 8), (uint16_t)(0x0100 | pt << 2),
            cw);
-      EMIT(e, 0x01f8, apple_reg_word(e, tt), (uint16_t)(0x0100 | pf << 2), 0x0154, 0x0038);
-      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
+      EMIT(e, 0x01f8, apple_reg_word(e, tt), (uint16_t)(0x0100 | pf << 2), A8_MOV_TAIL);
+      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), A8_MOV_TAIL);
       return true;
    }
    if (e->fs || (!e->cs && g4p_opt(VSMASK))) {
@@ -1125,18 +1125,18 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       if (!e->fs_mask)
          return false;
       if (e->fs)
-         EMIT(e, 0x0198, apple_reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
+         EMIT(e, 0x0198, apple_reg_word(e, tt), (uint16_t)(0x0100 | second << 2), A8_MOV_TAIL);
       else
          apple_enc_alu2(e, apple_reg_word(e, tt), second, second, ALU_OR);
-      EMIT(e, e->fs ? 0x0199 : 0x3199, apple_reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
+      EMIT(e, A8_ALU2_W0(e->fs), apple_reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
       apple_fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
       if (e->fs)
-         EMIT(e, 0x0198, apple_reg_word(e, tt), (uint16_t)(0x0100 | first << 2), 0x0154, 0x0038);
+         EMIT(e, 0x0198, apple_reg_word(e, tt), (uint16_t)(0x0100 | first << 2), A8_MOV_TAIL);
       else
          apple_enc_alu2(e, apple_reg_word(e, tt), first, first, ALU_OR);
       apple_fs_mask_op(e, 0x46d2, false, e->fs_depth == 0);
       if (e->fs)
-         EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
+         EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), A8_MOV_TAIL);
       else
          apple_enc_alu2(e, dst, tt, tt, ALU_OR);
       return true;
@@ -1149,9 +1149,9 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
    /* t = first; compare (into a scratch register); t = second if the compare was false; d = t */
    apple_enc_alu2(e, apple_reg_word(e, tt), first, first, ALU_OR);
    EMIT(e, 0x3199, apple_reg_word(e, cmpd), (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8), op, 0x0008);
-   EMIT(e, 0x21f8, apple_reg_word(e, tt), (uint16_t)(0x0100 | second << 2), 0x0154, 0x0038);
+   EMIT(e, 0x21f8, apple_reg_word(e, tt), (uint16_t)(0x0100 | second << 2), A8_MOV_TAIL);
    if (e->fs)
-      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), 0x0154, 0x0038);
+      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), A8_MOV_TAIL);
    else
       apple_enc_alu2(e, dst, tt, tt, ALU_OR);
    return true;

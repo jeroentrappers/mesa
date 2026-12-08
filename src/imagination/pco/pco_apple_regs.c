@@ -351,7 +351,7 @@ unsigned apple_src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
       /* the prologue's registers are bank 1 (the move path's `0198` form): copied into the scratch register */
       const unsigned pr = e->pos_reg + (pco_ref_get_reg_index(ref) == PCO_SR_Y_P);
       e->max_temp = MAX2(e->max_temp, scratch + 1);
-      EMIT(e, 0x0198, apple_reg_word(e, scratch), (uint16_t)(0x0100 | pr << 2), 0x0154, 0x0038);
+      EMIT(e, 0x0198, apple_reg_word(e, scratch), (uint16_t)(0x0100 | pr << 2), A8_MOV_TAIL);
       return scratch;
    }
 
@@ -556,7 +556,7 @@ unsigned apple_int_src(struct apple_enc *e, pco_ref ref)
       apple_enc_alu2(e, apple_reg_word(e, n), r, n, ALU_XOR);
       apple_enc_mov_imm(e, apple_reg_word(e, one), 1);
       apple_enc_alu2(e, apple_reg_word(e, n), n, one, ALU_IADD);
-      EMIT(e, e->fs ? 0x0199 : 0x3199, apple_reg_word(e, t), (uint16_t)(r << 2 | (0x01 | n << 2) << 8), 0x21bb, 0x0008);
+      EMIT(e, A8_ALU2_W0(e->fs), apple_reg_word(e, t), (uint16_t)(r << 2 | (0x01 | n << 2) << 8), 0x21bb, 0x0008);
       if (neg) { /* -|x| */
          apple_enc_mov_imm(e, apple_reg_word(e, n), 0xffffffffu);
          apple_enc_alu2(e, apple_reg_word(e, t), t, n, ALU_XOR);

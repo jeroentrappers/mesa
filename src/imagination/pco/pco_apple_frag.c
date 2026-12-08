@@ -190,7 +190,7 @@ bool apple_enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
       return true;
    }
    e->max_temp = MAX2(e->max_temp, sc + 2);
-   EMIT(e, 0x0198, apple_reg_word(e, sc), 0x0100, 0x0154, 0x0038);	/* t = r0 */
+   EMIT(e, 0x0198, apple_reg_word(e, sc), 0x0100, A8_MOV_TAIL);	/* t = r0 */
    if (e->disc_src != ~0U) { /* predicated on the preceding tst (the group's condition) */
       apple_enc_mov_imm(e, apple_reg_word(e, sc + 1), 1);
       apple_enc_alu2(e, apple_reg_word(e, 0), e->disc_src == 0 ? sc : e->disc_src, sc + 1, ALU_XOR);
@@ -200,7 +200,7 @@ bool apple_enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
       apple_enc_mov_imm(e, apple_reg_word(e, 0), 1);
    }
    EMIT(e, 0x6004);
-   EMIT(e, 0x0198, apple_reg_word(e, 0), (uint16_t)(0x0100 | sc << 2), 0x0154, 0x0038);	/* r0 = t */
+   EMIT(e, 0x0198, apple_reg_word(e, 0), (uint16_t)(0x0100 | sc << 2), A8_MOV_TAIL);	/* r0 = t */
    e->disc_src = ~0U;
    e->disc_const_ok = false;
    return true;

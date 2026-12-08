@@ -471,7 +471,7 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                apple_unsupported(e, "min/max type", pco_instr_get_mod(instr, PCO_OP_MOD_TST_TYPE_MAIN));
                return;
             }
-            EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(r[0] << 2 | (0x01 | r[1] << 2) << 8), opw, 0x0008);
+            EMIT(e, A8_ALU2_W0(e->fs), dst, (uint16_t)(r[0] << 2 | (0x01 | r[1] << 2) << 8), opw, 0x0008);
          } else {
             apple_enc_alu2(e, dst, r[0], r[1], (instr->op == PCO_OP_FADD ? ALU_FADD : ALU_FMUL) | sat);
          }

@@ -11,7 +11,7 @@ static unsigned ref_home(pco_ref ref);
 
 void apple_enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
 {
-   EMIT(e, e->fs ? 0x0199 : 0x3199, dst, (uint16_t)(0x0101 | (r & 31) << 2 | (r & 31) << 10),
+   EMIT(e, A8_ALU2_W0(e->fs), dst, (uint16_t)(0x0101 | (r & 31) << 2 | (r & 31) << 10),
         (uint16_t)(0x0100 | (r >> 5) << 1 | (r >> 5) << 9), ALU_OR);
 }
 

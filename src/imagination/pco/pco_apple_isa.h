@@ -29,6 +29,18 @@
  */
 #define A8_WAIT(g) ((uint16_t)(0x004d | (g) << 9))
 
+/**
+ * First word of the two-source ALU form (`x199 W1 W2 op`, a8isa.py "alu2"): bits 11..13 select the register bank,
+ * bank 1 in fragment programs (0199), bank 3 in vertex and compute programs (3199).
+ */
+#define A8_ALU2_W0(fs) ((uint16_t)((fs) ? 0x0199 : 0x3199))
+
+/**
+ * The register move's last two words (`x198 W1 W2 0154 0038`, a8isa.py "mov"): fixed in every move iOS emits, their
+ * meaning not known. Two words: for an EMIT() list.
+ */
+#define A8_MOV_TAIL 0x0154, 0x0038
+
 /* ALU operations of the two-source form (its last word, 8.55): rd = a op b, 32-bit */
 #define ALU_FADD 0x0044
 #define ALU_FMUL 0x0048

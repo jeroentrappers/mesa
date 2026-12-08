@@ -25,7 +25,7 @@ void apple_enc_samp_num(struct apple_enc *e, uint16_t dst)
    const char *v = g4p_opt(SAMPIDSRC);
    if (v)
       sscanf(v, "%x:%x", &w2, &w3);
-   EMIT(e, 0x0198, dst, (uint16_t)w2, (uint16_t)w3, 0x0154, 0x0038);
+   EMIT(e, 0x0198, dst, (uint16_t)w2, (uint16_t)w3, A8_MOV_TAIL);
 }
 
 /* a shared-register vector's first register, ~0 if @ref is not one */

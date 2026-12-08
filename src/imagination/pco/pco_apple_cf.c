@@ -282,7 +282,7 @@ static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsign
    if (sc == ~0U)
       return;
    apple_enc_mov_imm(e, apple_reg_word(e, sc), 0);
-   EMIT(e, e->fs ? 0x0199 : 0x3199, apple_reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008); /* p = 0 < c */
+   EMIT(e, A8_ALU2_W0(e->fs), apple_reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008); /* p = 0 < c */
    fs_cmp_restore(e);
    apple_fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
    e->fs_depth++;
@@ -414,7 +414,7 @@ static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
          return;
       }
       apple_enc_mov_imm(e, apple_reg_word(e, sc), 0);
-      EMIT(e, e->fs ? 0x0199 : 0x3199, apple_reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008);
+      EMIT(e, A8_ALU2_W0(e->fs), apple_reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | c << 2) << 8), 0x61b6, 0x0008);
       fs_cmp_restore(e);
       apple_fs_mask_op(e, 0xa6d7, false, false);
       return;
@@ -445,7 +445,7 @@ static void enc_break_all(struct apple_enc *e)
       }
       apple_enc_mov_imm(e, apple_reg_word(e, sc), 0);
       apple_enc_mov_imm(e, apple_reg_word(e, sc + 1), 1);
-      EMIT(e, e->fs ? 0x0199 : 0x3199, apple_reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8), 0x61b6,
+      EMIT(e, A8_ALU2_W0(e->fs), apple_reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8), 0x61b6,
            0x0008);
       fs_cmp_restore(e);
       apple_fs_mask_op(e, 0xa6d7, false, false);
@@ -497,7 +497,7 @@ static void enc_loop_fs(struct apple_enc *e, pco_loop *lp, unsigned scratch, uns
          return;
       apple_enc_mov_imm(e, apple_reg_word(e, sc), 0);
       apple_enc_mov_imm(e, apple_reg_word(e, sc + 1), 1);
-      EMIT(e, e->fs ? 0x0199 : 0x3199, apple_reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8), 0x61b6, 0x0008);
+      EMIT(e, A8_ALU2_W0(e->fs), apple_reg_word(e, sc + 1), (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8), 0x61b6, 0x0008);
       fs_cmp_restore(e);
       apple_fs_mask_op(e, 0x46d1, true, false);
    }
