@@ -640,11 +640,10 @@ static void spill_vreg_home(unsigned v, pco_func *func, pco_ra_ctx *ctx)
 /*
  * apple-g4p (2026-12-07): any compute program where allocation failed (@failed: nothing else left to spill), not only
  * the emulation's: GLES31 precision matrixcompmult lowp_compute.mat4 keeps 32 bounds-checked loads in vregs.
- * G4P_NOVECSPILL_CS=1: the emulation's only, as before.
  */
 static bool apple_cs_spills(bool failed)
 {
-   return pco_apple_vecspill_cs || (failed && !getenv("G4P_NOVECSPILL_CS"));
+   return pco_apple_vecspill_cs || (failed);
 }
 
 /* apple-g4p: the home index a reference names (spill_home's registers from PCO_APPLE_HOME_BASE), else ~0 */
@@ -1754,8 +1753,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    if (!allocated || force_spill) {
       const bool homes = func->parent_shader->ctx->apple_usc &&
                          (func->parent_shader->stage == MESA_SHADER_FRAGMENT ||
-                          (func->parent_shader->stage == MESA_SHADER_VERTEX && !getenv("G4P_NOVSHOMES")) ||
-                          (func->parent_shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSHOMES")));
+                          (func->parent_shader->stage == MESA_SHADER_VERTEX) ||
+                          (func->parent_shader->stage == MESA_SHADER_COMPUTE));
       if (homes && ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
          /*
           * apple-g4p: spills into registers above r31; r0..r2 take the values moved back (rotating). Compute (9.69):
@@ -1856,11 +1855,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       /*
        * 2026-12-01: compute programs grow to 22 registers with the reload ones (r9 + 22, then the frame's mask
        * register at r31, pco_apple.c): past that the mask landed above r31, where its 5-bit field reads r0, and the
-       * GPU hung (GLES3.1 precision outerproduct compute: 28 temporaries). G4P_NOCSGROWCAP=1: 26 as before.
+       * GPU hung (GLES3.1 precision outerproduct compute: 28 temporaries).
        */
       const unsigned apple_grow_max =
          func->parent_shader->stage == MESA_SHADER_FRAGMENT && getenv("G4P_FSGROW24") ? 24
-         : func->parent_shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSGROWCAP")
+         : func->parent_shader->stage == MESA_SHADER_COMPUTE
             ? 22 - MIN2(ctx->temp_alloc_offset, 22u)
             /*
              * 2026-12-07: the encoder's retry (pco_apple_temp_cut) lowers the ceiling as well: growth took every retry
@@ -2414,7 +2413,7 @@ bool pco_ra(pco_shader *shader)
       const unsigned lim = getenv("G4P_TEMPS") ? atoi(getenv("G4P_TEMPS")) :
                            shader->stage == MESA_SHADER_FRAGMENT ? (getenv("G4P_FSTEMPS") ? atoi(getenv("G4P_FSTEMPS")) : 22) : /* 22 (9.64): at 18 glmark2 terrain's noise came out wrong (19 homes; cause open), exact at 22 / 24; scratch below r32 then comes from the reload temporaries when short */
                            shader->stage == MESA_SHADER_VERTEX
-                              ? MAX2(10, MIN2(24, 25 - MIN2(MIN2(nvi, getenv("G4P_NOVINRELOC") ? 15 : PCO_APPLE_VIN_KEEP), 15)))
+                              ? MAX2(10, MIN2(24, 25 - MIN2(MIN2(nvi, PCO_APPLE_VIN_KEEP), 15)))
                               : 24; /* selects need 6 scratch (compute: r0..r4 borrowed); the rest goes to homes */
       /* the encoder's retry (pco_apple_temp_cut, pvr_arch_pipeline.c): fewer temporaries, more scratch */
       const unsigned lim2 = pco_apple_temp_cut ? MAX2(8u, lim > pco_apple_temp_cut ? lim - pco_apple_temp_cut : 0u) : lim;

@@ -402,7 +402,7 @@ pvr_is_space_in_buffer(const struct pvr_device_info *dev_info,
                        bool out_regs)
 {
    /* apple-g4p (2026-12-01): output registers capped at 4 (pvr_arch_mrt.c pvr_mrt_alloc_from_buffer) */
-   const uint32_t max_out_regs = out_regs && pvr_apple_f16_outputs && !getenv("G4P_NOTILEBUF")
+   const uint32_t max_out_regs = out_regs && pvr_apple_f16_outputs
                                     ? MIN2(rogue_get_max_output_regs_per_pixel(dev_info), 4u)
                                     : rogue_get_max_output_regs_per_pixel(dev_info);
    uint32_t alignment = 1U;
@@ -1782,13 +1782,9 @@ pvr_is_subpass_space_available(const struct pvr_device_info *dev_info,
       unsigned nf = 0;
       bool ok = subpass->color_count <= 4;
       for (uint32_t i = 0U; ok && i < subpass->color_count; i++) {
-         if (subpass->color_attachments[i] == VK_ATTACHMENT_UNUSED) {
-            /* 2026-12-02: the used targets' list (common/pvr_apple_mrt.h); G4P_NOMRTGAP=1: none packed */
-            if (pvr_apple_mrt_gaps())
-               continue;
-            ok = false;
-            break;
-         }
+         /* unused slots between targets: the targets keep their own registers (common/pvr_apple_mrt.h) */
+         if (subpass->color_attachments[i] == VK_ATTACHMENT_UNUSED)
+            continue;
          fl[nf++] = vk_format_to_pipe_format(ctx->int_attach[subpass->color_attachments[i]].attachment->vk_format);
       }
       ctx->apple_pack8 = ok && pvr_apple_mrt_pack8(fl, nf);

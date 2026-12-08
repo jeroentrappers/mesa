@@ -275,9 +275,8 @@ static void pvr_physical_device_get_supported_features(
       /*
        * apple-g4p (2026-12-05): several viewports (the PPP takes 16). A GS's gl_ViewportIndex is emulated (one rast
        * draw per viewport, pvr_apple_poly_draw); the VS / TES cannot write it (no shaderOutputViewportIndex).
-       * G4P_NOMULTIVP=1: one viewport as before.
        */
-      .multiViewport = getenv("G4P_NOMULTIVP") == NULL,
+      .multiViewport = true,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
       .textureCompressionASTC_LDR = false,
@@ -804,7 +803,7 @@ static bool pvr_physical_device_get_properties(
       .maxMultiDrawCount = 2048,
       .maxSamplerLodBias = 16.0f,
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
-      .maxViewports = getenv("G4P_NOMULTIVP") ? 1U : PVR_MAX_VIEWPORTS, /* Requires multiViewport */
+      .maxViewports = PVR_MAX_VIEWPORTS, /* Requires multiViewport */
 
       .maxViewportDimensions[0] = max_render_size,
       .maxViewportDimensions[1] = max_render_size,
@@ -1051,7 +1050,7 @@ static bool pvr_physical_device_get_properties(
       .maxTransformFeedbackBufferDataSize = PVR_XFB_MAX_DATA_SIZE,
       .maxTransformFeedbackBufferDataStride = PVR_XFB_MAX_DATA_STRIDE,
       /* apple-g4p (9.69): CPU-counted {written, needed} (pvr_arch_xfb.c) */
-      .transformFeedbackQueries = pdevice->ws->features.apple_usc && !getenv("G4P_NOXFBQ"),
+      .transformFeedbackQueries = pdevice->ws->features.apple_usc,
       .transformFeedbackStreamsLinesTriangles = false,
       .transformFeedbackRasterizationStreamSelect = false,
       .transformFeedbackDraw = true,
@@ -1366,23 +1365,16 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_extensions.EXT_color_write_enable = false;
       supported_features.colorWriteEnable = false;
       /* primitives generated queries: counted on the CPU from the draw parameters (pvr_arch_cmd_buffer.c, 9.69) */
-      supported_extensions.EXT_primitives_generated_query = !getenv("G4P_NOPGQ");
-      supported_features.primitivesGeneratedQuery = !getenv("G4P_NOPGQ");
-      supported_features.primitivesGeneratedQueryWithRasterizerDiscard = !getenv("G4P_NOPGQ");
-      if (getenv("G4P_NOMULTIDRAW")) {
-         supported_extensions.EXT_multi_draw = false;
-         supported_features.multiDraw = false;
-      }
+      supported_extensions.EXT_primitives_generated_query = true;
+      supported_features.primitivesGeneratedQuery = true;
+      supported_features.primitivesGeneratedQueryWithRasterizerDiscard = true;
       /*
        * vertex-stage stores (Apple's general store form; g4pvk TRI=S). The "hangs" of the vertex-stage reads (Vulkan
        * synchronization *_read_image_vertex: 16 render timeouts in 169 cases) were the firmware's lockup detection
        * stopping jobs of more than ~22 ms (apple-g4p lockup_detect, off since 9.69): 2 left, a multi-draw case.
-       * G4P_NOVTXSTORES=1: off.
        */
-      supported_features.vertexPipelineStoresAndAtomics = !getenv("G4P_NOVTXSTORES");
-      /* 2026-11-30 test: fragment-stage stores / atomics off (G4P_NOFRAGSTORES=1) */
-      if (getenv("G4P_NOFRAGSTORES"))
-         supported_features.fragmentStoresAndAtomics = false;
+      supported_features.vertexPipelineStoresAndAtomics = true;
+      /* 2026-11-30 test: fragment-stage stores / atomics off */
    }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,

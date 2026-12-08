@@ -251,11 +251,11 @@ static VkFormat pvr_apple_int_as_unorm(VkFormat f, uint32_t *kind)
    /*
     * raw 32-bit words, unpacked by the shader (kinds 5..7): the 16-bit UNORM rebuild lost low bits (GLES3.1
     * copy_image into rg16ui / rg16i: 61 of 66 failed) and RGB10A2UI has no rebuild (36 of 36 failed); R32UI reads
-    * exact. 5 RG16UI, 6 RG16I, 7 RGB10A2UI. G4P_NORAW32INT=1: as before
+    * exact. 5 RG16UI, 6 RG16I, 7 RGB10A2UI.
     */
-   case VK_FORMAT_R16G16_UINT: if (!getenv("G4P_NORAW32INT")) { *kind = 5; return VK_FORMAT_R32_UINT; } *kind = 3; return VK_FORMAT_R16G16_UNORM;
-   case VK_FORMAT_R16G16_SINT: if (!getenv("G4P_NORAW32INT")) { *kind = 6; return VK_FORMAT_R32_UINT; } *kind = 4; return VK_FORMAT_R16G16_UNORM;
-   case VK_FORMAT_A2B10G10R10_UINT_PACK32: if (!getenv("G4P_NORAW32INT")) { *kind = 7; return VK_FORMAT_R32_UINT; } *kind = 0; return f;
+   case VK_FORMAT_R16G16_UINT: *kind = 5; return VK_FORMAT_R32_UINT; *kind = 3; return VK_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_R16G16_SINT: *kind = 6; return VK_FORMAT_R32_UINT; *kind = 4; return VK_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32: *kind = 7; return VK_FORMAT_R32_UINT; *kind = 0; return f;
    default: *kind = 0; return f;
    }
 }
@@ -266,11 +266,10 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 {
    uint32_t apple_int_kind = 0;
    VkFormat apple_tex_format =
-      /* 2026-12-01: input attachments (ATTACHMENT states) too, converted back in pco_nir_tex.c (G4P_NOATTINT=1: not) */
+      /* 2026-12-01: input attachments (ATTACHMENT states) too, converted back in pco_nir_tex.c */
       device->ws->features.apple_usc &&
             (info->tex_state_type == PVR_TEXTURE_STATE_SAMPLE ||
-             (info->tex_state_type == PVR_TEXTURE_STATE_ATTACHMENT && !getenv("G4P_NOATTINT"))) &&
-            !getenv("G4P_NOINTUNORM")
+             (info->tex_state_type == PVR_TEXTURE_STATE_ATTACHMENT))
          ? pvr_apple_int_as_unorm(info->format, &apple_int_kind)
          : info->format;
    /* the raw kinds unpack the format's own channel order: a view swizzle other than the format's keeps the format */
@@ -324,7 +323,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * a 2D-array (stride) state, so the view exists (Zink crashed when vkCreateImageView failed: GLES3 cube
     * textures); sampling them as cubes / volumes is not supported yet (no such A8 sample form)
     */
-   if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_LINEAR && !getenv("G4P_NOCUBEARRAY") &&
+   if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_LINEAR &&
        (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
         iview_type == VK_IMAGE_VIEW_TYPE_3D))
       iview_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
@@ -333,16 +332,16 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * (pco_nir.c apple_lower_tex_cube, pco_nir_tex.c), and that 2D sample on a CUBE-type state hung the GPU (GLES3.1
     * copy_image.compressed.*eac*.cubemap_to_cubemap); as a 2D-array state of the faces it reads its face
     */
-   /* 2026-11-28 (default; G4P_NONATIVECUBE=1: off): a plain cube view stays CUBE (the shaders' cube samples are native, pco_apple.c) */
+   /* 2026-11-28 (default;c) */
    /*
     * 2026-11-28 test (G4P_DEPTHCUBEARRAY=1): depth cube views keep the faces' 2D-array state: their shadow samples have
     * no native A8 form (capture A8) and take the face-layer path, which needs that state (GLES3 texture.shadow.cube.*)
     */
-   const bool apple_native_cube = device->ws->features.apple_usc && !getenv("G4P_NONATIVECUBE") &&
+   const bool apple_native_cube = device->ws->features.apple_usc &&
                                   mem_layout == PVR_MEMLAYOUT_TWIDDLED && iview_type == VK_IMAGE_VIEW_TYPE_CUBE &&
                                   /* 2026-12-01: default (GLES3 texture.shadow.cube 11 Fail -> 2 Pass + 6 Warn); G4P_DEPTHCUBENATIVE=1: native */
                                   !(!getenv("G4P_DEPTHCUBENATIVE") && vk_format_has_depth(info->format));
-   if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_TWIDDLED && !getenv("G4P_NOTAO") &&
+   if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_TWIDDLED &&
        !(info->flags & PVR_TEXFLAGS_BUFFER) && !apple_native_cube &&
        (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY))
       iview_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
@@ -545,7 +544,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * (16..30) and the last layer, cube or slice (0..15) in the meta word buffer views use for their size
     */
    if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_LINEAR && !ycbcr &&
-       !(info->flags & PVR_TEXFLAGS_BUFFER) && !getenv("G4P_NOSTRIDEMETA")) {
+       !(info->flags & PVR_TEXFLAGS_BUFFER)) {
       uint32_t last;
       if (info->type == VK_IMAGE_VIEW_TYPE_3D)
          last = MAX2(info->extent.depth, 1) - 1;
@@ -554,34 +553,6 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       else
          last = MAX2(info->array_size, 1) - 1;
       state->meta[PCO_IMAGE_META_BUFFER_ELEMS] = 1u << 31 | (info->mip_levels & 0x7fff) << 16 | (last & 0xffff);
-      /*
-       * 9.69: the layers (array layers, cube faces, 3D slices) as one tall 2D image: the A8's sample has no array
-       * form and pco_apple.c ignored the per-layer address override (every layer read layer 0: GLES3.1 copy_image
-       * ... Layer 1 failed, GLES3 2D-array textures). The state's height spans every layer, R rows apart (the layer
-       * stride in rows: whole rows, pvr_image.c), and the shader moves v into layer L's rows (pco_nir_tex.c):
-       * v' = (v h + L R) / H. The meta layer-size word is then 1 << 31 | R. Levels past the view's first are not
-       * reachable this way (the tall image's own chain is not the layers'). G4P_NOTALL=1: as before.
-       */
-      const uint32_t cpp = vk_format_get_blocksize(info->format);
-      const uint32_t nlayers = info->type == VK_IMAGE_VIEW_TYPE_3D ? MAX2(info->extent.depth, 1)
-                               : info->type == VK_IMAGE_VIEW_TYPE_CUBE ? 6
-                                                                       : MAX2(info->array_size, 1);
-      const uint64_t pitch = (uint64_t)info->stride * cpp;
-      if (nlayers > 1 && pitch && !(info->layer_size % pitch) && !getenv("G4P_NOTALL") && getenv("G4P_NOTAO")) {
-         const uint64_t rows = info->layer_size / pitch;
-         const uint64_t h = MAX2(info->extent.height, 1);
-         const uint64_t tall = (nlayers - 1) * rows + h;
-         if (rows && rows < (1u << 31) && tall <= (1u << 14)) {
-            state->words[0] = (state->words[0] & ~(((uint64_t)0x3fff) << 48)) | (tall - 1) << 48;
-            state->meta[PCO_IMAGE_META_LAYER_SIZE] = 1u << 31 | (uint32_t)rows;
-            /*
-             * one level: the hardware would walk the tall image's own chain past the allocation (MMU fault, GLES3
-             * texture.filtering cube / 2d_array / 3d with mipmaps); word 1 of the stride form: num_mip_levels in bits
-             * 60..63, mipmaps_present bit 15
-             */
-            state->words[1] &= ~((0xfULL << 60) | (1ULL << 15));
-         }
-      }
    }
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
    /*

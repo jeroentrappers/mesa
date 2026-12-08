@@ -152,7 +152,7 @@ struct pvr_device {
 
    /*
     * apple-g4p (2026-12-03): render target datasets of freed render states kept for reuse (pvr_rt_dataset.c
-    * pvr_rt_pool_*): a dataset is 6 BO allocations + VM binds, made for every dynamic render. G4P_NORTCACHE=1: off
+    * pvr_rt_pool_*): a dataset is 6 BO allocations + VM binds, made for every dynamic render.
     */
    simple_mtx_t rt_pool_mutex;
    unsigned rt_pool_n;

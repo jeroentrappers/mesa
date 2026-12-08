@@ -172,10 +172,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
     * the hardware always started at level 0: views with a base level > 0 sampled level 0 (GLES3.1 copy_image: every
     * level past 0 failed; GLES3 mipmap.*.base_level). Start the state at the base level instead: its address, extent
     * and row stride; the levels after it follow in the packed chain (pvr_image_plane_setup_mip_levels).
-    * G4P_NOLINEARBASE: the old state.
     */
    if (device->ws->features.apple_usc && image->memlayout == PVR_MEMLAYOUT_LINEAR && info.base_level &&
-       !vk_format_is_compressed(image->vk.format) && !getenv("G4P_NOLINEARBASE")) {
+       !vk_format_is_compressed(image->vk.format)) {
       const struct pvr_mip_level *ml = &plane->mip_levels[info.base_level];
       if (!plane->level_major) /* level-major: the offset is the level's already */
          info.offset += ml->offset;
@@ -396,7 +395,7 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
    info.format = bview->vk.format;
    /* apple-g4p: buffer fetches are normalised samples at texel centres (pco_nir.c apple_lower_txf) */
-   info.flags = device->ws->features.apple_usc && !getenv("G4P_NOBUFTXF") ? 0 : PVR_TEXFLAGS_INDEX_LOOKUP;
+   info.flags = device->ws->features.apple_usc ? 0 : PVR_TEXFLAGS_INDEX_LOOKUP;
    info.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
    info.buffer_elems = bview->vk.elements;
 

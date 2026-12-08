@@ -255,11 +255,10 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
  * SSCALED...) can still be a transfer source / destination and blit source / destination (as lavapipe offers its
  * formats: util_format packs and unpacks them). Single plane, 1x1 blocks, channels of at most 32 bits (no R64),
  * core formats only (no YCbCr / 10X6 packs), no depth / stencil (the A8 depth path is D32F only).
- * G4P_NOXFERFMT=1: not offered (as before).
  */
 static bool pvr_apple_xfer_only_format(const struct pvr_physical_device *pdevice, VkFormat vk_format)
 {
-   if (!pdevice->ws->features.apple_usc || getenv("G4P_NOXFERFMT"))
+   if (!pdevice->ws->features.apple_usc)
       return false;
    if (vk_format <= VK_FORMAT_UNDEFINED || vk_format >= VK_FORMAT_G8B8G8R8_422_UNORM ||
        vk_format_is_depth_or_stencil(vk_format) || vk_format_is_compressed(vk_format) ||
@@ -459,19 +458,12 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
    /*
     * apple-g4p: packed 16-bit targets (565 / 5551 / 4444) are packed by the fragment program and stored raw (9.67);
     * the state tracker now tries RGBA8 before 565 for GL_RGB (glmark2 terrain had taken RGB565 for its maps).
-    * G4P_NOPACKED16RT=1 takes them out as render targets
     */
-   if (pdevice->ws->features.apple_usc && vk_format_is_color(vk_format) && vk_format_get_blocksize(vk_format) == 2 &&
-       vk_format_get_nr_components(vk_format) >= 3 && getenv("G4P_NOPACKED16RT"))
-      flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
 
    /*
     * apple-g4p (9.67): blending into 32-bit float targets was wrong (RGBA32F: about half the pixels): the blend's tile
-    * load read 2 dwords of the 4 (fixed 9.69, pco_apple.c); G4P_NOF32BLEND=1 takes COLOR_ATTACHMENT_BLEND away again
+    * load read 2 dwords of the 4 (fixed 9.69, pco_apple.c);
     */
-   if (pdevice->ws->features.apple_usc && vk_format_is_color(vk_format) && vk_format_is_float(vk_format) &&
-       util_format_get_max_channel_size(vk_format_to_pipe_format(vk_format)) == 32 && getenv("G4P_NOF32BLEND"))
-      flags &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
 
    /*
     * apple-g4p (9.69): integer, 16-bit normalised and signed-normalised targets were never brought up on the A8
@@ -483,7 +475,7 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
       const int c = util_format_get_first_non_void_channel(d->format);
       const bool snorm = c >= 0 && d->channel[c].normalized && d->channel[c].type == UTIL_FORMAT_TYPE_SIGNED;
       const bool norm16 = c >= 0 && d->channel[c].normalized && d->channel[c].size == 16;
-      /* 32-bit integer R / RGBA: the format words of pvr_g4p.c (9.69, being brought up; G4P_NOINT32RT=1 removes) */
+      /* 32-bit integer R / RGBA: the format words of pvr_g4p.c (9.69, being brought up) */
       /*
        * 9.69: 8 / 16-bit integer R / RG / RGBA targets (pack mode with the raw conversion, the shader's packed
        * bytes in one or two registers; g4pvk RTFMT=* TRI=Q exact). RGB10A2UI: its A2R10B10G10 store word converted the bits; the R32 raw word stores the shader's packed word exactly.
@@ -492,22 +484,19 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
        * R8 / RG8 / R16 (one or two bytes a pixel): withheld after a hang in GLES3 teximage2d_pbo.r8ui (11-26); on
        * again (11-27): no hang in that case alone or in 23 cases; GLES 3.0 requires them renderable
        * (fbo.completeness.renderable, copy_image renderbuffer cases +19). Open: teximage2d_pbo.r8ui_2d / rg8ui_2d
-       * then upload through Zink's PBO draw and miss pixels (max difference 255). G4P_NOINTRT8=1: withheld.
+       * then upload through Zink's PBO draw and miss pixels (max difference 255).
        */
-      const bool narrow_ok = !getenv("G4P_NOINTRT8");
       const bool int_small = (((vk_format == VK_FORMAT_R8_UINT || vk_format == VK_FORMAT_R8_SINT ||
                                 vk_format == VK_FORMAT_R8G8_UINT || vk_format == VK_FORMAT_R8G8_SINT ||
-                                vk_format == VK_FORMAT_R16_UINT || vk_format == VK_FORMAT_R16_SINT) && narrow_ok) ||
+                                vk_format == VK_FORMAT_R16_UINT || vk_format == VK_FORMAT_R16_SINT)) ||
                               vk_format == VK_FORMAT_R8G8B8A8_UINT || vk_format == VK_FORMAT_R8G8B8A8_SINT ||
                               vk_format == VK_FORMAT_R16G16_UINT || vk_format == VK_FORMAT_R16G16_SINT ||
                               vk_format == VK_FORMAT_R16G16B16A16_UINT || vk_format == VK_FORMAT_R16G16B16A16_SINT ||
                               /* 9.69: the shader's packed word stored as R32 raw (winsys g4p_target_format) */
-                              (vk_format == VK_FORMAT_A2B10G10R10_UINT_PACK32 && !getenv("G4P_NORGB10A2UIRT"))) &&
-                             !getenv("G4P_NOINTRT");
+                              (vk_format == VK_FORMAT_A2B10G10R10_UINT_PACK32));
       const bool int32 = int_small || (vk_format == VK_FORMAT_R32_UINT || vk_format == VK_FORMAT_R32_SINT ||
                           vk_format == VK_FORMAT_R32G32_UINT || vk_format == VK_FORMAT_R32G32_SINT ||
-                          vk_format == VK_FORMAT_R32G32B32A32_UINT || vk_format == VK_FORMAT_R32G32B32A32_SINT) &&
-                         !getenv("G4P_NOINT32RT");
+                          vk_format == VK_FORMAT_R32G32B32A32_UINT || vk_format == VK_FORMAT_R32G32B32A32_SINT);
       if ((vk_format_is_int(vk_format) && !int32) || snorm || norm16)
          flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
       else if (int32)
@@ -561,10 +550,9 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
    /*
     * apple-g4p (2026-12-02): every USCALED / SSCALED format as a vertex format: the vertex shader unpacks the integer
     * channels in arithmetic (pco_nir_pvfio.c apple_unpack_int_channels: bit extract, u2f / i2f), as it does for the
-    * table's R8G8_SSCALED and 10:10:10:2 scaled entries. G4P_NOSCALEDVTX=1 or G4P_NOXFERFMT=1: the table's only.
+    * table's R8G8_SSCALED and 10:10:10:2 scaled entries.
     */
-   if (pdevice->ws->features.apple_usc && vk_format_is_scaled(vk_format) && vk_format < VK_FORMAT_G8B8G8R8_422_UNORM &&
-       !getenv("G4P_NOSCALEDVTX") && !getenv("G4P_NOXFERFMT"))
+   if (pdevice->ws->features.apple_usc && vk_format_is_scaled(vk_format) && vk_format < VK_FORMAT_G8B8G8R8_422_UNORM)
       return VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
@@ -805,15 +793,13 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
     * apple-g4p (9.69): rendering into 3D images was refused while the slice store / load of linear 3D images reached
     * past the image (MMU fault, hung GPU: GLES3.1 copy_image ... texture3d). With the slice address, the render clip
     * and 3D copies fixed, it is allowed for 8-bit RGBA / BGRA (the rgba8 copies into / out of 3D textures pass).
-    * G4P_NO3DRT=1: refused for all, G4P_3DRT=1: allowed for all.
     */
    /*
     * 9.69: all formats. The hangs ("an RG8 3D target hung at its second level-1 render") were renders into slices
     * past the image: the slice was counted twice in the target address (pvr_arch_cmd_buffer.c pvr_setup_pbe_state),
-    * the overrun corrupted the next buffer (a VDM stream). G4P_NO3DRT=1: refused for all, G4P_3DRT8=1: RGBA8 only.
+    * the overrun corrupted the next buffer (a VDM stream).
     */
-   const bool apple_3drt_ok = !getenv("G4P_NO3DRT") &&
-                              (!getenv("G4P_3DRT8") || info->format == VK_FORMAT_R8G8B8A8_UNORM ||
+   const bool apple_3drt_ok = (!getenv("G4P_3DRT8") || info->format == VK_FORMAT_R8G8B8A8_UNORM ||
                                info->format == VK_FORMAT_B8G8R8A8_UNORM || info->format == VK_FORMAT_R8G8B8A8_SRGB ||
                                info->format == VK_FORMAT_B8G8R8A8_SRGB ||
                                /* Zink's decoded ASTC / ETC 3D textures: RGBA8's layout */
@@ -930,17 +916,11 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
                                                                : PVR_GET_FEATURE_VALUE(&pdevice->dev_info, max_multisample, 4);
 
       /*
-       * apple-g4p: 1 and 4 samples (the captured 4x, re/MSAA-A8.md; 2x unmeasured), up to 64-bit texels (Metal),
-       * not for one-channel colour formats or RG8: those lost the device at 4x (GLES3 fbo.msaa.*.r8 / rg8 / r16f /
-       * r32f, 2026-11-29). G4P_MSAAALL=1: every format up to 64 bits; G4P_NOMSAA=1: one sample only.
+       * apple-g4p: 1 and 4 samples for texels up to 64 bits (Metal's limit; 4x captured on iOS, re/MSAA-A8.md; 2x
+       * not measured). G4P_NOMSAA=1: one sample only.
        */
       const VkFormat f = info->format;
-      const bool apple_narrow = !vk_format_is_depth_or_stencil(f) &&
-                                (vk_format_get_nr_components(f) == 1 || f == VK_FORMAT_R8G8_UNORM ||
-                                 f == VK_FORMAT_R8G8_SNORM || f == VK_FORMAT_R8G8_UINT || f == VK_FORMAT_R8G8_SINT ||
-                                 f == VK_FORMAT_R8G8_SRGB);
-      /* 2026-11-30: narrow formats too (GLES3 / GLES3.1 multisample lists +7 each, none lost); G4P_NOMSAANARROW=1: 1x */
-      const bool apple_4x = vk_format_get_blocksizebits(f) <= 64 && (!apple_narrow || !getenv("G4P_NOMSAANARROW"));
+      const bool apple_4x = vk_format_get_blocksizebits(f) <= 64;
       const uint32_t max_sample_bits =
          pdevice->ws->features.apple_usc && max_multisample > 1
             ? (apple_4x ? VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT)

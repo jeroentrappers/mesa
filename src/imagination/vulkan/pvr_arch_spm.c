@@ -808,9 +808,9 @@ VkResult pvr_arch_spm_init_bgobj_state(
 
    /*
     * apple-g4p (2026-12-03): a whole page from the page cache (pvr_bo.c) instead of a fresh BO for every render state
-    * (every dynamic render makes one); a page is what the A8's BOs are anyway. G4P_NORTCACHE=1: as before
+    * (every dynamic render makes one); a page is what the A8's BOs are anyway.
     */
-   const bool apple_page = device->ws->features.apple_usc && consts_buffer_size <= 4096 && !getenv("G4P_NORTCACHE");
+   const bool apple_page = device->ws->features.apple_usc && consts_buffer_size <= 4096;
    result = pvr_bo_alloc(device,
                          device->heaps.general_heap,
                          apple_page ? 4096 : consts_buffer_size,

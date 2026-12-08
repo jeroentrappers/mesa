@@ -551,7 +551,7 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
  * folded away within a block. "mbyp %t, $v" -> the uses of %t read $v (all of them in the block, before any write of
  * $v); "op %t ...; mbyp $v, %t" -> op writes $v (%t's only use, nothing reads or writes $v in between). A loop of 16
  * FMA chains took five instructions an FMA (copy in, two constants, fmad, copy out) and each loop-carried value a
- * register of its own next to its temporary (spills; the glperf compute kernel hung). G4P_NOVREGPROP=1: off.
+ * register of its own next to its temporary (spills; the glperf compute kernel hung).
  */
 static bool apple_vreg_prop_op_ok(const pco_instr *instr)
 {
@@ -766,9 +766,9 @@ bool pco_opt(pco_shader *shader)
     */
 
    PCO_PASS(progress, shader, pco_opt_prop_hw_comps);
-   if (shader->ctx->apple_usc && !getenv("G4P_NOVREGPROP"))
+   if (shader->ctx->apple_usc)
       PCO_PASS(progress, shader, apple_opt_vreg_prop);
-   if (shader->ctx->apple_usc && !getenv("G4P_NOIMMCSE"))
+   if (shader->ctx->apple_usc)
       PCO_PASS(progress, shader, apple_opt_cse_movi32);
 
    PCO_PASS(progress, shader, pco_opt_lower_mods, &ctx);

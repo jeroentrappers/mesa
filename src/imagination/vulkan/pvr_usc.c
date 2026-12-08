@@ -1036,12 +1036,11 @@ static inline VkFormat pvr_uscgen_format_for_accum(VkFormat vk_format)
 
 /*
  * apple-g4p (2026-12-02): a load into a packed target of a pack8 render (usc_mrt_resource::apple_packed: one register,
- * the shader's raw RGBA8-like word) writes that word, not an f16 pair. G4P_NOLOADPACK8=1: f16 pairs, as before.
+ * the shader's raw RGBA8-like word) writes that word, not an f16 pair.
  */
 static bool apple_load_packed(const struct usc_mrt_resource *r)
 {
-   return pvr_apple_f16_outputs && r->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && r->apple_packed &&
-          !getenv("G4P_NOLOADPACK8");
+   return pvr_apple_f16_outputs && r->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && r->apple_packed;
 }
 
 /* the packed word of a colour, as pco_nir_pvfio.c packs a pack8 target: channels in memory order, sRGB encoded */
@@ -1356,7 +1355,7 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          /*
           * apple-g4p (2026-12-01): 8 / 16-bit integer attachments are sampled as UNORM on the A8 (kinds 1..4 of
           * pvr_arch_tex_state.c); user shaders convert back in pco_nir_tex.c, this program samples directly: the same
-          * round(v (2^n - 1)), sign-extended for SINT. G4P_NOLOADINT=1: as before.
+          * round(v (2^n - 1)), sign-extended for SINT.
           */
          {
             const VkFormat lf = load_op->clears_loads_state.dest_vk_format[rt_idx];
@@ -1369,7 +1368,7 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16B16A16_SINT: bits = 16; sgn = true; break;
             default: break;
             }
-            if (pvr_apple_f16_outputs && bits && !msaa && !getenv("G4P_NOINTUNORM") && !getenv("G4P_NOLOADINT")) {
+            if (pvr_apple_f16_outputs && bits && !msaa) {
                const float scale = (float)((1u << bits) - 1);
                nir_def *u = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, smp_data, scale), 0.5f));
                if (sgn) {

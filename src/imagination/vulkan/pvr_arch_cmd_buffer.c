@@ -1259,8 +1259,7 @@ static void pvr_setup_pbe_state(
        * not an image layer: layer_size * view_index went past the image (geometry.layered.3d)
        */
       const bool apple_slice = image->vk.image_type == VK_IMAGE_TYPE_3D && view_index &&
-                               container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc &&
-                               pvr_apple_layer_replay();
+                               container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc;
       /* FIXME: Should we have an inline function to return the address of a mip
        * level?
        */
@@ -1341,7 +1340,7 @@ static void pvr_setup_pbe_state(
                             ? 0
                             : iview->vk.storage.z_slice_offset;
    if (image->memlayout != PVR_MEMLAYOUT_LINEAR && image->vk.image_type == VK_IMAGE_TYPE_3D && view_index &&
-       container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc && pvr_apple_layer_replay())
+       container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc)
       render_params.slice += view_index; /* G4P_LAYERREPLAY=1: the layer's z slice (above) */
    if (getenv("G4P_PBEDBG")) /* debug (9.69): the target's subresource and address */
       mesa_loge("g4p pbe: image %s %ux%ux%u levels %u layers %u bo %#" PRIx64 "+%#" PRIx64 " view type %d level %u "
@@ -1748,7 +1747,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                                                             iview->vk.base_array_layer);
             if (img->memlayout == PVR_MEMLAYOUT_LINEAR && (ml->pitch % 16 || a % 64))
                emit_state->apple_unstorable = true;
-            if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY && !getenv("G4P_NOTILEBUF") &&
+            if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY &&
                 emit_state->apple_tbcopy_count < PVR_MAX_COLOR_ATTACHMENTS) {
                emit_state->apple_tbcopy[emit_state->apple_tbcopy_count++] = (struct pvr_apple_tbcopy){
                   .tile_buffer = mrt_resource->mem.tile_buffer,
@@ -1808,7 +1807,6 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
       }
    }
 
-   assert(emit_state->emit_count == hw_render->pbe_emits || !getenv("G4P_NOTILEBUF"));
 }
 
 static inline bool
@@ -1853,7 +1851,7 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
    const char *why = NULL;
 
    sub_cmd->apple_layers = 0;
-   if (!pvr_apple_layer_replay() || !cmd_buffer->device->ws->features.apple_usc || !rstate || rstate->layers <= 1 ||
+   if (!cmd_buffer->device->ws->features.apple_usc || !rstate || rstate->layers <= 1 ||
        !sub_cmd->apple_layered_draws)
       return VK_SUCCESS;
 
@@ -4110,7 +4108,7 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
     * the render they would clear the drawn layers again
     */
    struct pvr_sub_cmd *const ri_sub = cmd_buffer->state.current_sub_cmd;
-   const bool ri_track = pvr_apple_layer_replay() && ri_sub && ri_sub->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+   const bool ri_track = ri_sub && ri_sub->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
                          cmd_buffer->device->ws->features.apple_usc;
    const uint32_t ri_before = ri_track ? list_length(&cmd_buffer->deferred_clears) : 0;
 
@@ -5465,16 +5463,9 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       uint32_t n = 0;
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
          n += pRenderingInfo->pColorAttachments[i].imageView != VK_NULL_HANDLE;
-      /* 2026-11-30: layerCount is ignored with a view mask (multiview: one render per view); G4P_NOMULTIVIEW=1 refuses */
-      /* G4P_LAYERREPLAY=1: layered dynamic rendering too (one render per layer with layered geometry shaders) */
-      if (pRenderingInfo->layerCount > 1 && !getenv("G4P_LAYERS") && !pvr_apple_layer_replay() &&
-          (!pRenderingInfo->viewMask || getenv("G4P_NOMULTIVIEW"))) {
-         mesa_loge("apple-g4p: rendering %u layers not supported yet", pRenderingInfo->layerCount);
-         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
-         return;
-      }
-      /* 2026-12-02: attachments without an image between them too (common/pvr_apple_mrt.h); G4P_NOMRTGAP=1: not */
-      if (n > 1 && (n == pRenderingInfo->colorAttachmentCount || pvr_apple_mrt_gaps()) && n <= 4) {
+      /* 2026-11-30: layerCount is ignored with a view mask (multiview: one render per view) */
+      /* 2026-12-02: attachments without an image between them too (common/pvr_apple_mrt.h) */
+      if (n > 1 && n <= 4) {
          VkFormat f[4];
          bool load = false;
          for (uint32_t i = 0, j = 0; i < pRenderingInfo->colorAttachmentCount && j < n; i++) {
@@ -8041,8 +8032,7 @@ static void pvr_setup_output_select(struct pvr_cmd_buffer *const cmd_buffer)
 
    const bool has_point_size = varyings[VARYING_SLOT_PSIZ].count > 0;
 
-   /* G4P_NOVPTGT=1 (experiment): the vertex's viewport target not declared to the TA */
-   const bool has_viewport = varyings[VARYING_SLOT_VIEWPORT].count > 0 && !getenv("G4P_NOVPTGT");
+   const bool has_viewport = varyings[VARYING_SLOT_VIEWPORT].count > 0;
 
    const bool has_layer = varyings[VARYING_SLOT_LAYER].count > 0;
 
@@ -8137,7 +8127,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
       &cmd_buffer->vk.dynamic_graphics_state;
    struct pvr_ppp_state *const ppp_state = &cmd_buffer->state.ppp_state;
    bool skip_fs = fragment_shader_state->is_passthrough &&
-                  !pvr_needs_fs_passthrough(dynamic_state) && !getenv("G4P_NOSKIPFS");
+                  !pvr_needs_fs_passthrough(dynamic_state);
 
    const bool rasterizer_discard = dynamic_state->rs.rasterizer_discard_enable;
    const uint32_t subpass_idx = pass_info->subpass_idx;
@@ -8893,9 +8883,9 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
       /*
        * apple-g4p: every A8 iterate divides by the W slot (1 / w from pos.w); a flat one with the perspective bit
        * arrives exact for any w (g4pvk probes with per-vertex w 1 / 2 / 3, flat-only and mixed shaders; without the
-       * bit flat 5.0 read 10.52). G4P_NOFLATPERSP=1: as before.
+       * bit flat 5.0 read 10.52).
        */
-      if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_NOFLATPERSP") &&
+      if (cmd_buffer->device->ws->features.apple_usc &&
           !state->gfx_pipeline->fs_data.fs.apple_ones_loc) /* the 1.0 W source: exact without the bit */
          douti_src.perspective = true;
 
@@ -9674,7 +9664,7 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    }
 
    bool skip_fs = fragment_state->is_passthrough &&
-                  !pvr_needs_fs_passthrough(dynamic_state) && !getenv("G4P_NOSKIPFS");
+                  !pvr_needs_fs_passthrough(dynamic_state);
    if (!dynamic_state->rs.rasterizer_discard_enable &&
        state->dirty.fragment_descriptors &&
        state->gfx_pipeline->shader_state.fragment.shader_bo &&
@@ -10090,7 +10080,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    const struct pvr_fragment_shader_state *const fragment_shader_state =
       &gfx_pipeline->shader_state.fragment;
    bool skip_fs = fragment_shader_state->is_passthrough &&
-                  !pvr_needs_fs_passthrough(dynamic_state) && !getenv("G4P_NOSKIPFS");
+                  !pvr_needs_fs_passthrough(dynamic_state);
 
    result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
    if (result != VK_SUCCESS)
@@ -10525,11 +10515,10 @@ static uint32_t apple_xfb_fit(struct pvr_cmd_buffer *cmd_buffer, uint32_t count,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
 
-   if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline || !xs->apple_active || instances > 1 ||
-       getenv("G4P_NOXFBSPLIT"))
+   if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline || !xs->apple_active || instances > 1)
       return 0;
    const nir_xfb_info *xi = state->gfx_pipeline->vs_data.vs.xfb_info;
-   if (!xi || getenv("G4P_NOSWXFB"))
+   if (!xi)
       return 0;
    const VkPrimitiveTopology topo = cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
    const uint32_t vpp = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST  ? 1
@@ -10562,7 +10551,7 @@ static void apple_xfb_sink(struct pvr_cmd_buffer *cmd_buffer)
    if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline)
       return;
    const nir_xfb_info *xi = state->gfx_pipeline->vs_data.vs.xfb_info;
-   if (!xi || getenv("G4P_NOSWXFB"))
+   if (!xi)
       return;
    uint64_t size = 64;
    for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++)
@@ -10597,7 +10586,7 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
    if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline)
       return;
    const nir_xfb_info *xi = state->gfx_pipeline->vs_data.vs.xfb_info;
-   if (!xi || getenv("G4P_NOSWXFB"))
+   if (!xi)
       return;
    /*
     * a capturing pipeline drawn while transform feedback is inactive (deqp's comparison render): its vertex shader
@@ -10608,9 +10597,8 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
    bool captured = false;
    /* whole primitives only (GL): a draw of 64 triangle-list vertices writes 63 records */
    const VkPrimitiveTopology topo = cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
-   /* 9.69: strips and fans captured as separate primitives (pco_nir.c apple_lower_xfb_sysvals; G4P_NOXFBSTRIP=1) */
-   const uint32_t strip_mode = getenv("G4P_NOXFBSTRIP") ? 0
-                               : topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP     ? 1
+   /* 9.69: strips and fans captured as separate primitives (pco_nir.c apple_lower_xfb_sysvals) */
+   const uint32_t strip_mode = topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP     ? 1
                                : topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ? 2
                                : topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN   ? 3
                                                                               : 0;
@@ -10809,10 +10797,8 @@ static void pvr_apple_poly_dispatch_patched(struct pvr_cmd_buffer *cmd_buffer,
     * sum -> writing pass): a compute fence before it, as a compute -> compute pipeline barrier does. Without it the
     * CDM overlaps them: the quad writing pass read the index buffer address before the prefix sum stored it and wrote
     * its indices at 0 + offset (shader_input_output.barrier; tessellation.common_edge with 8+ workgroups).
-    * G4P_NOPOLYFENCE=1: none (as before).
     */
-   if (!getenv("G4P_NOPOLYFENCE"))
-      pvr_arch_compute_generate_fence(cmd_buffer, &pre->compute, false);
+   pvr_arch_compute_generate_fence(cmd_buffer, &pre->compute, false);
    pre->compute.apple_last_kernel3 = NULL;
    pvr_cmd_dispatch_into(cmd_buffer, &pre->compute, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, grid);
    if (grid_src && pre->compute.apple_last_kernel3) {
@@ -11602,8 +11588,6 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
     * per layer (below, pvr_arch_queue.c)
     */
    const bool layered = p->rast_layered && state->render_pass_info.rstate && state->render_pass_info.rstate->layers > 1;
-   if (layered && !pvr_apple_layer_replay())
-      mesa_logw_once("apple-g4p: geometry shader output to layers other than 0 is not drawn yet");
 
    const enum mesa_prim prim = pvr_apple_mesa_prim(dyn->ia.primitive_topology);
    const enum poly_gs_shape shape = (enum poly_gs_shape)p->gs_shape;
@@ -11800,7 +11784,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       }
       state->dirty.isp_userpass = true;
       /* the FS's gl_Layer word (pvr_poly_link_fs_layer), rewritten before each layer's render as the rast VS's */
-      if (layered && pvr_apple_layer_replay() && !getenv("G4P_FSLAYERVAR")) {
+      if (layered && !getenv("G4P_FSLAYERVAR")) {
          const uint32_t zero = 0;
          update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT], PVR_POLY_PC_LAYER, 4, &zero);
       }
@@ -11812,7 +11796,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
        */
       if (result == VK_SUCCESS)
          state->current_sub_cmd->gfx.apple_poly_draws++;
-      if (result == VK_SUCCESS && layered && pvr_apple_layer_replay()) {
+      if (result == VK_SUCCESS && layered) {
          const struct pvr_push_constants *vpc = &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
          struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
          if (vpc->apple_map && vpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {

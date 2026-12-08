@@ -6127,7 +6127,7 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
 /* 2026-12-02: 3D sources whose slices the CPU blit can address from the pointer apple_surface_ptr() gave */
 static bool apple_texel_z_ok(const struct pvr_transfer_cmd_surface *surf)
 {
-   return (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_3DSLICES") && !getenv("G4P_NONATIVE3D")) ||
+   return (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_3DSLICES")) ||
           (surf->mem_layout == PVR_MEMLAYOUT_LINEAR && surf->apple_z_set);
 }
 
@@ -6154,10 +6154,10 @@ static __thread uint64_t apple_last_extent;
 
 static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf, uint32_t *bpp)
 {
-   const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !getenv("G4P_NONATIVE3D");
+   const bool t3 = surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED;
    if ((surf->mem_layout != PVR_MEMLAYOUT_LINEAR && surf->mem_layout != PVR_MEMLAYOUT_TWIDDLED && !t3) ||
        (surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED && surf->depth > 1) ||
-       (surf->sample_count > 1 && (surf->mem_layout != PVR_MEMLAYOUT_LINEAR || getenv("G4P_NOMSXFER"))) ||
+       (surf->sample_count > 1 && (surf->mem_layout != PVR_MEMLAYOUT_LINEAR)) ||
        vk_format_is_compressed(surf->vk_format) || !surf->stride)
       return NULL;
    uint64_t avail = 0;
@@ -6202,15 +6202,13 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
  * (dma_alloc_coherent on a non-coherent SoC), and the per-texel loops read them 4 bytes at a time in twiddled order:
  * one sequential memcpy of the surface into a reused thread buffer first, then the loops read cached memory.
  * Not for linear 3D sources (the slice blend reads past the staged slice) or surfaces past 64 MiB.
- * G4P_NOXFERSTAGE=1: read in place, as before.
  */
 static const uint8_t *apple_stage_source(const struct pvr_transfer_cmd_surface *surf, const uint8_t *p)
 {
    static __thread uint8_t *buf;
    static __thread uint64_t cap;
    const uint64_t n = apple_last_extent;
-   if (!p || !n || n > (64ull << 20) || (surf->depth > 1 && surf->mem_layout == PVR_MEMLAYOUT_LINEAR) ||
-       getenv("G4P_NOXFERSTAGE"))
+   if (!p || !n || n > (64ull << 20) || (surf->depth > 1 && surf->mem_layout == PVR_MEMLAYOUT_LINEAR))
       return p;
    if (n > cap) {
       uint8_t *nb = realloc(buf, n);
@@ -6247,7 +6245,7 @@ static void apple_tex3d_probe(const struct pvr_transfer_cmd_surface *surf, uint8
  * apple-g4p (2026-12-03): the destination staged in cached memory as well: the per-texel loops wrote the uncached
  * mapping 4 bytes at a time in twiddled order (one bus transaction each; tools/glperf upload ~57 MB/s). The surface
  * is read in first (sequentially) unless the transfer covers all of it, the loops write the staged copy, and it goes
- * back with one memcpy when the transfer was done. Same exclusions as the source staging; G4P_NOXFERSTAGE=1: off.
+ * back with one memcpy when the transfer was done. Same exclusions as the source staging;
  */
 struct apple_dst_stage {
    uint8_t *real, *buf;
@@ -6262,7 +6260,7 @@ static uint8_t *apple_stage_dest(struct apple_dst_stage *st, const struct pvr_tr
    const uint64_t n = apple_last_extent;
    st->real = NULL;
    if (!p || !n || n > (64ull << 20) || (surf->depth > 1 && surf->mem_layout == PVR_MEMLAYOUT_LINEAR) ||
-       surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED || getenv("G4P_NOXFERSTAGE"))
+       surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
       return p;
    if (n > cap) {
       uint8_t *nb = realloc(buf, n);
@@ -6480,7 +6478,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    if (getenv("G4P_ZSDBG"))
       mesa_loge("g4p zs: %s -> %s, bpp %u -> %u, flags %#x", util_format_name(spf), util_format_name(dpf), sbpp, dbpp,
                 cmd->flags);
-   if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) && zs_dst && !getenv("G4P_NOZSAPPLE")) {
+   if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) && zs_dst) {
       /* a merge: PICKD takes the depth from the source, otherwise the stencil; the source plain or combined */
       const bool pd = cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD;
       zs_off = pd ? 0 : 4, zs_len = pd ? 4 : 1;
@@ -6489,7 +6487,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
          return false;
    } else if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL)) {
       return false;
-   } else if (depth && !same && !getenv("G4P_NOZSAPPLE")) {
+   } else if (depth && !same) {
       if (zs_dst && spf == PIPE_FORMAT_Z32_FLOAT && sbpp == 4)
          zs_off = 0, zs_len = 4, zs_soff = 0;
       else if (zs_dst && spf == PIPE_FORMAT_S8_UINT && sbpp == 1)
@@ -6529,16 +6527,16 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    /*
     * 2026-12-02: a linear blit from a 3D source also filters between its slices: z_position is the source slice
     * range's midpoint for this destination slice (pvr_blit.c), so the two nearest slices are blended by its fraction
-    * (CTS blit_image 3d *_linear: the slice at floor(z) alone failed). G4P_NOBLITZ=1: the one slice, as before.
+    * (CTS blit_image 3d *_linear: the slice at floor(z) alone failed).
     */
    const int32_t sd = (int32_t)MAX2(src->surface.depth, 1);
-   const bool lz = linear && sd > 1 && apple_texel_z_ok(&src->surface) && !getenv("G4P_NOBLITZ");
+   const bool lz = linear && sd > 1 && apple_texel_z_ok(&src->surface);
    const float gz = (src->surface.apple_z_set ? src->surface.apple_z : src->surface.z_position) - 0.5f;
    const int32_t iz = (int32_t)floorf(gz);
    const float wz = lz ? gz - iz : 0.0f;
    const int32_t zl[2] = { CLAMP(iz, 0, sd - 1), CLAMP(iz + 1, 0, sd - 1) };
-   /* 2026-12-03: same-format 8-bit UNORM (every channel, no sRGB) blits filter bytes; G4P_NOBLIT8=1: general path */
-   bool unorm8 = linear && same && !lz && sbpp <= 16 && !getenv("G4P_NOBLIT8");
+   /* 2026-12-03: same-format 8-bit UNORM (every channel, no sRGB) blits filter bytes */
+   bool unorm8 = linear && same && !lz && sbpp <= 16;
    {
       const struct util_format_description *sd8 = util_format_description(spf);
       unorm8 = unorm8 && sd8 && sd8->layout == UTIL_FORMAT_LAYOUT_PLAIN && sd8->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
@@ -6558,11 +6556,10 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
       /*
        * 2026-12-03: a 1:1 copy of the same format (no scaling, no flip, single-sampled): integer coordinates, a row
        * memcpy when both ends are linear, else one address each and the texel's bytes (the general loop below took
-       * ~65 ns a texel in float coordinates: tools/glperf upload / readback ~57 MB/s). G4P_NOXFER1TO1=1: general loop.
+       * ~65 ns a texel in float coordinates: tools/glperf upload / readback ~57 MB/s).
        */
       if (same && !lz && ss == 1 && ds == 1 && sr->extent.width == dr->extent.width &&
-          sr->extent.height == dr->extent.height && !src->mappings[m].flip_x && !src->mappings[m].flip_y &&
-          !getenv("G4P_NOXFER1TO1")) {
+          sr->extent.height == dr->extent.height && !src->mappings[m].flip_x && !src->mappings[m].flip_y) {
          const int32_t ox = sr->offset.x - dr->offset.x, oy = sr->offset.y - dr->offset.y;
          const bool rows = src->surface.mem_layout == PVR_MEMLAYOUT_LINEAR &&
                            cmd->dst.mem_layout == PVR_MEMLAYOUT_LINEAR && sslot == sbpp && dslot == dbpp;
@@ -6574,7 +6571,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                continue;
             }
             struct apple_addr da, sa;
-            if (!getenv("G4P_NOXFERADDR") && apple_addr_init(&da, &cmd->dst) && apple_addr_init(&sa, &src->surface)) {
+            if (apple_addr_init(&da, &cmd->dst) && apple_addr_init(&sa, &src->surface)) {
                const uint64_t drow = apple_addr_row(&da, dy), srow = apple_addr_row(&sa, sy);
                for (int32_t dx = dx0; dx < dx1; dx++) {
                   const int32_t sx = CLAMP(dx + ox, 0, sw - 1);
@@ -6704,8 +6701,6 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
       if (getenv("G4P_SYNCDBG"))
          mesa_loge("g4p xfer: after wait, device allocator free %p", (void *)ctx->device->vk.alloc.pfnFree);
       list_for_each_entry (struct pvr_transfer_cmd, transfer_cmd, sub_cmd->transfer_cmds, link) {
-         if (getenv("G4P_NOCPUXFER"))
-            continue;
          if (!apple_cpu_transfer(ctx->device, transfer_cmd))
             mesa_logw("apple-g4p: transfer not done on the CPU (flags %#x, %u sources, format %d -> %d, layout %d)",
                       transfer_cmd->flags, transfer_cmd->source_count,

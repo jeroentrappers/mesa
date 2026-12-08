@@ -578,7 +578,7 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
          v = nir_bcsel(b, nir_ieq_imm(b, kind, 7), a10[c], v);
          rk[c] = v;
       }
-      result = getenv("G4P_NORAW32INT") ? unorm_result : nir_vec(b, rk, result->num_components);
+      result = nir_vec(b, rk, result->num_components);
       return result;
 }
 
@@ -656,7 +656,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                               * texel-centre samples); a tg4 left raw (cube shadow) takes the normal words: the gather
                               * words hold a border colour there (pco_data.h), not sampler state
                               */
-                             .flags = tex->op == nir_texop_tg4 && !(ctx->apple_usc && !getenv("G4P_NOGATHERBORDER")));
+                             .flags = tex->op == nir_texop_tg4 && !(ctx->apple_usc));
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
@@ -795,20 +795,19 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    /*
     * apple-g4p (9.69): array layers (and the cube faces / 3D slices lowered to them) by texture address override, as
-    * iOS samples arrays (re/A8-GPU-MODEL.md P1); with G4P_NOTAO=1 the older tall-image emulation below (the layers
-    * as one tall 2D image, the layer moving v into its rows: usclib_apple_tall_v).
+    * iOS samples arrays (re/A8-GPU-MODEL.md P1); with
     */
-   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTAO") &&
+   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc &&
        !use_int_coords && tex->op != nir_texop_txd) {
       /*
        * apple-g4p (9.69, probe P1): the layer by texture address override, as iOS samples arrays and as Rogue's
-       * path below: address = state base + layer x layer size (bytes; no tall state). Default; G4P_NOTAO=1: the tall emulation.
+       * path below: address = state base + layer x layer size (bytes; no tall state). Default;
        */
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
       /* a 3D sample (APPLE_TEX3D): the slice coordinate is unfloored, the nearest slice is floor(r x depth), wrapped */
       nir_def *li = (tex->backend_flags & APPLE_TEX3D) ? nir_f2i32(b, nir_ffloor(b, float_array_index)) : int_array_index;
-      if ((tex->backend_flags & APPLE_TEX3D) && smp_desc_set != ~0u && !getenv("G4P_NO3DWRAP"))
+      if ((tex->backend_flags & APPLE_TEX3D) && smp_desc_set != ~0u)
          tex3d_wrap = nir_ubitfield_extract_imm(b, nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
                                                                          .binding = smp_binding,
                                                                          .component = PCO_SAMPLER_META_RSVD0), 2, 2);
@@ -822,7 +821,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.addr_lo = nir_channel(b, addr, 0);
       params.addr_hi = nir_channel(b, addr, 1);
       data->common.uses.usclib = true;
-   } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOTALL")) {
+   } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc) {
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
       nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
@@ -921,9 +920,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * (isotropic, as apple_lower_txd_array / Rogue's lower_txd; cube: the face coordinates of the major axis); the level
     * is lambda' clamped by the sampler's min / max LOD (sampler word 0, 4.6 fixed point; quirk 51025's +0.5 of a
     * nearest mip filter taken off) and by the view's levels, rounded for a nearest mip filter (ceil(l + 0.5) - 1).
-    * G4P_NOLODQ=1: as before.
     */
-   if (tex->op == nir_texop_lod && ctx->apple_usc && !getenv("G4P_NOLODQ") && float_coords->bit_size == 32 &&
+   if (tex->op == nir_texop_lod && ctx->apple_usc && float_coords->bit_size == 32 &&
        (tex->sampler_dim == GLSL_SAMPLER_DIM_1D || tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
         tex->sampler_dim == GLSL_SAMPLER_DIM_3D || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)) {
       const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
@@ -1052,17 +1050,16 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
       comparator = nir_bcsel(b, is_unorm, nir_fsat(b, comparator), comparator);
 
-      if (ctx->apple_usc && !getenv("G4P_NOSHADOWALU")) {
+      if (ctx->apple_usc) {
          result = apple_tex_shadow(b, result, comparator, compare_op);
          /*
           * apple-g4p (9.69): linear shadow filtering compares each texel, then filters (PCF); the compare above
           * filtered first (0 / 1 only). With a linear sampler (meta RSVD0, pvr_arch_sampler.c): four samples at the
           * texel centres around the coordinate at the sample's level (a linear sample at a centre is that texel),
           * each compared, blended by the bilinear weights. 2D / 2D arrays (and the cube faces lowered to them).
-          * G4P_NOPCF=1: off.
           */
          /* not for a gather's texel-centre samples (APPLE_GATHER): a gather does not filter */
-         if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !use_int_coords && !getenv("G4P_NOPCF") &&
+         if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !use_int_coords &&
              !(tex->backend_flags & APPLE_GATHER) &&
              (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
              params.coords->bit_size == 32) {
@@ -1146,7 +1143,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * PCK_INFO bits 24..26): the value back to the integer, round(v (2^n - 1)), sign-extended for the signed kinds
     */
    const nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
-   if (ctx->apple_usc && (base == nir_type_uint || base == nir_type_int) && !getenv("G4P_NOINTUNORM") &&
+   if (ctx->apple_usc && (base == nir_type_uint || base == nir_type_int) &&
        result->bit_size == 32)
       result = apple_int_unorm_fixup(b, result, tex_meta);
    nir_def_rewrite_uses(&tex->def, result);
@@ -1599,11 +1596,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    const bool apple_cs_loop = b->shader->info.stage == MESA_SHADER_COMPUTE && apple_instr_in_loop(&intr->instr) &&
                               !getenv("G4P_FMTLESSCSLOOP");
    const bool apple_fmtless_mem =
-      ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !getenv("G4P_NOFMTLESSMEM") && !msaa && write_data &&
+      ctx->apple_usc && !msaa && write_data &&
       !apple_cs_loop &&
       format == PIPE_FORMAT_NONE &&
       (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
-       image_dim == GLSL_SAMPLER_DIM_BUF || (image_dim == GLSL_SAMPLER_DIM_1D && !getenv("G4P_NOIMG1D")));
+       image_dim == GLSL_SAMPLER_DIM_BUF || (image_dim == GLSL_SAMPLER_DIM_1D));
    /*
     * and a formatless load of a 1D image (its sample is refused on the A8). Other formatless loads keep the sample,
     * which reads the format from the state: it encodes in most compute programs (Vulkan image.load_store
@@ -1611,9 +1608,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * vertex / compute formatless load from memory too (opt-in: it changes programs that encoded).
     */
    const bool apple_fmtless_ld =
-      ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !getenv("G4P_NOFMTLESSMEM") && !msaa && !apple_cs_loop &&
+      ctx->apple_usc && !msaa && !apple_cs_loop &&
       intr->intrinsic == nir_intrinsic_image_deref_load && format == PIPE_FORMAT_NONE &&
-      ((image_dim == GLSL_SAMPLER_DIM_1D && !getenv("G4P_NOIMG1D")) ||
+      ((image_dim == GLSL_SAMPLER_DIM_1D) ||
        (b->shader->info.stage != MESA_SHADER_FRAGMENT && getenv("G4P_FMTLESSLDMEM") &&
         (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
          image_dim == GLSL_SAMPLER_DIM_BUF)));
@@ -1816,9 +1813,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        * (y * stride + x) * 4 + layer * layer bytes, the layer size from the meta word (bit 31: the A8's "tall" layer
        * count in rows). Rogue's twiddled offset plus the raw meta word as a byte stride put every layer past 0 far
        * outside the image (GLES3.1 image_load_store.{2d_array,cube,3d}.atomic.*: wrong results, 3D faults).
-       * 2D images keep the twiddle path (they pass on the phone). G4P_NOIMGATOMLIN=1: as before.
+       * 2D images keep the twiddle path (they pass on the phone).
        */
-      if (ctx->apple_usc && !getenv("G4P_NOIMGATOMLIN") && (is_array || image_dim == GLSL_SAMPLER_DIM_3D) &&
+      if (ctx->apple_usc && (is_array || image_dim == GLSL_SAMPLER_DIM_3D) &&
           !(image_dim == GLSL_SAMPLER_DIM_1D && getenv("G4P_IMGATOM1DARRAYOLD"))) {
          nir_def *tm = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
                                              .binding = binding);
@@ -2093,17 +2090,17 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                     &int_array_index);
 
    /*
-    * apple-g4p (9.69): image loads / stores as memory accesses (apple_image_pack()); G4P_NOIMGMEM=1: off. 1D images
+    * apple-g4p (9.69): image loads / stores as memory accesses (apple_image_pack()); 1D images
     * too: their views are 2D states of height 1 (pvr_arch_tex_state.c), so y = 0 (a 1D sample was refused: Vulkan
-    * synchronization *_read_image_vertex). G4P_NOIMG1D=1: 1D as before.
+    * synchronization *_read_image_vertex).
     */
    const enum pipe_format apple_fmt = nir_intrinsic_format(intr);
    /* 2026-11-29: R8 / R16 images too, as 32-bit slots (common/pvr_apple_wide.h, pvr_image.c apple_wide) */
    const bool apple_wide = pvr_apple_wide_pipe(apple_fmt);
-   if (ctx->apple_usc && !getenv("G4P_NOIMGMEM") && !msaa && (apple_image_format_ok(apple_fmt) || apple_wide) &&
+   if (ctx->apple_usc && !msaa && (apple_image_format_ok(apple_fmt) || apple_wide) &&
        (intr->intrinsic == nir_intrinsic_image_deref_store || intr->intrinsic == nir_intrinsic_image_deref_load) &&
        (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D ||
-        (image_dim == GLSL_SAMPLER_DIM_1D && !getenv("G4P_NOIMG1D")))) {
+        (image_dim == GLSL_SAMPLER_DIM_1D))) {
       const unsigned bpp = pvr_apple_texel_bytes(apple_fmt, apple_wide);
       nir_def *tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
                                                 .binding = binding);
@@ -2139,7 +2136,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    /*
     * apple-g4p (2026-12-01): a formatless store as the memory store above, packed at run time from the format's
     * memory form in the descriptor (apple_image_pack_rt(), common/pvr_apple_wide.h); dropped for formats without one
-    * (and for null descriptors: their meta is zero). G4P_NOFMTLESSMEM=1: the Rogue form (pck.prog, refused).
+    * (and for null descriptors: their meta is zero).prog, refused).
     */
    if (apple_fmtless_mem || apple_fmtless_ld) {
       assert(image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_1D);
@@ -2264,7 +2261,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
 
-   if (is_load && ia && ctx->apple_usc && !getenv("G4P_NOINTUNORM") && !getenv("G4P_NOATTINT") &&
+   if (is_load && ia && ctx->apple_usc &&
        (nir_alu_type_get_base_type(type) == nir_type_uint || nir_alu_type_get_base_type(type) == nir_type_int) &&
        smp->def.bit_size == 32) {
       /* 2026-12-01: input attachments of 8 / 16-bit integer formats: sampled as UNORM / raw words (ATTACHMENT states

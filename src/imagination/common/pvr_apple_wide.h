@@ -20,14 +20,14 @@
  *
  * Opt-in, G4P_WIDE=1 (2026-11-29): no CTS gain measured on its 73-case list (off 8 pass, on 7 + 1 flake), and a
  * render into a wide R8 target lost the device (synchronization.op.single_queue.fence.write_draw_read_image_fragment
- * .image_128x128_r8_unorm; G4P_NOWIDERT=1 avoids it).
+ * .image_128x128_r8_unorm;
  *
  * The compiler cannot see an image's usage: every image the shader stores to / loads from as an image has storage
  * usage, so the format alone decides (pvr_apple_wide_pipe()).
  */
 static inline enum pipe_format pvr_apple_wide_as(enum pipe_format f)
 {
-   if (!getenv("G4P_WIDE") || getenv("G4P_NOWIDE"))
+   if (!getenv("G4P_WIDE"))
       return PIPE_FORMAT_NONE;
    switch (f) {
    case PIPE_FORMAT_R8_UNORM: return PIPE_FORMAT_R8G8B8A8_UNORM;
@@ -63,15 +63,14 @@ static inline unsigned pvr_apple_texel_bytes(enum pipe_format f, bool wide)
  * form, the store is dropped), 5..6 the channel size (1: 8, 2: 16, 3: 32 bits), 7..8 the channel count - 1,
  * 9..11 the class (0 float, 1 unorm, 2 snorm, 3 uint, 4 sint); shifted to PVR_APPLE_FMTLESS_SHIFT. The formats are
  * those of pco_nir_tex.c apple_image_format_ok() (whole 32-bit words, one channel size and type) plus the wide ones,
- * in memory channel order. G4P_NOFMTLESSMEM=1: none (the shader keeps the Rogue form).
+ * in memory channel order.
  */
 #define PVR_APPLE_FMTLESS_SHIFT 9U
 
 static inline uint32_t pvr_apple_fmtless_info(enum pipe_format f)
 {
    const struct util_format_description *d = f == PIPE_FORMAT_NONE ? NULL : util_format_description(f);
-   if (!d || d->layout != UTIL_FORMAT_LAYOUT_PLAIN || d->is_mixed || d->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
-       getenv("G4P_NOFMTLESSMEM"))
+   if (!d || d->layout != UTIL_FORMAT_LAYOUT_PLAIN || d->is_mixed || d->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
       return 0;
    const int c0 = util_format_get_first_non_void_channel(f);
    if (c0 != 0 || d->nr_channels < 1 || d->nr_channels > 4)

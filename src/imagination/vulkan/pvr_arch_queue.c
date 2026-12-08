@@ -322,13 +322,13 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
     * geometry_terminate are not looked at), so the split below renders the background a second time over the first
     * submit's result (a clear load op clears the drawn layer 0 again; a load reloads it with an empty stream). Not
     * split: a per-layer render (layered replay), a layered render with geometry shader draws (they draw layer 0
-    * only: geometry.layered render_to_default_layer), any layered render with G4P_NOLAYERSPLIT=1. Other layered
+    * only: geometry.layered render_to_default_layer), any layered render with Other layered
     * renders keep the split: without it vkCmdClearAttachments of their layers above 0 is lost
     * (partial_clear_color_attachment.cube_layers).
     */
    const bool apple_nosplit = sub_cmd->apple_layers ||
                               (device->ws->features.apple_usc &&
-                               ((pvr_apple_layer_replay() && sub_cmd->apple_poly_draws) || getenv("G4P_NOLAYERSPLIT")));
+                               (sub_cmd->apple_poly_draws));
    if (pvr_sub_cmd_gfx_requires_split_submit(sub_cmd) && !apple_nosplit) {
       /* If fragment work shouldn't be run there's no need for a split,
        * and if geometry_terminate is false this kick can't have a fragment

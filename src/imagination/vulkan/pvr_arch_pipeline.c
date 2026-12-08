@@ -2561,7 +2561,7 @@ static void pvr_setup_descriptors(pco_data *data,
     * the dynamic descriptors, the push constants and a reserve would pass 256, the largest sets stay in memory: a
     * virtual range (pco_data.h PCO_APPLE_DESC_VIRT_BASE), their address in two shareds, each word read with a load
     * (pco_trans_nir.c apple_desc_ref). The sampler / image state the texture unit reads comes from its low copies
-    * (apple_smp / apple_img). G4P_NODESCMEM=1: off. G4P_DESCMEM=1: every used set in memory (a test).
+    * (apple_smp / apple_img). G4P_DESCMEM=1: every used set in memory (a test).
     */
    bool apple_mem[PVR_MAX_DESCRIPTOR_SETS] = { false };
    if (data->common.apple_desc_mem) {
@@ -2649,7 +2649,7 @@ static void pvr_setup_descriptors(pco_data *data,
          data->common.shareds += desc_set_size_dw;
       }
       /* in memory, or read at a dynamic index (apple_dynidx): the set's address */
-      if (apple_mem[desc_set] || (data->common.apple_desc_mem && desc_set_data->apple_dyn && !getenv("G4P_NODYNMEM"))) {
+      if (apple_mem[desc_set] || (data->common.apple_desc_mem && desc_set_data->apple_dyn)) {
          /* + the address of the dynamic descriptors' upload when the set has any (two more) */
          const unsigned n = set_layout->dynamic_buffer_count ? 4 : 2;
          data->common.shareds = ALIGN_POT(data->common.shareds, 2);
@@ -2686,7 +2686,7 @@ static void pvr_setup_descriptors(pco_data *data,
     * 2026-11-27: a buffer that would take the shareds past 256 (the sampler / image copies are already counted: they
     * come first) less a reserve for what is allocated after it stays in memory (fragment loads work since
     * 2026-11-27, vertex ones always did). GLES3 texture.units 8_units: 192 uniform dwords + 64 for the samplers
-    * reached sh377 through an index register ("bbyp0bm_imm32 (60) not encodable"). G4P_NOUBOBUDGET=1: off.
+    * reached sh377 through an index register ("bbyp0bm_imm32 (60) not encodable").
     */
    const unsigned ubo_reserve = 16; /* allocated after the buffers: dynamic descriptors, preamble, system values */
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
@@ -2695,8 +2695,7 @@ static void pvr_setup_descriptors(pco_data *data,
          pco_binding_data *binding_data = &desc_set_data->bindings[binding];
          if (!data->common.apple_fs_ubo || !binding_data->apple_ubo_dw)
             continue;
-         if (!getenv("G4P_NOUBOBUDGET") &&
-             data->common.shareds + binding_data->apple_ubo_dw * MAX2(binding_data->apple_ubo_elems, 1) + ubo_reserve >
+         if (data->common.shareds + binding_data->apple_ubo_dw * MAX2(binding_data->apple_ubo_elems, 1) + ubo_reserve >
                 256) {
             if (getenv("G4P_WSIDBG"))
                mesa_loge("apple-g4p: uniform buffer %u.%u (%u dwords) left in memory: %u shareds + %u reserved",
@@ -2788,7 +2787,7 @@ static void pvr_setup_descriptors(pco_data *data,
          }
       }
       if (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs && count == PVR_APPLE_NUM_WGS_OFFSET / 4 + 3 &&
-          data->common.shareds >= PVR_APPLE_NUM_WGS_OFFSET / 4 && !getenv("G4P_NOPCSKIP")) {
+          data->common.shareds >= PVR_APPLE_NUM_WGS_OFFSET / 4) {
          unsigned api = 0;
          for (unsigned u = 0; u < layout->push_range_count; ++u)
             if (mesa_to_vk_shader_stage(stage) & layout->push_ranges[u].stageFlags)
@@ -2959,13 +2958,12 @@ static void pvr_postprocess_shader_data(pco_data *data,
    data->common.apple_img_count = 0;
    /* 9.63: vertex shaders too (terrain's height map: a vertex texture) */
    /*
-    * compute too (G4P_NOCSSMPLOW=1: not): its descriptor sets put sampler states past sh60, beyond the sample's
+    * compute too: its descriptor sets put sampler states past sh60, beyond the sample's
     * sampler field (Vulkan binding_model / robustness2 compute samples refused: sampler at sh64 / sh72)
     */
-   const bool cs_low = nir->info.stage == MESA_SHADER_COMPUTE && pvr_apple_f16_outputs && !getenv("G4P_NOCSSMPLOW");
+   const bool cs_low = nir->info.stage == MESA_SHADER_COMPUTE && pvr_apple_f16_outputs;
    if ((((nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX) && data->common.apple_fs_ubo) ||
-        cs_low) &&
-       !getenv("G4P_NOSMPLOW")) {
+        cs_low)) {
       bool ok = true;
       nir_foreach_function_impl (impl, nir) {
          nir_foreach_block (block, impl) {
@@ -3083,18 +3081,15 @@ static void pvr_postprocess_shader_data(pco_data *data,
                    ok ? "ok" : "more than four or dynamic", data->common.shareds);
       if (!ok || data->common.shareds)
          data->common.apple_smp_count = data->common.apple_img_count = 0;
-      if (getenv("G4P_NOIMGLOW"))
-         data->common.apple_img_count = 0;
       for (unsigned u = 0; u < data->common.apple_smp_count; u++)
          data->common.apple_smp[u].start = 4 * u;
       /*
        * 2026-11-28: pco's point / input-attachment samplers (image loads, texelFetch, subpass loads) in the next
        * sampler slots, so the sample reaches them: allocated last (pvr_setup_descriptors) they landed past sh255 in
        * descriptor-heavy shaders (binding_model descriptorset_random: index-register accesses, refused).
-       * G4P_NOPTSMPLOW=1: as before.
        */
       unsigned slot = data->common.apple_smp_count;
-      if (ok && !data->common.shareds && !getenv("G4P_NOPTSMPLOW")) {
+      if (ok && !data->common.shareds) {
          if (data->common.uses.point_sampler && slot < 16)
             data->common.point_sampler = (pco_range){ .start = 4 * slot++, .count = ROGUE_NUM_TEXSTATE_DWORDS };
          if (data->common.uses.ia_sampler && slot < 16)
@@ -3192,12 +3187,10 @@ static void pvr_early_init_shader_data(pco_data *data,
     * apple-g4p (2026-11-28): null texture / image descriptors guarded in the shader for Vulkan applications
     * (robustness2: 7 crashes gone, +4 passes) but not for Zink, which enables nullDescriptor for GL and whose shaders
     * lost cases to the guards' registers (GLES3 / GLES3.1 quick -2 each). G4P_NULLGUARD=1: for Zink too;
-    * G4P_NONULLTEXGUARD=1: for nobody.
     */
    {
       const char *eng = device->vk.physical->instance->app_info.engine_name;
-      data->common.apple_null_tex_guard = !getenv("G4P_NONULLTEXGUARD") &&
-                                          (getenv("G4P_NULLGUARD") || !eng || strcmp(eng, "mesa zink"));
+      data->common.apple_null_tex_guard = (getenv("G4P_NULLGUARD") || !eng || strcmp(eng, "mesa zink"));
    }
 
    data->common.image_2d_view_of_3d =
@@ -4001,7 +3994,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_NOTESSGS", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_NOPOLYFENCE", "G4P_MULTIVP", "G4P_NOMULTIVP", "G4P_NOTESRETRY", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_NOVPTGT", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_NOTESPASSGS", "G4P_NOPASSPRIMID", "G4P_TESSHEAPMB",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB",
    };
    extern char **environ;
    const char *vars[256];
@@ -4392,23 +4385,21 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
     * apple-g4p (2026-12-02): G4P_POLYPIPE=1: geometry / tessellation pipelines are measured, not created (M1);
     * G4P_POLYGS=1: geometry pipelines (no tessellation) are created (M3, pvr_poly_pipeline_build)
     */
-   /* 2026-12-04 (M6): with a GS too (the TES as compute before it), G4P_NOTESSGS=1: refused as before */
-   const bool apple_tess = (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] == ~0 || !getenv("G4P_NOTESSGS")) &&
-                           gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 &&
+   /* 2026-12-04 (M6): with a GS too (the TES as compute before it) */
+   const bool apple_tess = gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] != ~0 &&
                            gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0 && pvr_apple_polytess();
    /*
     * 2026-12-07: a VS + FS pipeline whose FS reads gl_PrimitiveID: the A8 TA has no primitive ID, so the geometry
     * shader emulation runs it behind a pass-through GS that writes gl_PrimitiveIDIn (pvr_poly_vs_primid_gs). The GS's
     * input primitive is the topology's class (a dynamic topology stays in it: Zink's are dynamic); no adjacency or
-    * patches. G4P_NOVSPRIMGS=1: not (the FS then reads 0).
+    * patches.
     */
    enum mesa_prim apple_primid_prim = MESA_PRIM_COUNT;
    if (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] == ~0 &&
        gfx_pipeline->stage_indices[MESA_SHADER_TESS_CTRL] == ~0 &&
        gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] == ~0 &&
        gfx_pipeline->stage_indices[MESA_SHADER_VERTEX] != ~0 &&
-       gfx_pipeline->stage_indices[MESA_SHADER_FRAGMENT] != ~0 && pvr_apple_polygs() && device->ws->features.apple_usc &&
-       !getenv("G4P_NOVSPRIMGS") && state->ia &&
+       gfx_pipeline->stage_indices[MESA_SHADER_FRAGMENT] != ~0 && pvr_apple_polygs() && device->ws->features.apple_usc && state->ia &&
        pvr_apple_fs_spirv_reads_primitive_id(pCreateInfo)) {
       switch (state->ia->primitive_topology) {
       case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
@@ -4576,7 +4567,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
     * pipeline.monolithic.misc.implicit_primitive_id, rasterization.culling.primitive_id). TODO: a real ID by the
     * geometry shader emulation's pass-through.
     */
-   if (nir_shaders[MESA_SHADER_FRAGMENT] && nir_shaders[MESA_SHADER_VERTEX] && !getenv("G4P_NOPRIMID0") &&
+   if (nir_shaders[MESA_SHADER_FRAGMENT] && nir_shaders[MESA_SHADER_VERTEX] &&
        !(nir_shaders[MESA_SHADER_VERTEX]->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)) {
       NIR_PASS(_, nir_shaders[MESA_SHADER_FRAGMENT], nir_lower_system_values);
       NIR_PASS(_, nir_shaders[MESA_SHADER_FRAGMENT], nir_shader_intrinsics_pass, pvr_apple_fs_primitive_id_zero,
@@ -5100,15 +5091,14 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
    /*
     * apple-g4p (2026-12-05): a tessellation pipeline (no GS) whose TES as the rast VS was refused (its outputs past
     * the registers: a vertex program cannot spill to memory) is compiled again with the TES as compute behind the
-    * passthrough GS (tessellation.tess_io.max_in_out). G4P_NOTESRETRY=1: not.
+    * passthrough GS (tessellation.tess_io.max_in_out).
     */
    bool has_tes = false, has_gs = false;
    for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
       has_tes |= pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
       has_gs |= pCreateInfo->pStages[i].stage == VK_SHADER_STAGE_GEOMETRY_BIT;
    }
-   if (result == VK_ERROR_INITIALIZATION_FAILED && has_tes && !has_gs && pvr_apple_polytess() &&
-       !getenv("G4P_NOTESRETRY")) {
+   if (result == VK_ERROR_INITIALIZATION_FAILED && has_tes && !has_gs && pvr_apple_polytess()) {
       pvr_poly_pipeline_destroy(device, allocator, gfx_pipeline);
       gfx_pipeline->apple_stub = false; /* the refused attempt's stand-in mark */
       pvr_poly_force_tes_passthrough = true;

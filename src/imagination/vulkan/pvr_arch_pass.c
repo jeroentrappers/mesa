@@ -782,22 +782,19 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
       for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
          uint32_t n = 0;
          VkFormat f[4];
-         bool load = false, gap = false;
+         bool load = false;
          for (uint32_t j = 0; j < pCreateInfo->pSubpasses[i].colorAttachmentCount; j++) {
             const uint32_t att = pCreateInfo->pSubpasses[i].pColorAttachments[j].attachment;
-            if (att == VK_ATTACHMENT_UNUSED) {
-               gap = true;
+            if (att == VK_ATTACHMENT_UNUSED)
                continue;
-            }
             if (n < 4) {
                f[n] = pCreateInfo->pAttachments[att].format;
                load |= pCreateInfo->pAttachments[att].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
             }
             n++;
          }
-         /* the targets in order, no unused slot between them (the outputs are packed in target order) */
-         /* 2026-12-02: unused slots between them too (common/pvr_apple_mrt.h); G4P_NOMRTGAP=1: not */
-         if (n > 1 && (!gap || pvr_apple_mrt_gaps()) && pvr_apple_mrt_ok(f, n, load))
+         /* the targets in order; unused slots between them keep their own registers (common/pvr_apple_mrt.h) */
+         if (n > 1 && pvr_apple_mrt_ok(f, n, load))
             continue;
          /*
           * 9.69: other shapes: created, the end of tile then stores the first target only (the others' draws are

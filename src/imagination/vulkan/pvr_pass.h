@@ -140,7 +140,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,
  * apple-g4p (9.69): the A8's multi-target end of tile (winsys pvr_g4p.c, Apple's mrt2 program shape): up to four
  * targets of 8-bit RGBA / BGRA UNORM (two output registers each) and R32 float / integer (one), at most four
  * registers, cleared or drawn (two RGBA8: g4pvk MRT=1); loads of several targets are not done yet.
- * G4P_MRT=1: any count (bring-up), G4P_NOMRT=1: one target only.
+ * G4P_MRT=1: any count (bring-up),
  */
 static inline unsigned pvr_apple_mrt_regs(VkFormat f)
 {
@@ -151,7 +151,7 @@ static inline bool pvr_apple_mrt_ok(const VkFormat *f, unsigned n, bool load)
 {
    unsigned regs = 0;
    /* loads of several targets: Mesa's load-op program (winsys), G4P_MRTLOAD=1 while untested */
-   if (getenv("G4P_NOMRT") || (load && !getenv("G4P_MRTLOAD")) || n > 4)
+   if ((load && !getenv("G4P_MRTLOAD")) || n > 4)
       return false;
    for (unsigned i = 0; i < n; i++) {
       if (!pvr_apple_mrt_regs(f[i]))

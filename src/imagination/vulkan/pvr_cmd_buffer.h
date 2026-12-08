@@ -321,15 +321,6 @@ struct pvr_apple_layer_job {
    uint64_t pr_pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
 };
 
-/* apple-g4p (2026-12-03): default since phone runs (geometry.layered 0 -> 48 / 56); G4P_NOLAYERREPLAY=1: off */
-static inline bool pvr_apple_layer_replay(void)
-{
-   static int on = -1;
-   if (on < 0)
-      on = getenv("G4P_NOLAYERREPLAY") == NULL;
-   return on;
-}
-
 struct pvr_sub_cmd_compute {
    /* Control stream builder object. */
    struct pvr_csb control_stream;

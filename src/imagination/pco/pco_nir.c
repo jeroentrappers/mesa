@@ -292,19 +292,17 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
    /*
     * apple-g4p (9.69): w always (the A8 encoder iterates noperspective varyings as perspective ones, dividing by the
     * W coefficients at 0: without w those held the varying itself; Zink's blit read-backs of R8 / RG / R32 targets
-    * came out black, g4pvk G4PVK_NP=1 202/4096). G4P_NOFORCEW=1: as before.
+    * came out black, g4pvk G4PVK_NP=1 202/4096).
     */
-   if (data->fs.apple && !getenv("G4P_NOFORCEW")) {
+   if (data->fs.apple) {
       /*
        * flat inputs too: without w the first flat varying sits in the W slot and the others read v / (that
        * varying) (g4pvk flat probes: v0 x inf, v1 / 1, v2 / 2). That broke integer flat varyings only while
-       * they went as raw bits; they go as exact float halves now (apple_split_int_flat). G4P_NOFLATW=1: noperspective
-       * inputs only, as before.
+       * they went as raw bits; they go as exact float halves now (apple_split_int_flat).
        */
       nir_foreach_shader_in_variable (var, nir) {
          if (var->data.interpolation == INTERP_MODE_NOPERSPECTIVE ||
-             (var->data.interpolation == INTERP_MODE_FLAT && var->data.location >= VARYING_SLOT_VAR0 &&
-              !getenv("G4P_NOFLATW")))
+             (var->data.interpolation == INTERP_MODE_FLAT && var->data.location >= VARYING_SLOT_VAR0))
             data->fs.uses.w = true;
       }
    }
@@ -1302,7 +1300,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
  * apple-g4p: a fragment shader's descriptor loaded at a dynamic array index (sh<n>[idx0]) has no A8 form (indexed
  * shared reads unknown; fragment programs get nothing back from memory loads): the descriptor of every element is
  * loaded at a constant index and the one wanted selected (arrays of up to 16; Vulkan
- * binding_model.descriptorset_random *.dynindexed.*.frag refused in imadd32 to idx0). G4P_NODYNDESC=1: as before.
+ * binding_model.descriptorset_random *.dynindexed.*.frag refused in imadd32 to idx0).
  */
 static unsigned apple_desc_array_len(nir_shader *nir, unsigned set, unsigned binding)
 {
@@ -1401,12 +1399,9 @@ static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void 
       /*
        * the texture's index first; 2026-11-28: then a separate sampler's (binding_model descriptorset_random
        * dynindexed: sampler arrays at a dynamic index could not move to the low slots, refused past sh60).
-       * G4P_NODYNSMP=1: textures only.
        */
       for (unsigned pass = 0; pass < 2 && !dsrc; pass++) {
          const nir_tex_src_type want = pass ? nir_tex_src_sampler_deref : nir_tex_src_texture_deref;
-         if (pass && getenv("G4P_NODYNSMP"))
-            break;
          for (unsigned i = 0; i < tex->num_srcs && !dsrc; i++) {
             if (tex->src[i].src_type != want)
                continue;
@@ -1468,8 +1463,7 @@ static bool can_remove_var(nir_variable *var, UNUSED void *data)
  * the lowest VAR slot neither stage uses (same component). The fragment shader rebuilds (hi << 16) | lo.
  * Float-typed flat varyings too: after the cross-stage optimisations a "float" varying may carry integer bits (a
  * comparison moved into the vertex shader: a boolean 1 / ~0, GLES3 shaders.linkage.varying.interpolation.flat),
- * so those whose value the fragment shader uses as bits are split too (apple_flat_needs_bits; G4P_NOFLATFLOAT=1:
- * integer-typed ones only, G4P_FLATFLOATALL=1: every float). G4P_NOFLATINT=1: as before.
+ * so those whose value the fragment shader uses as bits are split too (apple_flat_needs_bits;
  */
 static nir_variable *apple_find_io(nir_shader *nir, nir_variable_mode mode, int loc, unsigned frac)
 {
@@ -1561,8 +1555,6 @@ static bool apple_flat_needs_bits(nir_shader *consumer, nir_variable *in)
 {
    if (glsl_get_base_type(in->type) != GLSL_TYPE_FLOAT)
       return true;
-   if (getenv("G4P_NOFLATFLOAT"))
-      return false;
    if (getenv("G4P_FLATFLOATALL"))
       return true;
    nir_foreach_function_impl (impl, consumer) {
@@ -1583,7 +1575,7 @@ static bool apple_flat_needs_bits(nir_shader *consumer, nir_variable *in)
 
 static void apple_split_int_flat(nir_shader *producer, nir_shader *consumer)
 {
-   if (getenv("G4P_NOFLATINT") || consumer->info.stage != MESA_SHADER_FRAGMENT || producer->xfb_info)
+   if (consumer->info.stage != MESA_SHADER_FRAGMENT || producer->xfb_info)
       return;
 
    /*
@@ -1727,7 +1719,7 @@ static void apple_split_int_flat(nir_shader *producer, nir_shader *consumer)
 /*
  * apple-g4p: struct varyings (Vulkan keeps them whole through linking) split into one variable per member at
  * consecutive locations, so the flat transport below sees their scalars (Vulkan glsl.linkage.varying.struct.*).
- * Only when every access is through a member deref of the variable. G4P_NOSTRUCTIO=1: as before.
+ * Only when every access is through a member deref of the variable.
  */
 static void apple_split_io_structs(nir_shader *nir, nir_variable_mode mode)
 {
@@ -1807,17 +1799,17 @@ static void apple_split_io_structs(nir_shader *nir, nir_variable_mode mode)
  * (Vulkan draw.renderpass.linear_interpolation); a fragment shader with noperspective but no perspective inputs gets
  * its W from a vertex output fixed at 1.0 (this slot). Shaders with perspective inputs keep pos.w (their
  * noperspective values are right only where w = 1). Flat iterates carry the perspective bit and are right with
- * either source. G4P_NOONES=1: pos.w always.
+ * either source.w always.
  */
 static void apple_link_ones(nir_shader *producer, nir_shader *consumer, pco_data *consumer_data)
 {
-   if (getenv("G4P_NOONES") || consumer->info.stage != MESA_SHADER_FRAGMENT)
+   if (consumer->info.stage != MESA_SHADER_FRAGMENT)
       return;
 
    /*
     * with perspective inputs too: W stays pos.w, and a noperspective varying fixed at 1.0 iterates to the factor
     * every noperspective value carries (w): the noperspective values are divided by it (to within an ulp;
-    * Vulkan draw.renderpass.multiple_interpolation compares the two kinds of pipeline). G4P_NONPDIV=1: not.
+    * Vulkan draw.renderpass.multiple_interpolation compares the two kinds of pipeline).
     */
    bool any_np = false, any_persp = false;
    uint32_t used = 0;
@@ -1839,7 +1831,7 @@ static void apple_link_ones(nir_shader *producer, nir_shader *consumer, pco_data
       if (v->data.location >= VARYING_SLOT_VAR0 && v->data.interpolation == INTERP_MODE_FLAT)
          any_flat = true;
    }
-   if (any_persp ? (!any_np || getenv("G4P_NONPDIV")) : (!any_np && (!any_flat || getenv("G4P_NOFLATONES"))))
+   if (any_persp ? (!any_np) : (!any_np && (!any_flat)))
       return;
 
    nir_variable_mode modes[2] = { nir_var_shader_out, nir_var_shader_in };
@@ -1918,7 +1910,7 @@ void pco_link_nir(pco_ctx *ctx,
    nir_validate_shader(producer, "after nir_lower_io_array_vars_to_elements");
    nir_validate_shader(consumer, "after nir_lower_io_array_vars_to_elements");
 
-   if (ctx->apple_usc && consumer->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOSTRUCTIO")) {
+   if (ctx->apple_usc && consumer->info.stage == MESA_SHADER_FRAGMENT) {
       apple_split_io_structs(producer, nir_var_shader_out);
       apple_split_io_structs(consumer, nir_var_shader_in);
       NIR_PASS(_, producer, nir_opt_dce);
@@ -2215,17 +2207,15 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * 2026-11-27: nir_op_interleave (Morton order: usclib tex.cl's twiddled image addresses; pco's shuffle has no A8
     * form: GLES3.1 image_load_store atomics / stores, "shuffle (52) not encodable") as shifts and masks, src0 in the
     * even bits; bitfield_insert (pco's bfi = msk_lsl, no A8 form: bitfieldInsert, the same image addresses) as masks
-    * below. G4P_NOBITOPS=1: off.
+    * below.
     */
    /*
     * 2026-11-28: uaddCarry / usubBorrow (pco: a 64-bit add group with a test and a two-destination select, no A8
     * form: GLES3 builtin_functions.integer.uaddcarry, 100 vertex refusals in the census) as a 32-bit add / subtract
-    * and an unsigned compare. G4P_NOCARRY=1: off.
+    * and an unsigned compare.
     */
    case nir_op_uadd_with_carry_out:
    case nir_op_usub_with_borrow_out: {
-      if (getenv("G4P_NOCARRY"))
-         return false;
       nir_def *c = nir_ssa_for_alu_src(b, alu, 1);
       const bool add = alu->op == nir_op_uadd_with_carry_out;
       nir_def *res = add ? nir_iadd(b, a, c) : nir_iadd(b, a, nir_iadd_imm(b, nir_inot(b, c), 1)); /* no isub (trans_alu) */
@@ -2233,14 +2223,10 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
       break;
    }
    case nir_op_interleave: {
-      if (getenv("G4P_NOBITOPS"))
-         return false;
       r = nir_ior(b, apple_spread16(b, a), nir_ishl_imm(b, apple_spread16(b, nir_ssa_for_alu_src(b, alu, 1)), 1));
       break;
    }
    case nir_op_bit_count: {
-      if (getenv("G4P_NOBITOPS"))
-         return false;
       nir_def *x = nir_isub(b, a, nir_iand_imm(b, nir_ushr_imm(b, a, 1), 0x55555555));
       x = nir_iadd(b, nir_iand_imm(b, x, 0x33333333), nir_iand_imm(b, nir_ushr_imm(b, x, 2), 0x33333333));
       x = nir_iand_imm(b, nir_iadd(b, x, nir_ushr_imm(b, x, 4)), 0x0f0f0f0f);
@@ -2248,8 +2234,6 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
       break;
    }
    case nir_op_bitfield_reverse: {
-      if (getenv("G4P_NOBITOPS"))
-         return false;
       static const uint32_t m[4] = { 0x55555555, 0x33333333, 0x0f0f0f0f, 0x00ff00ff };
       nir_def *x = a;
       for (unsigned i = 0; i < 4; i++) {
@@ -2260,8 +2244,6 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
       break;
    }
    case nir_op_ufind_msb: {
-      if (getenv("G4P_NOBITOPS"))
-         return false;
       nir_def *t = a, *n = nir_imm_int(b, 0);
       for (int sh = 16; sh >= 1; sh /= 2) {
          nir_def *c = nir_uge_imm(b, t, 1ull << sh);
@@ -2276,8 +2258,6 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
    case nir_op_pack_snorm_2x16:
    case nir_op_pack_unorm_4x8:
    case nir_op_pack_snorm_4x8: {
-      if (getenv("G4P_NOPACK2X16"))
-         return false;
       const bool sn = alu->op == nir_op_pack_snorm_2x16 || alu->op == nir_op_pack_snorm_4x8;
       const bool b8 = alu->op == nir_op_pack_unorm_4x8 || alu->op == nir_op_pack_snorm_4x8;
       const unsigned n = b8 ? 4 : 2, w = b8 ? 8 : 16;
@@ -2298,12 +2278,9 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * floor + 1, refused in compute groups: GLES3.1 builtin_functions.common.modf *_compute "alu form").
     * Default since the compute r0 fix (pco_apple.c reload_scratch; the earlier Pass -> Fail of trunc.vec4 /
     * round.float_lowp compute was that): keeps -0 (pco's fceil gave +0 for ceil(-0.25)); g4pcsprobe 14 / 14.
-    * G4P_NOCEIL=1: pco's forms.
     */
    case nir_op_fceil:
    case nir_op_ftrunc: {
-      if (getenv("G4P_NOCEIL"))
-         return false;
       /* trunc without a select (compute selects: GLES3.1 trunc.vec4_*_compute failed / lost the job with one): floor(|x|)
        * with x's sign bit */
       /* the negation / absolute value as integer bit operations: floor with pco's source modifiers folded in came
@@ -2314,8 +2291,6 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
       break;
    }
    case nir_op_isign:
-      if (getenv("G4P_NOISIGN"))
-         return false;
       r = nir_imax(b, nir_imin(b, a, nir_imm_int(b, 1)), nir_imm_int(b, -1));
       break;
    /*
@@ -2371,11 +2346,8 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * 2026-12-01: fsign as selects (v3d's ntq_fsign: 1 / -1 / the input itself for zero and NaN). pco's group is
     * (x >= 0 as s32) ? sat(x * inf) : -1, and on the A8 0 * inf = NaN survives the saturate: sign(0) was NaN (dEQP precision.sign,
     * and acos / asinh through NIR's asin / vtn's asinh, which multiply by sign(x): the one NaN at input 0).
-    * G4P_NOFSIGN=1: pco's group.
     */
    case nir_op_fsign: {
-      if (getenv("G4P_NOFSIGN"))
-         return false;
       r = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), a), nir_imm_float(b, 1.0f),
                     nir_bcsel(b, nir_flt(b, a, nir_imm_float(b, 0.0f)), nir_imm_float(b, -1.0f), a));
       break;
@@ -2412,8 +2384,6 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
           * 2026-11-27: a variable offset (usclib tex.cl's twiddled image addresses, GLES3.1 image atomics) without a
           * variable left shift: x << n as x * 2^n, 2^n = 0x80000000 >> (31 - n)
           */
-         if (getenv("G4P_NOBFIVAR"))
-            return false;
          nir_def *p2 = nir_ushr(b, nir_imm_int(b, (int)0x80000000), nir_ixor(b, nir_iand_imm(b, off, 31), nir_imm_int(b, 31)));
          mask = nir_imul(b, nir_ushr(b, nir_imm_int(b, ~0), nir_iadd_imm(b, nir_inot(b, bits), 33)), p2);
          shifted = nir_imul(b, ins, p2);
@@ -2529,7 +2499,7 @@ static unsigned apple_count_tg4_2d(nir_shader *nir)
  * apple-g4p (9.69): textureGather as four explicit-level samples at the footprint's texel centres (no A8 gather form
  * is known; a sample at a texel centre is that texel with any filter, and the hardware applies the wrap mode):
  * i0 = floor(u w - 0.5), j0 = floor(v h - 0.5), result (t(i0, j1), t(i1, j1), t(i1, j0), t(i0, j0)) of the gathered
- * channel. 2D and 2D-array, one optional offset; not shadow gathers or the four-offset form. G4P_NOGATHER=1: off.
+ * channel. 2D and 2D-array, one optional offset; not shadow gathers or the four-offset form.
  */
 static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -2537,7 +2507,7 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    /* 9.69: shadow gathers too: four depth compares at the texel centres (the comparator kept, result channel 0) */
-   if (!apple_tg4_is_2d(tex) || (tex->is_shadow && getenv("G4P_NOGATHERSHADOW")))
+   if (!apple_tg4_is_2d(tex))
       return false;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
@@ -2567,7 +2537,7 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
     * texture on an axis in clamp-to-border mode is the sampler's border colour (the gather words, through the view
     * swizzle: pco_data.h). The outside texels as one mask (bits 4 / 5: column i0 / i0 + 1, bits 6 / 7: row j0 /
     * j0 + 1), and-ed with the sampler's (meta RSVD0: 4 + 5 U, 6 + 7 V): one value live across the samples. Shadow
-    * gathers compare the border instead (pco_nir_tex.c, APPLE_GATHER). G4P_NOGATHERBORDER=1: off.
+    * gathers compare the border instead (pco_nir_tex.c, APPLE_GATHER).
     */
    const bool border_emul = *(const bool *)data;
    const int si = nir_tex_instr_src_index(tex, nir_tex_src_backend2);
@@ -2654,9 +2624,9 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
 /*
  * apple-g4p (2026-12-01): a cube textureGather as four level-0 cube samples: the face and its (s, t) from
  * the direction (GL's selection table), the footprint's texel centres on that face, each turned back into a direction
- * (a centre past an edge lands on the neighbouring face). GLES3.1 texture.gather.basic.cube.*. G4P_NOGATHERCUBE=1: off.
+ * (a centre past an edge lands on the neighbouring face). GLES3.1 texture.gather.basic.cube.*.
  * A shadow gather (2026-12-02, as the iPhone 6s driver does it) takes four depth comparisons, the comparator kept as a
- * source of each sample; G4P_NOGATHERCUBESHADOW=1 refuses it as before.
+ * source of each sample;
  */
 static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -2664,7 +2634,7 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE ||
-       (tex->is_shadow && getenv("G4P_NOGATHERCUBESHADOW")) || tex->is_array ||
+       tex->is_array ||
        nir_tex_instr_has_explicit_tg4_offsets(tex) || nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
       return false;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -2730,7 +2700,7 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
 
 /*
  * apple-g4p (iOS phase-B capture 2026-12-02, B3): fragment 3D / cube samples with a bias (default since 2026-12-03,
- * G4P_NOSMPBIAS=1 off; per-lane 09d8 inferred) or gradients (default, G4P_NOSMPGRAD=1 off; 01f8 captured), and 2D gradients (G4P_SMPGRAD2D=1, 01b8 inferred) left
+ * per-lane 09d8 inferred) or gradients (default, 01f8 captured), and 2D gradients (G4P_SMPGRAD2D=1, 01b8 inferred) left
  * as they are for the A8's own forms (pco_apple.c); otherwise made a level below, as before. No offsets (the native
  * forms have no lookup word) and no compares.
  */
@@ -2742,7 +2712,7 @@ static bool apple_smp_native_lod(nir_builder *b, nir_tex_instr *tex)
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
       return false;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
-      return (tex->op == nir_texop_txb && !getenv("G4P_NOSMPBIAS")) || (tex->op == nir_texop_txd && !getenv("G4P_NOSMPGRAD"));
+      return (tex->op == nir_texop_txb) || (tex->op == nir_texop_txd);
    return tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->op == nir_texop_txd && getenv("G4P_SMPGRAD2D");
 }
 
@@ -2759,7 +2729,7 @@ static bool apple_lower_txd_cube_cb(const nir_tex_instr *tex, UNUSED const void 
  * apple-g4p (9.69): cube texture ops as 2D-array ones: the A8's linear cube views are 2D-array stride states of six
  * faces per cube (pvr_arch_tex_state.c), sampled as one tall image (pco_nir_tex.c). The direction picks the face and
  * its (s, t) as GL's cube map selection does (major axis; layer = cube * 6 + face). No filtering across faces; size
- * and level queries stay cube. G4P_NOCUBETEX=1: as before.
+ * and level queries stay cube.
  */
 static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -2768,7 +2738,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
       return false;
-   if (!getenv("G4P_NONATIVECUBE") && apple_smp_native_lod(b, tex)) {
+   if (apple_smp_native_lod(b, tex)) {
       tex->backend_flags |= APPLE_NATIVE;
       return false;
    }
@@ -2781,9 +2751,9 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
     * vertex too (the cube state is native for every stage): implicit / explicit level (pco_apple.c: 05e8 inferred as
     * 05a8 + bit 6, the per-lane level 0de8 measured for 3D)
     */
-   if (!getenv("G4P_NONATIVECUBE") && !tex->is_shadow && !tex->is_array &&
+   if (!tex->is_shadow && !tex->is_array &&
        ((b->shader->info.stage == MESA_SHADER_FRAGMENT &&
-         (tex->op == nir_texop_tex || (tex->op == nir_texop_txl && !getenv("G4P_NOFSCUBELOD")))) ||
+         (tex->op == nir_texop_tex || (tex->op == nir_texop_txl))) ||
         (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
       tex->backend_flags |= APPLE_NATIVE;
       return false;
@@ -2793,9 +2763,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    case nir_texop_txb:
    case nir_texop_txl:
       break;
-   case nir_texop_txd: /* textureGrad: the level from the given direction gradients (default; G4P_NOTAO=1: off) */
-      if (getenv("G4P_NOTAO") || getenv("G4P_NOCUBELOD"))
-         return false;
+   case nir_texop_txd: /* textureGrad: the level from the given direction gradients (default) */
       break;
    default:
       return false;
@@ -2831,12 +2799,11 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
     * comes from the face coordinates' derivatives, which jump where a 2x2 quad spans two faces (the face edges read
     * a far smaller level: GLES3 texture.size.cube.*_mipmap). The level instead from the direction's derivatives
     * projected on each pixel's own face: ds = (dsc ma - sc dma) / (2 ma^2), lod = log2(max |d(s, t)| x size).
-    * Fragment shaders, implicit level / bias. G4P_NOCUBELOD=1: off.
+    * Fragment shaders, implicit level / bias.
     */
    const bool grad = tex->op == nir_texop_txd;
    if ((grad || ((tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
-                 b->shader->info.stage == MESA_SHADER_FRAGMENT)) &&
-       !getenv("G4P_NOTAO") && !getenv("G4P_NOCUBELOD") && x->bit_size == 32) {
+                 b->shader->info.stage == MESA_SHADER_FRAGMENT)) && x->bit_size == 32) {
       nir_def *size = nir_channel(b, nir_build_texture_query(b, tex, nir_texop_txs, tex->is_array ? 3 : 2,
                                                              nir_type_int32, false, false), 0);
       nir_def *sizef = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
@@ -2871,10 +2838,10 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
       tex->op = nir_texop_txl;
       /* native cubes: a vertex textureGrad stays a cube sample at that level (the native cube state) */
-      /* 2026-11-28 (G4P_NOFSCUBELOD=1: not): fragment too, the explicit-level form with the cube bit (09e8, inferred; GLES3 cube set +1, no regressions) */
-      if (grad && !getenv("G4P_NONATIVECUBE") &&
+      /* 2026-11-28: fragment too, the explicit-level form with the cube bit (09e8, inferred; GLES3 cube set +1, no regressions) */
+      if (grad &&
           (b->shader->info.stage == MESA_SHADER_VERTEX ||
-           (b->shader->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOFSCUBELOD"))) && !tex->is_shadow &&
+           (b->shader->info.stage == MESA_SHADER_FRAGMENT)) && !tex->is_shadow &&
           !tex->is_array) {
          tex->backend_flags |= APPLE_NATIVE;
          return true;
@@ -2892,7 +2859,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
 
 /*
  * apple-g4p (9.69): textureGrad on 2D textures and 2D arrays (and the cube faces / 3D slices lowered to them) as an
- * explicit level: the A8 encoder has bias / level forms only (the address override too). G4P_NOTXD=1: off. lod = log2(max(|ddx| w, |ddy| h)) with the
+ * explicit level: the A8 encoder has bias / level forms only (the address override too). lod = log2(max(|ddx| w, |ddy| h)) with the
  * gradients scaled per axis (isotropic, as Rogue's lower_txd).
  */
 static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void *data)
@@ -2900,10 +2867,10 @@ static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void 
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   /* 2D arrays need the override path (default; G4P_NOTAO=1: off); plain 2D takes the explicit-level sample already */
+   /* 2D arrays need the override path (default; plain 2D takes the explicit-level sample already) */
    /* 9.69: 3D too (textureGrad / textureProjGrad of 3D textures, before the 3D rewrite: its level form) */
-   const bool is3d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array && !getenv("G4P_NOTXD3D");
-   if (tex->op != nir_texop_txd || (tex->is_array && getenv("G4P_NOTAO")) || apple_smp_native_lod(b, tex) ||
+   const bool is3d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array;
+   if (tex->op != nir_texop_txd || apple_smp_native_lod(b, tex) ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !is3d) ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
@@ -2930,7 +2897,7 @@ static bool apple_lower_txd_array(nir_builder *b, nir_instr *instr, UNUSED void 
  * apple-g4p (9.69): texel offsets of float samples folded into the coordinates: the A8 encoder has no lookup
  * (.soo) form, so the offset was dropped (GLES3 texture_functions.*offset*). u' = u + offset / size at the level:
  * the explicit level rounded (txl), level 0 otherwise (exact for magnification and the base level). 2D / 2D arrays
- * (cube / 3D already lowered). G4P_NOTEXOFF=1: off.
+ * (cube / 3D already lowered).
  */
 static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -2941,10 +2908,9 @@ static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void
     * 2026-12-01: native 3D samples too (APPLE_NATIVE, left 3D by apple_lower_tex_3d: vertex tex / txl, fragment tex /
     * txl, textureGrad made txl by apple_lower_txd_array): their offset went to pco's lookup word (.soo), which the
     * A8 encoder drops (GLES3 texturegradoffset.sampler3d_fixed_vertex, textureprojgradoffset.usampler3d_vertex,
-    * Vulkan texturegradoffset.mirrored.sampler3d_fixed_fragment). G4P_NOTEXOFF3D=1: as before.
+    * Vulkan texturegradoffset.mirrored.sampler3d_fixed_fragment).
     */
-   const bool n3 = tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array && (tex->backend_flags & APPLE_NATIVE) &&
-                   !getenv("G4P_NOTEXOFF3D");
+   const bool n3 = tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array && (tex->backend_flags & APPLE_NATIVE);
    if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !n3))
       return false;
@@ -2961,7 +2927,7 @@ static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void
                                                              nir_type_int32, false, false), ns);
    /* implicit level (fragment): the level from the coordinate derivatives, so the offset is the level's texels */
    /* (bias samples keep the hardware level: with the derived level + bias GLES3 textureoffset.*_bias_* failed) */
-   if (tex->op == nir_texop_tex && b->shader->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOOFFLOD")) {
+   if (tex->op == nir_texop_tex && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
       nir_def *sz = nir_i2f32(b, nir_imax(b, size, nir_imm_int(b, 1)));
       nir_def *uv = nir_trim_vector(b, coord, ns);
       nir_def *dx = nir_fmul(b, nir_ddx(b, uv), sz), *dy = nir_fmul(b, nir_ddy(b, uv), sz);
@@ -2995,7 +2961,7 @@ static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void
  * apple-g4p (9.69): 3D texture ops as 2D-array ones: the A8's linear 3D views are 2D-array stride states whose layers
  * are the slices of the view's base level (pvr_arch_image.c, pvr_arch_tex_state.c). The layer is the nearest slice:
  * floor(r * depth) for samples (no filtering between slices), z for fetches. Size and level queries stay 3D (the
- * depth comes from the image meta word, usclib tex.cl). G4P_NO3DTEX=1: as before (all slices read as slice 0).
+ * depth comes from the image meta word, usclib tex.cl).
  */
 static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -3005,7 +2971,7 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_3D || tex->is_array)
       return false;
    /*
-    * 2026-11-28 (default; G4P_NONATIVE3D=1: off; with 3D-twiddled images): fragment 3D samples at the implicit level stay 3D, the A8's
+    * 2026-11-28 (default; with 3D-twiddled images): fragment 3D samples at the implicit level stay 3D, the A8's
     * own three-coordinate sample on a 3D state (iOS capture 2026-11-27, re/IOS-TEXSTATE-3D-CUBE.md)
     */
    /*
@@ -3014,7 +2980,7 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
     * explicit-level sample at the texel centre. G4P_NATIVE3DOLD=1: as before.
     */
    const bool n3new = !getenv("G4P_NATIVE3DOLD");
-   if (!getenv("G4P_NONATIVE3D") && n3new && tex->op == nir_texop_txf &&
+   if (n3new && tex->op == nir_texop_txf &&
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0 && nir_tex_instr_src_index(tex, nir_tex_src_ms_index) < 0) {
       const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
       const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
@@ -3067,7 +3033,7 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
     */
    /* (G4P_SMPBIAS / G4P_SMPGRAD: the A8's own bias / gradient forms instead, apple_smp_native_lod()) */
    const bool nlod = apple_smp_native_lod(b, tex);
-   if (!getenv("G4P_NONATIVE3D") && n3new && !nlod &&
+   if (n3new && !nlod &&
        (tex->op == nir_texop_txd || (tex->op == nir_texop_txb && b->shader->info.stage == MESA_SHADER_FRAGMENT)) &&
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0) {
       const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -3107,7 +3073,7 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
          return true;
       }
    }
-   if (!getenv("G4P_NONATIVE3D") && ((n3new && nlod) ||
+   if (((n3new && nlod) ||
        (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
          (tex->op == nir_texop_tex || (n3new && (tex->op == nir_texop_txl || tex->op == nir_texop_txb)))) ||
         (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
@@ -3140,14 +3106,10 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
       nir_def *depth = nir_i2fN(b, nir_imax(b, nir_channel(b, size, 2), nir_imm_int(b, 1)), coord->bit_size);
       /*
        * the slice coordinate r x depth, unfloored, with APPLE_TEX3D (pco_nir_tex.c: the nearest slice, or the two
-       * nearest blended for a linear sampler); floored here without the address override (G4P_NOTAO=1) or with
-       * G4P_NO3DLINEAR=1
+       * nearest blended for a linear sampler); floored here without the address override or with
        */
       layer = nir_fmul(b, nir_channel(b, coord, 2), depth);
-      if (!getenv("G4P_NOTAO") && !getenv("G4P_NO3DLINEAR"))
-         tex->backend_flags |= APPLE_TEX3D;
-      else
-         layer = nir_ffloor(b, layer);
+      tex->backend_flags |= APPLE_TEX3D;
    }
    nir_src_rewrite(&tex->src[ci].src, nir_vec3(b, nir_channel(b, coord, 0), nir_channel(b, coord, 1), layer));
    const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
@@ -3172,8 +3134,7 @@ static bool apple_lower_tex_1d(nir_builder *b, nir_instr *instr, UNUSED void *da
     * query too (a constant y: the same level; robustness2 1d.frag smp.1d.coeffs refused)
     */
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D || tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
-       (tex->op == nir_texop_lod && getenv("G4P_NOLOD1D")) || tex->op == nir_texop_texture_samples ||
-       (tex->op == nir_texop_txd && getenv("G4P_NOTXD1D")))
+       tex->op == nir_texop_texture_samples)
       return false;
    /* a LOD query pco already lowered (backend sources): left as it is */
    if (tex->op == nir_texop_lod && (nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0 || tex->backend_flags))
@@ -3203,7 +3164,7 @@ static bool apple_lower_tex_1d(nir_builder *b, nir_instr *instr, UNUSED void *da
  * apple-g4p (9.69): texel fetches (txf) as explicit-level samples at texel centres, ((x + 0.5) / w, (y + 0.5) / h)
  * with the level's size from a size query: the A8's sample has no unnormalised-coordinate form known (pco's
  * nncoords is ignored by the encoder, so a fetch at (50, 30) clamped to the edge: Zink's R32UI read-back conversion
- * returned 0). 2D / 2D-array / 3D only; multisample and buffer fetches stay. G4P_NOTXF=1: as before.
+ * returned 0). 2D / 2D-array / 3D only; multisample and buffer fetches stay.
  */
 static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -3211,11 +3172,11 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    /*
-    * 2026-11-28: buffer fetches too (G4P_NOBUFTXF=1: not): a buffer view is a stride state PVR_BUFFER_VIEW_WIDTH
+    * 2026-11-28: buffer fetches too: a buffer view is a stride state PVR_BUFFER_VIEW_WIDTH
     * (8192) texels wide (pvr_arch_image.c), element i at (i % 8192, i / 8192); pco's integer coordinates read the
     * wrong texels (Vulkan shader_access uniform_texel_buffer RGBA8: every read 1.0). Rows from the element count.
     */
-   if (tex->op == nir_texop_txf && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF && !getenv("G4P_NOBUFTXF")) {
+   if (tex->op == nir_texop_txf && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
       const int bi = nir_tex_instr_src_index(tex, nir_tex_src_coord);
       if (bi < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
          return false;
@@ -3351,7 +3312,7 @@ static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, v
 #undef APPLE_ALU_OF
       const unsigned stride = buf >= 0 ? b->shader->info.xfb_stride[buf] * 4 : 0;
       const unsigned topo = data ? ((const pco_data *)data)->vs.apple_xfb_topo : 0;
-      if (!a2 || !stride || !topo || getenv("G4P_NOXFBSTRIP")) {
+      if (!a2 || !stride || !topo) {
          nir_store_global_2x32(b, intr->src[0].ssa, a2 ? a2 : nir_unpack_64_2x32(b, addr),
                                .write_mask = nir_intrinsic_write_mask(intr), .align_mul = 4);
          nir_instr_remove(&intr->instr);
@@ -3495,7 +3456,7 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
     */
    case nir_intrinsic_load_interpolated_input: {
       nir_def *bary = intr->src[0].ssa;
-      if (nir_def_instr_type(bary) != nir_instr_type_intrinsic || getenv("G4P_NOINTERPOFFSET"))
+      if (nir_def_instr_type(bary) != nir_instr_type_intrinsic)
          return false;
       nir_intrinsic_instr *bi = nir_instr_as_intrinsic(nir_def_instr(bary));
       nir_def *off;
@@ -3615,7 +3576,7 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
  * barrier is refused by the A8 encoder): every task clears all the words with its own 32 lanes, so a task never reads
  * a word another task has yet to clear (a task's own later stores can still meet another task's clearing: only a
  * barrier orders tasks). The size is known only once the shared variables are laid out (pco_lower_nir, below): the
- * loop bound is a placeholder constant patched there. G4P_NOSHMZERO=1: not cleared (as before).
+ * loop bound is a placeholder constant patched there.
  */
 #define APPLE_SHM_ZERO_PLACEHOLDER 0xa8a8a8a8u
 
@@ -3695,7 +3656,7 @@ static bool apple_fill_fs_output_holes(nir_builder *b, nir_intrinsic_instr *intr
 
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
-   if (ctx->apple_usc && !getenv("G4P_NOTXBUFBOUND")) {
+   if (ctx->apple_usc) {
       nir_shader_clear_pass_flags(nir);
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_bound_texel_buffer, nir_metadata_control_flow, NULL);
    }
@@ -3703,7 +3664,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    bool internal = nir->info.internal;
 
-   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NOFSHOLES"))
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_fill_fs_output_holes, nir_metadata_control_flow, NULL);
 
    /* internal (driver) shaders too: only ops the A8 has no form for are rewritten */
@@ -3724,7 +3685,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    nir_load_const_instr *apple_zero_bound[3] = { NULL, NULL, NULL };
    unsigned apple_zero_lanes = 0;
    if (ctx->apple_usc && !internal && nir->info.stage == MESA_SHADER_COMPUTE &&
-       nir->info.zero_initialize_shared_memory && !getenv("G4P_NOSHMZERO"))
+       nir->info.zero_initialize_shared_memory)
       apple_zero_lanes = apple_zero_shared_begin(nir, apple_zero_bound);
    NIR_PASS(_, nir, pco_nir_lower_barriers, data, ctx->apple_usc && !nir->info.internal);
 
@@ -3821,16 +3782,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * a - b always (an SSBO's runtime array length after a header, nir_lower_explicit_io's usub_sat(size, offset):
     * 0xfffffff0 / stride for a null or short buffer; Vulkan robustness2 storage_buffer* null_descriptor
     * ssbo0_1_pad.val.length()). uadd_sat has the same lowering (apple_lower_alu), before this point.
-    * G4P_NOUSUBSAT=1: pco's form.
     */
-   if (ctx->apple_usc && !getenv("G4P_NOUSUBSAT"))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_usub_sat, nir_metadata_control_flow, NULL);
 
    /* (vertex programs too: no address arithmetic, no null guard; 9.60) */
-   data->common.apple_desc_mem = ctx->apple_usc && !nir->info.internal && !getenv("G4P_NODESCMEM");
+   data->common.apple_desc_mem = ctx->apple_usc && !nir->info.internal;
    data->common.apple_fs_ubo = (nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX) &&
-                               ctx->apple_usc && !nir->info.internal &&
-                               !getenv("G4P_NOFSUBO");
+                               ctx->apple_usc && !nir->info.internal;
    if (data->common.apple_fs_ubo) { /* constant UBO offsets visible to the robustness filter and the scan */
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -3884,8 +3843,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * every stage (2026-11-28: vertex / compute descriptor arrays at a dynamic index were refused too, imadd32 to idx0:
     * GLES3.1 opaque_type_indexing.sampler.{uniform,dynamically_uniform}.{vertex,compute}; G4P_DYNDESCFS=1: fragment only)
     */
-   if (ctx->apple_usc && (nir->info.stage == MESA_SHADER_FRAGMENT || !getenv("G4P_DYNDESCFS")) &&
-       !getenv("G4P_NODYNDESC")) {
+   if (ctx->apple_usc && (nir->info.stage == MESA_SHADER_FRAGMENT || !getenv("G4P_DYNDESCFS"))) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_desc, nir_metadata_control_flow, NULL);
       /* image / texture ops on descriptor arrays at a dynamic index: an if-ladder over the elements */
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_dyn_deref, nir_metadata_none, NULL);
@@ -3911,9 +3869,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * apple-g4p (9.69): software transform feedback, while the outputs are intrinsics (they become variables again
     * below): the xfb info onto them (it also sets info.xfb_stride), then the stores and their system values
     * (apple_lower_xfb_sysvals). Every draw of such a pipeline stores (the driver points inactive draws at scratch
-    * memory). G4P_NOSWXFB=1: off.
+    * memory).
     */
-   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info && !internal && !getenv("G4P_NOSWXFB")) {
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info && !internal) {
       const nir_lower_xfb_to_stores_options xo = { .address_format = nir_address_format_64bit_global,
                                                    .keep_outputs = true };
       /* fold constant io offsets into the base first (gl_ClipDistance[i]: nir_io_add_intrinsic_xfb_info wants offset 0) */
@@ -3950,37 +3908,36 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
 
-   if (ctx->apple_usc && !getenv("G4P_NOGATHER")) {
+   if (ctx->apple_usc) {
       /*
        * 2026-12-01: the clamp-to-border emulation for at most two gathers a shader: textureGatherOffsets (four
        * gathers) of 2D arrays ran out of scratch registers with it (GLES3.1 texture.gather.offsets.*.2d_array.rgba8,
        * refused); G4P_GATHERBORDERALL=1: every shader
        */
-      bool border_emul = !getenv("G4P_NOGATHERBORDER") &&
-                         (apple_count_tg4_2d(nir) <= 2 || getenv("G4P_GATHERBORDERALL"));
+      bool border_emul = (apple_count_tg4_2d(nir) <= 2 || getenv("G4P_GATHERBORDERALL"));
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, &border_emul);
    }
-   if (ctx->apple_usc && !getenv("G4P_NOGATHER") && !getenv("G4P_NOGATHERCUBE"))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4_cube, nir_metadata_control_flow, NULL);
    /*
     * apple-g4p (9.69): projective samples divided up front, for every dimension: the A8's 3D / cube / 1D rewrites
     * below do not carry a projector (GLES3 textureProj* of 3D textures: smp refused, 20 shaders in the sample)
     */
-   if (ctx->apple_usc && !getenv("G4P_NOTXP"))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txp = ~0u });
-   if (ctx->apple_usc && !getenv("G4P_NOCUBETEX"))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_cube, nir_metadata_control_flow, NULL);
-   if (ctx->apple_usc && !getenv("G4P_NOTXD")) /* 3D gradients to a level first: the 3D rewrite takes levels */
+   if (ctx->apple_usc) /* 3D gradients to a level first: the 3D rewrite takes levels */
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txd_array, nir_metadata_control_flow, NULL);
-   if (ctx->apple_usc && !getenv("G4P_NO3DTEX"))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_3d, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc && !getenv("G4P_1D"))
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_1d, nir_metadata_control_flow, NULL);
-   if (ctx->apple_usc && !getenv("G4P_NOTXD"))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txd_array, nir_metadata_control_flow, NULL);
-   if (ctx->apple_usc && !getenv("G4P_NOTEXOFF"))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_offset, nir_metadata_control_flow, NULL);
-   if (ctx->apple_usc && !getenv("G4P_NOTXF"))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txf, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
    NIR_PASS(_, nir, pco_nir_lower_atomics, data);
@@ -4016,7 +3973,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                                     nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK));
       if (apple_persample)
          data->fs.uses.sample_shading = true;
-      if (ctx->apple_usc && !getenv("G4P_NOSAMPLESYSVALS")) /* single-sampled: sample / centroid at the centre */
+      if (ctx->apple_usc) /* single-sampled: sample / centroid at the centre */
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_sysvals, nir_metadata_control_flow,
                   apple_persample ? (void *)data : NULL);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
@@ -4027,9 +3984,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       /*
        * 2026-12-01: the helper-invocation lowering just above builds (1 << sample ID) & input mask, a sample ID read
        * after the fold (GLES3.1 min_sample_shading.*_discard: "logical (53) not encodable", pipeline skipped):
-       * folded again. G4P_NOSAMPLESYSVALS2=1: not.
+       * folded again.
        */
-      if (ctx->apple_usc && !getenv("G4P_NOSAMPLESYSVALS") && !getenv("G4P_NOSAMPLESYSVALS2") && !apple_persample)
+      if (ctx->apple_usc && !apple_persample)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_sysvals, nir_metadata_control_flow, NULL);
       if (apple_persample)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_mask_in_persample, nir_metadata_control_flow,
@@ -4343,7 +4300,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * apple-g4p (9.69): the A8's ALU lowering again: later passes (nir_opt_idiv_const in pco_lower_nir's IO lowering)
     * create imul_high / umul_high after the first run (signed division by a constant reached imadd64: not encodable)
     */
-   if (ctx->apple_usc && !getenv("G4P_NOLATEALU")) {
+   if (ctx->apple_usc) {
       bool late = false;
       NIR_PASS(late, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);
       if (late) { /* no nir_opt_algebraic: it could rebuild the forms just lowered */

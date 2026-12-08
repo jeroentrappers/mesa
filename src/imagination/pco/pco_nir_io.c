@@ -150,7 +150,7 @@ static bool apple_ubo_scan(nir_builder *b, nir_intrinsic_instr *intr, void *cb_d
    unsigned off = 0;
    /* 9.69: constant elements of an arrayed binding too (a block array: GLES3 ubo.instance_array_*), each its own DMA */
    const unsigned e = nir_scalar_is_const(elem) ? nir_scalar_as_uint(elem) : ~0u;
-   if (e >= (getenv("G4P_NOUBOELEM") ? 1u : 8u) || !apple_const_offset(&intr->src[1], &off) ||
+   if (e >= (8u) || !apple_const_offset(&intr->src[1], &off) ||
        intr->def.bit_size != 32 || (off & 3) || off + bytes > 4 * APPLE_FS_UBO_MAX_DW) {
       bd->apple_ubo_dw = ~0u;
       return false;
@@ -167,7 +167,6 @@ static bool apple_ubo_scan(nir_builder *b, nir_intrinsic_instr *intr, void *cb_d
  * uniform: GLES3 shaders.indexing.uniform_array.*_dynamic_*_fragment, ubo.random) reads nothing on the A8 (fragment
  * programs cannot load from memory). When its range allows few offsets (range / align_mul <= 32), it becomes a
  * select over the constant-offset loads of every offset it can take, which then come from the shareds.
- * G4P_NODYNUBO=1: left as a load.
  */
 static bool apple_ubo_dyn_select(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -207,7 +206,7 @@ bool pco_nir_lower_io(nir_shader *shader, pco_data *data)
    pco_common_data *common = &data->common;
    bool progress = false;
 
-   if (common->apple_fs_ubo && shader->info.stage == MESA_SHADER_FRAGMENT && !getenv("G4P_NODYNUBO"))
+   if (common->apple_fs_ubo && shader->info.stage == MESA_SHADER_FRAGMENT)
       progress |= nir_shader_intrinsics_pass(shader, apple_ubo_dyn_select, nir_metadata_control_flow, NULL);
 
    if (common->apple_fs_ubo) {

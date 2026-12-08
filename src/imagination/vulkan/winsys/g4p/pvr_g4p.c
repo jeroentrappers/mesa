@@ -397,11 +397,10 @@ static VkResult g4p_buffer_get_fd(struct pvr_winsys_bo *pbo, int *const fd_out)
  * the dma-buf mmap). apple-g4p has no CPU mapping of an import (its import is an sg table), and every transfer runs on
  * the CPU (pvr_arch_job_transfer.c apple_cpu_transfer): without this a copy / clear / blit of external memory was
  * silently skipped (CTS synchronization* cross_instance / signal_order.shared_*: "Memory contents don't match").
- * G4P_NOIMPORTMAP=1: imports unmapped, as before.
  */
 static bool g4p_import_map_ok(const struct g4p_bo *bo)
 {
-   return bo->dmabuf_fd >= 0 && !getenv("G4P_NOIMPORTMAP");
+   return bo->dmabuf_fd >= 0;
 }
 
 static VkResult g4p_buffer_map(struct pvr_winsys_bo *pbo, void *addr)
@@ -1035,12 +1034,12 @@ static struct g4p_target_fmt g4p_target_format(VkFormat f)
  * 2026-11-29: a wide image's target (common/pvr_apple_wide.h, stream tail flags bit 4): 32-bit pixels, the value in
  * the low bytes. The 32-bit format's word (R8 integers as RGBA8UI raw, R16 integers as RG16UI raw, R16F as RG16F, R8
  * as RGBA8), with the narrow format's output registers (what the shader writes; the rest of the pixel is never
- * read). Other formats keep their own form. G4P_NOWIDERT=1: always the narrow form.
+ * read). Other formats keep their own form.
  */
 static struct g4p_target_fmt g4p_target_format_wide(VkFormat f, bool wide)
 {
    const struct g4p_target_fmt narrow = g4p_target_format(f);
-   if (!wide || getenv("G4P_NOWIDERT"))
+   if (!wide)
       return narrow;
    switch (f) {
    case VK_FORMAT_R8_UNORM:
@@ -1080,8 +1079,8 @@ static bool g4p_mrt_format(struct g4p_mrt_target *t)
    t->word = f.word;
    t->regs = f.regs;
    t->slot = f.slot;
-   /* every format of the single-target table (the compiler's rule: common/pvr_apple_mrt.h); G4P_NOMRTWIDE=1: the proven two */
-   return f.mrt || (!getenv("G4P_NOMRTWIDE") && f.regs);
+   /* every format of the single-target table (the compiler's rule: common/pvr_apple_mrt.h) */
+   return f.mrt || (f.regs);
 }
 
 /*
@@ -1116,7 +1115,7 @@ static void g4p_mrt_eot(uint16_t w[33], unsigned n)
  * 58 device losses; g4pvk G4PVK_SEC=1: the same blocks as inline, only behind the call). Before each render the call
  * becomes a plain link and the callee's return a plain link back (the return is the last dword of its stream
  * buffer, which keeps a link's space after it). A callee can be called from several streams: its patched returns
- * are remembered and pointed at the current caller's continuation. G4P_NOFLATLINK=1: as recorded.
+ * are remembered and pointed at the current caller's continuation.
  */
 static struct {
    uint64_t va[512];
@@ -1186,12 +1185,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    /*
     * 9.69: the render's size clipped to the first target's (Mesa's PBE REG_WORD1 maxclip, read ahead from the
     * fragment stream): a render into a small level of a larger framebuffer stored tiles past the level (MMU fault,
-    * GLES3.1 copy_image ..._to_texture3d: 65x65 renders into a 1x1 level). G4P_NOPBECLIP=1: the framebuffer's size.
+    * GLES3.1 copy_image ..._to_texture3d: 65x65 renders into a 1x1 level).
     */
    uint32_t w0 = rt->width, h0 = rt->height;
    {
       const unsigned at = KMD_STREAM_HDR_DWORDS + 12 + (PVR_HAS_FEATURE(dev_info, requires_fb_cdc_zls_setup) ? 2 : 0);
-      if (!getenv("G4P_NOPBECLIP") && 4 * (at + 4) <= info->fragment.fw_stream_len) {
+      if (4 * (at + 4) <= info->fragment.fw_stream_len) {
          const uint32_t *f = (const uint32_t *)info->fragment.fw_stream + at;
          const uint64_t r0 = (uint64_t)f[1] << 32 | f[0], r1 = (uint64_t)f[3] << 32 | f[2];
          if (r0 || r1) {
@@ -1340,8 +1339,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(ta, 0x08c, sbase + ST_TA_CODE + 0x10);
    w32(ta, 0x090, sbase + ST_TA_TASK);
    w64(ta, 0x0a0, vdm_stream); /* VDM_CTRL_STREAM_BASE */
-   if (!getenv("G4P_NOFLATLINK"))
-      g4p_flatten_vdm_calls(to_g4p_ws(ws), vdm_stream);
+   g4p_flatten_vdm_calls(to_g4p_ws(ws), vdm_stream);
    if (getenv("G4P_VDMDUMP")) {
       /* debug (9.69): Mesa's VDM control stream block by block, links (and their returns) followed */
       uint64_t va = vdm_stream, ret[8];
@@ -1537,11 +1535,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * 9.69: several targets (up to four; RGBA8 / BGRA8 UNORM two output registers each, R32 float / integer one;
        * at most four registers): each target's {address, format word, 0} block in the end of tile's DMA, the
        * multi-target store program (g4p_mrt_eot(), Apple's mrt2 shape), the outputs in target order.
-       * G4P_NOMRT=1: the first target only.
        */
       struct g4p_mrt_target mt[4];
       const unsigned nt = 1 + nextra;
-      bool mrtn = nextra && !getenv("G4P_NOMRT");
+      bool mrtn = nextra;
       unsigned mt_regs = 0;
       for (unsigned k = 0; mrtn && k < nt; k++) {
          mt[k].fmt = k ? (VkFormat)(pbe_flagsn[k - 1] >> 8) : fmt0;
@@ -1578,9 +1575,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * 2026-12-02 (common/pvr_apple_mrt.h): each target's first output register from the render's layout (Mesa's
        * tail flags bit 7, bits 5..6), when every target has one and they neither overlap nor pass the four: unused
        * colour slots or targets not stored between them. Same as the cumulative registers otherwise.
-       * G4P_NOMRTGAP=1: cumulative.
        */
-      if (mrtn && pvr_apple_mrt_gaps()) {
+      if (mrtn) {
          unsigned given[4], used = 0, end = 0;
          bool ok = true;
          for (unsigned k = 0; ok && k < nt; k++) {
@@ -1667,11 +1663,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * than one tile ran the previous job's background program, and its texture samples read (0, 0, 0, 1.0) (Zink's
        * R32UI readback, the GLES shader executor's vertex cases: tools/gl/g4pglpts PTS_SAMPLE). It was limited to other
        * sizes (11-26) for NaN in the precision tests' 516 x 1 / 8192 x 2 targets; now one value in 13632 of five of
-       * them (sign / acos / frexp / outerproduct), against 150 cases gained. G4P_NOZEROBG=1: never, G4P_ZEROBGOLD=1:
-       * the 11-26 size limit.
+       * them (sign / acos / frexp / outerproduct), against 150 cases gained.
        */
       uint32_t zero_mbg[4];
-      const bool zero_bg = !mbg && !bg_data && !load_usc && !getenv("G4P_NOZEROBG") &&
+      const bool zero_bg = !mbg && !bg_data && !load_usc &&
                            (!getenv("G4P_ZEROBGOLD") || h >= 32 || w <= 32);
       if (!mbg && !bg_data && !load_usc && getenv("G4P_BGDBG"))
          mesa_loge("g4p: render without background: flags %x state %d bgnd %016" PRIx64 " %016" PRIx64 " %016" PRIx64
@@ -1744,9 +1739,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
              * 9.69: 32-bit targets (R32F, RGBA32F, 32-bit integers): the sample (bytes 102..113) in its 32-bit
              * result form, byte 1 0x79 for 0x59 (brkosebay's sample_g4p(): Apple's R32F and RGBA8UI load
              * backgrounds; one register per channel), emitting fmt_regs registers. The narrow f16 form kept half of
-             * each texel (G4PVK_LOAD: 12345678 -> 00005678). G4P_NOLOAD32=1: the narrow form.
+             * each texel (G4PVK_LOAD: 12345678 -> 00005678).
              */
-            if (fmt_f32 && !getenv("G4P_NOLOAD32")) {
+            if (fmt_f32) {
                assert(m[ST_LOAD_USC + 102] == 0x1a && m[ST_LOAD_USC + 103] == 0x59);
                m[ST_LOAD_USC + 103] = 0x79;
                m[ST_LOAD_USC + 117] = (uint8_t)(fmt_regs << 4 | 1);
@@ -2483,10 +2478,8 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
          const unsigned nrest = n - split_at;
          memcpy(rest, out + split_at, 4 * nrest);
          n = split_at;
-         if (!getenv("G4P_NOCHUNKEND")) {
-            memcpy(out + n, last_kernel, 4 * last_kernel_len);
-            n += last_kernel_len;
-         }
+         memcpy(out + n, last_kernel, 4 * last_kernel_len);
+         n += last_kernel_len;
          out[n++] = 0x80000000; /* STREAM_TERMINATE */
          img[6] = 4 * n;
          if (!waited) {
@@ -2860,9 +2853,6 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    g->base.page_size = getpagesize();
    g->base.log2_page_size = util_logbase2(g->base.page_size);
    g->base.syncobj_type = vk_drm_syncobj_get_type(render_fd);
-   /* G4P_NOTIMELINE=1: Mesa's emulated timelines even when the kernel has timeline syncobjs */
-   if (getenv("G4P_NOTIMELINE"))
-      g->base.syncobj_type.features &= ~(VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_WAIT_PENDING);
    g->base.sync_types[0] = &g->base.syncobj_type;
    g->base.sync_types[1] = NULL;
    if (!(g->base.syncobj_type.features & VK_SYNC_FEATURE_TIMELINE)) {

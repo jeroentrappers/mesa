@@ -210,32 +210,9 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
     * which needs them a whole number of that level's rows apart and within the state's 16384 rows (a layer-major
     * stride of a whole chain was too many rows at the small levels). A level's layer size is a multiple of its row
     * pitch and of 64 bytes (a layer rendered to needs a 64-byte base). Levels past a view's
-    * first are then not the hardware chain of a layer: such views sample their first level. G4P_NOLEVELMAJOR=1: off.
+    * first are then not the hardware chain of a layer: such views sample their first level.
     */
    plane->level_major = false;
-   if (pvr_apple_f16_outputs && image->memlayout == PVR_MEMLAYOUT_LINEAR && image->vk.array_layers > 1 &&
-       image->vk.image_type != VK_IMAGE_TYPE_3D && image->plane_count == 1 &&
-       !vk_format_is_compressed(image->vk.format) && !vk_format_is_depth_or_stencil(image->vk.format) &&
-       !getenv("G4P_NOLEVELMAJOR") && getenv("G4P_NOTAO")) {
-      VkDeviceSize offset = 0;
-      for (uint32_t m = 0; m < image->vk.mip_levels; m++) {
-         struct pvr_mip_level *ml = &plane->mip_levels[m];
-         uint64_t a = 64, b = ml->pitch, g = a, t; /* 64: the PBE base (the page-size image alignment made small levels thousands of rows) */
-         while (b) {
-            t = g % b;
-            g = b;
-            b = t;
-         }
-         const uint64_t l = ml->pitch ? a / g * ml->pitch : a;
-         ml->size = (uint32_t)(DIV_ROUND_UP((uint64_t)ml->size, l) * l);
-         ml->offset = (uint32_t)offset;
-         offset += (VkDeviceSize)ml->size * image->vk.array_layers;
-      }
-      plane->level_major = true;
-      plane->layer_size = plane->mip_levels[0].size; /* only meaningful per level: pvr_image_layer_stride() */
-      plane->size = offset;
-      return;
-   }
 
    plane->size = plane->layer_size * image->vk.array_layers;
 }
@@ -260,12 +237,11 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
     * GPU in long runs (GLES3.1 copy_image ..._to_texture3d, "render did not finish (2)"; alone the next page was
     * mapped). The memory runs on for 32 rows of the widest level and 32 pixels. brkosebay's A8 driver pads
     * single-level 2D images the same way (pvr_g5p_image_a8_tile_pad_image(), MIT; Apple sizes an 800x600 texture to
-    * 608 rows). Imported memory keeps its size (the exporter sized it). G4P_NOTILEPAD=1: no pad.
+    * 608 rows). Imported memory keeps its size (the exporter sized it).
     */
    if (pvr_apple_f16_outputs && image->memlayout == PVR_MEMLAYOUT_LINEAR && image->plane_count == 1 &&
        vk_format_is_color(image->vk.format) && !vk_format_is_compressed(image->vk.format) &&
-       !image->vk.external_handle_types && image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-       !getenv("G4P_NOTILEPAD")) {
+       !image->vk.external_handle_types && image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const struct pvr_mip_level *ml = &image->planes[0].mip_levels[0];
       const uint32_t cpp = pvr_apple_texel_bytes(vk_format_to_pipe_format(image->vk.format), image->apple_wide);
       image->total_size += (uint64_t)ml->pitch * 32 + (uint64_t)cpp * 32;
@@ -390,23 +366,16 @@ void pvr_image_init(struct pvr_device *device,
     * the twiddle order of Mesa's TWIDDLED layout is not checked against the A8's yet), so uploads are row copies
     */
    /*
-    * 2026-11-28 (default; G4P_NOTWIDDLE=1: linear as before): optimal 2D / cube images, render targets and depth /
-    * stencil images included, stay in Mesa's twiddled layout, filled by the CPU transfer path's Morton addressing; the
+    * 2026-11-28 (default; the
     * A8's PBE / ISP store twiddled (GLES3 quick sample +4, render-to-texture and depth sets unchanged), and cube views
     * need it (the native cube state, pvr_arch_tex_state.c). Storage images stay linear.
     */
-   /* 2026-11-28: colour targets twiddled too (the winsys's end of tile has the twiddled form; G4P_NOTWIDDLEALL=1: not) */
-   const VkImageUsageFlags twiddle_refuse = ((getenv("G4P_TWIDDLERT") && pCreateInfo->arrayLayers > 1) || !getenv("G4P_NOTWIDDLEALL") ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                                                           VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) |
-                                            (!getenv("G4P_NOTWIDDLEDS") ? 0 : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) |
-                                            VK_IMAGE_USAGE_STORAGE_BIT;
-   /* 2026-11-28: depth / stencil images twiddled too (G4P_NOTWIDDLEDS=1: not) (Mesa's ZLSCTL twiddled load / store) */
-   const bool apple_twiddle = !getenv("G4P_NOTWIDDLE") &&
-                              ((image->memlayout == PVR_MEMLAYOUT_TWIDDLED && image->vk.image_type == VK_IMAGE_TYPE_2D) ||
-                               (!getenv("G4P_NONATIVE3D") && !getenv("G4P_NO3DTWIDDLE") &&
-                                image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)) &&
+   /* colour and depth / stencil targets are twiddled too (the end of tile and ZLSCTL have twiddled forms) */
+   const VkImageUsageFlags twiddle_refuse = VK_IMAGE_USAGE_STORAGE_BIT;
+   /* 2026-11-28: depth / stencil images twiddled too (Mesa's ZLSCTL twiddled load / store) */
+   const bool apple_twiddle = ((image->memlayout == PVR_MEMLAYOUT_TWIDDLED && image->vk.image_type == VK_IMAGE_TYPE_2D) ||
+                               (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)) &&
                               image->vk.samples == 1 &&
-                              (!vk_format_is_depth_or_stencil(image->vk.format) || !getenv("G4P_NOTWIDDLEDS")) &&
                               !(image->vk.usage & twiddle_refuse);
    if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format) && !apple_twiddle)
       image->memlayout = PVR_MEMLAYOUT_LINEAR;

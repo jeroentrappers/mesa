@@ -86,7 +86,7 @@ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
  * only depends on the device and (width, height, samples, layers) (a framebuffer reuses its own for every render), so
  * freed ones wait here for the next render of that size. Ownership stays with the render state (its command buffer)
  * until that is reset / freed; a dataset in the pool belongs to no command buffer, so nothing can be in flight with
- * it. At most 4 a size, 16 and 8 MB in all (Orchard's A8 bound); the rest are destroyed. G4P_NORTCACHE=1: no pool (destroyed at once, as before).
+ * it. At most 4 a size, 16 and 8 MB in all (Orchard's A8 bound); the rest are destroyed.
  * G4P_RTCACHE_LOG=1: hits / misses logged.
  */
 #define PVR_RT_POOL_PER_KEY 4
@@ -105,10 +105,7 @@ static uint64_t pvr_rt_bytes(const struct pvr_rt_dataset *rt)
 
 static bool pvr_rt_pool_on(const struct pvr_device *device)
 {
-   static int on = -1;
-   if (on < 0)
-      on = getenv("G4P_NORTCACHE") == NULL;
-   return on && device->ws->features.apple_usc;
+   return device->ws->features.apple_usc;
 }
 
 static bool pvr_rt_pool_log(void)

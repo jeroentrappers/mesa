@@ -286,7 +286,7 @@ static nir_def *unpack_from_format_apple(nir_builder *b,
          unpacked_comps[u] = packed_comps[u];
    }
 
-   else if (apple && !util_format_is_pure_integer(format) && !getenv("G4P_NOVTXUNPACK") &&
+   else if (apple && !util_format_is_pure_integer(format) &&
             apple_unpack_int_channels(b, packed_comps, format, unpacked_comps)) {
       /* apple-g4p: normalised / scaled integer channels unpacked in arithmetic (above) */
    }
@@ -1102,11 +1102,11 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
     */
    /*
     * Apple A8: discard feedback (9.48) and depth feedback (pco_apple.c enc_depthf_group; on the phone 2026-12-02: GLES3
-    * shaders.fragdepth 3 -> 15 / 17). G4P_NODEPTHF=1: gl_FragDepth dropped as before
+    * shaders.fragdepth 3 -> 15 / 17).
     */
    if (!shader->info.internal &&
        (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader)) ||
-        (state.depth_feedback_src && !getenv("G4P_NODEPTHF"))))
+        (state.depth_feedback_src)))
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)

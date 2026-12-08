@@ -298,9 +298,9 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
     * shader (pco_nir.c apple_lower_tg4): meta RSVD0 bits 4..8 the axes in clamp-to-border mode, the border
     * colour in the gather words (the A8 has no gather form and never reads them: its gathers are texel-centre samples
     * with the normal words). Raw 32-bit lanes of the colour's type; float colours clamped to the range of a
-    * normalized border format, as the hardware's packed table would. G4P_NOGATHERBORDER=1: off.
+    * normalized border format, as the hardware's packed table would.
     */
-   if (device->ws->features.apple_usc && !getenv("G4P_NOGATHERBORDER")) {
+   if (device->ws->features.apple_usc) {
       const VkSamplerAddressMode modes[3] = { pCreateInfo->addressModeU, pCreateInfo->addressModeV,
                                               pCreateInfo->addressModeW };
       /* bits 4 + 5: U, 6 + 7: V, 8: W (pco_data.h) */

@@ -282,11 +282,10 @@ static bool apple_blit_region(struct pvr_cmd_buffer *cmd_buffer, const struct pv
    /*
     * apple-g4p (9.69): a same-size vertical flip (Zink's PBO uploads blit y-flipped, src 65 x -37): one row copy per
     * row, the last source row first. It took the transfer path, which hangs the A8 (GLES3 teximage2d_pbo.*).
-    * G4P_NOFLIPBLIT=1: as before.
     */
    if (cmd_buffer->device->ws->features.apple_usc && src->vk.format == dst->vk.format && sw == dw && sw > 0 &&
        sh == -dh && dh > 0 && r->srcOffsets[1].z - r->srcOffsets[0].z == 1 &&
-       r->dstOffsets[1].z - r->dstOffsets[0].z == 1 && !getenv("G4P_NOFLIPBLIT")) {
+       r->dstOffsets[1].z - r->dstOffsets[0].z == 1) {
       /* sh < 0: the source runs from srcOffsets[0].y down to srcOffsets[1].y; destination row y is source row
        * srcOffsets[0].y - 1 - y, so s is the row at srcOffsets[0].y (one past the first copied) */
       const VkOffset3D so = { r->srcOffsets[0].x, r->srcOffsets[0].y, r->srcOffsets[0].z };
@@ -971,9 +970,8 @@ static bool apple_img_span(const struct pvr_image *img,
       return false;
    if (img->memlayout != PVR_MEMLAYOUT_LINEAR || img->plane_count != 1 ||
        vk_format_is_compressed(img->vk.format) || vk_format_is_depth_or_stencil(img->vk.format) ||
-       (off.z && !is3d) || (is3d && getenv("G4P_NO3DCOPY")))
+       (off.z && !is3d))
       return false;
-   const uint64_t slice = (uint64_t)mip->pitch * mip->height_pitch;
    out->addr = PVR_DEV_ADDR_OFFSET(img->dev_addr,
                                    plane->offset +
                                       pvr_image_subresource_offset(img, plane, sub->mipLevel,
@@ -2099,7 +2097,7 @@ pvr_clear_needs_rt_id_output(struct pvr_device_info *dev_info,
  */
 static unsigned apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_t out[4])
 {
-   if (!pvr_apple_f16_outputs || getenv("G4P_NOF16CLEAR"))
+   if (!pvr_apple_f16_outputs)
       return 0;
    const enum pipe_format pf = vk_format_to_pipe_format(vkf);
    const struct util_format_description *d = util_format_description(pf);
@@ -2219,7 +2217,7 @@ static VkResult pvr_clear_color_attachment_static(
       if (ar)
          out_reg_count = ar;
       /* 2026-12-02: a packed target of a pack8 render: its raw word, one register (the caller packs it) */
-      if (pvr_apple_f16_outputs && mrt_resource->apple_packed && !uses_tile_buffer && !getenv("G4P_NOCLEARPACK8"))
+      if (pvr_apple_f16_outputs && mrt_resource->apple_packed && !uses_tile_buffer)
          out_reg_count = 1;
    }
 
@@ -2718,10 +2716,10 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          /*
           * apple-g4p (2026-12-02): a packed target of a pack8 render (usc_mrt_resource::apple_packed): the format's
           * packed word in one register, as the shaders write it (renderpasses unused_clear_attachments with four
-          * RGBA8 targets: the f16 pair of the fourth did not fit and was skipped). G4P_NOCLEARPACK8=1: as before.
+          * RGBA8 targets: the f16 pair of the fourth did not fit and was skipped).
           */
          if (pvr_apple_f16_outputs && mrt_resource->apple_packed &&
-             mrt_resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && !getenv("G4P_NOCLEARPACK8")) {
+             mrt_resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG) {
             uint32_t w = 0;
             util_format_pack_rgba(vk_format_to_pipe_format(format), &w, attachment->clearValue.color.float32, 1);
             memset(packed_clear_color, 0, sizeof(packed_clear_color));
@@ -3023,9 +3021,8 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
     * the clear has no effect; otherwise the render's depth / stencil init becomes a clear with the value stored below
     * (job setup reads clear_values[ds_attach_idx]). Before, any depth / stencil aspect sent the whole clear, colours
     * included, to the skipped geometry clear (CTS unused_clear_attachments *_depthonly / stencilonly / depthstencil).
-    * G4P_NOCLEARDSLOADOP=1: as before.
     */
-   const bool ds_ok = !state->current_sub_cmd->is_dynamic_render && !getenv("G4P_NOCLEARDSLOADOP");
+   const bool ds_ok = !state->current_sub_cmd->is_dynamic_render;
    for (uint32_t k = 0; k < attachmentCount; k++) {
       if (pAttachments[k].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT &&
           (!ds_ok || (pAttachments[k].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)))
@@ -3039,10 +3036,9 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
     * 2026-12-02: a render-pass object begun with no clear values (every attachment loaded): the values this clear
     * needs in an array of our own (freed with the others, pvr_cmd_buffer_clear_values_free); before, the clear was
     * skipped (CTS renderpass1 unused_clear_attachments: the attachments kept their earlier contents).
-    * G4P_NOCLEARVALUESALLOC=1: skipped, as before.
     */
    if (!pass_info->clear_values && !state->current_sub_cmd->is_dynamic_render && pass_info->pass &&
-       pass_info->pass->attachment_count && !getenv("G4P_NOCLEARVALUESALLOC")) {
+       pass_info->pass->attachment_count) {
       pass_info->clear_values = vk_zalloc(&cmd_buffer->vk.pool->alloc,
                                           pass_info->pass->attachment_count * sizeof(*pass_info->clear_values), 8,
                                           VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -3123,12 +3119,9 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
  * apple-g4p (9.69): a full barrier around the split clear's fills. Zink issues none (its clear is inside the
  * rendering): the CPU fill could run before the ended rendering stored depth / stencil, or the next rendering load
  * before the fill (GLES2 / GLES3 fragment_ops.depth_stencil: the last cleared row of stencil cells wrong).
- * G4P_NOSPLITBARRIER=1: no barriers.
  */
 static void apple_split_barrier(VkCommandBuffer commandBuffer)
 {
-   if (getenv("G4P_NOSPLITBARRIER"))
-      return;
    const VkMemoryBarrier2 mb = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -3156,10 +3149,8 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
     * 2026-12-02: a secondary that began the rendering itself (apple_ri is only set by vkCmdBeginRendering in this
     * command buffer) splits as a primary: its renders, fills and barriers are sub-commands the primary takes over
     * (CTS dynamic_rendering complete_secondary_cmd_buff unused_clear_attachments with depth / stencil).
-    * G4P_NOSECCLEAR=1: primaries only, as before.
     */
-   if (!state->apple_ri.valid || getenv("G4P_NOSPLITCLEAR") ||
-       (cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY && getenv("G4P_NOSECCLEAR")) ||
+   if (!state->apple_ri.valid ||
        (state->apple_ri.info.flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
       return false;
 
@@ -3257,7 +3248,7 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
  * of the secondary's commands (pvr_apple_sec_clears_execute). Neither A8 path applies in the secondary: the render
  * and its load ops belong to the primary (clear as load op), and the split needs the rendering begun here. The
  * geometry clear drawn instead had no effect on the phone (CTS dynamic_rendering partial_secondary_cmd_buff
- * unused_clear_attachments). A clear after draws in the secondary keeps the old way. G4P_NOSECCLEAR=1: as before.
+ * unused_clear_attachments). A clear after draws in the secondary keeps the old way.
  */
 static bool pvr_apple_sec_clear_defer(struct pvr_cmd_buffer *cmd_buffer, uint32_t attachmentCount,
                                       const VkClearAttachment *pAttachments, uint32_t rectCount,
@@ -3265,7 +3256,7 @@ static bool pvr_apple_sec_clear_defer(struct pvr_cmd_buffer *cmd_buffer, uint32_
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
 
-   if (!cmd_buffer->device->ws->features.apple_usc || getenv("G4P_NOSECCLEAR") ||
+   if (!cmd_buffer->device->ws->features.apple_usc ||
        cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
        !(cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) || state->apple_ri.valid ||
        !state->current_sub_cmd->is_dynamic_render || !state->current_sub_cmd->gfx.empty_cmd ||
@@ -3339,7 +3330,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
     * only, other layers skipped with a warning. G4P_LAYERS=1 keeps them.
     */
    VkClearRect apple_rects[16];
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_LAYERS") && !getenv("G4P_NOLAYERCLEAR")) {
+   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_LAYERS")) {
       /* 2026-11-30: a clear of layers past 0 goes by render split, every layer filled by transfer */
       bool layered = false;
       for (uint32_t i = 0; i < rectCount; i++)
@@ -3415,12 +3406,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
    /*
     * 2026-12-01: the geometry clear works on the A8 (the passthrough's per-component outputs, the unified window, f16
     * clear constants): drawn when the split does not apply (render pass objects, secondary buffers).
-    * G4P_NOGEOMCLEAR=1: skipped as before.
     */
-   if (cmd_buffer->device->ws->features.apple_usc && getenv("G4P_NOGEOMCLEAR")) {
-      mesa_logw_once("apple-g4p: attachment clears after draws in a render pass are skipped (not done yet)");
-      return;
-   }
 
    /* TODO: There are some optimizations that can be made here:
     *  - For a full screen clear, update the clear values for the corresponding

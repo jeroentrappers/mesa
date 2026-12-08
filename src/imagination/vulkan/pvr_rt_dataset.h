@@ -70,7 +70,7 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset);
 
 void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset);
 
-/* apple-g4p (2026-12-03): the device's pool of unused render target datasets (G4P_NORTCACHE=1: none) */
+/* apple-g4p (2026-12-03): the device's pool of unused render target datasets */
 void pvr_rt_pool_init(struct pvr_device *device);
 void pvr_rt_pool_finish(struct pvr_device *device);
 struct pvr_rt_dataset *pvr_rt_pool_get(struct pvr_device *device, uint32_t width, uint32_t height, uint32_t samples,

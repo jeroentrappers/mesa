@@ -807,7 +807,7 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
     * pixel, 512 pixels a row, offset ((y << 9 | x) << 5) + 4 component from the pixel position; the driver copies
     * them into their targets after the render (pvr_arch_queue.c)
     */
-   const bool apple_tb = tctx->pco_ctx->apple_usc && !getenv("G4P_NOTILEBUF");
+   const bool apple_tb = tctx->pco_ctx->apple_usc;
    if (apple_tb && getenv("G4P_TBDBG"))
       mesa_loge("g4p tb store: location %u tile buffer %u component %u (offset %u) chans %u", location,
                 tile_buffer_id, component, range->offset, pco_ref_get_chans(src));
@@ -1089,8 +1089,7 @@ static pco_instr *apple_dynidx(trans_ctx *tctx, pco_ref dest0, pco_ref dest1, pc
    bool dyn = false, dyn1 = false;
    const pco_descriptor_set_data *d = tctx->shader->ctx->apple_usc ? apple_desc_set_of(common, src0, &dyn) : NULL;
    if (!d || pco_ref_get_chans(src0) != 1 || pco_ref_get_chans(dest0) != 1 ||
-       (!pco_ref_is_null(src1) && (apple_desc_set_of(common, src1, &dyn1) != d || dyn1 != dyn)) ||
-       getenv("G4P_NODYNMEM"))
+       (!pco_ref_is_null(src1) && (apple_desc_set_of(common, src1, &dyn1) != d || dyn1 != dyn)))
       return pco_dynidx(&tctx->b, dest0, dest1, src0, src1, elem, stride);
    pco_instr *in = pco_mov(&tctx->b, dest0, apple_dyn_word(tctx, d, dyn, src0, elem, stride));
    if (!pco_ref_is_null(dest1))
@@ -1204,8 +1203,8 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
    unsigned sr_index = component < 4 ? component + PCO_SR_TILED_LD_COMP0
                                      : component + PCO_SR_TILED_LD_COMP4 - 4;
    pco_ref tiled_offset = pco_ref_hwreg(sr_index, PCO_REG_CLASS_SPEC);
-   /* apple-g4p (2026-12-07): the A8 tile buffer's layout (G4P_NOTBLOAD=1: the tiled-load register as on Rogue) */
-   if (tctx->pco_ctx->apple_usc && !getenv("G4P_NOTILEBUF") && !getenv("G4P_NOTBLOAD"))
+   /* apple-g4p (2026-12-07): the A8 tile buffer's layout */
+   if (tctx->pco_ctx->apple_usc)
       tiled_offset = apple_tb_offset(tctx, component);
 
    pco_add64_32(&tctx->b,
