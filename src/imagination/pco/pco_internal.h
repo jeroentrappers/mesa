@@ -27,6 +27,7 @@
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
+#include "pco_apple_hw.h"
 
 #include <assert.h>
 #include <stdbool.h>
@@ -1850,19 +1851,6 @@ bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);
 bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
-/*
- * apple-g4p: register-allocator spills go to registers above r31 ("homes", re/COMPARE-BRKOSEBAY-A8.md): temp
- * index PCO_APPLE_HOME_BASE + n is hardware register 32 + n, reached by the two-source form's extension word
- */
-#define PCO_APPLE_HOME_BASE 128u /* + 96 homes stays under ROGUE_MAX_REG_OFFSET (255): no index-register legalisation */
-#define PCO_APPLE_MAX_HOMES 96u
-/*
- * home indices the encoder packs by lifetime onto the 96 registers (pco_apple.c apple_map_homes); 2026-11-29: past
- * r255 too (pco_legalize.c leaves them, the A8 has no index-register temporaries). The base plus these stay within
- * the 11-bit register fields of pco's group variants (pco_map.h: pco_igrp_dest_variant); homes past them are
- * legalised through idx0 and refused by the encoder.
- */
-#define PCO_APPLE_HOME_INDICES 1900u
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);

@@ -25,12 +25,6 @@
 #include <stdint.h>
 #include "common/pvr_apple_options.h"
 
-/*
- * Highest register for the operand forms used here. (The r8 hang of 9.27 was the vertex register window, sized by
- * VDM_STATE5 vs_usc_unified_size, not the operand field: 9.28.)
- */
-#define APPLE_MAX_REG 31 /* 5-bit register fields: operand bit 7 is a flag (iOS 0x80 / 0x188 forms), r32+ read as r0 (9.58) */
-
 struct apple_enc {
    struct util_dynarray *buf;
    pco_shader *shader;
