@@ -520,6 +520,10 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    if (!nir_num_components_valid(num_components))
       return false;
 
+   /* apple-g4p (2026-12-08): at most four words an access (apple_mem_access_size_align) */
+   if (num_components > 4 && !getenv("G4P_MEMVEC16"))
+      return false;
+
    if (low->intrinsic == nir_intrinsic_load_ubo) {
       const pco_common_data *common = data;
       unsigned desc_set;
@@ -949,8 +953,14 @@ static nir_mem_access_size_align apple_mem_access_size_align(nir_intrinsic_op in
          .shift = nir_mem_access_shift_method_scalar,
       };
    }
+   /*
+    * 2026-12-08: 32-bit accesses at most four words as well: a 16-word store (the vectorizer's merge of a struct /
+    * array write) is one 18-register vector with its address, more than the 19 registers compute allocates beside
+    * anything else live (opaque_type_indexing.sampler.const_* compute: "nothing left to spill"; vectors are not
+    * spilled in compute). G4P_MEMVEC16=1: up to 16 as before.
+    */
    return (nir_mem_access_size_align){
-      .num_components = MIN2(bytes / (bit_size / 8), NIR_MAX_VEC_COMPONENTS),
+      .num_components = MIN2(bytes / (bit_size / 8), getenv("G4P_MEMVEC16") ? NIR_MAX_VEC_COMPONENTS : 4),
       .bit_size = bit_size,
       .align = MIN2(align, bit_size / 8),
       .shift = nir_mem_access_shift_method_scalar,
