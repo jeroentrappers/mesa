@@ -719,20 +719,18 @@ static pco_ref apple_tb_offset(trans_ctx *tctx, unsigned component)
     * transpose / outerproduct / matrixcompmult / frexp vertex and fragment): y << 9 | x let x >= 512 run into the
     * rows of y. Each 512-column band of x goes 32 rows further down: row y + 32 (x >> 9), column x & 511, the
     * same for x < 512 and one-to-one for any render up to 512 x 512 or 8192 x 32 (pvr_arch_job_transfer.c
-    * apple_tb_pixel). G4P_TBPITCH512=1: y << 9 | x as before.
+    * apple_tb_pixel).
     */
-   if (!getenv("G4P_TBPITCH512")) {
-      pco_ref band = pco_ref_new_ssa32(tctx->func), band32 = pco_ref_new_ssa32(tctx->func);
-      pco_ref yb = pco_ref_new_ssa32(tctx->func), xl = pco_ref_new_ssa32(tctx->func);
-      pco_ref m511 = pco_ref_new_ssa32(tctx->func);
-      pco_shift(&tctx->b, band, px, nine, pco_ref_null(), .shiftop = PCO_SHIFTOP_SHR);
-      pco_shift(&tctx->b, band32, band, five, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
-      pco_iadd32(&tctx->b, yb, py, band32, pco_ref_null());
-      pco_movi32(&tctx->b, m511, pco_ref_imm32(511));
-      pco_logical(&tctx->b, xl, pco_ref_null(), px, pco_ref_null(), m511, .logiop = PCO_LOGIOP_AND);
-      px = xl;
-      py = yb;
-   }
+   pco_ref band = pco_ref_new_ssa32(tctx->func), band32 = pco_ref_new_ssa32(tctx->func);
+   pco_ref yb = pco_ref_new_ssa32(tctx->func), xl = pco_ref_new_ssa32(tctx->func);
+   pco_ref m511 = pco_ref_new_ssa32(tctx->func);
+   pco_shift(&tctx->b, band, px, nine, pco_ref_null(), .shiftop = PCO_SHIFTOP_SHR);
+   pco_shift(&tctx->b, band32, band, five, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+   pco_iadd32(&tctx->b, yb, py, band32, pco_ref_null());
+   pco_movi32(&tctx->b, m511, pco_ref_imm32(511));
+   pco_logical(&tctx->b, xl, pco_ref_null(), px, pco_ref_null(), m511, .logiop = PCO_LOGIOP_AND);
+   px = xl;
+   py = yb;
    pco_shift(&tctx->b, ys, py, nine, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
    pco_logical(&tctx->b, pix, pco_ref_null(), ys, pco_ref_null(), px, .logiop = PCO_LOGIOP_OR);
    pco_ref bytes = pco_ref_new_ssa32(tctx->func), cofs = pco_ref_new_ssa32(tctx->func);

@@ -996,14 +996,12 @@ static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
     * first source's definition on (GLES3 outerproduct.mediump_fragment.mat4: store data made early, stored at the
     * end). First each such source goes to a home after its definition and comes back right before the vec (no longer
     * coalesced; vector sources too since 2026-12-07, vspill_src_home); the vector itself is spilled when picked again.
-    * G4P_VECSPILL_NOSRC=1: the vector only; G4P_VECSPILL_SRC1=1: scalar sources only (as before).
+    * G4P_VECSPILL_NOSRC=1: the vector only;
     */
    if (def->op == PCO_OP_VEC && !getenv("G4P_VECSPILL_NOSRC")) {
       unsigned nsrc = 0;
       pco_builder db = pco_builder_create(func, pco_cursor_before_instr(def));
       pco_foreach_instr_src_ssa (psrc, def) {
-         if (pco_ref_get_chans(*psrc) != 1 && getenv("G4P_VECSPILL_SRC1"))
-            continue;
          pco_ref t = vspill_src_home(&db, ctx, func, *psrc, 0);
          if (pco_ref_is_null(t))
             continue;
@@ -1946,8 +1944,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        */
       const unsigned compact_at = getenv("G4P_HOMECOMPACT_AT") ? (unsigned)atoi(getenv("G4P_HOMECOMPACT_AT")) : 0;
       if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
-          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at)) &&
-          !getenv("G4P_HOMEIDX") && !getenv("G4P_NOHOMECOMPACT")) {
+          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at)) && !getenv("G4P_NOHOMECOMPACT")) {
          const unsigned before = ctx->spilled_temps;
          const unsigned after = apple_compact_homes(func, before);
          if (getenv("G4P_RADBG"))
@@ -1956,7 +1953,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             ctx->spilled_temps = after;
       }
       const bool apple_homes_full = func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
-                                    ctx->spilled_temps >= PCO_APPLE_HOME_INDICES && !getenv("G4P_HOMEIDX") &&
+                                    ctx->spilled_temps >= PCO_APPLE_HOME_INDICES &&
                                     !getenv("G4P_NOHOMECAP");
       /*
        * 2026-12-08: vertex / fragment programs have no memory homes, so more than 96 homes live at once is refused

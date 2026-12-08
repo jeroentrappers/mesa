@@ -790,18 +790,17 @@ static VkResult pvr_setup_texture_state_words(
        * 2026-12-07: an array view's load (layered replay renders) samples pixel coordinates unnormalised, the meta
        * scale 1.0 (the load program multiplies by it): the normalised sample of a 16 / 64-bit integer array view
        * read the texel at x + 0.5 of a 1-texel-wide image (GLES3 texsubimage3d_pbo r16ui / rgba16i 2d_array, the
-       * texture's pixels outside the upload). G4P_LOADNORMARRAY=1: normalised, as before.
+       * texture's pixels outside the upload).
        */
-      const bool unnorm = getenv("G4P_LOADUNNORM") ||
-                          (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && !getenv("G4P_LOADNORMARRAY"));
+      const bool unnorm = image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
       /* bit 17 of word 1: unnormalised coordinates (Apple's load program's sampler, 00000fff 02022400) */
       descriptor->sampler.words[0] =
          (uint64_t)(0x02000000u | 2u << 12 | 2u << 9 | (unnorm ? 1u << 17 : 0)) << 32 | 0xfff;
       descriptor->sampler.words[1] = 0;
       descriptor->image.meta[PCO_IMAGE_META_BUFFER_ELEMS] =
-         fui(unnorm && !getenv("G4P_LOADUNNORM") ? 1.0f : 1.0f / MAX2(image_view->vk.extent.width, 1));
+         fui(unnorm ? 1.0f : 1.0f / MAX2(image_view->vk.extent.width, 1));
       descriptor->image.meta[PCO_IMAGE_META_PCK_INFO] =
-         fui(unnorm && !getenv("G4P_LOADUNNORM") ? 1.0f : 1.0f / MAX2(image_view->vk.extent.height, 1));
+         fui(unnorm ? 1.0f : 1.0f / MAX2(image_view->vk.extent.height, 1));
       if (getenv("G4P_SMPMETA")) /* debugging (2026-11-28): the sampler words also at shared 4..7 */
          memcpy(descriptor->image.meta, descriptor->sampler.words, 16);
    }
@@ -1332,11 +1331,10 @@ static void pvr_setup_pbe_state(
 
    /*
     * apple-g4p (9.69): a linear image's surface address above already holds the 3D slice: the PBE's zslice must not
-    * add it again. G4P_ZSLICE=1: as before.
+    * add it again.
     */
    render_params.slice = image->memlayout == PVR_MEMLAYOUT_LINEAR &&
-                               container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc &&
-                               !getenv("G4P_ZSLICE")
+                               container_of(image->vk.base.device, struct pvr_device, vk)->ws->features.apple_usc
                             ? 0
                             : iview->vk.storage.z_slice_offset;
    if (image->memlayout != PVR_MEMLAYOUT_LINEAR && image->vk.image_type == VK_IMAGE_TYPE_3D && view_index &&
@@ -1756,11 +1754,10 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                   /*
                    * 2026-12-01: past 512 columns too, as far as the banded layout keeps pixels apart (pco_trans_nir.c:
                    * 8192 columns of up to 32 rows; the shader executor's 8192 x 3 targets were copied for x < 512
-                   * only). G4P_TBPITCH512=1: 512 x 512 as before.
+                   * only).
                    */
-                  .width = getenv("G4P_TBPITCH512") ? MIN2(iview->vk.extent.width, 512)
-                                                    : MIN2(iview->vk.extent.width, 8192),
-                  .height = getenv("G4P_TBPITCH512") || iview->vk.extent.width <= 512
+                  .width = MIN2(iview->vk.extent.width, 8192),
+                  .height = iview->vk.extent.width <= 512
                                ? MIN2(iview->vk.extent.height, 512)
                                : MIN2(iview->vk.extent.height, 32),
                   .stride = pvr_stride_from_pitch(ml->pitch, iview->vk.format),
@@ -5478,12 +5475,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          if (pvr_apple_mrt_ok(f, n, load))
             n = 1;
       }
-      /* 9.69: other shapes store the first target only (pvr_arch_pass.c); G4P_MRTREFUSE=1: an error as before */
-      if (n > 1 && getenv("G4P_MRTREFUSE")) {
-         mesa_loge("apple-g4p: rendering with %u colour attachments not supported yet (one only)", n);
-         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
-         return;
-      }
+      /* 9.69: other shapes store the first target only (pvr_arch_pass.c) */
       if (n > 1)
          mesa_logw_once("apple-g4p: rendering with these colour attachments stores the first only");
    }
@@ -6509,10 +6501,10 @@ static VkResult pvr_setup_descriptor_mappings(
                 * apple-g4p: clamp to edge. Clamp to border reads the border-colour table, whose address (host
                 * config +0x188) is never set: every txf through this sampler (uniform texel buffers in compute)
                 * faulted at 0x180 and lost the job (Vulkan robustness.oob_access rba_texel_buffer_uniform_*); the
-                * shader bounds texel buffer indices itself (pco_nir.c apple_bound_texel_buffer). G4P_PTBORDER=1: as before.
+                * shader bounds texel buffer indices itself (pco_nir.c apple_bound_texel_buffer).
                 */
                const enum ROGUE_TEXSTATE_ADDRMODE am =
-                  cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_PTBORDER")
+                  cmd_buffer->device->ws->features.apple_usc
                      ? ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE
                      : ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
                sampler.addrmode_u = am;
@@ -11503,9 +11495,9 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    /*
     * 2026-12-05: the front face flipped by the domain's winding (as honeykrisp's cull state for tessellation
     * without a GS): poly's tessellator emits its triangles in one orientation (tessellation.winding: every ccw case
-    * failed, every cw one passed). G4P_TESSFFOLD=1: as before.
+    * failed, every cw one passed).
     */
-   if (!getenv("G4P_TESSFFOLD") && (p->tess_ccw ^ (dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT)))
+   if (p->tess_ccw ^ (dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT))
       dyn->rs.front_face = saved_ff == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE
                                                                : VK_FRONT_FACE_CLOCKWISE;
    dyn->ia.primitive_topology = rast_topo;
@@ -13207,9 +13199,8 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
           * apple-g4p: not on the A8: the transparent flush object hung every render with a fragment -> fragment
           * barrier inside the pass (Vulkan renderpasses *.self_dep_*: 23 device losses); the A8 orders a pixel's
           * fragments and its input-attachment reads come from the tile (14 of them pass without it).
-          * G4P_TRANSPOBJ=1: as before.
           */
-         if (!cmd_buffer->device->ws->features.apple_usc || getenv("G4P_TRANSPOBJ"))
+         if (!cmd_buffer->device->ws->features.apple_usc)
             pvr_insert_transparent_obj(cmd_buffer, &current_sub_cmd->gfx);
          break;
 

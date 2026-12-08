@@ -114,123 +114,6 @@ static uint32_t setup_pck_info(VkFormat vk_format)
 }
 
 /*
- * Apple A8 image state (linux-on-iphone6 re/GPU-BRINGUP.md 9.14, 9.32, 9.33): the PBE page's word format, 4 dwords:
- * format word (low nibble 4: linear), (h - 1) << 16 | (w - 1) << 2, then 64 bits of (VA >> 2) << 16 | (pitch in
- * pixels - 1) | 1 << 60. Only the formats seen in iOS's captures; level 0 of 2D linear images.
- */
-static VkResult pvr_pack_tex_state_apple(struct pvr_device *device,
-                                         const struct pvr_texture_state_info *info,
-                                         struct pvr_image_descriptor *state)
-{
-   uint32_t fmt, w1 = 0;
-   uint64_t srgb = 0;
-
-   /*
-    * Format words of the A8's image state = its PBE page words (re/GPU-BRINGUP.md 9.10, 9.51: every format of the
-    * iOS clearfmt captures); low nibble 4 = linear (1 = twiddled), bit 3 = sRGB. Integer views share the unorm
-    * word (the shader reads the bits).
-    */
-   switch (info->format) {
-   case VK_FORMAT_R8G8B8A8_UNORM:
-   case VK_FORMAT_R8G8B8A8_UINT:
-      fmt = 0x60000a64;
-      break;
-   case VK_FORMAT_R8G8B8A8_SRGB:
-      fmt = 0x60000a6c;
-      srgb = 1ULL << 59; /* iOS: PBE page word 3 bit 27 with the sRGB formats */
-      break;
-   case VK_FORMAT_B8G8R8A8_UNORM:
-      fmt = 0x60008864;
-      break;
-   case VK_FORMAT_B8G8R8A8_SRGB:
-      fmt = 0x6000886c;
-      srgb = 1ULL << 59;
-      break;
-   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-      fmt = 0x70000a64;
-      break;
-   case VK_FORMAT_R8G8_UNORM:
-      fmt = 0x38000d84;
-      break;
-   case VK_FORMAT_R8_UNORM:
-      fmt = 0x00002d84;
-      break;
-   case VK_FORMAT_R5G6B5_UNORM_PACK16:
-      fmt = 0x28008884;
-      break;
-   case VK_FORMAT_R16_SFLOAT:
-      fmt = 0x58002d84;
-      break;
-   case VK_FORMAT_R32_SFLOAT:
-      fmt = 0x90002d84;
-      break;
-   case VK_FORMAT_R32_UINT:
-      fmt = 0xc0002d84;
-      break;
-   case VK_FORMAT_R16G16B16A16_SFLOAT:
-      fmt = 0xe0000a64;
-      break;
-   case VK_FORMAT_R32G32B32A32_SFLOAT:
-      fmt = 0xe8000a64;
-      w1 = 1; /* the 128-bit class: word 1 bit 0 (iOS clearfmt-rgba32f) */
-      break;
-   default:
-      mesa_logw_once("apple-g4p: texture format %u sampled as RGBA8", info->format);
-      fmt = 0x60000a64;
-      break;
-   }
-   /*
-    * View swizzle (9.59): the channel map (word 0 bits 15:4) has alpha's source in its low 3 bits; formats without
-    * alpha (R8, RG8, 565) carry 0 there and read alpha as 1. Alpha = ONE (Zink's GL_RGB as RGBA8) clears it.
-    * [M: the other swizzles]
-    */
-   {
-      /*
-       * view swizzle by permuting the channel map: word 0 bits 15:13 / 12:10 / 9:7 / 6:4 = the sources of R / G / B
-       * / A (2-bit channel << 1, BGRA8: 4 2 0 6); no constant sources (a "one" alpha works only for formats without
-       * alpha, which read 1 there anyway)
-       */
-      static const unsigned pos[4] = { 13, 10, 7, 4 };
-      /* info->swizzle is composed with the format's own swizzle (which the word already encodes): undo that */
-      const uint8_t *fs = pvr_get_format_swizzle(info->format);
-      uint32_t map = 0;
-      bool unsupported_swz = false;
-      for (unsigned c = 0; c < 4; c++) {
-         const unsigned sw = info->swizzle[c];
-         unsigned field = (fmt >> pos[c]) & 7, k = 4;
-         for (unsigned j = 0; j < 4 && sw <= PIPE_SWIZZLE_W; j++)
-            if (fs[j] == sw) {
-               k = j;
-               break;
-            }
-         if (k < 4)
-            field = (fmt >> pos[k]) & 7;
-         else if (sw != fs[c])
-            unsupported_swz = true; /* a constant the format does not supply there itself */
-         map |= field << pos[c];
-      }
-      if (unsupported_swz)
-         mesa_logw_once("apple-g4p: texture swizzle %u%u%u%u with constants not supported", info->swizzle[0],
-                        info->swizzle[1], info->swizzle[2], info->swizzle[3]);
-      fmt = (fmt & ~0xfff0u) | map;
-   }
-   if (getenv("G4P_WSIDBG"))
-      mesa_loge("g4p: tex state: format %u, %ux%u, stride %u, swizzle %u%u%u%u -> word0 %08x", info->format,
-                info->extent.width, info->extent.height, info->stride, info->swizzle[0], info->swizzle[1],
-                info->swizzle[2], info->swizzle[3], fmt);
-   if (info->mem_layout != PVR_MEMLAYOUT_LINEAR)
-      mesa_logw_once("apple-g4p: non-linear texture layout %u sampled as linear", info->mem_layout);
-   const uint32_t w = MAX2(info->extent.width, 1), h = MAX2(info->extent.height, 1);
-   const uint32_t pitch = info->stride ? info->stride : w;
-   const uint64_t a = (info->addr.addr >> 2) << 16 | (pitch - 1) | 1ULL << 60 | srgb;
-
-   memset(state, 0, sizeof(*state));
-   state->words[0] = (uint64_t)((h - 1) << 16 | (w - 1) << 2 | w1) << 32 | fmt;
-   state->words[1] = a;
-   return VK_SUCCESS;
-}
-
-/*
  * apple-g4p (9.69): 8 / 16-bit integer textures read wrong on the A8 (GLES3 texture.format.sized.2d.rgba8ui: the
  * TPU's integer formats; R32UI reads right): sampled as the UNORM format of the same layout, the shader turns the
  * value back into the integer (pco_nir_tex.c, the kind in PCK_INFO bits 24..26: 1 u8, 2 s8, 3 u16, 4 s16)
@@ -288,10 +171,8 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 
    /*
     * apple-g4p (9.64): the A8's TPU takes Rogue's texture state (brkosebay's AGXMetalA8 captures; our 9.33 words
-    * are its linear level-0 case): all formats, mip chains. G4P_A8TEX: the 9.33 words instead
+    * are its linear level-0 case): all formats, mip chains.33 words instead
     */
-   if (device->ws->features.apple_usc && getenv("G4P_A8TEX"))
-      return pvr_pack_tex_state_apple(device, info, state);
 
    /* apple-g4p (9.69): 1D views as 2D of height 1 (linear rows; the shaders' 1D ops are made 2D, pco_nir.c) */
    const bool apple_1d = device->ws->features.apple_usc && !getenv("G4P_1D") &&
@@ -339,8 +220,8 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     */
    const bool apple_native_cube = device->ws->features.apple_usc &&
                                   mem_layout == PVR_MEMLAYOUT_TWIDDLED && iview_type == VK_IMAGE_VIEW_TYPE_CUBE &&
-                                  /* 2026-12-01: default (GLES3 texture.shadow.cube 11 Fail -> 2 Pass + 6 Warn); G4P_DEPTHCUBENATIVE=1: native */
-                                  !(!getenv("G4P_DEPTHCUBENATIVE") && vk_format_has_depth(info->format));
+                                  /* 2026-12-01: default (GLES3 texture.shadow.cube 11 Fail -> 2 Pass + 6 Warn) */
+                                  !vk_format_has_depth(info->format);
    if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_TWIDDLED &&
        !(info->flags & PVR_TEXFLAGS_BUFFER) && !apple_native_cube &&
        (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY))

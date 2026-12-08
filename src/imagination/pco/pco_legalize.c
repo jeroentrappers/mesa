@@ -803,9 +803,9 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    /*
     * apple-g4p (2026-11-29): pco_ra's homes (spills above r31, PCO_APPLE_HOME_BASE + n) stay as they are past r255:
     * the encoder packs them by lifetime onto r32..r127 (pco_apple.c apple_map_homes); the A8 has no index-register
-    * temporaries (census: 'mbyp form' on r0[idx0]). G4P_HOMEIDX=1: legalised as on Rogue.
+    * temporaries (census: 'mbyp form' on r0[idx0]).
     */
-   const bool apple_homes = instr->parent_func->parent_shader->ctx->apple_usc && !getenv("G4P_HOMEIDX");
+   const bool apple_homes = instr->parent_func->parent_shader->ctx->apple_usc;
 #define APPLE_HOME_REF(r) \
    (apple_homes && pco_ref_get_reg_class(r) == PCO_REG_CLASS_TEMP && pco_ref_get_reg_index(r) >= PCO_APPLE_HOME_BASE && \
     pco_ref_get_reg_index(r) < PCO_APPLE_HOME_BASE + PCO_APPLE_HOME_INDICES)

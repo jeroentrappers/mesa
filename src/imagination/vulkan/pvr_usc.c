@@ -1264,7 +1264,7 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
        * clamp to edge), and the A8 encoder takes sampler state only up to shared 60: the third / fourth loaded
        * target's sampler (sh68 with four targets) refused the load program, the render's stand-in wrote garbage
        * (renderpasses unused_clear_attachments with four targets). Every load reads the first target's sampler; the
-       * constants keep their layout. G4P_LOADSMPEACH=1: each its own, as before.
+       * constants keep their layout.
        */
       int first_smp = -1;
       u_foreach_bit (rt_idx, load_op->clears_loads_state.rt_load_mask) {
@@ -1272,7 +1272,7 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          nir_def *tex_meta = nir_load_preamble(&b, PCO_IMAGE_META_COUNT, 32, .base = (shared_regs + ROGUE_NUM_TEXSTATE_DWORDS));
          shared_regs += sizeof(struct pvr_image_descriptor) / sizeof(uint32_t);
 
-         if (first_smp < 0 || !pvr_apple_f16_outputs || getenv("G4P_LOADSMPEACH"))
+         if (first_smp < 0 || !pvr_apple_f16_outputs)
             first_smp = shared_regs;
          nir_def *smp_state = nir_load_preamble(&b, 4, 32, .base = first_smp);
          shared_regs +=
@@ -1314,10 +1314,10 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          /*
           * 2026-11-28: measured (tools/gl/g4pdemo, a reload after a two-target pass): the normalised sample read the
           * corner texel everywhere; Apple's own load program samples pixel coordinates with sampler word 1 bit 17
-          * (unnormalised). G4P_LOADUNNORM=1: that form here too (debugging; it did not change the result, the
+          * (unnormalised). it did not change the result, the
           * reload's background task is replaced: re/HANDOFF-GPU.md 2026-11-28 g4pdemo)
           */
-         if (apple_norm && !getenv("G4P_LOADUNNORM"))
+         if (apple_norm)
             smp_coords = nir_fmul(&b, coords,
                                   nir_vec2(&b, nir_channel(&b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
                                            nir_channel(&b, tex_meta, PCO_IMAGE_META_PCK_INFO)));

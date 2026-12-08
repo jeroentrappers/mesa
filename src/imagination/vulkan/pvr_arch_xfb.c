@@ -858,9 +858,9 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
 
    /*
     * apple-g4p (9.69): no transform feedback on the A8 yet (its draws are skipped, pvr_arch_cmd_buffer.c): only the
-    * active flag, no counter programs (renders hung even with the draws skipped). G4P_XFB=1: as on Rogue.
+    * active flag, no counter programs (renders hung even with the draws skipped).
     */
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+   if (cmd_buffer->device->ws->features.apple_usc) {
       /*
        * apple-g4p (9.69): software transform feedback: the Rogue stream-out (is_active, counter programs) hung the A8
        * and stays off; capture state only. A counter buffer resumes from the value End wrote to it earlier in this
@@ -929,7 +929,7 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+   if (cmd_buffer->device->ws->features.apple_usc) {
       xfb_state->apple_active = false;
       for (uint32_t i = 0; pCounterBuffers && i < counterBufferCount; i++) {
          if (pCounterBuffers[i] == VK_NULL_HANDLE || firstCounterBuffer + i >= PVR_XFB_MAX_BUFFERS)
@@ -1288,7 +1288,7 @@ void PVR_PER_ARCH(xfb_query_pool_begin)(struct pvr_cmd_buffer *cmd_buffer,
    VkResult result;
 
    /* apple-g4p (9.69): no transform feedback programs on the A8 (they hung renders): the query bookkeeping only */
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+   if (cmd_buffer->device->ws->features.apple_usc) {
       state->query_pool_indices[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = query_idx;
       state->query_pools[PVR_QUERY_POOL_INDEX_XFB_STREAM_0] = pool;
       xfb_state->apple_qstart = xfb_state->apple_prims;
@@ -1320,7 +1320,7 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkResult result;
 
-   if (cmd_buffer->device->ws->features.apple_usc && !getenv("G4P_XFB")) {
+   if (cmd_buffer->device->ws->features.apple_usc) {
       /*
        * the count: written right away in command order when no render is open (Zink copies query results within the
        * command buffer), else queued for the end of the command buffer (a query program would split the render)

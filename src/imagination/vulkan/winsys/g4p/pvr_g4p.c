@@ -1617,10 +1617,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       /* bits 4..5: the first target's first output register too (2026-12-02, g4pvk 4 x R32F with G4P_PB20) */
       /*
        * 2026-12-02: a packed target 0 (pack8) stores the shader's raw word as the other packed targets do (its f16-pair
-       * word stored zeros: CTS renderpass1 unused_clear_attachments with four RGBA8 targets). G4P_T0PACKOLD=1: the
-       * f16-pair word, as before.
+       * word stored zeros: CTS renderpass1 unused_clear_attachments with four RGBA8 targets).
        */
-      const uint32_t t0_word = mrtn && t0_packed && !getenv("G4P_T0PACKOLD") ? mt[0].word : fmt_word;
+      const uint32_t t0_word = mrtn && t0_packed ? mt[0].word : fmt_word;
       pb[20] = getenv("G4P_PB20") ? (uint32_t)strtoul(getenv("G4P_PB20"), NULL, 0)
                                   : t0_word | (mrtn ? mt[0].reg << 4 : 0);
       if (getenv("G4P_PB21"))
@@ -1666,8 +1665,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * them (sign / acos / frexp / outerproduct), against 150 cases gained.
        */
       uint32_t zero_mbg[4];
-      const bool zero_bg = !mbg && !bg_data && !load_usc &&
-                           (!getenv("G4P_ZEROBGOLD") || h >= 32 || w <= 32);
+      const bool zero_bg = !mbg && !bg_data && !load_usc;
       if (!mbg && !bg_data && !load_usc && getenv("G4P_BGDBG"))
          mesa_loge("g4p: render without background: flags %x state %d bgnd %016" PRIx64 " %016" PRIx64 " %016" PRIx64
                    " fmt %d %ux%u", pbe_flags, have_state, pds_bgnd[0], pds_bgnd[1], pds_bgnd[2], fmt0, w, h);
@@ -1777,15 +1775,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             /*
              * 2026-11-28 (tools/gl/g4pdemo: a reload after a compute or two-target pass came back as the clear colour,
              * even a constant-red program never showed): the constants DMA'd from the static buffer, as Apple's load
-             * program's are, instead of from Mesa's buffer (G4P_BGSTATICDMA=1, debugging: it did not change the result)
+             * program's are, instead of from Mesa's buffer
              */
-            if (col && getenv("G4P_BGSTATICDMA") && load_shareds && load_shareds <= 160) {
-               memcpy(m + ST_LOADC, col, 4 * load_shareds);
-               const uint64_t lva = G4P_STATIC_VA + ST_LOADC;
-               bgd[0] = (uint32_t)lva;
-               bgd[1] = (uint32_t)(lva >> 32);
-               bgd[2] = (mbg[2] & ~0xfffu) | load_shareds;
-            }
             /* debugging (2026-11-28): G4P_BGCLAMP=n: DMA / declare at most n shareds */
             if (getenv("G4P_BGCLAMP") && load_shareds > strtoul(getenv("G4P_BGCLAMP"), NULL, 0)) {
                load_shareds = strtoul(getenv("G4P_BGCLAMP"), NULL, 0);
@@ -2876,9 +2867,7 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
     * 2026-11-28 (G4P_TILEBUF=1): four output registers per pixel (re/A8-GPU-MODEL.md section 12: the PBE source
     * field is 2 bits, 128 bits stored per pixel): targets past them go to tile buffers (copied out after the render)
     */
-   /* 2026-12-01: device-wide only with G4P_TB4DEV=1 (it broke 27 GLES3.1 cases); the allocators cap instead */
-   if (getenv("G4P_TB4DEV"))
-      g->dev_info.features.has_eight_output_registers = false;
+   /* 2026-12-01: device-wide only with1 cases); the allocators cap instead */
    /*
     * 2026-11-30: no render target arrays on the A8 (layer 0 only): GX6250's gs_rta_support sent multi-layer clears
     * through the layered geometry clear (TA did not finish: CTS image_clearing multiple_layers / cube_layers hung).

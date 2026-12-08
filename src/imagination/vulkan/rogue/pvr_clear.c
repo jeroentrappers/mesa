@@ -933,10 +933,10 @@ void pvr_pack_clear_vdm_state(const struct pvr_device_info *const dev_info,
       /*
        * apple-g4p (2026-12-01): the A8's vertex inputs and temporaries share this window (pvr_arch_cmd_buffer.c's
        * draws size it as max(inputs, temps)); the clear program's temporaries past the three coordinates read and
-       * wrote nothing: 32 dwords there. G4P_CLEARUNIFIED3=1: as before.
+       * wrote nothing: 32 dwords there.
        */
       state5.vs_usc_unified_size =
-         DIV_ROUND_UP((pvr_apple_f16_outputs && !getenv("G4P_CLEARUNIFIED3") ? 32 : PVR_CLEAR_VERTEX_COORDINATES) *
+         DIV_ROUND_UP((pvr_apple_f16_outputs ? 32 : PVR_CLEAR_VERTEX_COORDINATES) *
                          sizeof(uint32_t),
                       ROGUE_VDMCTRL_VDM_STATE5_VS_USC_UNIFIED_SIZE_UNIT_SIZE);
       state5.vs_pds_temp_size =

@@ -417,10 +417,8 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
     * opt-in wide R8 / R16 slots, common/pvr_apple_wide.h). The others (R8, R16, RG8, 10-10-10-2, 11-11-10...) were
     * offered and every shader using them was refused ("smp / pck.prog not encodable"): CTS synchronization* r8_unorm /
     * r16_uint image cases failed instead of being unsupported. None of them is a required storage format.
-    * G4P_NARROWSTORAGE=1: offered again, as before.
     */
-   if (pdevice->ws->features.apple_usc && (flags & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) &&
-       !getenv("G4P_NARROWSTORAGE")) {
+   if (pdevice->ws->features.apple_usc && (flags & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) {
       const enum pipe_format pf = vk_format_to_pipe_format(vk_format);
       const struct util_format_description *d = util_format_description(pf);
       bool ok = d && d->layout == UTIL_FORMAT_LAYOUT_PLAIN && d->block.bits % 32 == 0 && d->block.bits <= 128 &&
@@ -446,13 +444,13 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
     */
    /*
     * 2026-11-28: blits run on the CPU per texel through util_format (pvr_arch_job_transfer.c apple_cpu_transfer),
-    * any texel size: every uncompressed format keeps them (G4P_BLIT4ONLY=1: 32-bit texels only, as before)
+    * any texel size: every uncompressed format keeps them
     */
    if (pdevice->ws->features.apple_usc && vk_format_get_blocksize(vk_format) != 4 &&
-       (getenv("G4P_BLIT4ONLY") || vk_format_is_compressed(vk_format)))
+       vk_format_is_compressed(vk_format))
       flags &= ~(VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
    /* ... and as destinations in every format they read (not only render targets): the CPU packs the texels */
-   if (pdevice->ws->features.apple_usc && !getenv("G4P_BLIT4ONLY") && (flags & VK_FORMAT_FEATURE_2_BLIT_SRC_BIT) &&
+   if (pdevice->ws->features.apple_usc && (flags & VK_FORMAT_FEATURE_2_BLIT_SRC_BIT) &&
        !vk_format_is_compressed(vk_format))
       flags |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
    /*
@@ -468,9 +466,9 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
    /*
     * apple-g4p (9.69): integer, 16-bit normalised and signed-normalised targets were never brought up on the A8
     * (the end of tile stores them as 8-bit / f16 data; R16_UNORM renders hung the GPU under the CTS): not render
-    * targets until they are. G4P_ALLRT=1 offers them again.
+    * targets until they are.
     */
-   if (pdevice->ws->features.apple_usc && vk_format_is_color(vk_format) && !getenv("G4P_ALLRT")) {
+   if (pdevice->ws->features.apple_usc && vk_format_is_color(vk_format)) {
       const struct util_format_description *d = vk_format_description(vk_format);
       const int c = util_format_get_first_non_void_channel(d->format);
       const bool snorm = c >= 0 && d->channel[c].normalized && d->channel[c].type == UTIL_FORMAT_TYPE_SIGNED;

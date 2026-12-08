@@ -441,11 +441,11 @@ static unsigned high_scratch(struct apple_enc *e);
 /*
  * 2026-12-02: where this group's scratch starts: compute groups restart at cs_scratch (below grp_scratch), so a
  * register handed out earlier in the group (ld's address pair at r30) was borrowed again (Vulkan ssbo.layout: "ld
- * scratch: base r30 four r31"). G4P_GRPLOOLD=1: grp_scratch as before.
+ * scratch: base r30 four r31").
  */
 static unsigned grp_lo(struct apple_enc *e)
 {
-   return e->cs && !getenv("G4P_GRPLOOLD") ? MIN2(e->cs_scratch, e->grp_scratch) : e->grp_scratch;
+   return e->cs ? MIN2(e->cs_scratch, e->grp_scratch) : e->grp_scratch;
 }
 
 /*
@@ -480,9 +480,9 @@ static unsigned borrow_scratch(struct apple_enc *e)
                    * so with one scratch register left (r31) a constant of the same group borrowed r31 over the
                    * floor it held: fadd(floor(a), c) became c + c (a8diff, GLES3 precision.transpose.lowp_fragment
                    * .mat2x4: the flat varyings' round_even, every tile-buffer output wrong). Vertex / fragment (compute borrows from a group that owns r0..r2 with
-                   * free scratch left, where r31 is free). G4P_BORROWOLD=1: as before.
+                   * free scratch left, where r31 is free).
                    */
-                  (!e->cs && r >= e->grp_scratch && !getenv("G4P_BORROWOLD"));
+                  (!e->cs && r >= e->grp_scratch);
       for (unsigned b = 0; b < e->borrow_n && !skip; b++)
          skip = e->borrow_reg[b] == r;
       if (skip)
@@ -668,7 +668,7 @@ static unsigned scratch_pair(struct apple_enc *e)
       for (unsigned q = r; q <= r + 1 && !skip; q++) {
          skip = group_uses_reg(e, e->cur_igrp, q) || (e->pos_reg && (q == e->pos_reg || q == e->pos_reg + 1)) ||
                 (e->fs_mask && q == e->fs_mask) || (q >= grp_lo(e) && q < e->nscratch) || (e->cs && q < 5) ||
-                (!e->cs && q >= e->grp_scratch && !getenv("G4P_BORROWOLD")); /* 2026-12-01: as borrow_scratch */
+                (!e->cs && q >= e->grp_scratch); /* 2026-12-01: as borrow_scratch */
          for (unsigned b = 0; b < e->borrow_n && !skip; b++)
             skip = e->borrow_reg[b] == q;
       }
@@ -707,20 +707,17 @@ static unsigned reload_scratch(struct apple_enc *e)
       /*
        * 2026-11-28: not r0 (r1..r4 only). tools/gl/g4pcsprobe on the phone: with r0 among the scratch, fract hung
        * the GPU and the sign-bit kernels wrote garbage; without r0 every kernel computes right, and the in-select
-       * exclusion (G4P_CSLOWNOSEL=1) does not help. r0 is the invocation index at entry (copied to r5 by the
+       * exclusion does not help. r0 is the invocation index at entry (copied to r5 by the
        * prologue); a write to it later is not safe (cause unknown). G4P_CSLOWMASK=m: the registers of m's bits.
        */
-      if (e->in_sel && getenv("G4P_CSLOWNOSEL"))
-         return ~0U;
       const unsigned lowmask = getenv("G4P_CSLOWMASK") ? strtoul(getenv("G4P_CSLOWMASK"), NULL, 0) : 0x1e;
       /*
        * 2026-12-02: nor a register the group itself reads or writes (Vulkan ssbo.layout: a 16-word load into r0..r15
-       * from r1:r2 was handed r1 as its address step). G4P_CSLOWOLD=1: as before.
+       * from r1:r2 was handed r1 as its address step).
        */
-      const bool low_check = !getenv("G4P_CSLOWOLD");
       for (unsigned r = 0; r < 5; r++)
          if (((lowmask >> r) & 1) && !((e->reload_taken >> (16 + r)) & 1) &&
-             !(low_check && group_uses_reg(e, e->cur_igrp, r))) {
+             !group_uses_reg(e, e->cur_igrp, r)) {
             e->reload_taken |= 1u << (16 + r);
             return r;
          }
@@ -1049,9 +1046,8 @@ static unsigned new_scratch(struct apple_enc *e)
    /*
     * 2026-12-02: not a register this group borrowed (scratch_pair borrows without moving nscratch: a 16-word load's
     * address pair borrowed r30..r31, then its step constant got r31: "ld scratch: base r30 four r31").
-    * G4P_GRPLOOLD=1: as before.
     */
-   for (unsigned b = 0; b < e->borrow_n && !getenv("G4P_GRPLOOLD"); b++) {
+   for (unsigned b = 0; b < e->borrow_n; b++) {
       if (e->borrow_reg[b] == r) {
          r = e->nscratch++;
          b = ~0U; /* rescan */
@@ -1512,9 +1508,9 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       e->max_temp = MAX2(e->max_temp, d + 1);
       /*
        * W0 2510 for every op (9.69: GLES3.1 ssbo.atomic add / min / max / and / or / xor / exchange and the atomic
-       * counters pass with it, all failed with 4510, the old value included). G4P_ATOM4510=1: the 4510 form.
+       * counters pass with it, all failed with 4510, the old value included).
        */
-      const uint16_t w0 = getenv("G4P_ATOM4510") ? 0x4510 : 0x2510;
+      const uint16_t w0 = 0x2510;
       if (aop)
          EMIT(e, w0, (uint16_t)(0x0500 | 2 * d), 0x6100, (uint16_t)(aop << 9));
       else
@@ -1542,9 +1538,8 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * data): pco_ra's vector spilling rebuilds each reader of a spilled vector separately, and the rebuild of src[0]
        * was dead to Rogue's encoding (it reads the address vector), so src[0] named registers nothing wrote (a
        * TES-as-compute's gl_Position: x right, y / z / w stale; tessellation.user_defined_io black).
-       * G4P_STDATAS0=1: src[0] as before.
        */
-      if (pco_ref_is_reg(addr) && pco_ref_get_chans(addr) >= 2 + count && !ref_has_mods(addr) && !getenv("G4P_STDATAS0"))
+      if (pco_ref_is_reg(addr) && pco_ref_get_chans(addr) >= 2 + count && !ref_has_mods(addr))
          dref = pco_ref_chans(pco_ref_offset(addr, 2), count);
       /*
        * 2026-11-28: vertex / fragment, the address pair at or past r31 (fragment tile-buffer stores in large
@@ -1613,16 +1608,9 @@ static bool enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             /*
              * 2026-12-07: an ascending pair (scratch_pair: free scratch, else two borrowed); two new_scratch() calls
              * borrowed downwards (r31, r30) once the scratch ran out and the store was refused (spirv_assembly
-             * type.vec4.*.frag 16-word stores). G4P_STPAIROLD=1: the two calls as before.
+             * type.vec4.*.frag 16-word stores).
              */
-            if (getenv("G4P_STPAIROLD")) {
-               t = new_scratch(e);
-               const unsigned t1 = new_scratch(e);
-               if (t1 != t + 1)
-                  t = ~0U;
-            } else {
-               t = scratch_pair(e);
-            }
+            t = scratch_pair(e);
             four = t == ~0U ? ~0U : new_scratch(e);
             if (e->failed || t == ~0U || t + 1 > APPLE_MAX_REG || four > APPLE_MAX_REG) {
                if (getenv("G4P_WSIDBG"))
@@ -2542,9 +2530,9 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       /*
        * 2026-11-29: outside the fragment pair (which takes 5d as a > b, strict, 9.63), 615d is not a >= b at equality
        * either: vertex if (in0 >= 1.0) with in0 = 1.0 took the else branch (GLES3 conditionals.if.*_vertex). a >= b as
-       * !(a < b), a <= b as !(b < a), as OrchardLinux/mesa 3c323a553 does for the A8 (MIT). G4P_FGE5D=1: the old 615d.
+       * !(a < b), a <= b as !(b < a), as OrchardLinux/mesa 3c323a553 does for the A8 (MIT).
        */
-      if (op == 0x615d && !e->fs && !getenv("G4P_FGE5D")) {
+      if (op == 0x615d && !e->fs) {
          op = 0x6159;
          inv = !inv;
       }
@@ -3953,26 +3941,18 @@ static void enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch);
  * 2026-12-04: nothing after the test. What follows it is pco_ra's reload and spill around cndst (Rogue's execution
  * mask counter, `mbyp r0 = r<home>; cndst r1; mbyp r<home> = r1`), which this encoder does not use: encoded, the
  * reload overwrote the condition's register (r0) before the compare read it, so the then-body ran whatever the
- * condition (the quad tessellator's centre strip: tessellation.misc_draw.fill_cover_quads_*). G4P_IFPRO=all (ifs)
- * / G4P_BRKPRO=all (breaks): as before. (The triangle tessellator only seemed to need those moves: as memory home
+ * condition (the quad tessellator's centre strip: tessellation.misc_draw.fill_cover_quads_*). (The triangle tessellator only seemed to need those moves: as memory home
  * moves they freed r1..r2 for the compare's scratch, which otherwise borrowed live registers: cf_scratch2.)
  */
-static unsigned enc_if_prologue(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned c, bool brk)
+static unsigned enc_if_prologue(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned c)
 {
-   /* G4P_IFPRO / G4P_BRKPRO=all: the groups after the test encoded too (as before 2026-12-04), for ifs / breaks */
-   const char *mode = getenv(brk ? "G4P_BRKPRO" : "G4P_IFPRO");
-   bool all = mode && !strcmp(mode, "all");
-
    list_for_each_entry (pco_cf_node, node, &pif->prologue, link) {
       if (node->type != PCO_CF_NODE_TYPE_BLOCK)
          continue;
       pco_foreach_igrp_in_block (igrp, pco_cf_node_as_block(node)) {
          bool work = false;
-         if (igrp->instrs[PCO_OP_PHASE_2_TST]) {
-            if (!all)
-               return c;
-            continue;
-         }
+         if (igrp->instrs[PCO_OP_PHASE_2_TST])
+            return c;
          for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++) {
             const pco_instr *in = igrp->instrs[ph];
             if (in && in->op != PCO_OP_CNDST && in->op != PCO_OP_CNDEF && in->op != PCO_OP_CNDEND &&
@@ -3994,7 +3974,7 @@ static unsigned enc_if_prologue(struct apple_enc *e, pco_if *pif, unsigned scrat
  * r0; mbyp r<home> = r1`, as around the if prologue's cndst): Rogue bookkeeping this encoder does not use. A move
  * into the cndsm's counter source or out of its result is part of the break, not work: unrecognised, a break whose
  * counter was spilled was encoded as an if with the cndsm dropped, so its lanes never left the loop (poly's quad
- * tessellator, writing pass: tessellation.common_edge.quads_* hung, a store at VA 0xbc0). G4P_BRKEMCOLD=1: as before.
+ * tessellator, writing pass: tessellation.common_edge.quads_* hung, a store at VA 0xbc0).
  */
 static pco_igrp *if_then_cndsm(pco_if *pif)
 {
@@ -4027,7 +4007,7 @@ static bool is_emc_move(const pco_igrp *g, const pco_igrp *sm)
 {
    unsigned n = 0;
 
-   if (!sm || getenv("G4P_BRKEMCOLD"))
+   if (!sm)
       return false;
    for (unsigned ph = 0; ph < _PCO_OP_PHASE_COUNT; ph++) {
       if (g->instrs[ph] && g->instrs[ph]->op != PCO_OP_NOP) {
@@ -4163,12 +4143,12 @@ static unsigned apple_if_depth_max(bool cs)
  * set): the borrowed registers were saved but never restored (a borrow is undone at the end of enc_igrp, and the next
  * group starts with none), so the compare's zero and result overwrote two live registers (poly's tess_tri: r31 / r30,
  * tessellation fractional_even triangles DeviceLost). Between groups r1..r4 are the encoder's and free (9.69: not
- * r0); a register @avoid (the condition) is skipped. G4P_CFSCOLD=1: as before.
+ * r0); a register @avoid (the condition) is skipped.
  */
 static void cf_scratch2(struct apple_enc *e, unsigned avoid, unsigned *a, unsigned *b)
 {
    e->nscratch = e->cs_scratch;
-   if (getenv("G4P_CFSCOLD") || e->cs_scratch + 1 <= APPLE_MAX_REG) {
+   if (e->cs_scratch + 1 <= APPLE_MAX_REG) {
       *a = new_scratch(e);
       *b = new_scratch(e);
       return;
@@ -4183,7 +4163,7 @@ static void cf_scratch2(struct apple_enc *e, unsigned avoid, unsigned *a, unsign
 
 static void enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
 {
-   const unsigned c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif), false);
+   const unsigned c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif));
 
    if (e->failed)
       return;
@@ -4222,7 +4202,7 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
       return;
    }
 
-   c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif), false);
+   c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif));
    if (e->failed)
       return;
    if (!e->cs || !e->cs_frame || depth > apple_if_depth_max(true) || c > APPLE_MAX_REG) {
@@ -4316,7 +4296,7 @@ static void fs_cmp_restore(struct apple_enc *e)
 
 static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
 {
-   const unsigned m = e->cs_scratch - 1, c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif), true);
+   const unsigned m = e->cs_scratch - 1, c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif));
 
    if (e->failed)
       return;
@@ -5136,8 +5116,7 @@ stand_in:
       util_dynarray_init(&shader->binary, shader);
       shader->data.common.apple_stub = true;
       shader->data.common.apple_spill_group_bytes = 0;
-      if (getenv("G4P_ROGUEFALLBACK"))
-         return; /* the old way: pco then encodes for Rogue (it does not run on the A8 and hangs it) */
+ /* the old way: pco then encodes for Rogue (it does not run on the A8 and hangs it) */
       /*
        * 9.69: a minimal valid A8 program instead (the draw / dispatch then gives wrong results, which the caller sees,
        * but the GPU never runs non-A8 code: under the Vulkan CTS that hung the GPU and lost the device each time).

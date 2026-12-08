@@ -2976,14 +2976,10 @@ static void pvr_postprocess_shader_data(pco_data *data,
                    * 9.63: an image state, copied after the sampler slots. 2026-11-28: an image that cannot be
                    * copied (dynamic index, a seventeenth) stays where its set puts it (pco_trans_nir.c looks the
                    * copies up by constant index) instead of cancelling the sampler move too (binding_model
-                   * descriptorset_random: 16+ images, samplers past sh60 refused). G4P_IMGSTRICT=1: as before.
+                   * descriptorset_random: 16+ images, samplers past sh60 refused).
                    */
-                  const bool strict = getenv("G4P_IMGSTRICT");
-                  if (!nir_src_is_const(intr->src[0])) {
-                     if (strict)
-                        ok = false;
+                  if (!nir_src_is_const(intr->src[0]))
                      continue;
-                  }
                   const unsigned set = nir_intrinsic_desc_set(intr), binding = nir_intrinsic_binding(intr);
                   const unsigned elem = nir_src_as_uint(intr->src[0]);
                   bool seen = false;
@@ -2994,7 +2990,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                      continue;
                   if (data->common.apple_img_count == ARRAY_SIZE(data->common.apple_img) ||
                       set >= layout->set_count) {
-                     if (strict || set >= layout->set_count)
+                     if (set >= layout->set_count)
                         ok = false;
                      continue;
                   }
@@ -3034,7 +3030,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                 * 2026-11-28: pco's own point / input-attachment samplers (set PCO_POINT_SAMPLER / PCO_IA_SAMPLER,
                 * pco_trans_nir.c places them) are not moved, and no longer cancel moving the others
                 */
-               if ((set == PCO_POINT_SAMPLER || set == PCO_IA_SAMPLER) && !getenv("G4P_IMGSTRICT"))
+               if (set == PCO_POINT_SAMPLER || set == PCO_IA_SAMPLER)
                   continue;
                if (set >= layout->set_count) {
                   ok = false;
@@ -3994,7 +3990,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_TESSFFOLD", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB",
    };
    extern char **environ;
    const char *vars[256];
@@ -4683,7 +4679,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
        * apple-g4p: a shader the A8 encoder refused (mostly short of scratch registers below r32) is compiled again with
        * fewer temporaries for the allocator: more homes, more scratch. G4P_NORETRY=1: off.
        */
-      /* the third retry (12 fewer) fixed none of 545 shaders in the census: G4P_RETRY12=1 keeps it */
+      /* the third retry (12 fewer) fixed none of 545 shaders in the census */
       /*
        * 2026-12-07: 4, 6, 8 fewer (G4P_RETRYSTEP4=1: 4, 8): a fragment program 2 registers short of the control-flow
        * compare pair kept its allocation at 4 fewer (the cut only lowers a ceiling growth had not reached) and failed
@@ -4692,7 +4688,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
                              !pco_shader_data(*pco)->common.apple_form_refusal &&
                              pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() &&
-                             cut <= (getenv("G4P_RETRY12") ? 12u : 8u) && !getenv("G4P_NORETRY");
+                             cut <= 8u && !getenv("G4P_NORETRY");
            cut += getenv("G4P_RETRYSTEP4") ? 4 : 2) {
          pco_apple_temp_cut = cut;
          ralloc_free(*pco);

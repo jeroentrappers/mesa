@@ -1171,8 +1171,8 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
    }
 
-   /* apple-g4p (9.69): subgroups of one invocation (apple_lower_subgroups1); G4P_SUBGROUP32=1: as Rogue */
-   const bool apple_sg1 = ctx->apple_usc && !getenv("G4P_SUBGROUP32");
+   /* apple-g4p (9.69): subgroups of one invocation (apple_lower_subgroups1) */
+   const bool apple_sg1 = ctx->apple_usc;
    if (apple_sg1)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_subgroups1, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
@@ -1235,9 +1235,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    /*
     * apple-g4p (9.69): no scratch (per-instance local) memory on the A8 path yet (LOCAL_ADDR_INST_NUM): indirectly
-    * indexed local arrays become if / else trees below instead. G4P_SCRATCH=1: scratch as on Rogue.
+    * indexed local arrays become if / else trees below instead.
     */
-   if (!internal && (!ctx->apple_usc || getenv("G4P_SCRATCH"))) {
+   if (!internal && (!ctx->apple_usc)) {
       /* TODO: test with different size_threshold values. */
       NIR_PASS(_,
                nir,
@@ -2300,18 +2300,10 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * P1 is exact for |k| < 2^16 even without a fused multiply-add) and the Taylor series of sin to r^11 on
     * [-pi/2, pi/2]. sin: x = k pi + r, sin x = (-1)^k sin r; cos: x = (k + 1/2) pi + r, cos x = -(-1)^k sin r.
     * Laptop model (float32, fused and unfused): 0 out of bounds for highp / mediump / lowp, worst error 1.6e-7
-    * inside [-pi, pi]. Clamped to [-1, 1] (huge arguments). G4P_FASTTRIG=1: the old parabola.
+    * inside [-pi, pi]. Clamped to [-1, 1] (huge arguments).
     */
    case nir_op_fsin:
    case nir_op_fcos: {
-      if (getenv("G4P_FASTTRIG")) {
-         const float c = alu->op == nir_op_fsin ? 0.5f : 0.75f;
-         nir_def *y = nir_fadd_imm(b, nir_fmul_imm(b, a, 0.5 / M_PI), c);
-         nir_def *x = nir_fadd_imm(b, nir_fmul_imm(b, nir_ffract(b, y), 2.0), -1.0);
-         x = nir_fmul_imm(b, nir_fsub(b, x, nir_fmul(b, x, nir_fabs(b, x))), 4.0);
-         r = nir_ffma(b, nir_ffma(b, x, nir_fabs(b, x), nir_fneg(b, x)), nir_imm_float(b, 0.225f), x);
-         break;
-      }
       const bool cosine = alu->op == nir_op_fcos;
       const uint32_t old_ctrl = b->fp_math_ctrl;
       b->fp_math_ctrl = nir_fp_exact; /* no reassociation / folding of the split constants */
@@ -2977,10 +2969,9 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
    /*
     * 2026-12-01: with 3D-twiddled images every 3D op must take the native sample (the slice rewrite below reads a
     * linear layout: GLES3 texture_functions 3D cases crashed): fragment txl / txb too, and texelFetch as a native
-    * explicit-level sample at the texel centre. G4P_NATIVE3DOLD=1: as before.
+    * explicit-level sample at the texel centre.
     */
-   const bool n3new = !getenv("G4P_NATIVE3DOLD");
-   if (n3new && tex->op == nir_texop_txf &&
+   if (tex->op == nir_texop_txf &&
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0 && nir_tex_instr_src_index(tex, nir_tex_src_ms_index) < 0) {
       const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
       const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
@@ -3033,7 +3024,7 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
     */
    /* (G4P_SMPBIAS / G4P_SMPGRAD: the A8's own bias / gradient forms instead, apple_smp_native_lod()) */
    const bool nlod = apple_smp_native_lod(b, tex);
-   if (n3new && !nlod &&
+   if (!nlod &&
        (tex->op == nir_texop_txd || (tex->op == nir_texop_txb && b->shader->info.stage == MESA_SHADER_FRAGMENT)) &&
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0) {
       const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -3073,9 +3064,9 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
          return true;
       }
    }
-   if (((n3new && nlod) ||
+   if ((nlod ||
        (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
-         (tex->op == nir_texop_tex || (n3new && (tex->op == nir_texop_txl || tex->op == nir_texop_txb)))) ||
+         (tex->op == nir_texop_tex || tex->op == nir_texop_txl || tex->op == nir_texop_txb)) ||
         (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
       tex->backend_flags |= APPLE_NATIVE;
       return false;

@@ -18,8 +18,7 @@
  * Linear-tiled images keep their packed layout (the application addresses them): no storage for these formats there
  * (pvr_formats.c). Not R8G8: the pixel packing of its integer render targets is not proven.
  *
- * Opt-in, G4P_WIDE=1 (2026-11-29): no CTS gain measured on its 73-case list (off 8 pass, on 7 + 1 flake), and a
- * render into a wide R8 target lost the device (synchronization.op.single_queue.fence.write_draw_read_image_fragment
+ * Opt-in,op.single_queue.fence.write_draw_read_image_fragment
  * .image_128x128_r8_unorm;
  *
  * The compiler cannot see an image's usage: every image the shader stores to / loads from as an image has storage
@@ -27,8 +26,7 @@
  */
 static inline enum pipe_format pvr_apple_wide_as(enum pipe_format f)
 {
-   if (!getenv("G4P_WIDE"))
-      return PIPE_FORMAT_NONE;
+   return PIPE_FORMAT_NONE;
    switch (f) {
    case PIPE_FORMAT_R8_UNORM: return PIPE_FORMAT_R8G8B8A8_UNORM;
    case PIPE_FORMAT_R8_SNORM: return PIPE_FORMAT_R8G8B8A8_SNORM;

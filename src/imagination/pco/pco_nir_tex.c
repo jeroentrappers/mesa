@@ -1815,15 +1815,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        * outside the image (GLES3.1 image_load_store.{2d_array,cube,3d}.atomic.*: wrong results, 3D faults).
        * 2D images keep the twiddle path (they pass on the phone).
        */
-      if (ctx->apple_usc && (is_array || image_dim == GLSL_SAMPLER_DIM_3D) &&
-          !(image_dim == GLSL_SAMPLER_DIM_1D && getenv("G4P_IMGATOM1DARRAYOLD"))) {
+      if (ctx->apple_usc && (is_array || image_dim == GLSL_SAMPLER_DIM_3D)) {
          nir_def *tm = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
                                              .binding = binding);
          /*
           * 1D arrays (x, layer): y = 0 and the layer from the second component, as the A8 image loads / stores (1D
           * views are 2D states of height 1). cs-v2 read a third component the coordinates do not have (Vulkan
-          * robustness2 ...null_descriptor.samples_1.1d_array.comp hung). G4P_IMGATOM1DARRAYOLD=1: 1D arrays take the
-          * twiddle path as before this fix.
+          * robustness2 ...null_descriptor.samples_1.1d_array.comp hung).
           */
          const bool one_d = image_dim == GLSL_SAMPLER_DIM_1D;
          nir_def *x = nir_channel(b, coords, 0);
@@ -1832,13 +1830,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          /*
           * the last layer from the meta word (usclib_tex_state_array_max_m, as the A8 samples): the A8's tall stride
           * state has no depth field, so Rogue's array_max read 0 there and clamped every layer to 0 (phone,
-          * 2026-12-01: 3D atomics passed, 2D-array / cube atomics still failed). G4P_IMGATOMRAWMAX=1: as cs.diff v1.
+          * 2026-12-01: 3D atomics passed, 2D-array / cube atomics still failed).diff v1.
           */
          if (is_array)
             layer = nir_iclamp(b, layer, nir_imm_int(b, 0),
-                               getenv("G4P_IMGATOMRAWMAX")
-                                  ? usclib_tex_state_array_max(b, tex_state)
-                                  : usclib_tex_state_array_max_m(b, tex_state,
+                               usclib_tex_state_array_max_m(b, tex_state,
                                                                  nir_channel(b, tm, PCO_IMAGE_META_BUFFER_ELEMS)));
          nir_def *stride = usclib_apple_tex_state_stride(b, tex_state); /* pixels */
          nir_def *layer_meta = nir_channel(b, tm, PCO_IMAGE_META_LAYER_SIZE);

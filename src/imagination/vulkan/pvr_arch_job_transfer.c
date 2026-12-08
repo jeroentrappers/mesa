@@ -6074,6 +6074,7 @@ static uint64_t apple_texel3(const struct pvr_transfer_cmd_surface *surf, uint32
    return o;
 }
 
+
 /*
  * apple-g4p (2026-12-03): environment switches read once (apple_texel() runs per texel: two getenv() scans of the whole
  * environment for each, on a 1024x1024 transfer about two million; tools/glperf upload 18.8 MB/s)
@@ -6768,12 +6769,9 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
 /*
  * 2026-12-01: the pixel index in a tile buffer, as the fragment shader computes it (pco_trans_nir.c): row y + 32 (x >> 9),
  * column x & 511, so renders wider than 512 (the GLES shader executor's 8192-wide targets) do not overlap rows.
- * G4P_TBPITCH512=1: y << 9 | x as before.
  */
 static uint64_t apple_tb_pixel(uint32_t x, uint32_t y)
 {
-   if (getenv("G4P_TBPITCH512"))
-      return (uint64_t)y << 9 | x;
    return (uint64_t)(y + 32 * (x >> 9)) << 9 | (x & 511);
 }
 
@@ -6867,9 +6865,8 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                const uint32_t *pw = w + pi * 8 + c->offset_dw;
                if (pw[0] == 0xa5a5a5a5u && pw[1] == 0xa5a5a5a5u && pw[2] == 0xa5a5a5a5u && pw[3] == 0xa5a5a5a5u)
                   continue;
-               const unsigned x = getenv("G4P_TBPITCH512") ? (unsigned)(pi & 511)
-                                                           : (unsigned)((pi & 511) + 512 * ((pi >> 9) / 32));
-               const unsigned y = getenv("G4P_TBPITCH512") ? (unsigned)(pi >> 9) : (unsigned)((pi >> 9) % 32);
+               const unsigned x = (unsigned)((pi & 511) + 512 * ((pi >> 9) / 32));
+               const unsigned y = (unsigned)((pi >> 9) % 32);
                if (x >= c->width || y >= c->height) {
                   if (outside < 8)
                      mesa_loge("g4p tb scan %u: written outside the target: pixel (%u, %u) words %08x %08x %08x %08x", i,
