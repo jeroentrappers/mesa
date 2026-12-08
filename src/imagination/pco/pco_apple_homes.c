@@ -2,7 +2,8 @@
  * Copyright © 2026 Jeroen Trappers
  * SPDX-License-Identifier: MIT
  *
- * A8 encoder (pco_apple_priv.h): homes: spilled values in the registers above r31 and, for compute, in memory.
+ * A8 encoder (pco_apple_priv.h): homes: spilled values in the registers above
+ * r31 and, for compute, in memory.
  */
 
 #include "pco_apple_priv.h"
@@ -11,11 +12,16 @@ static unsigned ref_home(pco_ref ref);
 
 void apple_enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
 {
-   EMIT(e, A8_ALU2_W0(e->fs), dst, (uint16_t)(0x0101 | (r & 31) << 2 | (r & 31) << 10),
-        (uint16_t)(0x0100 | (r >> 5) << 1 | (r >> 5) << 9), ALU_OR);
+   EMIT(e,
+        A8_ALU2_W0(e->fs),
+        dst,
+        (uint16_t)(0x0101 | (r & 31) << 2 | (r & 31) << 10),
+        (uint16_t)(0x0100 | (r >> 5) << 1 | (r >> 5) << 9),
+        ALU_OR);
 }
 
-/* 2026-12-01: the memory word (slot) of a compute home in memory (apple_map_homes), ~0 for anything else */
+/* 2026-12-01: the memory word (slot) of a compute home in memory
+ * (apple_map_homes), ~0 for anything else */
 unsigned apple_mem_home(struct apple_enc *e, pco_ref ref)
 {
    if (!e->home_mapped || !e->mem_slots)
@@ -25,24 +31,39 @@ unsigned apple_mem_home(struct apple_enc *e, pco_ref ref)
 }
 
 /*
- * 2026-12-01: pco_ra's move to (spill) or from (reload) a compute home that lives in memory: the invocation's word
- * at mem_base's address + 4 slot, through the verified compute store (r2 -> [r0:r1], 8.52) and load (`2510 (0500 |
- * 2 d) (0100 | 2 pair) 0020`) with a wait after each (a reload must see the spill's word). The address registers
- * r0..r2 are the encoder's in compute (CS_TEMPS); the move's register is one of pco_ra's reload temporaries.
- * Per-invocation addresses as in Apple's compute spill (iOS capture c30-a7-spill-*: ld.groupid, the local index,
- * a buffer address in shared registers): set up once in the prologue.
+ * 2026-12-01: pco_ra's move to (spill) or from (reload) a compute home that
+ * lives in memory: the invocation's word at mem_base's address + 4 slot,
+ * through the verified compute store (r2 -> [r0:r1], 8.52) and load (`2510
+ * (0500 | 2 d) (0100 | 2 pair) 0020`) with a wait after each (a reload must see
+ * the spill's word). The address registers r0..r2 are the encoder's in compute
+ * (CS_TEMPS); the move's register is one of pco_ra's reload temporaries.
+ * Per-invocation addresses as in Apple's compute spill (iOS capture
+ * c30-a7-spill-*: ld.groupid, the local index, a buffer address in shared
+ * registers): set up once in the prologue.
  */
-bool apple_enc_mem_home(struct apple_enc *e, pco_igrp *igrp, unsigned ms, unsigned md, pco_ref sr, pco_ref dr)
+bool apple_enc_mem_home(struct apple_enc *e,
+                        pco_igrp *igrp,
+                        unsigned ms,
+                        unsigned md,
+                        pco_ref sr,
+                        pco_ref dr)
 {
    const unsigned v = apple_hw_reg(e, ms != ~0U ? dr : sr);
-   bool ok = (ms == ~0U) != (md == ~0U) && igrp->hdr.rpt <= 1 && !igrp->hdr.end && !apple_ref_has_mods(sr) &&
-             !apple_ref_has_mods(dr) && v != ~0U && v >= 3 && v <= APPLE_MAX_REG && e->mem_base + 1 < 128;
-   for (unsigned k = 0; k < 2; k++) /* an index register's copy in r0..r2 would be overwritten */
+   bool ok = (ms == ~0U) != (md == ~0U) && igrp->hdr.rpt <= 1 &&
+             !igrp->hdr.end && !apple_ref_has_mods(sr) &&
+             !apple_ref_has_mods(dr) && v != ~0U && v >= 3 &&
+             v <= APPLE_MAX_REG && e->mem_base + 1 < 128;
+   /* an index register's copy in r0..r2 would be overwritten */
+   for (unsigned k = 0; k < 2; k++)
       ok &= !(e->idx_val[k] && e->idx_val[k] - 1 < 3);
    if (!ok) {
       if (g4p_opt(WSIDBG))
-         mesa_loge("pco/apple: memory home move refused: slot %d / %d, register r%d, rpt %u", (int)ms, (int)md, (int)v,
-                   igrp->hdr.rpt);
+         mesa_loge(
+            "pco/apple: memory home move refused: slot %d / %d, register r%d, rpt %u",
+            (int)ms,
+            (int)md,
+            (int)v,
+            igrp->hdr.rpt);
       apple_unsupported(e, "memory home move", 0);
       return false;
    }
@@ -51,7 +72,8 @@ bool apple_enc_mem_home(struct apple_enc *e, pco_igrp *igrp, unsigned ms, unsign
    apple_enc_home_read(e, REG(1), e->mem_base + 1);
    if (slot) {
       apple_enc_mov_imm(e, REG(2), 4 * slot);
-      apple_enc_alu2(e, REG(0), 0, 2, ALU_IADD); /* no carry: the user range is 0x3_2000_0000..0x3_3c00_0000 */
+      /* no carry: the user range is 0x3_2000_0000..0x3_3c00_0000 */
+      apple_enc_alu2(e, REG(0), 0, 2, ALU_IADD);
    }
    if (md != ~0U) {
       apple_enc_alu2(e, REG(2), v, v, ALU_OR);
@@ -62,7 +84,8 @@ bool apple_enc_mem_home(struct apple_enc *e, pco_igrp *igrp, unsigned ms, unsign
          e->kmask &= ~(1ull << v);
    }
    EMIT(e, A8_WAIT(0));
-   /* G4P_MHWAITALL=1 (experiment, 2026-12-05): every wait group after a memory home move (store ordering) */
+   /* G4P_MHWAITALL=1 (experiment, 2026-12-05): every wait group after a memory
+    * home move (store ordering) */
    for (unsigned g = 1; g < 8 && g4p_opt(MHWAITALL); g++)
       EMIT(e, A8_WAIT(g));
    e->kmask &= ~7ull;
@@ -70,10 +93,12 @@ bool apple_enc_mem_home(struct apple_enc *e, pco_igrp *igrp, unsigned ms, unsign
    return !e->failed;
 }
 
-/* a home index referenced by @ref (pco_ra's spills: temporaries from PCO_APPLE_HOME_BASE), else ~0 */
+/* a home index referenced by @ref (pco_ra's spills: temporaries from
+ * PCO_APPLE_HOME_BASE), else ~0 */
 static unsigned ref_home(pco_ref ref)
 {
-   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP ||
+   if (!pco_ref_is_reg(ref) ||
+       pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP ||
        pco_ref_get_reg_index(ref) < PCO_APPLE_HOME_BASE)
       return ~0U;
    const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
@@ -81,19 +106,29 @@ static unsigned ref_home(pco_ref ref)
 }
 
 /*
- * Home reuse (9.63, after brkosebay's home_reuse): pco_ra gives every spilled temporary its own home index, so a
- * shader with more than 96 spills (glmark2 terrain: 113) ran out of registers above r31. Values whose lifetimes do
- * not overlap share a register: per home index the first and last group that names it (program order; a home named
- * inside a loop is live over the whole outermost loop), then a linear scan onto r32..r127.
+ * Home reuse (9.63, after brkosebay's home_reuse): pco_ra gives every spilled
+ * temporary its own home index, so a shader with more than 96 spills (glmark2
+ * terrain: 113) ran out of registers above r31. Values whose lifetimes do not
+ * overlap share a register: per home index the first and last group that names
+ * it (program order; a home named inside a loop is live over the whole
+ * outermost loop), then a linear scan onto r32..r127.
  */
-bool apple_map_homes(struct apple_enc *e, pco_shader *shader, unsigned cap, bool mem)
+bool apple_map_homes(struct apple_enc *e,
+                     pco_shader *shader,
+                     unsigned cap,
+                     bool mem)
 {
-   static_assert(PCO_APPLE_HOME_BASE + PCO_APPLE_HOME_INDICES <= 2048, "11-bit register fields");
-   unsigned first[PCO_APPLE_HOME_INDICES], last[PCO_APPLE_HOME_INDICES], nidx = 0, n = 0;
+   static_assert(PCO_APPLE_HOME_BASE + PCO_APPLE_HOME_INDICES <= 2048,
+                 "11-bit register fields");
+   unsigned first[PCO_APPLE_HOME_INDICES], last[PCO_APPLE_HOME_INDICES],
+      nidx = 0, n = 0;
    for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
       first[h] = ~0U, last[h] = 0;
    /* loops: the outermost loop of each group's block, and each loop's span */
-   struct { const pco_cf_node *loop; unsigned lo, hi; } loops[64];
+   struct {
+      const pco_cf_node *loop;
+      unsigned lo, hi;
+   } loops[64];
    unsigned nloops = 0;
    pco_foreach_func_in_shader (f, shader) {
       pco_foreach_block_in_func (blk, f) {
@@ -163,7 +198,8 @@ bool apple_map_homes(struct apple_enc *e, pco_shader *shader, unsigned cap, bool
    unsigned busy_until[PCO_APPLE_MAX_HOMES], owner[PCO_APPLE_MAX_HOMES];
    bool used[PCO_APPLE_MAX_HOMES] = { false };
    const unsigned first0_n = nidx;
-   unsigned first0[PCO_APPLE_HOME_INDICES]; /* the lifetimes again for the memory slots (the scan consumes first[]) */
+   /* the lifetimes again for the memory slots (the scan consumes first[]) */
+   unsigned first0[PCO_APPLE_HOME_INDICES];
    memcpy(first0, first, sizeof(first0[0]) * first0_n);
    cap = MIN2(cap, PCO_APPLE_MAX_HOMES);
    e->nhomes = 0;
@@ -184,9 +220,11 @@ bool apple_map_homes(struct apple_enc *e, pco_shader *shader, unsigned cap, bool
          return false;
       if (p == ~0U) {
          /*
-          * 2026-12-01 (compute): every register taken: the value whose lifetime ends last (this one or a register's
-          * occupant, the linear-scan choice) goes to memory; homes are only named by pco_ra's moves (spill_home),
-          * so a home index is a register or a memory word for its whole lifetime
+          * 2026-12-01 (compute): every register taken: the value whose lifetime
+          * ends last (this one or a register's occupant, the linear-scan
+          * choice) goes to memory; homes are only named by pco_ra's moves
+          * (spill_home), so a home index is a register or a memory word for its
+          * whole lifetime
           */
          unsigned far = 0;
          for (unsigned r = 1; r < cap; r++)
@@ -212,14 +250,16 @@ bool apple_map_homes(struct apple_enc *e, pco_shader *shader, unsigned cap, bool
    }
    e->mem_slots = 0;
    if (any_mem) {
-      /* the memory homes' words by the same scan (no limit; words whose values do not overlap are shared) */
+      /* the memory homes' words by the same scan (no limit; words whose values
+       * do not overlap are shared) */
       unsigned *slot_until = calloc(first0_n, sizeof(unsigned));
       if (!slot_until)
          return false;
       for (;;) {
          unsigned best = ~0U;
          for (unsigned h = 0; h < first0_n; h++)
-            if (e->home_mem[h] && first0[h] != ~0U && (best == ~0U || first0[h] < first0[best]))
+            if (e->home_mem[h] && first0[h] != ~0U &&
+                (best == ~0U || first0[h] < first0[best]))
                best = h;
          if (best == ~0U)
             break;
@@ -235,6 +275,8 @@ bool apple_map_homes(struct apple_enc *e, pco_shader *shader, unsigned cap, bool
    }
    e->home_mapped = true;
    if (g4p_opt(WSIDBG) && nidx > PCO_APPLE_MAX_HOMES)
-      mesa_loge("pco/apple: %u home indices share %u registers above r31", nidx, e->nhomes);
+      mesa_loge("pco/apple: %u home indices share %u registers above r31",
+                nidx,
+                e->nhomes);
    return true;
 }

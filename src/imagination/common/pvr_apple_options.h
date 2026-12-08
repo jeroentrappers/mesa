@@ -9,20 +9,24 @@
 /**
  * \file pvr_apple_options.h
  *
- * The A8 (apple-g4p) driver's environment variables, one table for the compiler, the Vulkan driver and the winsys.
- * Every variable is read once, the first time any of them is asked for; G4P_HELP=1 prints this table, and a G4P_*
- * variable that is not in it is reported (a typo, or a switch that no longer exists).
+ * The A8 (apple-g4p) driver's environment variables, one table for the
+ * compiler, the Vulkan driver and the winsys. Every variable is read once, the
+ * first time any of them is asked for; G4P_HELP=1 prints this table, and a
+ * G4P_* variable that is not in it is reported (a typo, or a switch that no
+ * longer exists).
  *
  * Kinds:
  *   DEBUG  diagnostic output only, the code is unchanged
- *   TOOL   for test tools (the drm-shim triage, code dumps, the poly kernel builds)
- *   EXP    an experiment: a candidate encoding or path, off until it is proven on the phone
- *   OFF    turns off a mechanism that is on by default (to bisect a failure)
- *   TUNE   a limit or a value to try (a number unless stated otherwise)
+ *   TOOL   for test tools (the drm-shim triage, code dumps, the poly kernel
+ * builds) EXP    an experiment: a candidate encoding or path, off until it is
+ * proven on the phone OFF    turns off a mechanism that is on by default (to
+ * bisect a failure) TUNE   a limit or a value to try (a number unless stated
+ * otherwise)
  */
 
 #include <stdbool.h>
 
+/* clang-format off */
 #define PVR_APPLE_OPTIONS(X)                                                                                         \
    /* --- compiler: register allocation and spilling (pco_ra.c) --- */                                               \
    X(BATCHFILL, EXP, "fill a spill round's batch from nodes the allocator did not reach")                            \
@@ -257,6 +261,7 @@
    X(TDDUMP, DEBUG, "append each render's command words to FILE")                                                    \
    X(VDMDUMP, DEBUG, "the vertex control stream dumped")                                                             \
    X(WSIDBG, DEBUG, "winsys and encoder decisions logged")
+/* clang-format on */
 
 enum pvr_apple_option {
 #define PVR_APPLE_OPTION_ENUM(name, kind, desc) PVR_APPLE_OPT_##name,
@@ -265,7 +270,8 @@ enum pvr_apple_option {
       PVR_APPLE_OPT_COUNT,
 };
 
-/** The value of G4P_<option>, or NULL when it is not set (read once for every option). */
+/** The value of G4P_<option>, or NULL when it is not set (read once for every
+ * option). */
 const char *pvr_apple_option(enum pvr_apple_option opt);
 
 /** G4P_<name>'s value, or NULL: g4p_opt(WSIDBG) for G4P_WSIDBG. */

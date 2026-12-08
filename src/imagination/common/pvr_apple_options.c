@@ -33,7 +33,11 @@ static void print_help(void)
 {
    fprintf(stderr, "apple-g4p environment variables (G4P_<name>):\n");
    for (unsigned i = 0; i < PVR_APPLE_OPT_COUNT; i++)
-      fprintf(stderr, "  %-20s %-5s %s\n", option_info[i].name, option_info[i].kind, option_info[i].desc);
+      fprintf(stderr,
+              "  %-20s %-5s %s\n",
+              option_info[i].name,
+              option_info[i].kind,
+              option_info[i].desc);
 }
 
 static void read_options(void)
@@ -50,7 +54,8 @@ static void read_options(void)
    if (getenv("G4P_HELP"))
       print_help();
 
-   /* a G4P_ variable this table does not know: a typo, or a switch that was retired */
+   /* a G4P_ variable this table does not know: a typo, or a switch that was
+    * retired */
    for (char **env = environ; env && *env; env++) {
       const char *e = *env;
       const char *eq = strchr(e, '=');
@@ -63,10 +68,14 @@ static void read_options(void)
       bool known = len == 4 && !strncmp(name, "HELP", 4);
 
       for (unsigned i = 0; i < PVR_APPLE_OPT_COUNT && !known; i++)
-         known = strlen(option_info[i].name) == len && !strncmp(option_info[i].name, name, len);
+         known = strlen(option_info[i].name) == len &&
+                 !strncmp(option_info[i].name, name, len);
 
       if (!known)
-         mesa_logw("apple-g4p: unknown environment variable %.*s (G4P_HELP=1 lists them)", (int)(eq - e), e);
+         mesa_logw(
+            "apple-g4p: unknown environment variable %.*s (G4P_HELP=1 lists them)",
+            (int)(eq - e),
+            e);
    }
 }
 
