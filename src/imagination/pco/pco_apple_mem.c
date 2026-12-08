@@ -484,3 +484,388 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
    e->kmask = 0;
    return !e->failed;
 }
+
+/* a buffer or global load (ld): the address pair, then up to four words with a
+ * wait */
+bool apple_enc_load(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
+{
+   uint32_t k;
+
+   /*
+    * ld dest, drc, count, address vector (9.53): per word `2510 (0x0500 |
+    * 2d) (0x0100 | 2a) 0020` (iOS corpus: any destination / address pair),
+    * address + 4i for word i (no carry), one wait for all of them at the end
+    * (the wdf after is dropped). Not through r0..r2 any more: vertex
+    * programs keep values there.
+    */
+   const pco_ref addr = apple_group_src(igrp, instr->src[2]);
+   const pco_ref dref = apple_group_src(igrp, instr->dest[0]);
+   const unsigned d = apple_hw_reg(e, dref);
+   const unsigned lo = apple_hw_reg(e, addr);
+   /* 9.69: up to 16 words (UBO matrix arrays load 8; each word is its own
+    * load, so no hardware limit at 4) */
+   if (!apple_ref_const(instr->src[1], &k) || !k || k > 16 || d == ~0U ||
+       d + k > APPLE_MAX_REG + 1 || apple_ref_has_mods(addr) || lo == ~0U ||
+       lo + 1 > APPLE_MAX_REG) {
+      if (g4p_opt(WSIDBG))
+         mesa_loge(
+            "pco/apple: ld refused: count %u dest r%d (class %d) addr r%d (class %d)",
+            k,
+            (int)d,
+            pco_ref_is_reg(dref) ? (int)pco_ref_get_reg_class(dref) : -1,
+            (int)lo,
+            pco_ref_is_reg(addr) ? (int)pco_ref_get_reg_class(addr) : -1);
+      return false;
+   }
+   e->max_temp = MAX2(e->max_temp, MAX2(lo + 2, d + k));
+   /* the address may be among the destinations (ld r0..3 <- [r1:r2]): word
+    * i's address comes from a copy */
+   unsigned base = lo, t = ~0U, four = ~0U;
+   if (k > 1) {
+      /*
+       * 2026-11-28: two register pairs and one more, borrowed (saved and
+       * restored around the group) when the scratch runs short (GLES3.1 ubo
+       * 3_level_array row_major_mat4 fragment: three scratch left, the pairs
+       * overlapped: refused).
+       */
+      base = apple_scratch_pair(e);
+      t = apple_scratch_pair(e);
+      four = apple_new_scratch(e);
+      if (e->failed || base == ~0U || t == ~0U || four == ~0U || four == base ||
+          four == base + 1 || four == t || four == t + 1) {
+         if (g4p_opt(WSIDBG))
+            mesa_loge(
+               "pco/apple: ld scratch: failed %d base r%u t r%u four r%u",
+               e->failed,
+               base,
+               t,
+               four);
+         return false;
+      }
+      apple_enc_alu2(e, REG(base), lo, lo, ALU_OR);
+      apple_enc_alu2(e, REG(base + 1), lo + 1, lo + 1, ALU_OR);
+      apple_enc_alu2(e, REG(t + 1), lo + 1, lo + 1, ALU_OR);
+   }
+   for (unsigned i = 0; i < k; i++) {
+      unsigned a = base;
+      if (i) {
+         apple_enc_mov_imm(e, REG(four), 4 * i);
+         apple_enc_alu2(e, REG(t), base, four, ALU_IADD);
+         a = t;
+      }
+      /*
+       * 9.69 (iOS capture 2026-11-27, xtra-fs-cbuf-dyn: `8110 0100 0100
+       * 0020`, a 16-byte fragment load): fragment programs take the bank-1
+       * form, bit 10 clear in W0 and in the destination word (`2110 (0100 |
+       * 2 d) ...`); with the vertex / compute bank-3 bits the fragment load
+       * returned nothing (BRINGUP 9.60).
+       */
+      const bool fsld = e->fs;
+      EMIT(e,
+           fsld ? 0x2110 : 0x2510,
+           (uint16_t)((fsld ? 0x0100 : 0x0500) | 2 * (d + i)),
+           (uint16_t)(0x0100 | 2 * a),
+           0x0020);
+      if (d + i < 64)
+         e->kmask &= ~(1ull << (d + i));
+   }
+   EMIT(e, A8_WAIT(0));
+   return true;
+}
+
+/* a 32-bit device atomic (atomic): the verified compute form */
+bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
+{
+   /*
+    * 9.69: a 32-bit device atomic (compute), from the iOS A8 corpus
+    * (mem.atomic_add / max / and / xchg): `W0 (0x0500 | 2 d) (0x6000 | ext
+    * << 8 | 2 a) [op << 9]` + wait: a..a+2 = address lo, hi, value (pco's
+    * address/data vector), d = the old value, the extension word = pco's
+    * atom_op (add needs none: `2510 0500 6000`; xchg `4510 0504 6104 0400`,
+    * imax `0e00`, and `1000`). Not cmpxchg (two values).
+    */
+   const unsigned aop = pco_instr_get_mod(instr, PCO_OP_MOD_ATOM_OP);
+   const pco_ref ad = apple_group_src(igrp, instr->src[1]);
+   const unsigned d = apple_hw_reg(e, apple_group_src(igrp, instr->dest[0])),
+                  lo = apple_hw_reg(e, ad);
+   /*
+    * 2026-11-28 (G4P_FSATOM=1, probe): fragment programs, whose r0..r2 are
+    * live: the address / value in three scratch registers named by the
+    * address field (0x6000 | 2 a), the fragment bank-1 words (W0 bit 10 and
+    * the destination's bit 10 clear: as the fragment load, iOS 8110)
+    */
+   if (e->fs && g4p_opt(FSATOM) && aop != PCO_ATOM_OP_CMPXCHG &&
+       aop <= PCO_ATOM_OP_XOR && d <= APPLE_MAX_REG &&
+       lo + 2 <= APPLE_MAX_REG && !apple_ref_has_mods(ad)) {
+      const unsigned a3 = e->nscratch;
+      if (a3 + 3 > APPLE_MAX_REG + 1)
+         return false;
+      e->max_temp = MAX2(e->max_temp, MAX2(a3 + 3, d + 1));
+      for (unsigned c = 0; c < 3; c++)
+         apple_enc_alu2(e, apple_reg_word(e, a3 + c), lo + c, lo + c, ALU_OR);
+      if (aop)
+         EMIT(e,
+              0x2110,
+              (uint16_t)(0x0100 | 2 * d),
+              (uint16_t)(0x6100 | 2 * a3),
+              (uint16_t)(aop << 9));
+      else
+         EMIT(e,
+              0x2110,
+              (uint16_t)(0x0100 | 2 * d),
+              (uint16_t)(0x6000 | 2 * a3));
+      EMIT(e, A8_WAIT(0));
+      return true;
+   }
+   /*
+    * 2026-12-02 (G4P_VSATOM=1, untested on the device): vertex programs (the
+    * TES as VS / GS rast VS of the geometry / tessellation emulation,
+    * application SSBO atomics). Vertex loads and stores take the compute
+    * words (W0 2510, destination 0x0500 | 2 d, bank 3), so the compute
+    * atomic as is, the address / value copied to three scratch registers
+    * named by the address field (0x6000 | 2 a, as the fragment probe above):
+    * r0..r2 are not the encoder's in vertex programs.
+    */
+   if (e->shader->stage == MESA_SHADER_VERTEX && g4p_opt(VSATOM) &&
+       aop != PCO_ATOM_OP_CMPXCHG && aop <= PCO_ATOM_OP_XOR &&
+       d <= APPLE_MAX_REG && lo + 2 <= APPLE_MAX_REG &&
+       !apple_ref_has_mods(ad)) {
+      const unsigned a3 = e->nscratch;
+      if (a3 + 3 > APPLE_MAX_REG + 1)
+         return false;
+      e->max_temp = MAX2(e->max_temp, MAX2(a3 + 3, d + 1));
+      for (unsigned c = 0; c < 3; c++)
+         apple_enc_alu2(e, apple_reg_word(e, a3 + c), lo + c, lo + c, ALU_OR);
+      if (aop)
+         EMIT(e,
+              0x2510,
+              (uint16_t)(0x0500 | 2 * d),
+              (uint16_t)(0x6100 | 2 * a3),
+              (uint16_t)(aop << 9));
+      else
+         EMIT(e,
+              0x2510,
+              (uint16_t)(0x0500 | 2 * d),
+              (uint16_t)(0x6000 | 2 * a3));
+      EMIT(e, A8_WAIT(0));
+      if (d < 64)
+         e->kmask &= ~(1ull << d);
+      return true;
+   }
+   if (!e->cs || g4p_opt(NOATOMIC) || aop == PCO_ATOM_OP_CMPXCHG ||
+       aop > PCO_ATOM_OP_XOR || d == ~0U || d > APPLE_MAX_REG || lo == ~0U ||
+       lo + 2 > APPLE_MAX_REG || apple_ref_has_mods(ad))
+      return false;
+   apple_enc_alu2(e, REG(0), lo, lo, ALU_OR);
+   apple_enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
+   apple_enc_alu2(e, REG(2), lo + 2, lo + 2, ALU_OR);
+   e->max_temp = MAX2(e->max_temp, d + 1);
+   /*
+    * W0 2510 for every op (9.69: GLES3.1 ssbo.atomic add / min / max / and /
+    * or / xor / exchange and the atomic counters pass with it, all failed
+    * with 4510, the old value included).
+    */
+   const uint16_t w0 = 0x2510;
+   if (aop)
+      EMIT(e, w0, (uint16_t)(0x0500 | 2 * d), 0x6100, (uint16_t)(aop << 9));
+   else
+      EMIT(e, w0, (uint16_t)(0x0500 | 2 * d), 0x6000);
+   EMIT(e, A8_WAIT(0));
+   return true;
+}
+
+/* a buffer or global store (st), compute and the fragment / vertex forms */
+bool apple_enc_store(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
+{
+   /* st data (s0), size, drc, count 1, address vector (lo, hi, ...): r2 ->
+    * [r0:r1] (8.52) */
+   const pco_ref addr = apple_group_src(igrp, instr->src[4]);
+   uint32_t count = 0, size = 0;
+   /*
+    * 9.69: up to 16 words (vector stores, unrolled loops: an 8-word vertex
+    * store was refused, g4pvk VL=1), one store per word at address + 4 c (no
+    * carry, as add64_32)
+    */
+   if (!apple_ref_const(instr->src[3], &count) || !count || count > 16 ||
+       !apple_ref_const(instr->src[1], &size) || size != 2) {
+      if (g4p_opt(WSIDBG))
+         mesa_loge("pco/apple: st refused: count %u size %u", count, size);
+      return false;
+   }
+   const unsigned lo = apple_hw_reg(e, addr);
+   pco_ref dref = apple_group_src(igrp, instr->src[0]);
+   /*
+    * 2026-12-05: the data from the address vector's tail when it carries it
+    * (Rogue's st form: address, then data): pco_ra's vector spilling
+    * rebuilds each reader of a spilled vector separately, and the rebuild of
+    * src[0] was dead to Rogue's encoding (it reads the address vector), so
+    * src[0] named registers nothing wrote (a TES-as-compute's gl_Position: x
+    * right, y / z / w stale; tessellation.user_defined_io black).
+    */
+   if (pco_ref_is_reg(addr) && pco_ref_get_chans(addr) >= 2 + count &&
+       !apple_ref_has_mods(addr))
+      dref = pco_ref_chans(pco_ref_offset(addr, 2), count);
+   /*
+    * 2026-11-28: vertex / fragment, the address pair at or past r31
+    * (fragment tile-buffer stores in large programs): copied into a pair
+    * below r32 (scratch or borrowed), stepped by 4 a word
+    */
+   /* 2026-11-28: compute too, from free scratch (no borrowing there):
+    * GLES3.1 modf vec4 compute. */
+   if (lo != ~0U && lo + 1 > APPLE_MAX_REG && lo + 1 < 128 &&
+       !apple_ref_has_mods(addr)) {
+      const unsigned p = apple_scratch_pair(e);
+      if (p == ~0U) {
+         if (g4p_opt(WSIDBG))
+            mesa_loge(
+               "pco/apple: st pair: no scratch pair (address r%u, nscratch %u)",
+               lo,
+               e->nscratch);
+         return false;
+      }
+      for (unsigned h = 0; h < 2; h++) {
+         if (lo + h <= APPLE_MAX_REG)
+            apple_enc_alu2(e, REG(p + h), lo + h, lo + h, ALU_OR);
+         else
+            apple_enc_home_read(e, REG(p + h), lo + h);
+      }
+      unsigned four = ~0U;
+      if (count > 1) {
+         four = apple_new_scratch(e);
+         if (four > APPLE_MAX_REG)
+            return false;
+         apple_enc_mov_imm(e, REG(four), 4);
+      }
+      for (unsigned c = 0; c < count; c++) {
+         const unsigned data =
+            apple_int_src(e,
+                          count > 1 && pco_ref_is_reg(dref)
+                             ? pco_ref_offset(pco_ref_chans(dref, 1), c)
+                             : dref);
+         if (data == ~0U || data == p || data == p + 1) {
+            if (g4p_opt(WSIDBG))
+               mesa_loge("pco/apple: st pair: data word %u r%d (pair r%u)",
+                         c,
+                         (int)data,
+                         p);
+            return false;
+         }
+         if (c)
+            apple_enc_alu2(e, REG(p), p, four, ALU_IADD);
+         const bool guard = apple_fsst_guard_begin(e);
+         if (!apple_fsst_apple_form(e, data, p))
+            EMIT(e,
+                 e->fs ? 0x2110 : 0x2510,
+                 (uint16_t)((e->fs ? 0x0100 : 0x0500) | 2 * data),
+                 (uint16_t)(0x8100 | 2 * p),
+                 0x4020);
+         if (e->fs && !g4p_opt(FSSTNOWAIT))
+            /* the store done before anything else (a 3D job hung without,
+             * 2026-11-28) */
+            EMIT(e, A8_WAIT(0));
+         apple_fsst_guard_end(e, guard);
+      }
+      return !e->failed;
+   }
+   if (lo == ~0U || lo + 1 > APPLE_MAX_REG || apple_ref_has_mods(addr)) {
+      if (g4p_opt(WSIDBG))
+         mesa_loge("pco/apple: st refused: address class %d index %u",
+                   pco_ref_is_reg(addr) ? (int)pco_ref_get_reg_class(addr) : -1,
+                   pco_ref_is_reg(addr) ? pco_ref_get_reg_index(addr) : 0);
+      return false;
+   }
+   e->max_temp = MAX2(e->max_temp, lo + 2);
+   /*
+    * 9.69: vertex / fragment programs (transform feedback, image stores)
+    * keep live values in r0..r2, so not the compute form below: Apple's
+    * general store, `2510 (0x0500 | 2 data) (0x8100 | 2 pair) 4020` (iOS
+    * corpus: in all ~460 stores address-word bit 15 and the last word 4020
+    * come together, loads have neither; data and pair registers vary), per
+    * word at address + 4c from a copied pair.
+    */
+   if (!e->cs) {
+      /* word c at the pair (t, hi) = (lo + 4c, lo + 1); a store writes no
+       * register, so lo:lo+1 stays valid */
+      const unsigned base = lo;
+      unsigned t = ~0U, four = ~0U;
+      if (count > 1) {
+         /*
+          * 2026-12-07: an ascending pair (apple_scratch_pair: free scratch,
+          * else two borrowed); two apple_new_scratch() calls borrowed
+          * downwards (r31, r30) once the scratch ran out and the store was
+          * refused (spirv_assembly type.vec4.*.frag 16-word stores).
+          */
+         t = apple_scratch_pair(e);
+         four = t == ~0U ? ~0U : apple_new_scratch(e);
+         if (e->failed || t == ~0U || t + 1 > APPLE_MAX_REG ||
+             four > APPLE_MAX_REG) {
+            if (g4p_opt(WSIDBG))
+               mesa_loge(
+                  "pco/apple: st refused: scratch pair r%d, four r%d (failed %d)",
+                  (int)t,
+                  (int)four,
+                  e->failed);
+            return false;
+         }
+         apple_enc_alu2(e, REG(t + 1), lo + 1, lo + 1, ALU_OR);
+      }
+      for (unsigned c = 0; c < count; c++) {
+         const unsigned data =
+            apple_int_src(e,
+                          count > 1 && pco_ref_is_reg(dref)
+                             ? pco_ref_offset(pco_ref_chans(dref, 1), c)
+                             : dref);
+         if (data == ~0U) {
+            if (g4p_opt(WSIDBG))
+               mesa_loge("pco/apple: st refused: data word %u", c);
+            return false;
+         }
+         unsigned a = base;
+         if (c) {
+            apple_enc_mov_imm(e, REG(four), 4 * c);
+            apple_enc_alu2(e, REG(t), base, four, ALU_IADD);
+            a = t;
+         }
+         const bool guard = apple_fsst_guard_begin(e);
+         if (!apple_fsst_apple_form(e, data, a))
+            EMIT(e,
+                 e->fs ? 0x2110 : 0x2510,
+                 (uint16_t)((e->fs ? 0x0100 : 0x0500) | 2 * data),
+                 (uint16_t)(0x8100 | 2 * a),
+                 0x4020);
+         if (e->fs && !g4p_opt(FSSTNOWAIT))
+            EMIT(e, A8_WAIT(0));
+         apple_fsst_guard_end(e, guard);
+      }
+      return !e->failed;
+   }
+   /* compute: the one store form verified first, r2 -> [r0:r1] (8.52); the
+    * encoder owns r0..r2 there */
+   const unsigned four = count > 1 ? apple_new_scratch(e) : ~0U;
+   if (e->failed)
+      return false;
+   for (unsigned c = 0; c < count; c++) {
+      const unsigned data =
+         apple_int_src(e,
+                       count > 1 && pco_ref_is_reg(dref)
+                          ? pco_ref_offset(pco_ref_chans(dref, 1), c)
+                          : dref);
+      if (data == ~0U) {
+         if (g4p_opt(WSIDBG))
+            mesa_loge("pco/apple: st refused: data class %d",
+                      pco_ref_is_reg(dref) ? (int)pco_ref_get_reg_class(dref)
+                                           : -1);
+         return false;
+      }
+      if (c) {
+         apple_enc_mov_imm(e, REG(four), 4 * c);
+         apple_enc_alu2(e, REG(0), lo, four, ALU_IADD);
+      } else {
+         apple_enc_alu2(e, REG(0), lo, lo, ALU_OR);
+      }
+      apple_enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
+      apple_enc_alu2(e, REG(2), data, data, ALU_OR);
+      EMIT(e, 0x2510, 0x0504, 0x8100, 0x4020);
+   }
+   return !e->failed;
+}

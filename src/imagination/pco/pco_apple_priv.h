@@ -270,6 +270,9 @@ bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr);
 bool apple_enc_varying_passthrough(struct apple_enc *e, pco_shader *shader);
 
 /* pco_apple_mem.c */
+bool apple_enc_load(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr);
+bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr);
+bool apple_enc_store(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr);
 unsigned apple_shm_doublings(void);
 bool apple_shader_has_shared_atomic(pco_shader *shader);
 void apple_shm_keep_idx(struct apple_enc *e, pco_ref m);
