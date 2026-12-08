@@ -67,6 +67,7 @@ typedef struct _pco_ra_ctx {
    struct set *vspill_done;
    unsigned vspill_forced; /* apple-g4p: vectors G4P_VECSPILL_FORCE spilled */
    unsigned apple_grown; /* apple-g4p: registers added by growth (nothing scalar left to spill under the cap) */
+   struct set *remat_done; /* apple-g4p: constant moves rematerialisation made (never spilled again; NULL: none) */
 
    pco_ref spill_inst_addr_comps[2];
    pco_ref spill_addr_comps[2];
@@ -935,8 +936,59 @@ static unsigned apple_pick_vector(pco_func *func, pco_ra_ctx *ctx, struct ra_gra
    return vi < num_ssas ? vi : ~0u;
 }
 
+/*
+ * apple-g4p (2026-12-07): a constant (movi32 of an immediate) picked for spilling is made again right before each use
+ * instead of going to a home: no home, no reload register, and its long life ends. GLES / Vulkan programs keep
+ * constants live across thousands of instructions (Vulkan robustness2 *.dontunroll.*.frag: 13 of the 43 values live
+ * at the peak, 248 homes, refused past 96). The new moves are never spilled again. G4P_NOREMAT=1: off.
+ */
+static bool apple_remat(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bool reindex)
+{
+   pco_instr *def = NULL;
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         if (pdest->val == spill_index)
+            def = instr;
+      }
+   }
+   if (!def || def->op != PCO_OP_MOVI32 || def->num_dests != 1 || pco_ref_get_chans(def->dest[0]) != 1 ||
+       !pco_ref_is_imm(def->src[0]))
+      return false;
+   pco_foreach_if_in_func (pif, func) {
+      if (pco_ref_is_ssa(pif->cond) && pif->cond.val == spill_index)
+         return false;
+   }
+   if (!ctx->remat_done)
+      ctx->remat_done = _mesa_pointer_set_create(NULL);
+   const pco_ref imm = def->src[0];
+   pco_foreach_instr_in_func_safe (instr, func) {
+      if (instr == def)
+         continue;
+      pco_ref t = pco_ref_null();
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val != spill_index)
+            continue;
+         if (pco_ref_is_null(t)) {
+            pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+            t = pco_ref_new_ssa32(func);
+            _mesa_set_add(ctx->remat_done, pco_movi32(&b, t, imm));
+         }
+         pco_ref nr = t;
+         pco_ref_xfer_mods(&nr, psrc, false);
+         *psrc = nr;
+      }
+   }
+   pco_instr_delete(def);
+   if (reindex)
+      pco_index(func->parent_shader, false);
+   return true;
+}
+
 static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 {
+   if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !getenv("G4P_NOREMAT") &&
+       apple_remat(spill_index, func, ctx, true))
+      return;
    if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3) {
       spill_home(spill_index, func, ctx, true);
       return;
@@ -1511,8 +1563,22 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          }
       }
 
+      /* apple-g4p (2026-12-07): constants are cheap to spill (apple_remat), their remade moves never again */
+      float *apple_cost_scale = NULL;
+      if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !getenv("G4P_NOREMAT")) {
+         apple_cost_scale = rzalloc_array_size(ra_regs, sizeof(float), num_ssas);
+         for (unsigned u = 0; u < num_ssas; ++u)
+            apple_cost_scale[u] = 1.0f;
+         pco_foreach_instr_in_func (instr, func) {
+            if (instr->op != PCO_OP_MOVI32 || instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
+                instr->dest[0].val >= num_ssas)
+               continue;
+            apple_cost_scale[instr->dest[0].val] =
+               ctx->remat_done && _mesa_set_search(ctx->remat_done, instr) ? 0.0f : 0.25f;
+         }
+      }
       for (unsigned u = 0; u < num_ssas; ++u)
-         ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
+         ra_set_node_spill_cost(ra_graph, u, (float)uses[u] * (apple_cost_scale ? apple_cost_scale[u] : 1.0f));
 
       unsigned spill_index = ra_get_best_spill_node(ra_graph);
       /* G4P_FSGROW24: fragment programs at most 24 (glmark2 terrain then fails to allocate, 9.63) */
@@ -1525,7 +1591,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          func->parent_shader->stage == MESA_SHADER_FRAGMENT && getenv("G4P_FSGROW24") ? 24
          : func->parent_shader->stage == MESA_SHADER_COMPUTE && !getenv("G4P_NOCSGROWCAP")
             ? 22 - MIN2(ctx->temp_alloc_offset, 22u)
-            : 26;
+            /*
+             * 2026-12-07: the encoder's retry (pco_apple_temp_cut) lowers the ceiling as well: growth took every retry
+             * back to the same allocation (Vulkan fragment programs refused "fragment control-flow scratch": the
+             * scratch start past r30 at 22 temporaries on each compile). G4P_NOGROWCUT=1: 26 on retries too.
+             */
+            : 26 - (getenv("G4P_NOGROWCUT") ? 0u : MIN2(pco_apple_temp_cut, 8u));
       if (spill_index == ~0 && func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
           (ctx->vspill_done || ctx->allocable_temps >= apple_grow_max) && !getenv("G4P_NOVECSPILL") &&
           /* vertex / fragment only (verified there); G4P_VECSPILL_CS=1 or pco_apple_vecspill_cs: compute too */
@@ -1660,8 +1731,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          if (getenv("G4P_SPILLDBG"))
             for (unsigned i = 0; i < np; i++)
                mesa_loge("pco/apple: round %u batch pick %%%u fits %d", ctx->spill_rounds, picks[i], apple_spill_fits(func, picks, i + 1));
-         for (unsigned i = 0; i < np; i++)
+         for (unsigned i = 0; i < np; i++) {
+            if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 && !getenv("G4P_NOREMAT") &&
+                apple_remat(picks[i], func, ctx, false))
+               continue;
             spill_home(picks[i], func, ctx, false);
+         }
          pco_index(func->parent_shader, false);
       } else {
          if (getenv("G4P_SPILLDBG"))
@@ -2084,6 +2159,8 @@ bool pco_ra(pco_shader *shader)
 
    if (ctx.vspill_done)
       _mesa_set_destroy(ctx.vspill_done, NULL);
+   if (ctx.remat_done)
+      _mesa_set_destroy(ctx.remat_done, NULL);
    shader->data.common.spilled_temps = ctx.spilled_temps;
    shader->data.common.apple_spill_rounds = ctx.spill_rounds;
    /* 2026-12-01: compute homes that do not fit the registers go to memory (pco_apple.c apple_map_homes) */

@@ -859,6 +859,9 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    pco_ref idx_reg =
       pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
 
+   if (getenv("G4P_WSIDBG"))
+      mesa_loge("pco/legalize: class %d registers %u..%u through idx0 (op %s)", (int)hwreg_class, min_large_offset,
+                max_large_offset, pco_op_info[instr->op].str);
    pco_ref imm = pco_ref_imm32(min_large_offset);
    pco_movi32(&b, idx_reg, imm, .exec_cnd = pco_instr_get_exec_cnd(instr));
 

@@ -131,6 +131,14 @@ static void emit(struct apple_enc *e, const uint16_t *w, unsigned n)
       emit(e, _w, sizeof(_w) / sizeof(_w[0]));               \
    } while (0)
 
+/* apple-g4p (2026-12-07): G4P_SMPDBG=1 names the sample encoder's refusing line */
+#define SMP_FAIL()                                                                     \
+   do {                                                                                \
+      if (getenv("G4P_SMPDBG"))                                                        \
+         mesa_loge("pco/apple: smp refused at pco_apple.c:%d", __LINE__);              \
+      return false;                                                                    \
+   } while (0)
+
 static pco_igrp *cur_igrp; /* the group being encoded, for unsupported() */
 
 /* apple-g4p (2026-12-02): the first refusal of a compile, for G4P_POLYCHECK / G4P_POLYPIPE (the caller clears it) */
@@ -1876,7 +1884,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       if (arr && (e->shader->stage != MESA_SHADER_FRAGMENT || dim != PCO_DIM_2D || lod != PCO_LOD_MODE_NORMAL)) {
          if (getenv("G4P_SMPDBG"))
             mesa_loge("smp arr refused: stage %d dim %u lod %u", e->shader->stage, dim, lod);
-         return false;
+         SMP_FAIL();
       }
       /*
        * 9.69 (probe P1): texture address override, iOS's B-tex-2darray form: W1 bit 15 with the bias-level form W3
@@ -1925,7 +1933,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                    dim != PCO_DIM_3D)) {
          if (getenv("G4P_SMPDBG"))
             mesa_loge("smp cube refused: stage %d dim %u lod %u tao %d arr %d", e->shader->stage, dim, lod, tao, arr);
-         return false;
+         SMP_FAIL();
       }
       if (tao && ((e->shader->stage != MESA_SHADER_FRAGMENT && e->shader->stage != MESA_SHADER_VERTEX && !cs_tao) ||
                   dim != PCO_DIM_2D ||
@@ -1933,7 +1941,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                   coords + 5 > APPLE_MAX_REG + 1)) {
          if (getenv("G4P_SMPDBG"))
             mesa_loge("smp tao refused: stage %d dim %u lod %u coords r%u", e->shader->stage, dim, lod, coords);
-         return false;
+         SMP_FAIL();
       }
       if (tao)
          e->max_temp = MAX2(e->max_temp, coords + 5);
@@ -1951,7 +1959,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                       smp, coords, r, dim, lod, !pco_ref_is_null(group_src(igrp, instr->src[4])),
                       pco_instr_get_mod(instr, PCO_OP_MOD_PROJ), pco_instr_get_mod(instr, PCO_OP_MOD_INTEGER),
                       pco_instr_get_mod(instr, PCO_OP_MOD_F16));
-         return false;
+         SMP_FAIL();
       }
       e->max_temp = MAX2(e->max_temp, MAX2(r + 4, coords + 3));
       if (xgrad)
@@ -2006,7 +2014,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       } else if (vtx && tao && !vlod) {
          const unsigned sc = e->nscratch;
          if (sc + 4 > APPLE_MAX_REG + 1)
-            return false;
+            SMP_FAIL();
          enc_alu2(e, reg_word(e, sc), coords, coords, ALU_OR);
          enc_alu2(e, reg_word(e, sc + 1), coords + 1, coords + 1, ALU_OR);
          enc_alu2(e, reg_word(e, sc + 2), coords + 3, coords + 3, ALU_OR);
@@ -2021,7 +2029,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       if (xgrad && dim == PCO_DIM_3D && !cube) {
          const unsigned sc = e->nscratch;
          if (sc + 6 > APPLE_MAX_REG + 1 || coords + 7 > APPLE_MAX_REG + 1)
-            return false;
+            SMP_FAIL();
          for (unsigned c = 0; c < 6; c++)
             enc_alu2(e, reg_word(e, sc + c), coords + c + (c >= 2), coords + c + (c >= 2), ALU_OR);
          e->max_temp = MAX2(e->max_temp, sc + 6);
@@ -2032,7 +2040,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       if ((xlod || vlod || xbias) && dim == PCO_DIM_3D && !cube) {
          const unsigned sc = e->nscratch;
          if (sc + 3 > APPLE_MAX_REG + 1)
-            return false;
+            SMP_FAIL();
          enc_alu2(e, reg_word(e, sc), coords, coords, ALU_OR);
          enc_alu2(e, reg_word(e, sc + 1), coords + 1, coords + 1, ALU_OR);
          enc_alu2(e, reg_word(e, sc + 2), coords + 3, coords + 3, ALU_OR);
@@ -2053,7 +2061,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
              * sample writes r..r+3, then they are restored. G4P_NOSMPSAVE=1: refused as before.
              */
             if (getenv("G4P_NOSMPSAVE") || r + 4 > APPLE_MAX_REG + 1)
-               return false;
+               SMP_FAIL();
             save = high_scratch(e);
             e->max_temp = MAX2(e->max_temp, save + 4 - k);
             for (unsigned c = k; c < 4; c++)
@@ -2129,7 +2137,7 @@ static bool enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          return d != ~0U;
       }
       if (!dst || rs > APPLE_MAX_REG || (fmt != PCO_PCK_FMT_U32 && fmt != PCO_PCK_FMT_S32) || igrp->hdr.rpt > 1)
-         return false;
+         SMP_FAIL();
       EMIT(e, e->fs ? 0x0199 : 0x1199, dst, (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x15 : 0x17) | (0x01 | rs << 2) << 8),
            0x0120, 0x0468);
       return true;
@@ -2808,7 +2816,9 @@ static bool enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
 }
 
 /*
- * 2026-12-02: fragment depth feedback (gl_FragDepth; G4P_NODEPTHF=1: off). Not seen in an A8 capture; the A8's
+ * 2026-12-02: fragment depth feedback (gl_FragDepth; G4P_NODEPTHF=1: off). Confirmed 2026-12-07 in the A8 corpus
+ * (var/gpu-cap/gfx-usc.jsonl, Apple's B-depthout fragment program: `04 21 04 00` = `2104 0004`, the depth from r2).
+ * Originally not seen in an A8 capture; the A8's
  * discard is `6004` (bytes 04 60, r0 implied), Apple's A9 discard with a source `04 61 h 00` and its depth feedback
  * `04 21 h 00` (h = the source's half index: brkosebay's g5p_usc_depth_feedback / g5p_usc_discard, MIT). Taken here
  * as the same word on the A8: `2104 00h`. With a discard in the same program: refused (one feedback only). On the phone
@@ -2823,6 +2833,24 @@ static bool enc_depthf_group(struct apple_enc *e, pco_igrp *igrp)
    unsigned r = hw_reg(e, group_src(igrp, be->src[1]));
    if (r == ~0U)
       r = hw_reg(e, igrp->srcs.s[0]);
+   /*
+    * 2026-12-07: a constant depth (`s0 = sc64`: gl_FragDepth = 1.0 / 0.0, Vulkan depth.out_of_range and the
+    * renderpass depth / stencil resolve passes, GLES3 fragdepth write.const / compare.const): into a scratch register
+    * first. G4P_NODEPTHFCONST=1: refused as before.
+    */
+   uint32_t kv;
+   if (r == ~0U && !getenv("G4P_NODEPTHFCONST")) {
+      const pco_ref ks = pco_ref_is_reg(group_src(igrp, be->src[1])) ? group_src(igrp, be->src[1]) : igrp->srcs.s[0];
+      if (pco_ref_is_reg(ks) && pco_ref_get_reg_class(ks) == PCO_REG_CLASS_CONST && !ref_has_mods(ks) &&
+          pco_const_reg_value(pco_ref_get_reg_index(ks), &kv)) {
+         const unsigned t = new_scratch(e);
+         if (t <= APPLE_MAX_REG) {
+            enc_mov_imm(e, reg_word(e, t), kv);
+            e->max_temp = MAX2(e->max_temp, t + 1);
+            r = t;
+         }
+      }
+   }
    if (getenv("G4P_NODEPTHF") || r > APPLE_MAX_REG || e->disc_src != ~0U || e->disc_const_ok ||
        pco_instr_get_exec_cnd(be) != PCO_EXEC_CND_E1_ZX) {
       unsupported(e, "depthf", PCO_OP_DEPTHF);
@@ -4260,7 +4288,22 @@ static void enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned 
  */
 static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
 {
-   const unsigned sc = e->ring_blocks ? e->ring_base : e->nscratch;
+   unsigned sc = e->ring_blocks ? e->ring_base : e->nscratch;
+   /*
+    * 2026-12-07: every caller is a control-flow point between groups (if, break, loop entry), where the per-group
+    * scratch is free again (enc_igrp_ops resets it at each group): the pair from the group scratch start, not from
+    * where the previous group (or the condition's prologue) left nscratch. The condition is a register pco_ra gave,
+    * never scratch, but it is skipped anyway. Vulkan spirv_assembly float_controls2.fp64 / robustness2 /
+    * descriptorset_random frag: scratch from r29, the previous group had taken up to r31: "fragment control-flow
+    * scratch (32)". G4P_CFSCRATCHOLD=1: as before.
+    */
+   if (!e->ring_blocks && !e->cs && !getenv("G4P_CFSCRATCHOLD")) {
+      unsigned b = e->grp_scratch;
+      while (c != ~0U && (b == c || b + 1 == c))
+         b++;
+      if (b < sc)
+         sc = b;
+   }
 
    e->cf_borrow = 0;
    if (sc + 2 > APPLE_MAX_REG + 1) {

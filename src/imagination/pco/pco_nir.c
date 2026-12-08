@@ -653,6 +653,113 @@ static bool check_mem_writes(nir_builder *b,
  * apple-g4p (9.69): the A8 dispatch writes no coefficient registers, so gl_NumWorkGroups comes from three dwords the
  * driver keeps after the push constants (PVR_APPLE_NUM_WGS_OFFSET)
  */
+/*
+ * apple-g4p (2026-12-07): loads moved down to right before their first use in their block, bottom-up, when nothing
+ * between can change what they read. A buffer load (load_ssbo / load_global) moves past shared-memory work, a
+ * shared load past buffer / global work (the two never alias); neither past a barrier, an atomic or a store of its
+ * own kind, an image store, or anything else with side effects. vec / mov ALU sink too, so a store's gathered data
+ * is assembled next to the store. nir_opt_move leaves such loads in place unless they may reorder (read-only +
+ * restrict). A whole struct array copied between a buffer and shared memory (glslang: one load, one store per
+ * direction) otherwise loads every element first and keeps them all live (Vulkan glsl.atomic_operations.
+ * *_compute_shared: 145 values each way, register allocation refused). G4P_NOSINKBUF=1: off.
+ */
+enum apple_sink_kind { APPLE_SINK_NONE, APPLE_SINK_BUFFER, APPLE_SINK_SHARED, APPLE_SINK_ALU };
+
+static enum apple_sink_kind apple_sink_kind(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_alu) {
+      const nir_op op = nir_instr_as_alu(instr)->op;
+      return nir_op_is_vec_or_mov(op) ? APPLE_SINK_ALU : APPLE_SINK_NONE;
+   }
+   if (instr->type != nir_instr_type_intrinsic)
+      return APPLE_SINK_NONE;
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_global:
+      return APPLE_SINK_BUFFER;
+   case nir_intrinsic_load_shared:
+      return APPLE_SINK_SHARED;
+   default:
+      return APPLE_SINK_NONE;
+   }
+}
+
+/* may a load of @kind move past @instr? */
+static bool apple_sink_safe_between(nir_instr *instr, enum apple_sink_kind kind)
+{
+   if (kind == APPLE_SINK_ALU)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return instr->type != nir_instr_type_call;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_shared:
+      return kind == APPLE_SINK_BUFFER;
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+      return kind == APPLE_SINK_SHARED;
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_global:
+      return true;
+   default:
+      return nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE;
+   }
+}
+
+static bool apple_sink_buffer_loads(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      bool impl_progress = false;
+      nir_foreach_block (block, impl) {
+         nir_metadata_require(impl, nir_metadata_instr_index);
+         nir_foreach_instr_reverse_safe (instr, block) {
+            const enum apple_sink_kind kind = apple_sink_kind(instr);
+            if (kind == APPLE_SINK_NONE)
+               continue;
+            nir_def *def = nir_instr_def(instr);
+            /* the first use: in this block, not a phi or an if condition */
+            nir_instr *first = NULL;
+            bool ok = def != NULL;
+            if (ok) {
+               nir_foreach_use_including_if (src, def) {
+                  if (nir_src_is_if(src)) {
+                     ok = false;
+                     break;
+                  }
+                  nir_instr *u = nir_src_use_instr(src);
+                  if (u->block != block || u->type == nir_instr_type_phi) {
+                     ok = false;
+                     break;
+                  }
+                  if (!first || u->index < first->index)
+                     first = u;
+               }
+            }
+            if (!ok || !first || nir_instr_next(instr) == first)
+               continue;
+            for (nir_instr *i = nir_instr_next(instr); i != first; i = nir_instr_next(i)) {
+               if (!apple_sink_safe_between(i, kind)) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (!ok)
+               continue;
+            nir_instr_move(nir_before_instr(first), instr);
+            impl_progress = true;
+            /* the instruction indices are stale after a move: recomputed before the next first-use search */
+            nir_progress(true, impl, nir_metadata_control_flow);
+            nir_metadata_require(impl, nir_metadata_instr_index);
+         }
+      }
+      nir_progress(impl_progress, impl, nir_metadata_control_flow);
+      progress |= impl_progress;
+   }
+   return progress;
+}
+
 static bool apple_lower_num_wgs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    nir_def **ids = (nir_def **)((pco_data *)data)->common.apple_wg_ids;
@@ -3674,6 +3781,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             data->cs.apple_tgbar_kick && !getenv("G4P_TGBARNORESV") ? (data->cs.apple_tgbar_kick == 2 ? 16 : 8) : 0;
       }
    }
+   if (ctx->apple_usc && !getenv("G4P_NOSINKBUF"))
+      NIR_PASS(_, nir, apple_sink_buffer_loads);
    /*
     * apple-g4p (2026-12-06): 64-bit memory accesses (shaderInt64 / soft-fp64 doubles in buffers) as 32-bit pairs:
     * pco's buffer, global and shared accesses are 32-bit (trans_load_buffer asserted)

@@ -2565,8 +2565,19 @@ static void pvr_setup_descriptors(pco_data *data,
     */
    bool apple_mem[PVR_MAX_DESCRIPTOR_SETS] = { false };
    if (data->common.apple_desc_mem) {
-      /* the reserve: what is allocated after the descriptors and the push constants (system values, preamble) */
-      unsigned need = data->common.shareds + 8, size[PVR_MAX_DESCRIPTOR_SETS] = { 0 };
+      /*
+       * the reserve: what is allocated after the descriptors and the push constants (system values, preamble).
+       * 2026-12-07: plus the tail of this function where the shader uses it: the input-attachment and point sampler
+       * states (4 dwords each, aligned to 4: up to 7) and the scratch info (3). A flat 8 left Vulkan
+       * descriptorset_random.sets4.*.ialimitlow frag programs at sh256..259 through idx0 ("mbyp form"); a flat 16
+       * moved a set of GLES3 texture.units.8_units.only_2d_array.5 / only_3d.5 to memory (then refused).
+       * G4P_DESCRESV=n: a flat reserve.
+       */
+      const unsigned resv = getenv("G4P_DESCRESV") ? atoi(getenv("G4P_DESCRESV"))
+                                                   : 8 + (data->common.uses.ia_sampler ? 7 : 0) +
+                                                        (data->common.uses.point_sampler ? 7 : 0) +
+                                                        (data->common.scratch ? 3 : 0);
+      unsigned need = data->common.shareds + resv, size[PVR_MAX_DESCRIPTOR_SETS] = { 0 };
       bool ok[PVR_MAX_DESCRIPTOR_SETS] = { false };
       for (unsigned ds = 0; ds < layout->set_count; ++ds) {
          const struct pvr_descriptor_set_layout *sl = vk_to_pvr_descriptor_set_layout(layout->set_layouts[ds]);
@@ -2603,6 +2614,9 @@ static void pvr_setup_descriptors(pco_data *data,
          if (getenv("G4P_WSIDBG") || getenv("G4P_SHDBG"))
             mesa_loge("apple-g4p: stage %d descriptor set %u (%u dwords) kept in memory", stage, big, size[big]);
       }
+      if (getenv("G4P_SHDBG"))
+         mesa_loge("apple-g4p: stage %d shareds estimate %u (before the descriptors %u)", stage, need,
+                   data->common.shareds);
    }
 
    /* Allocate shareds for the descriptors. */
@@ -2865,6 +2879,32 @@ pvr_preprocess_shader_data(pco_data *data,
 
          pvr_init_fs_outputs(data, pass, subpass, hw_subpass);
          pvr_init_fs_input_attachments(data, pass, subpass, hw_subpass);
+         /*
+          * apple-g4p (2026-12-07): a depth replicated into a colour target (z_replicate) by a shader that writes no
+          * depth: the replicated value is the fragment's z, read here (gl_FragCoord.z) while the varyings and
+          * system values are still to be allocated (pco_nir_pvfio.c z_replicate runs after that and had no source:
+          * "z replicate without a depth source", Vulkan renderpass*.formats.*depth* / rasterization_order_attachment_
+          * access). Not a depth write: no late Z, per-sample depth kept. G4P_NOZREPFC=1: off.
+          */
+         if (pvr_apple_f16_outputs && data->fs.z_replicate != ~0u &&
+             !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) &&
+             !nir_find_variable_with_location(nir, nir_var_shader_out, data->fs.z_replicate) &&
+             !getenv("G4P_NOZREPFC")) {
+            nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+            nir_builder b = nir_builder_at(nir_after_impl(impl));
+            nir_variable *v =
+               nir_create_variable_with_location(nir, nir_var_shader_out, data->fs.z_replicate, glsl_float_type());
+            nir_store_var(&b, v, nir_channel(&b, nir_load_frag_coord(&b), 2), 0x1);
+            nir_progress(true, impl, nir_metadata_none);
+            /* as pco_preprocess_nir does for the shader's own reads: gl_FragCoord as the position varying */
+            const struct nir_lower_sysvals_to_varyings_options fc = { .frag_coord = true };
+            nir_lower_sysvals_to_varyings(nir, &fc);
+            /* window-space position: not perspective-divided (as pco_nir_pvfio.c lower_isp_fb sets it) */
+            nir_variable *pos = nir_find_variable_with_location(nir, nir_var_shader_in, VARYING_SLOT_POS);
+            if (pos)
+               pos->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+            nir_shader_gather_info(nir, impl);
+         }
       } else {
          pvr_init_fs_outputs_mrt(data, state->rp, mrt_setup);
          pvr_init_fs_input_attachments_mrt(data, state->rp, mrt_setup);
@@ -3059,6 +3099,22 @@ static void pvr_postprocess_shader_data(pco_data *data,
             data->common.point_sampler = (pco_range){ .start = 4 * slot++, .count = ROGUE_NUM_TEXSTATE_DWORDS };
          if (data->common.uses.ia_sampler && slot < 16)
             data->common.ia_sampler = (pco_range){ .start = 4 * slot++, .count = ROGUE_NUM_TEXSTATE_DWORDS };
+      }
+      /*
+       * 2026-12-07: up to 31 image copies (was 16): the sample's image field reaches sh124, 32 four-dword slots with
+       * the samplers'; capped so they also fit the PDS buffer list (64: the sets and their dynamic ranges, the
+       * samplers, these, the uniform-buffer copies) with room to spare. The rest stay in their sets as before
+       * (Vulkan descriptorset_random.sets4 *.sampledimglow: 17+ images, the rest refused at sh132..210: "smp").
+       * G4P_IMG16=1: 16 as before.
+       */
+      {
+         const unsigned field_max = slot < 32 ? 32 - slot : 0;
+         const unsigned pds_max = 64 - MIN2(64u, 2 * PVR_MAX_DESCRIPTOR_SETS + data->common.apple_smp_count + 16);
+         unsigned img_max = MIN2(field_max, pds_max);
+         if (getenv("G4P_IMG16"))
+            img_max = MIN2(img_max, 16u);
+         if (data->common.apple_img_count > img_max)
+            data->common.apple_img_count = img_max;
       }
       for (unsigned u = 0; u < data->common.apple_img_count; u++)
          data->common.apple_img[u].start = 4 * (slot + u);
@@ -4637,11 +4693,16 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
        * fewer temporaries for the allocator: more homes, more scratch. G4P_NORETRY=1: off.
        */
       /* the third retry (12 fewer) fixed none of 545 shaders in the census: G4P_RETRY12=1 keeps it */
+      /*
+       * 2026-12-07: 4, 6, 8 fewer (G4P_RETRYSTEP4=1: 4, 8): a fragment program 2 registers short of the control-flow
+       * compare pair kept its allocation at 4 fewer (the cut only lowers a ceiling growth had not reached) and failed
+       * allocation at 8 (Vulkan pipeline_library independent_sets_random *_frag: "fragment control-flow scratch")
+       */
       for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
                              !pco_shader_data(*pco)->common.apple_form_refusal &&
                              pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() &&
                              cut <= (getenv("G4P_RETRY12") ? 12u : 8u) && !getenv("G4P_NORETRY");
-           cut += 4) {
+           cut += getenv("G4P_RETRYSTEP4") ? 4 : 2) {
          pco_apple_temp_cut = cut;
          ralloc_free(*pco);
          *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);

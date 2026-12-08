@@ -283,7 +283,7 @@ typedef struct _pco_common_data {
       uint8_t set;
       uint16_t binding; /* 2026-11-28: was 8 bits: bindings 32766 / 65534 matched 254 (binding_model arbitrary) */
       uint16_t elem, src_dw, start;
-   } apple_img[16];
+   } apple_img[31]; /* 2026-12-07: 31 (was 16): sampler slots + images <= 32 four-dword slots, sh0..sh124 */
    unsigned apple_img_count;
 
    /** System value mappings. */

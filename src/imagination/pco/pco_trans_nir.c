@@ -1257,6 +1257,48 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
    }
 
+   /*
+    * apple-g4p (2026-12-07): a dynamically indexed shared-register read (push constants, an inline uniform block in
+    * the shareds) as a select chain over the range: outside compute the A8 encoder has no index register (pco's
+    * mov_offset legalises to `mbyp idx0, offset` + sh<n>[idx0]: Vulkan descriptorset_random.sets4.unifindexed /
+    * dynindexed with inline uniform blocks, graphicsfuzz cov-read-matrix-push-constant: "mbyp form"). Each word
+    * starts as the range's first and takes word i where offset == i. Ranges past 64 words keep mov_offset.
+    * G4P_NOSHSEL=1: off.
+    */
+   if (tctx->pco_ctx->apple_usc && !coeffs && range->count <= 64 && range->count >= chans &&
+       !getenv("G4P_NOSHSEL")) {
+      const unsigned n = range->count - chans + 1; /* possible offsets 0 .. n - 1 */
+      pco_ref cmp[64];
+      for (unsigned i = 1; i < n; i++) {
+         cmp[i] = pco_ref_new_ssa(tctx->func, 1, 1);
+         pco_ref k = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, k, pco_ref_imm32(i));
+         pco_bcmp(&tctx->b,
+                  cmp[i],
+                  offset_src,
+                  k,
+                  .tst_op_main = PCO_TST_OP_MAIN_EQUAL,
+                  .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      }
+      pco_ref comps[NIR_MAX_VEC_COMPONENTS];
+      assert(chans <= ARRAY_SIZE(comps));
+      for (unsigned c = 0; c < chans; c++) {
+         pco_ref r = pco_ref_new_ssa32(tctx->func);
+         pco_mbyp(&tctx->b, r, pco_ref_hwreg(range->start + c, reg_class));
+         for (unsigned i = 1; i < n; i++) {
+            pco_ref w = pco_ref_new_ssa32(tctx->func);
+            pco_mbyp(&tctx->b, w, pco_ref_hwreg(range->start + i + c, reg_class));
+            pco_ref r2 = pco_ref_new_ssa32(tctx->func);
+            pco_bcsel(&tctx->b, r2, cmp[i], w, r);
+            r = r2;
+         }
+         comps[c] = r;
+      }
+      if (chans == 1)
+         return pco_mov(&tctx->b, dest, comps[0]);
+      return pco_vec(&tctx->b, dest, chans, comps);
+   }
+
    pco_ref src_base = pco_ref_hwreg_vec(range->start, reg_class, chans);
    return pco_mov_offset(&tctx->b,
                          dest,
@@ -1564,6 +1606,34 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    if (is_inline_ubo) {
       /* Uniform blocks can't be arrayed. */
       assert(!is_dynidx && !elem);
+
+      /*
+       * apple-g4p (2026-12-07): an inline uniform block in a set kept in memory (pvr_setup_descriptors: the shareds
+       * would pass 256): its words loaded from the set's address, as the set's descriptors (apple_desc_ref /
+       * apple_dyn_word) instead of moves from the virtual range (Vulkan descriptorset_random.sets4.*.iublimitlow.*:
+       * sh1036.. through idx0, "mbyp form"). G4P_NOIUBMEM=1: off.
+       */
+      if (tctx->pco_ctx->apple_usc && sh_index >= PCO_APPLE_DESC_VIRT_BASE && !getenv("G4P_NOIUBMEM")) {
+         const unsigned ds = (sh_index - PCO_APPLE_DESC_VIRT_BASE) / PCO_APPLE_DESC_VIRT_SPAN;
+         assert(ds < ARRAY_SIZE(common->desc_sets));
+         const pco_descriptor_set_data *d = &common->desc_sets[ds];
+         if (pco_ref_is_null(offset_src) || nir_src_is_const(intr->src[1])) {
+            const unsigned off = pco_ref_is_null(offset_src) ? 0 : nir_src_as_uint(intr->src[1]);
+            assert(off + chans <= count);
+            return pco_mov(&tctx->b,
+                           dest,
+                           apple_desc_ref(tctx, pco_ref_hwreg_vec(sh_index + off, PCO_REG_CLASS_SHARED, chans)));
+         }
+         pco_ref one = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, one, pco_ref_imm32(1));
+         pco_ref words[NIR_MAX_VEC_COMPONENTS];
+         assert(chans <= ARRAY_SIZE(words));
+         for (unsigned c = 0; c < chans; c++)
+            words[c] = apple_dyn_word(tctx, d, false, pco_ref_hwreg(sh_index + c, PCO_REG_CLASS_SHARED), offset_src, one);
+         if (chans == 1)
+            return pco_mov(&tctx->b, dest, words[0]);
+         return pco_vec(&tctx->b, dest, chans, words);
+      }
 
       return trans_load_common_store(tctx,
                                      intr,

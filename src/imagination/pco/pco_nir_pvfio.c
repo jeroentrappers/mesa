@@ -575,10 +575,20 @@ static bool lower_pfo_load(nir_builder *b,
       }
 
       nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
-      const struct util_format_description *odesc = util_format_description(state->fs->output_formats[location]);
-      const bool apple_packed16 = state->fs->apple && location >= FRAG_RESULT_DATA0 && odesc->block.bits == 16 &&
-                                  odesc->nr_channels >= 3 &&
-                                  !util_format_is_pure_integer(state->fs->output_formats[location]);
+      /*
+       * 2026-12-07: an on-chip input attachment (FRAG_RESULT_COLOR, its format in ia_formats) is the render target a
+       * previous subpass stored, so a 16-bit packed one is read the same way (Vulkan renderpass*.formats.
+       * r5g6b5_unorm_pack16.input.*: the f16 path read two registers of a one-register target, refused).
+       * G4P_NOIAPACKED16=1: as before.
+       */
+      const bool ia = location == FRAG_RESULT_COLOR;
+      const enum pipe_format ofmt =
+         ia ? (getenv("G4P_NOIAPACKED16") ? PIPE_FORMAT_NONE : state->fs->ia_formats[base])
+            : state->fs->output_formats[location];
+      const struct util_format_description *odesc = util_format_description(ofmt);
+      const bool apple_packed16 = state->fs->apple && (location >= FRAG_RESULT_DATA0 || ia) && odesc &&
+                                  ofmt != PIPE_FORMAT_NONE && odesc->block.bits == 16 && odesc->nr_channels >= 3 &&
+                                  !util_format_is_pure_integer(ofmt);
       if (apple_packed16) {
          /* 9.67: stored raw by the shader's packing: unorm fields of the first register (shifts / masks, no pck) */
          unsigned bits[4];
@@ -865,6 +875,11 @@ static bool sink_outputs(nir_shader *shader, struct pfo_state *state)
 static bool z_replicate(nir_shader *shader, struct pfo_state *state)
 {
    if (state->fs->z_replicate == ~0u)
+      return false;
+
+   /* apple-g4p (2026-12-07): already stored from gl_FragCoord.z (pvr_preprocess_shader_data) */
+   if (state->fs->apple &&
+       nir_find_variable_with_location(shader, nir_var_shader_out, state->fs->z_replicate))
       return false;
 
    assert(!nir_find_variable_with_location(shader,
