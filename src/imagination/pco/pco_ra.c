@@ -14,6 +14,7 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 #include "hwdef/rogue_hw_utils.h"
 #include "util/log.h"
 #include "pco.h"
@@ -646,11 +647,197 @@ static bool apple_cs_spills(bool failed)
    return pco_apple_vecspill_cs || (failed && !getenv("G4P_NOVECSPILL_CS"));
 }
 
+/* apple-g4p: the home index a reference names (spill_home's registers from PCO_APPLE_HOME_BASE), else ~0 */
+static unsigned apple_ref_home(pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_reg_index(ref) < PCO_APPLE_HOME_BASE)
+      return ~0U;
+   const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
+   return h < PCO_APPLE_HOME_INDICES ? h : ~0U;
+}
+
+/*
+ * apple-g4p (2026-12-08): each home's lifetime by the encoder's rule (pco_apple.c apple_map_homes: the first and
+ * last reference in program order, over the whole outermost loop for one inside a loop), in instructions (the
+ * encoder counts instruction groups, which keep the order). first[h] = ~0: home h unused. Returns the number of
+ * instructions, 0 if there are too many loops to follow.
+ */
+static unsigned apple_home_ranges(pco_func *func, unsigned *first, unsigned *last)
+{
+   for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
+      first[h] = ~0U, last[h] = 0;
+   struct { const pco_cf_node *loop; unsigned lo, hi; } loops[64];
+   unsigned nloops = 0, n = 0;
+   pco_foreach_block_in_func (blk, func) {
+      const pco_cf_node *outer = NULL;
+      for (const pco_cf_node *c = &blk->cf_node; c->parent; c = c->parent)
+         if (c->parent->type == PCO_CF_NODE_TYPE_LOOP)
+            outer = c->parent;
+      int li = -1;
+      for (unsigned l = 0; outer && l < nloops; l++)
+         if (loops[l].loop == outer)
+            li = l;
+      if (outer && li < 0) {
+         if (nloops == ARRAY_SIZE(loops))
+            return 0;
+         li = nloops++;
+         loops[li].loop = outer;
+         loops[li].lo = ~0U;
+         loops[li].hi = 0;
+      }
+      pco_foreach_instr_in_block (instr, blk) {
+         if (li >= 0) {
+            loops[li].lo = MIN2(loops[li].lo, n);
+            loops[li].hi = MAX2(loops[li].hi, n);
+         }
+         n++;
+      }
+   }
+   const unsigned total = n;
+   n = 0;
+   pco_foreach_block_in_func (blk, func) {
+      const pco_cf_node *outer = NULL;
+      for (const pco_cf_node *c = &blk->cf_node; c->parent; c = c->parent)
+         if (c->parent->type == PCO_CF_NODE_TYPE_LOOP)
+            outer = c->parent;
+      unsigned lo = ~0U, hi = 0;
+      for (unsigned l = 0; outer && l < nloops; l++)
+         if (loops[l].loop == outer)
+            lo = loops[l].lo, hi = loops[l].hi;
+      pco_foreach_instr_in_block (instr, blk) {
+         const unsigned a = outer ? MIN2(lo, n) : n, b = outer ? MAX2(hi, n) : n;
+         pco_foreach_instr_dest (pd, instr) {
+            const unsigned h = apple_ref_home(*pd);
+            if (h != ~0U)
+               first[h] = MIN2(first[h], a), last[h] = MAX2(last[h], b);
+         }
+         pco_foreach_instr_src (ps, instr) {
+            const unsigned h = apple_ref_home(*ps);
+            if (h != ~0U)
+               first[h] = MIN2(first[h], a), last[h] = MAX2(last[h], b);
+         }
+         n++;
+      }
+   }
+   return total;
+}
+
+/*
+ * apple-g4p (2026-12-08): the most homes live at once (per instruction: never more than the encoder's count per
+ * group). Further spills only add homes, so it never falls from one round to the next.
+ */
+static unsigned apple_live_homes_peak(pco_func *func)
+{
+   unsigned *first = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 2);
+   if (!first)
+      return 0;
+   unsigned *last = first + PCO_APPLE_HOME_INDICES;
+   const unsigned total = apple_home_ranges(func, first, last);
+   unsigned peak = 0;
+   int *delta = total ? calloc(total + 2, sizeof(int)) : NULL;
+   if (delta) {
+      for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++) {
+         if (first[h] == ~0U)
+            continue;
+         delta[first[h]]++;
+         delta[last[h] + 1]--;
+      }
+      int live = 0;
+      for (unsigned i = 0; i <= total; i++) {
+         live += delta[i];
+         peak = MAX2(peak, (unsigned)MAX2(live, 0));
+      }
+      free(delta);
+   }
+   free(first);
+   return peak;
+}
+
+/*
+ * apple-g4p (2026-12-08): home index compaction. pco_ra gives every spill a home index of its own, and the table
+ * ends at PCO_APPLE_HOME_INDICES (the 11-bit register fields), while the values in homes mostly live briefly (a
+ * store after the definition, reloads before the uses): robustness2 ...unroll...sampled_image programs reached 1900
+ * indices with at most a few dozen live at once. Homes whose lifetimes do not overlap share an index (the encoder
+ * shares their registers by the same rule anyway), with a gap of two instructions between them, so that a reload of
+ * one and the store of the next never land in the same instruction group. Returns the number of indices used now
+ * (the old number if nothing could be done).
+ */
+static unsigned apple_compact_homes(pco_func *func, unsigned nidx)
+{
+   const unsigned gap = 2;
+   unsigned *first = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 3);
+   if (!first)
+      return nidx;
+   unsigned *last = first + PCO_APPLE_HOME_INDICES, *map = last + PCO_APPLE_HOME_INDICES;
+   if (!apple_home_ranges(func, first, last)) {
+      free(first);
+      return nidx;
+   }
+   /* linear scan in order of first reference: a slot is free once its last value ended gap instructions before */
+   unsigned *slot_until = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES);
+   bool *done = calloc(PCO_APPLE_HOME_INDICES, sizeof(bool));
+   unsigned nslots = 0;
+   if (!slot_until || !done) {
+      free(slot_until);
+      free(done);
+      free(first);
+      return nidx;
+   }
+   for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
+      map[h] = h;
+   for (;;) {
+      unsigned best = ~0U;
+      for (unsigned h = 0; h < nidx; h++)
+         if (!done[h] && first[h] != ~0U && (best == ~0U || first[h] < first[best]))
+            best = h;
+      if (best == ~0U)
+         break;
+      done[best] = true;
+      unsigned q = 0;
+      while (q < nslots && slot_until[q] + gap >= first[best])
+         q++;
+      if (q == nslots)
+         nslots++;
+      slot_until[q] = last[best];
+      map[best] = q;
+   }
+   free(slot_until);
+   free(done);
+   if (nslots >= nidx) {
+      free(first);
+      return nidx;
+   }
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest (pd, instr) {
+         const unsigned h = apple_ref_home(*pd);
+         if (h != ~0U)
+            pd->val = PCO_APPLE_HOME_BASE + map[h];
+      }
+      pco_foreach_instr_src (ps, instr) {
+         const unsigned h = apple_ref_home(*ps);
+         if (h != ~0U)
+            ps->val = PCO_APPLE_HOME_BASE + map[h];
+      }
+   }
+   free(first);
+   return nslots;
+}
+
 static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_graph *ra_graph, unsigned num_ssas,
                                  unsigned num_vregs, bool failed)
 {
+   /*
+    * 2026-12-08: vertex / fragment programs as well, once allocation failed (nothing else left to spill): their
+    * homes are registers above r31 like compute's first 96, and the shaders that reach this were refused before
+    * (robustness2 sampled_image ...3d / cube_array .vert: 73 vregs, "nothing left to spill"). Programs that allocate
+    * are unchanged. Opt-in (G4P_VREGSPILL_GFX=1) until vertex / fragment memory homes: on the f20 shim sample every
+    * program it let allocate still needed more than 96 live homes (refused by the encoder), and one took 118 s
+    * instead of 14 s to be refused (613 rounds, 1912 homes).
+    */
    if (!func->parent_shader->ctx->apple_usc || ctx->temp_alloc_offset != 3 || !apple_cs_spills(failed) ||
-       func->parent_shader->stage != MESA_SHADER_COMPUTE || !num_vregs)
+       (func->parent_shader->stage != MESA_SHADER_COMPUTE && (!failed || !getenv("G4P_VREGSPILL_GFX"))) ||
+       !num_vregs)
       return false;
    unsigned *vuses = rzalloc_array_size(NULL, sizeof(*vuses), num_vregs);
    pco_foreach_instr_in_func (instr, func) {
@@ -1413,6 +1600,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          live_ranges[var].end = live_ranges[var].start;
 
    /* Build interference graph from overlapping live ranges. */
+   if (getenv("G4P_RAOLDINTF")) {
    for (unsigned var0 = 0; var0 < num_vars; ++var0) {
       for (unsigned var1 = var0 + 1; var1 < num_vars; ++var1) {
          /* If the live ranges overlap, the register nodes interfere. */
@@ -1422,6 +1610,89 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             ra_add_node_interference(ra_graph, var0, var1);
          }
       }
+   }
+   } else {
+      /*
+       * apple-g4p (2026-12-08): the same edges by a sweep over the ranges in order of start instead of every pair: a
+       * spilling round of a large unrolled compute program (robustness2 ...unroll...null_descriptor...comp, 37k
+       * values) spent most of its time here, and such a program spills for hundreds of rounds (more than 15 minutes
+       * to compile). Two ranges interfere when each starts before the other ends; a range is dropped from the active
+       * list once a later start reaches its end. G4P_RAOLDINTF=1: the pairwise loop.
+       */
+      unsigned *order = malloc(sizeof(*order) * num_vars), *active = malloc(sizeof(*active) * num_vars);
+      unsigned n = 0, na = 0;
+      for (unsigned v = 0; v < num_vars; ++v)
+         if (live_ranges[v].start != ~0U && live_ranges[v].end != ~0U)
+            order[n++] = v;
+      /* counting sort by start (instruction indices are dense) */
+      unsigned max_start = 0;
+      for (unsigned i = 0; i < n; ++i)
+         max_start = MAX2(max_start, live_ranges[order[i]].start);
+      unsigned *bucket = calloc(max_start + 2, sizeof(*bucket));
+      unsigned *sorted = malloc(sizeof(*sorted) * MAX2(n, 1u));
+      for (unsigned i = 0; i < n; ++i)
+         bucket[live_ranges[order[i]].start + 1]++;
+      for (unsigned b = 1; b <= max_start + 1; ++b)
+         bucket[b] += bucket[b - 1];
+      for (unsigned i = 0; i < n; ++i)
+         sorted[bucket[live_ranges[order[i]].start]++] = order[i];
+      /*
+       * the pairs first, then added in the pairwise loop's order (by lower node, then higher): Mesa's register
+       * search skips past the first conflicting neighbour it meets, so the adjacency order changes allocations
+       */
+      struct util_dynarray pairs;
+      util_dynarray_init(&pairs, NULL);
+      for (unsigned i = 0; i < n; ++i) {
+         const unsigned v = sorted[i], sv = live_ranges[v].start, ev = live_ranges[v].end;
+         unsigned k = 0;
+         for (unsigned j = 0; j < na; ++j) {
+            const unsigned a = active[j];
+            if (live_ranges[a].end <= sv)
+               continue; /* ended: no later range can overlap it */
+            active[k++] = a;
+            if (live_ranges[a].start < ev) {
+               util_dynarray_append(&pairs, MIN2(a, v));
+               util_dynarray_append(&pairs, MAX2(a, v));
+            }
+         }
+         na = k;
+         if (ev > sv)
+            active[na++] = v;
+      }
+      const unsigned np = util_dynarray_num_elements(&pairs, unsigned) / 2;
+      const unsigned *pr = util_dynarray_begin(&pairs);
+      unsigned *first = calloc(num_vars + 1, sizeof(*first));
+      unsigned *hi = malloc(sizeof(*hi) * MAX2(np, 1u));
+      for (unsigned e = 0; e < np; ++e)
+         first[pr[2 * e] + 1]++;
+      for (unsigned v = 1; v <= num_vars; ++v)
+         first[v] += first[v - 1];
+      unsigned *fill = malloc(sizeof(*fill) * MAX2(num_vars, 1u));
+      memcpy(fill, first, sizeof(*fill) * num_vars);
+      for (unsigned e = 0; e < np; ++e)
+         hi[fill[pr[2 * e]]++] = pr[2 * e + 1];
+      for (unsigned v = 0; v < num_vars; ++v) {
+         const unsigned b0 = first[v], b1 = first[v + 1];
+         for (unsigned x = b0 + 1; x < b1; ++x) { /* insertion sort: few neighbours each */
+            const unsigned t = hi[x];
+            unsigned y = x;
+            while (y > b0 && hi[y - 1] > t) {
+               hi[y] = hi[y - 1];
+               y--;
+            }
+            hi[y] = t;
+         }
+         for (unsigned x = b0; x < b1; ++x)
+            ra_add_node_interference(ra_graph, v, hi[x]);
+      }
+      free(fill);
+      free(hi);
+      free(first);
+      util_dynarray_fini(&pairs);
+      free(sorted);
+      free(bucket);
+      free(active);
+      free(order);
    }
 
    pco_foreach_instr_in_func_rev (vec, func) {
@@ -1662,12 +1933,53 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * Off by default: opaque_type_indexing compute spills ~1500 values in 670-900 rounds (the A8 reload registers
        * keep the batches at 1-2 values), 60-80 s on the phone, and then encodes and passes.
        */
-      if (func->parent_shader->ctx->apple_usc && getenv("G4P_SPILLROUNDS") &&
-          ctx->spill_rounds >= (unsigned)atoi(getenv("G4P_SPILLROUNDS"))) {
+      /*
+       * 2026-12-08: past the home index table every further home is refused by the encoder (legalised through idx0,
+       * "mbyp form"), so allocation stops there instead of spilling on: robustness2 ...unroll...null_descriptor...comp
+       * spilled 5997 values in 28 minutes and was refused at the end (a timeout in the shim runs).
+       * G4P_NOHOMECAP=1: spill on.
+       */
+      /*
+       * 2026-12-08: the home index table full: compact it first (apple_compact_homes), and refuse below only if
+       * that frees less than a quarter of it. 64 indices early: a round adds up to 32 scalar homes or a 16-wide vector.
+       * G4P_NOHOMECOMPACT=1: refuse at once. G4P_HOMECOMPACT_AT=n (test): compact from n indices on, every round
+       * (tools: the same programs emulated with and without it).
+       */
+      const unsigned compact_at = getenv("G4P_HOMECOMPACT_AT") ? (unsigned)atoi(getenv("G4P_HOMECOMPACT_AT")) : 0;
+      if (func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
+          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at)) &&
+          !getenv("G4P_HOMEIDX") && !getenv("G4P_NOHOMECOMPACT")) {
+         const unsigned before = ctx->spilled_temps;
+         const unsigned after = apple_compact_homes(func, before);
+         if (getenv("G4P_RADBG"))
+            mesa_loge("pco/apple RADBG: home indices compacted %u -> %u (round %u)", before, after, ctx->spill_rounds);
+         if (after <= PCO_APPLE_HOME_INDICES * 3 / 4 || (compact_at && after < before))
+            ctx->spilled_temps = after;
+      }
+      const bool apple_homes_full = func->parent_shader->ctx->apple_usc && ctx->temp_alloc_offset == 3 &&
+                                    ctx->spilled_temps >= PCO_APPLE_HOME_INDICES && !getenv("G4P_HOMEIDX") &&
+                                    !getenv("G4P_NOHOMECAP");
+      /*
+       * 2026-12-08: vertex / fragment programs have no memory homes, so more than 96 homes live at once is refused
+       * by the encoder ("home reuse failed"), and further spills only add homes: stop at the first round that gets
+       * there (robustness2 ...unroll...sampled_image...frag: 159 rounds, 1911 homes, 78 s before the refusal).
+       * G4P_NOLIVEHOMECAP=1: spill on.
+       */
+      const bool apple_live_full = !apple_homes_full && func->parent_shader->ctx->apple_usc &&
+                                   ctx->temp_alloc_offset == 3 &&
+                                   func->parent_shader->stage != MESA_SHADER_COMPUTE &&
+                                   ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !getenv("G4P_NOLIVEHOMECAP") &&
+                                   apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES;
+      if (apple_homes_full || apple_live_full ||
+          (func->parent_shader->ctx->apple_usc && getenv("G4P_SPILLROUNDS") &&
+           ctx->spill_rounds >= (unsigned)atoi(getenv("G4P_SPILLROUNDS")))) {
          mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
                    ctx->spilled_temps);
          if (!pco_apple_refusal[0])
-            snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "register allocation (spill rounds)");
+            snprintf(pco_apple_refusal, sizeof(pco_apple_refusal),
+                     apple_homes_full ? "register allocation (home indices full)"
+                     : apple_live_full ? "register allocation (more than 96 homes live)"
+                                       : "register allocation (spill rounds)");
          func->parent_shader->data.common.apple_stub = true;
          ctx->state = PCO_RA_CTX_STATE_DONE;
          ralloc_free(ra_regs);
@@ -1727,6 +2039,48 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             picks[np] = next;
             if (apple_spill_fits(func, picks, np + 1))
                np++;
+         }
+         /*
+          * 2026-12-08: ra_get_best_spill_node offers only the nodes coloured before the failure, often a single one
+          * in a long unrolled program, so rounds spilled one value each (robustness2 ...unroll...null_descriptor
+          * ...comp: 1074 rounds, each a whole allocation). The rest of the batch from the nodes not reached yet: the
+          * longest live range per use first, under the same reload-register fit. Opt-in (G4P_BATCHFILL=1): on the
+          * f20 shim sample it cut that case from 396 s to 48 s (refused either way), but the extra early spills cost
+          * shaders that allocate without it (64bit_compare, ssbo.layout, fp64 precision: up to 614 rounds) their
+          * allocation, so no round threshold separates the two.
+          */
+         if (np < nbatch && getenv("G4P_BATCHFILL")) {
+            unsigned cand[32], ncand = 0;
+            float score[32];
+            for (unsigned u = 0; u < num_ssas; ++u) {
+               const float c = (float)uses[u] * (apple_cost_scale ? apple_cost_scale[u] : 1.0f);
+               if (c <= 0.0f || ra_get_node_reg(ra_graph, u) != NO_REG || live_ranges[u].start == ~0U ||
+                   live_ranges[u].end <= live_ranges[u].start)
+                  continue;
+               bool taken = false;
+               for (unsigned i = 0; i < np; i++)
+                  taken |= picks[i] == u;
+               if (taken)
+                  continue;
+               const float sc = (float)(live_ranges[u].end - live_ranges[u].start) / c;
+               /* keep the 4 * nbatch best (insertion into a short sorted list) */
+               const unsigned keep = MIN2(4 * nbatch, 32u);
+               if (ncand == keep && sc <= score[ncand - 1])
+                  continue;
+               unsigned at = ncand < keep ? ncand++ : ncand - 1;
+               while (at > 0 && score[at - 1] < sc) {
+                  score[at] = score[at - 1];
+                  cand[at] = cand[at - 1];
+                  at--;
+               }
+               score[at] = sc;
+               cand[at] = u;
+            }
+            for (unsigned i = 0; i < ncand && np < nbatch; i++) {
+               picks[np] = cand[i];
+               if (apple_spill_fits(func, picks, np + 1))
+                  np++;
+            }
          }
          if (getenv("G4P_SPILLDBG"))
             for (unsigned i = 0; i < np; i++)
@@ -2163,6 +2517,9 @@ bool pco_ra(pco_shader *shader)
       _mesa_set_destroy(ctx.remat_done, NULL);
    shader->data.common.spilled_temps = ctx.spilled_temps;
    shader->data.common.apple_spill_rounds = ctx.spill_rounds;
+   if (shader->ctx->apple_usc && ctx.spill_rounds && getenv("G4P_RADBG"))
+      mesa_loge("pco/apple RADBG: stage %d allocation ended after %u spill rounds (%u spilled)", shader->stage,
+                ctx.spill_rounds, ctx.spilled_temps);
    /* 2026-12-01: compute homes that do not fit the registers go to memory (pco_apple.c apple_map_homes) */
    if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES && shader->stage == MESA_SHADER_COMPUTE &&
        (getenv("G4P_MEMHOMES") || getenv("G4P_MEMHOMECAP"))) {
