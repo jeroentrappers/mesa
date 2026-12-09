@@ -264,18 +264,19 @@ static void enc_skip_patch(struct apple_enc *e, unsigned at)
 }
 
 /*
- * The deepest if / loop nesting encoded. Compute (the mask counter in a full
- * register): 12 and 24 nested lane-dependent if / else levels with a store in
- * each are exact on the A8 (tools/vk/ifnest.comp, ifnest24.comp: 256 / 256).
- * Fragment and vertex programs (the mask on a half register): 12, from the
- * Vulkan cases that need 8..12 (var/cts-lists/vk-fsifdepth.txt): the vertex
- * ones and a graphicsfuzz fragment one pass; the rest fail as their shallow
- * siblings do. Deeper is not probed. G4P_IFDEPTH=n sets both.
+ * The deepest if / loop nesting encoded: 24. Compute (the mask counter in a
+ * full register): 12 and 24 nested lane-dependent if / else levels with a store
+ * in each are exact on the A8 (tools/vk/ifnest.comp, ifnest24.comp: 256 / 256).
+ * Fragment programs (the mask on a half register): 12, 16, 24 and 32 levels
+ * exact (tools/vk/g4pvkfs G4PVKFS_NEST=n, gen-fsnest.py: 4096 / 4096, with and
+ * without a colour attachment); vertex programs use the same mask. Deeper than
+ * 32 is not probed. G4P_IFDEPTH=n sets it.
  */
 unsigned apple_if_depth_max(bool cs)
 {
    const char *v = g4p_opt(IFDEPTH);
-   return v ? (unsigned)atoi(v) : cs ? 24 : 12;
+   (void)cs;
+   return v ? (unsigned)atoi(v) : 24;
 }
 
 /*
