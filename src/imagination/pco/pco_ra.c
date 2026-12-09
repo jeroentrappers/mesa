@@ -429,12 +429,14 @@ static bool apple_dst_after_srcs(const pco_instr *instr)
    if (instr->op == PCO_OP_ADD64_32 || instr->op == PCO_OP_IMADD64)
       return true;
    /*
-    * 2026-12-06 (G4P_SELREUSE=1 experiment): a select group (pco_apple.c enc_movc_group) reads its values into its
-    * own scratch and writes the destination last, in its final movc, outside fragment programs (their pair form
-    * writes the destination first): a spilled select's definition may take a source's reload register (soft-fp64's
-    * three-way selects found none free: "no free reload register ... op bcsel")
+    * A select group (pco_apple.c enc_movc_group) reads its values into its own scratch and writes the destination
+    * last, in its final movc, outside fragment programs (their pair form writes the destination first): a spilled
+    * select's definition may take a source's reload register. 2026-12-09, default: without it soft-fp64's three-way
+    * selects (a spilled condition, two spilled values and a spilled result) found no fourth reload register, and
+    * spill_home handed r0 out twice: the condition overwrote a value (float_controls fp64 rounding_rte_sub: the sign
+    * came out 0xffffffff, phone and emulator alike). G4P_NOSELREUSE=1: as before.
     */
-   return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) && g4p_opt(SELREUSE) &&
+   return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) && !g4p_opt(NOSELREUSE) &&
           instr->parent_func->parent_shader->stage != MESA_SHADER_FRAGMENT;
 }
 

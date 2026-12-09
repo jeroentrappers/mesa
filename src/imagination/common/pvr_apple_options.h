@@ -43,7 +43,7 @@
    X(POLY_NOVECSPILL, OFF, "no vector spilling in the geometry / tessellation emulation's compute programs")         \
    X(RADBG, DEBUG, "register allocation statistics (2: the shader at a failure)")                                    \
    X(RAOLDINTF, TOOL, "build the interference graph with the old pairwise loop (equivalence checks)")                \
-   X(SELREUSE, EXP, "a spilled select's definition may take a source's reload register")                             \
+   X(NOSELREUSE, OFF, "a spilled select's definition never takes a source's reload register")                        \
    X(SPILL1, TUNE, "spill one value per round")                                                                      \
    X(SPILLDBG, DEBUG, "vector spills logged")                                                                        \
    X(SPILLROUNDS, TUNE, "give up (stand-in program) after n spill rounds")                                           \
