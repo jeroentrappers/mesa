@@ -495,6 +495,19 @@ static void apple_home_store(pco_builder *b, pco_ref home, pco_ref r, const pco_
       pco_instr_set_exec_cnd(st, pco_instr_get_exec_cnd(def));
 }
 
+/*
+ * apple-g4p (2026-12-09): an instruction needs more reload registers than r0..r2. Going on would hand one out twice
+ * (one value overwrites another: wrong results, never an error); the shader is refused instead (the stand-in), which
+ * the driver compiles again with fewer temporaries, where the spills differ.
+ */
+static void apple_reload_overflow(pco_func *func, unsigned spill_index, const pco_instr *instr, const char *what)
+{
+   mesa_loge("pco/apple: %s (%%%u, op %s): refused", what, spill_index, pco_op_info[instr->op].str);
+   if (!pco_apple_refusal[0])
+      snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "register allocation (reload registers)");
+   func->parent_shader->data.common.apple_stub = true;
+}
+
 /* apple-g4p: a spill into a home above r31 (pco_ra's spilling state with homes) */
 static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bool reindex)
 {
@@ -518,8 +531,7 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bo
          for (unsigned t = 0; t < APPLE_RELOAD_REGS && (dbusy & (1u << dk)); t++)
             dk = (dk + 1) % APPLE_RELOAD_REGS;
          if (dbusy & (1u << dk))
-            mesa_loge("pco/apple: no free reload register for a spilled definition (%%%u, busy %x, op %s)", spill_index, dbusy,
-                      pco_op_info[instr->op].str);
+            apple_reload_overflow(func, spill_index, instr, "no free reload register for a spilled definition");
          r = pco_ref_hwreg(dk, PCO_REG_CLASS_TEMP);
          *pdest = r;
          pco_instr *next_instr = pco_next_instr(instr);
@@ -551,8 +563,7 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bo
             while (k < APPLE_RELOAD_REGS && (busy & (1u << k)))
                k++;
             if (k == APPLE_RELOAD_REGS)
-               mesa_loge("pco/apple: more than three reloaded homes in one instruction (%%%u, op %s)", spill_index,
-                         pco_op_info[instr->op].str);
+               apple_reload_overflow(func, spill_index, instr, "more than three reloaded homes in one instruction");
             r = pco_ref_hwreg(k % APPLE_RELOAD_REGS, PCO_REG_CLASS_TEMP);
             pco_mbyp(&b, r, home);
             load_done = true;
