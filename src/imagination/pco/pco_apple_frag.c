@@ -63,6 +63,20 @@ bool apple_shader_has_fs_store(pco_shader *shader)
    return false;
 }
 
+/*
+ * Whether a store at the current fragment if depth can take its guard (one more
+ * mask level). 2026-12-09: the limit was a fixed 6, from when ifs nested 7 deep;
+ * when the if limit went to 12 (4707b3df113) the stores at depth 7..12 were left
+ * unguarded, and the invalid lanes of a partly filled task (stale copies of a
+ * finished pixel) wrote them after that pixel's guarded last store
+ * (tools/vk/g4pvkfs G4PVKFS_NEST=12: 3..8 of 4096 words held an inner store's
+ * value, along one diagonal). The guard may go one past the if limit.
+ */
+static bool apple_fsst_guard_depth_ok(const struct apple_enc *e)
+{
+   return e->fs_depth <= apple_if_depth_max(false);
+}
+
 bool apple_fsst_guard_begin(struct apple_enc *e)
 {
    const unsigned v = apple_fsst_variant(e);
@@ -75,7 +89,7 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
        * taken to write two registers, see the prologue): zero there, and the
        * compare's destination.
        */
-      if (!e->fs_mask || e->fs_depth > 6)
+      if (!e->fs_mask || !apple_fsst_guard_depth_ok(e))
          return false;
       unsigned c = e->cov_reg;
       if (!c) {
@@ -124,7 +138,7 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
    if (v == 7) {
       /* the first form of 5 (2026-12-01): `8104` into a borrowed register
        * before each store, three borrowed */
-      if (!e->fs_mask || e->fs_depth > 6)
+      if (!e->fs_mask || !apple_fsst_guard_depth_ok(e))
          return false;
       const unsigned cov = apple_borrow_scratch(e),
                      zero = apple_borrow_scratch(e),
@@ -156,7 +170,7 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
         0x0110,
         0xa1bd,
         0x00b0);
-   if (v == 3 || !e->fs_mask || e->fs_depth > 6)
+   if (v == 3 || !e->fs_mask || !apple_fsst_guard_depth_ok(e))
       return false;
    apple_fs_mask_op(e, v == 1 ? 0x46d1 : 0x86d1, e->fs_depth == 0, false);
    e->fs_depth++;

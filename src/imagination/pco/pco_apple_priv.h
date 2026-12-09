@@ -301,6 +301,7 @@ bool apple_map_homes(struct apple_enc *e,
 unsigned apple_fsst_variant(struct apple_enc *e);
 bool apple_shader_has_fs_store(pco_shader *shader);
 bool apple_fsst_guard_begin(struct apple_enc *e);
+unsigned apple_if_depth_max(bool cs);
 void apple_fsst_guard_end(struct apple_enc *e, bool guard);
 bool apple_fsst_apple_form(struct apple_enc *e, unsigned data, unsigned pair);
 bool apple_enc_discard_group(struct apple_enc *e, pco_igrp *igrp);

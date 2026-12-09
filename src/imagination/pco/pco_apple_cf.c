@@ -272,7 +272,7 @@ static void enc_skip_patch(struct apple_enc *e, unsigned at)
  * ones and a graphicsfuzz fragment one pass; the rest fail as their shallow
  * siblings do. Deeper is not probed. G4P_IFDEPTH=n sets both.
  */
-static unsigned apple_if_depth_max(bool cs)
+unsigned apple_if_depth_max(bool cs)
 {
    const char *v = g4p_opt(IFDEPTH);
    return v ? (unsigned)atoi(v) : cs ? 24 : 12;
