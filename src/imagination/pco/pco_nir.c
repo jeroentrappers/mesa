@@ -1118,9 +1118,15 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
 
-
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       nir_shader_intrinsics_pass(nir, check_mem_writes, nir_metadata_all, NULL);
+
+   /*
+    * The driver keeps a fragment shader that writes memory running in a render
+    * without colour targets (not z-only), and a vertex shader that does from
+    * degenerate culling.
+    */
+   data->common.uses.side_effects = nir->info.writes_memory;
 
    /*
     * apple-g4p: the dispatch uses the workgroup size as is (KERNEL8, no padding to 32 instances), so there are no
