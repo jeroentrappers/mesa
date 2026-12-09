@@ -2874,6 +2874,13 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
     */
    if (!g4p_opt(RTA))
       g->dev_info.features.has_gs_rta_support = false;
+   /*
+    * 2026-12-09: the A8's float ALUs round to nearest even, not toward zero as GX6250's (no RNE feature) would say:
+    * on the phone every fp32 RTZ float_controls / opfma case where the two modes differ (add, sub, mul, fma, dot,
+    * the matrix products, int32 -> f32 "up") failed and those where they agree passed (var/cts-lists/vk-round32.txt).
+    * The driver then advertises RTE instead of RTZ.
+    */
+   g->dev_info.features.has_usc_alu_roundingmode_rne = true;
 
    result = g4p_heap_init(g, &g->pds_heap, G4P_CODE_BASE, G4P_STATIC_VA + G4P_STATIC_SIZE, G4P_PDS_END);
    if (result == VK_SUCCESS)
