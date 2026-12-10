@@ -442,6 +442,7 @@ static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
          }
       }
       apple_unsupported(e, "fragment control-flow scratch", sc);
+      e->shader->data.common.apple_cf_scratch_refusal = true;
       return ~0U;
    }
    e->max_temp = MAX2(e->max_temp, sc + 2);

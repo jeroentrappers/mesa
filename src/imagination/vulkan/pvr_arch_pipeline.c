@@ -4686,9 +4686,16 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
        * compare pair kept its allocation at 4 fewer (the cut only lowers a ceiling growth had not reached) and failed
        * allocation at 8 (Vulkan pipeline_library independent_sets_random *_frag: "fragment control-flow scratch")
        */
+      /*
+       * 2026-12-09: a program refused for the control-flow compare pair is retried however long it spilled: the
+       * round limit protects compile time on compute programs that spill more on each retry, and these fragment ones
+       * encode at 6 fewer (soft-fp64 float_controls fp64 rounding_rte_add / sub _frag, 103 rounds, +0.1 s on the
+       * laptop)
+       */
       for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
                              !pco_shader_data(*pco)->common.apple_form_refusal &&
-                             pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() &&
+                             (pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() ||
+                              pco_shader_data(*pco)->common.apple_cf_scratch_refusal) &&
                              cut <= 8u && !g4p_opt(NORETRY);
            cut += g4p_opt(RETRYSTEP4) ? 4 : 2) {
          pco_apple_temp_cut = cut;
