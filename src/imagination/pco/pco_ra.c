@@ -500,12 +500,59 @@ static void apple_home_store(pco_builder *b, pco_ref home, pco_ref r, const pco_
  * (one value overwrites another: wrong results, never an error); the shader is refused instead (the stand-in), which
  * the driver compiles again with fewer temporaries, where the spills differ.
  */
-static void apple_reload_overflow(pco_func *func, unsigned spill_index, const pco_instr *instr, const char *what)
+static void apple_reload_overflow(pco_func *func, unsigned spill_index, const pco_instr *instr, const char *what, unsigned n)
 {
-   mesa_loge("pco/apple: %s (%%%u, op %s): refused", what, spill_index, pco_op_info[instr->op].str);
+   mesa_loge("pco/apple: %s (%%%u, op %s, home %u): refused", what, spill_index, pco_op_info[instr->op].str, n);
    if (!pco_apple_refusal[0])
       snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "register allocation (reload registers)");
    func->parent_shader->data.common.apple_stub = true;
+}
+
+/*
+ * apple-g4p (2026-12-09): whether a select may read spilled value @n straight from its home when no reload register
+ * is left. The select encoder (pco_apple_alu.c enc_movc_group_inner, apple_src_to_reg) copies an operand in a home
+ * register (r32..r127) into its own scratch first. Vertex and fragment programs only: their homes are all registers
+ * (no memory homes; more than PCO_APPLE_MAX_HOMES live is refused), whatever index they have before compaction. Soft-fp64's
+ * fragment selects (a spilled condition, two spilled values and a spilled result, where the fragment pair form writes
+ * the destination first so the result cannot share a source's reload register) were refused for want of a fourth.
+ * G4P_NOSELHOME=1: refused as before.
+ */
+static bool apple_sel_reads_home(const pco_func *func, const pco_instr *instr)
+{
+   return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) &&
+          func->parent_shader->stage != MESA_SHADER_COMPUTE && !g4p_opt(NOSELHOME);
+}
+
+/*
+ * apple-g4p (2026-12-09): a select whose sources fill r0..r2 and whose definition is spilled too: find a source
+ * reloaded by a move from a home just before the select (the reloads spill_home put there), make the select read the
+ * home itself (apple_sel_reads_home) and drop the move. Returns the reload register freed, ~0 when there is none.
+ */
+static unsigned apple_sel_unreload(pco_instr *instr)
+{
+   for (pco_instr *mv = pco_prev_instr(instr); mv && mv->op == PCO_OP_MBYP; mv = pco_prev_instr(mv)) {
+      const pco_ref d = mv->dest[0], h = mv->src[0];
+      if (!pco_ref_is_reg(d) || pco_ref_get_reg_class(d) != PCO_REG_CLASS_TEMP ||
+          pco_ref_get_reg_index(d) >= APPLE_RELOAD_REGS || !pco_ref_is_reg(h) ||
+          pco_ref_get_reg_class(h) != PCO_REG_CLASS_TEMP || pco_ref_get_reg_index(h) < PCO_APPLE_HOME_BASE)
+         continue;
+      const unsigned k = pco_ref_get_reg_index(d);
+      bool used = false;
+      pco_foreach_instr_src (ps, instr) {
+         if (pco_ref_is_reg(*ps) && pco_ref_get_reg_class(*ps) == PCO_REG_CLASS_TEMP &&
+             pco_ref_get_reg_index(*ps) == k) {
+            pco_ref nr = h;
+            pco_ref_xfer_mods(&nr, ps, false);
+            *ps = nr;
+            used = true;
+         }
+      }
+      if (!used)
+         continue;
+      pco_instr_delete(mv);
+      return k;
+   }
+   return ~0U;
 }
 
 /* apple-g4p: a spill into a home above r31 (pco_ra's spilling state with homes) */
@@ -530,8 +577,14 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bo
          unsigned dk = n % APPLE_RELOAD_REGS;
          for (unsigned t = 0; t < APPLE_RELOAD_REGS && (dbusy & (1u << dk)); t++)
             dk = (dk + 1) % APPLE_RELOAD_REGS;
-         if (dbusy & (1u << dk))
-            apple_reload_overflow(func, spill_index, instr, "no free reload register for a spilled definition");
+         if ((dbusy & (1u << dk)) && apple_sel_reads_home(func, instr)) {
+            /* a select: one source back to reading its home, its reload register for the definition */
+            const unsigned freed = apple_sel_unreload(instr);
+            if (freed != ~0U)
+               dk = freed;
+         }
+         if (dbusy & (1u << dk) && apple_reload_busy(instr) & (1u << dk))
+            apple_reload_overflow(func, spill_index, instr, "no free reload register for a spilled definition", n);
          r = pco_ref_hwreg(dk, PCO_REG_CLASS_TEMP);
          *pdest = r;
          pco_instr *next_instr = pco_next_instr(instr);
@@ -562,11 +615,16 @@ static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bo
             unsigned k = 0;
             while (k < APPLE_RELOAD_REGS && (busy & (1u << k)))
                k++;
-            if (k == APPLE_RELOAD_REGS)
-               apple_reload_overflow(func, spill_index, instr, "more than three reloaded homes in one instruction");
-            r = pco_ref_hwreg(k % APPLE_RELOAD_REGS, PCO_REG_CLASS_TEMP);
-            pco_mbyp(&b, r, home);
             load_done = true;
+            if (k == APPLE_RELOAD_REGS && apple_sel_reads_home(func, instr)) {
+               /* the select reads this one from its home (no reload register left) */
+               r = home;
+            } else {
+               if (k == APPLE_RELOAD_REGS)
+                  apple_reload_overflow(func, spill_index, instr, "more than three reloaded homes in one instruction", n);
+               r = pco_ref_hwreg(k % APPLE_RELOAD_REGS, PCO_REG_CLASS_TEMP);
+               pco_mbyp(&b, r, home);
+            }
          }
          /* 9.65: keep the use's source modifiers (flr / abs / neg: glmark2 terrain's noise lost a floor here) */
          pco_ref nr = r;
