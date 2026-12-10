@@ -11861,6 +11861,12 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   /*
+    * apple-g4p (2026-12-10): a draw of no instances draws nothing; the VDM header leaves the instance count out for
+    * fewer than two, so it drew one instance (Vulkan draw multi_draw *.no_instances.*). G4P_DRAW0INST=1: as before.
+    */
+   if (!instanceCount && cmd_buffer->device->ws->features.apple_usc && !g4p_opt(DRAW0INST))
+      return;
    {
       /* the part that fits the transform feedback buffers, then the rest (to scratch) */
       const uint32_t fit = apple_xfb_fit(cmd_buffer, vertexCount, instanceCount);
@@ -11954,6 +11960,9 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   /* apple-g4p (2026-12-10): no instances, nothing drawn (as CmdDraw) */
+   if (!instanceCount && cmd_buffer->device->ws->features.apple_usc && !g4p_opt(DRAW0INST))
+      return;
    apple_count_prims(cmd_buffer, indexCount, instanceCount);
    if (apple_skip_stub_draw(cmd_buffer))
       return;
