@@ -273,6 +273,18 @@ static bool gather_fs_data_pass(struct nir_builder *b,
       BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_FRONT_FACE);
       break;
 
+   /*
+    * apple-g4p (2026-12-10): a fragment program that reads its outputs (an on-chip input attachment, blending)
+    * loads the tile: a framebuffer fetch, so the draw is not opaque (pass type from uses.fbfetch). On-chip input
+    * attachments did not count (their load_output has no fb_fetch_output semantic): as opaque, hidden surface
+    * removal dropped a vkCmdClearAttachments under the draw, which then read the value from before the clear
+    * (Vulkan renderpasses *.input.*.self_dep_clear_draw*). G4P_NOIAFBFETCH=1: as before.
+    */
+   case nir_intrinsic_load_output:
+      if (data->fs.apple && !g4p_opt(NOIAFBFETCH))
+         b->shader->info.fs.uses_fbfetch_output = true;
+      break;
+
    default:
       break;
    }

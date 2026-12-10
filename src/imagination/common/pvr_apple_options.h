@@ -65,6 +65,7 @@
    X(MEMVEC16, TUNE, "memory accesses of up to 16 words instead of 4")                                               \
    X(MSPERM, EXP, "the 4x surface's sample order to try (hex)")                                                      \
    X(NOIAPACKED16, OFF, "16-bit packed input attachments are not loaded packed")                                     \
+   X(NOIAFBFETCH, OFF, "an on-chip input attachment read keeps the opaque pass type")                                \
    X(NOSINKBUF, OFF, "buffer loads are not sunk to their uses")                                                      \
    X(PACKDBG, DEBUG, "the uses of 64-bit packs left after the folds")                                                \
    X(SHMZERONOBAR, EXP, "the shared-memory zeroing loop without the barrier split")                                  \
