@@ -496,7 +496,12 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
       const bool int32 = int_small || (vk_format == VK_FORMAT_R32_UINT || vk_format == VK_FORMAT_R32_SINT ||
                           vk_format == VK_FORMAT_R32G32_UINT || vk_format == VK_FORMAT_R32G32_SINT ||
                           vk_format == VK_FORMAT_R32G32B32A32_UINT || vk_format == VK_FORMAT_R32G32B32A32_SINT);
-      if ((vk_format_is_int(vk_format) && !int32) || snorm || norm16)
+      /*
+       * 2026-12-10: no 96-bit render targets (Apple has no RGB32 pixel format; the winsys gave R32G32B32_SFLOAT the
+       * 8-bit target words: image_clearing r32g32b32_sfloat read back garbage). G4P_RGB32RT=1: offered again.
+       */
+      const bool rgb32 = d->block.bits == 96 && !g4p_opt(RGB32RT);
+      if ((vk_format_is_int(vk_format) && !int32) || snorm || norm16 || rgb32)
          flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
       else if (int32)
          flags &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
