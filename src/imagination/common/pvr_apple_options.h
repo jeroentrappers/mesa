@@ -72,6 +72,7 @@
    X(FILLSAMPLE0, OFF, "a CPU fill of a multisampled surface writes sample 0 only")                                  \
    X(RGB32RT, EXP, "R32G32B32 formats offered as render targets")                                                    \
    X(DRAW0INST, OFF, "a draw of no instances is still emitted (drew one)")                                           \
+   X(NOTG4OFFSPLIT, OFF, "textureGatherOffsets split after the A8 gather emulation")                                 \
    X(NOSINKBUF, OFF, "buffer loads are not sunk to their uses")                                                      \
    X(PACKDBG, DEBUG, "the uses of 64-bit packs left after the folds")                                                \
    X(SHMZERONOBAR, EXP, "the shared-memory zeroing loop without the barrier split")                                  \

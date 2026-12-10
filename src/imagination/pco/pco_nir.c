@@ -3924,6 +3924,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * gathers) of 2D arrays ran out of scratch registers with it (GLES3.1 texture.gather.offsets.*.2d_array.rgba8,
        * refused); G4P_GATHERBORDERALL=1: every shader
        */
+      /*
+       * 2026-12-10: textureGatherOffsets (explicit tg4 offsets, Vulkan ConstOffsets) split into four gathers first, so
+       * the emulation below takes them; split after it (nir_lower_tex below) they reached the A8 as plain gathers and
+       * read nothing (Vulkan glsl.texture_gather offsets.*: all black). G4P_NOTG4OFFSPLIT=1: as before.
+       */
+      if (!g4p_opt(NOTG4OFFSPLIT))
+         NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_tg4_offsets = true });
       bool border_emul = (apple_count_tg4_2d(nir) <= 2 || g4p_opt(GATHERBORDERALL));
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, &border_emul);
    }
