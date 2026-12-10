@@ -3015,7 +3015,15 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
    if (g4p_opt(WSIDBG))
       mesa_loge("g4p: clear as load op: hw_render %p, load op state %p (%u), dynamic %d", (void *)hw_render,
                 (void *)ls, ls ? ls->load_op_count : 0, state->current_sub_cmd->is_dynamic_render);
-   if (!ls || !ls->load_op_count)
+   /*
+    * 2026-12-10: a render with no load op (no colour attachment) can still take a depth / stencil clear as its
+    * depth / stencil init below; before, it went to the geometry clear, which did not reach a D32S8 attachment
+    * (Vulkan image_clearing clear_depth_stencil_attachment d32_sfloat_s8_uint*: depth 0 / stencil 0 read back)
+    */
+   bool any_color = false;
+   for (uint32_t k = 0; k < attachmentCount; k++)
+      any_color |= !!(pAttachments[k].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT);
+   if ((!ls || !ls->load_op_count) && (any_color || g4p_opt(NODSLOADOPCLEAR)))
       return false;
    /*
     * 2026-12-02: depth / stencil aspects too (render-pass objects): with no depth / stencil attachment in the render
