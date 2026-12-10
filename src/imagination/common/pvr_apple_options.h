@@ -68,6 +68,7 @@
    X(NOIAFBFETCH, OFF, "an on-chip input attachment read keeps the opaque pass type")                                \
    X(NODSLOADOPCLEAR, OFF, "a depth / stencil clear in a render without load ops is drawn as geometry")              \
    X(NORG16SWZ, OFF, "an RG16 integer view with a swizzle keeps the R16G16 integer state")                           \
+   X(NOBGRACLR, OFF, "a BGRA8 geometry clear keeps its constants in memory order")                                   \
    X(NOSINKBUF, OFF, "buffer loads are not sunk to their uses")                                                      \
    X(PACKDBG, DEBUG, "the uses of 64-bit packs left after the folds")                                                \
    X(SHMZERONOBAR, EXP, "the shared-memory zeroing loop without the barrier split")                                  \

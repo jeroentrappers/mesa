@@ -2100,7 +2100,19 @@ static unsigned apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_
 {
    if (!pvr_apple_f16_outputs)
       return 0;
-   const enum pipe_format pf = vk_format_to_pipe_format(vkf);
+   enum pipe_format pf = vk_format_to_pipe_format(vkf);
+   /*
+    * 2026-12-10: the fragment program writes BGRA8 targets in RGBA order (pco_nir_pvfio.c to_pbe_format: R8G8B8A8 /
+    * R16G16B16A16_FLOAT, identity swizzle; the target's slot word reorders), so the clear constants are in RGBA
+    * order too (Vulkan image_clearing partial_clear_color_attachment b8g8r8a8_*: red and blue swapped).
+    * G4P_NOBGRACLR=1: as before.
+    */
+   if (!g4p_opt(NOBGRACLR)) {
+      if (pf == PIPE_FORMAT_B8G8R8A8_SRGB)
+         pf = PIPE_FORMAT_R8G8B8A8_SRGB;
+      else if (pf == PIPE_FORMAT_B8G8R8A8_UNORM)
+         pf = PIPE_FORMAT_R8G8B8A8_UNORM;
+   }
    const struct util_format_description *d = util_format_description(pf);
    const int fc = util_format_get_first_non_void_channel(pf);
    if (!d || fc < 0 || util_format_is_pure_integer(pf) || d->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
