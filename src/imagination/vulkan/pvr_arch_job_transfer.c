@@ -6400,13 +6400,14 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
             const bool wz = !merge || (cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD), ws8 = !merge || !wz;
             const uint8_t s8 = cmd->clear_color[1].ui;
             for (int32_t y = y0; y < y1; y++)
-               for (int32_t x = x0; x < x1; x++) {
-                  uint8_t *t = dst + apple_texel(&cmd->dst, x, y) * dslot;
-                  if (wz)
-                     memcpy(t, &cmd->clear_color[0].f, 4);
-                  if (ws8)
-                     t[4] = s8;
-               }
+               for (int32_t x = x0; x < x1; x++)
+                  for (unsigned smp = 0; smp < (g4p_opt(FILLSAMPLE0) ? 1 : MAX2(cmd->dst.sample_count, 1)); smp++) {
+                     uint8_t *t = dst + (apple_texel(&cmd->dst, x, y) + smp) * dslot;
+                     if (wz)
+                        memcpy(t, &cmd->clear_color[0].f, 4);
+                     if (ws8)
+                        t[4] = s8;
+                  }
             apple_tex3d_probe(&cmd->dst, dst, dbpp);
             return true;
          }
@@ -6439,9 +6440,16 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
             c[i] = cmd->clear_color[i].f;
          util_format_pack_rgba(dpf, texel, c, 1);
       }
+      /*
+       * 2026-12-10: every sample of a multisampled (linear) surface, which apple_texel() addresses at sample 0 with the
+       * samples next to each other; only sample 0 was filled (Vulkan image_clearing clear_color_attachment
+       * multiple_layers *_sample_count_4: the deferred fills of layers past 0 resolved to a quarter of the colour)
+       */
+      const unsigned fill_samples = g4p_opt(FILLSAMPLE0) ? 1 : MAX2(cmd->dst.sample_count, 1);
       for (int32_t y = y0; y < y1; y++)
          for (int32_t x = x0; x < x1; x++)
-            memcpy(dst + apple_texel(&cmd->dst, x, y) * dslot, texel, dbpp);
+            for (unsigned smp = 0; smp < fill_samples; smp++)
+               memcpy(dst + (apple_texel(&cmd->dst, x, y) + smp) * dslot, texel, dbpp);
       apple_tex3d_probe(&cmd->dst, dst, dbpp);
       return true;
    }
