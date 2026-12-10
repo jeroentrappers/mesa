@@ -567,8 +567,18 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
       nir_def *raw0 = nir_iand_imm(b, w, 0xffff), *raw1 = nir_ushr_imm(b, w, 16);
       nir_def *sraw0 = nir_isub(b, raw0, nir_bcsel(b, nir_uge_imm(b, raw0, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
       nir_def *sraw1 = nir_isub(b, raw1, nir_bcsel(b, nir_uge_imm(b, raw1, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
-      nir_def *rg[4] = { raw0, raw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
-      nir_def *srg[4] = { sraw0, sraw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
+      /* 2026-12-10: kinds 5 / 6 take each lane's source from PCK_INFO (pvr_arch_tex_state.c: 0 R, 1 G, 2 zero, 3 one) */
+      nir_def *rg[4], *srg[4];
+      for (unsigned c = 0; c < 4; c++) {
+         nir_def *code = c == 0 ? nir_ubitfield_extract_imm(b, pck, 27, 2)
+                       : c == 1 ? nir_ubitfield_extract_imm(b, pck, 29, 2)
+                       : c == 2 ? nir_ubitfield_extract_imm(b, pck, 21, 2)
+                                : nir_ior(b, nir_ubitfield_extract_imm(b, pck, 23, 1),
+                                          nir_ishl_imm(b, nir_ushr_imm(b, pck, 31), 1));
+         nir_def *k = nir_bcsel(b, nir_ieq_imm(b, code, 2), nir_imm_int(b, 0), nir_imm_int(b, 1));
+         rg[c] = nir_bcsel(b, nir_ieq_imm(b, code, 0), raw0, nir_bcsel(b, nir_ieq_imm(b, code, 1), raw1, k));
+         srg[c] = nir_bcsel(b, nir_ieq_imm(b, code, 0), sraw0, nir_bcsel(b, nir_ieq_imm(b, code, 1), sraw1, k));
+      }
       nir_def *a10[4] = { nir_iand_imm(b, w, 0x3ff), nir_iand_imm(b, nir_ushr_imm(b, w, 10), 0x3ff),
                           nir_iand_imm(b, nir_ushr_imm(b, w, 20), 0x3ff), nir_ushr_imm(b, w, 30) };
       nir_def *rk[4];

@@ -156,8 +156,12 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
              (info->tex_state_type == PVR_TEXTURE_STATE_ATTACHMENT))
          ? pvr_apple_int_as_unorm(info->format, &apple_int_kind)
          : info->format;
-   /* the raw kinds unpack the format's own channel order: a view swizzle other than the format's keeps the format */
-   if (apple_int_kind >= 5) {
+   /*
+    * the raw kinds unpack the format's own channel order: a view swizzle other than the format's keeps the format,
+    * except RG16UI / RG16I (kinds 5 / 6), whose lanes carry the swizzle in PCK_INFO (below, 2026-12-10: the
+    * R16G16_UINT state the A8 cannot sample read 0xffff.. everywhere, Vulkan texture.swizzle r16g16_uint rrrr)
+    */
+   if (apple_int_kind >= 7 || (apple_int_kind >= 5 && g4p_opt(NORG16SWZ))) {
       const uint8_t *fsw = vk_format_description(info->format)->swizzle;
       if (memcmp(fsw, info->swizzle, 4)) {
          apple_int_kind = 0;
@@ -287,8 +291,10 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       }
 
       word0.smpcnt = util_logbase2(info->sample_count);
-      word0.swiz0 =
-         pvr_get_hw_swizzle(VK_COMPONENT_SWIZZLE_R, info->swizzle[0]);
+      /* 2026-12-10: RG16 integer as the raw word (kinds 5 / 6): lane 0 is the word, the shader applies the swizzle */
+      word0.swiz0 = (apple_int_kind == 5 || apple_int_kind == 6)
+                       ? pvr_get_hw_swizzle(VK_COMPONENT_SWIZZLE_R, PIPE_SWIZZLE_X)
+                       : pvr_get_hw_swizzle(VK_COMPONENT_SWIZZLE_R, info->swizzle[0]);
       word0.swiz1 =
          pvr_get_hw_swizzle(VK_COMPONENT_SWIZZLE_G, info->swizzle[1]);
       word0.swiz2 =
@@ -447,6 +453,21 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          apple_data_lanes |= 1u << l;
    state->meta[PCO_IMAGE_META_PCK_INFO] =
       setup_pck_info(info->format) | apple_int_kind << 24 | (apple_int_kind ? apple_data_lanes << 27 : 0);
+   /*
+    * 2026-12-10: kinds 5 / 6 (RG16 integer, sampled as the raw word): each lane's source as 2 bits, 0 red, 1 green,
+    * 2 zero, 3 one (missing B / A: 0 / 1), lane 0 at bits 27..28, lane 1 at 29..30, lane 2 at 21..22, lane 3 at 23
+    * and 31 (bits 21..23 / 31 are free; the data lane bits are not read for these kinds; pco_nir_tex.c)
+    */
+   if (apple_int_kind == 5 || apple_int_kind == 6) {
+      uint32_t code[4];
+      for (unsigned l = 0; l < 4; l++) {
+         const unsigned sw = info->swizzle[l];
+         code[l] = sw == PIPE_SWIZZLE_X ? 0 : sw == PIPE_SWIZZLE_Y ? 1 : (sw == PIPE_SWIZZLE_W || sw == PIPE_SWIZZLE_1) ? 3 : 2;
+      }
+      state->meta[PCO_IMAGE_META_PCK_INFO] &= ~(0xfu << 27);
+      state->meta[PCO_IMAGE_META_PCK_INFO] |= code[0] << 27 | code[1] << 29 | code[2] << 21 | (code[3] & 1) << 23 |
+                                              (code[3] >> 1) << 31;
+   }
    /* apple-g4p (2026-12-01): the memory form for formatless stores (common/pvr_apple_wide.h), bits 9..20 */
    if (device->ws->features.apple_usc && !ycbcr)
       state->meta[PCO_IMAGE_META_PCK_INFO] |= pvr_apple_fmtless_info(vk_format_to_pipe_format(info->format));
