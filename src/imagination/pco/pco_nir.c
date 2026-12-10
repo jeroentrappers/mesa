@@ -2969,6 +2969,28 @@ static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void
 }
 
 /*
+ * apple-g4p (2026-12-10): a size query at a texture instruction's own level. nir_build_texture_query's include_lod
+ * adds a level-0 source, not the instruction's: texel fetches at level 1..n were normalized by the level-0 size
+ * (Vulkan glsl.texture_functions.texelfetch 1D / 2D / arrays at a level > 0: 20 of 40 failed, read at half the
+ * coordinates). The level source copied in (a float level rounded to the nearest). G4P_TXSLOD0=1: level 0 as before.
+ * Not used by apple_lower_tex_3d: its layers are the base level's slices (its query stays at level 0).
+ */
+static nir_def *apple_txs_at_level(nir_builder *b, nir_tex_instr *tex, unsigned components)
+{
+   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, components, nir_type_int32, false, true);
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   if (li < 0 || g4p_opt(TXSLOD0))
+      return size;
+   nir_tex_instr *q = nir_instr_as_tex(nir_def_instr(size));
+   const int qi = nir_tex_instr_src_index(q, nir_tex_src_lod);
+   nir_def *lod = tex->src[li].src.ssa;
+   if (nir_tex_instr_src_type(tex, li) == nir_type_float)
+      lod = nir_f2i32(b, nir_fround_even(b, nir_fmax(b, lod, nir_imm_floatN_t(b, 0.0, lod->bit_size))));
+   nir_src_rewrite(&q->src[qi].src, lod);
+   return size;
+}
+
+/*
  * apple-g4p (9.69): 3D texture ops as 2D-array ones: the A8's linear 3D views are 2D-array stride states whose layers
  * are the slices of the view's base level (pvr_arch_image.c, pvr_arch_tex_state.c). The layer is the nearest slice:
  * floor(r * depth) for samples (no filtering between slices), z for fetches. Size and level queries stay 3D (the
@@ -3226,9 +3248,8 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
          c[i] = i < spatial ? nir_iadd(b, nir_channel(b, coord, i), nir_channel(b, off, i)) : nir_channel(b, coord, i);
       coord = nir_vec(b, c, n);
    }
-   /* the size at the fetch's level (the query takes the level source) */
-   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, n,
-                                           nir_type_int32, false, true);
+   /* the size at the fetch's level */
+   nir_def *size = apple_txs_at_level(b, tex, n);
    nir_def *f[4];
    for (unsigned i = 0; i < n; i++) {
       nir_def *ci32 = nir_i2f32(b, nir_channel(b, coord, i));
