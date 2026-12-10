@@ -1902,7 +1902,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             enum pipe_format pf = fmt0 ? vk_format_to_pipe_format(fmt0) : PIPE_FORMAT_NONE;
             /* Mesa packs these clears in their f16 accumulation format (Rogue's PBE accum for 10 / 11-bit channels) */
             const bool clear_srgb = pf != PIPE_FORMAT_NONE && util_format_is_srgb(pf);
-            if (fmt0 == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt0 == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || clear_srgb)
+            const bool clear_f16 =
+               fmt0 == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt0 == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || clear_srgb;
+            if (clear_f16)
                pf = PIPE_FORMAT_R16G16B16A16_FLOAT; /* sRGB too: linear f16 */
             if (pf != PIPE_FORMAT_NONE && util_format_is_float(pf) | util_format_is_unorm(pf) | util_format_is_snorm(pf)) {
                util_format_unpack_rgba(pf, c4, col, 1);
@@ -1914,7 +1916,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                if (clear_srgb) /* stored encoded (the PBE does not encode, 9.67) */
                   for (unsigned k = 0; k < 3; k++)
                      c4[k] = util_format_linear_to_srgb_float(c4[k]);
-               if (pbe_flags & 1) { /* the slot word swaps red and blue back */
+               /*
+                * the slot word swaps red and blue back: undoing the target-order unpack above. Not for the f16
+                * accumulation formats, unpacked in RGBA order (2026-12-10: Vulkan image_clearing
+                * clear_color_attachment b8g8r8a8_srgb came out with red and blue swapped)
+                */
+               if ((pbe_flags & 1) && !clear_f16) {
                   const float t = c4[0];
                   c4[0] = c4[2];
                   c4[2] = t;
