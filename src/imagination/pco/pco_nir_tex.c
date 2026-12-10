@@ -537,7 +537,7 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
 {
       nir_def *pck = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
       nir_def *kind = nir_ubitfield_extract_imm(b, pck, 24, 3);
-      nir_def *chans[4];
+      nir_def *chans[4], *dlane[4];
       for (unsigned c = 0; c < result->num_components; c++) {
          nir_def *v = nir_channel(b, result, c);
          nir_def *wide = nir_uge_imm(b, kind, 3);
@@ -554,6 +554,7 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
           * 0 or 1, not 255 (sign-extended to -1: GLES3 texture.format.sized.*r8i / rg16i / rgb8i, alpha off by 255)
           */
          nir_def *data_lane = nir_ine_imm(b, nir_iand_imm(b, pck, 1u << (27 + c)), 0);
+         dlane[c] = data_lane;
          conv = nir_bcsel(b, data_lane, conv, nir_f2u32(b, v));
          chans[c] = nir_bcsel(b, nir_ieq_imm(b, kind, 0), v, conv);
       }
@@ -567,17 +568,21 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
       nir_def *raw0 = nir_iand_imm(b, w, 0xffff), *raw1 = nir_ushr_imm(b, w, 16);
       nir_def *sraw0 = nir_isub(b, raw0, nir_bcsel(b, nir_uge_imm(b, raw0, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
       nir_def *sraw1 = nir_isub(b, raw1, nir_bcsel(b, nir_uge_imm(b, raw1, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
-      /* 2026-12-10: kinds 5 / 6 take each lane's source from PCK_INFO (pvr_arch_tex_state.c: 0 R, 1 G, 2 zero, 3 one) */
-      nir_def *rg[4], *srg[4];
-      for (unsigned c = 0; c < 4; c++) {
-         nir_def *code = c == 0 ? nir_ubitfield_extract_imm(b, pck, 27, 2)
-                       : c == 1 ? nir_ubitfield_extract_imm(b, pck, 29, 2)
-                       : c == 2 ? nir_ubitfield_extract_imm(b, pck, 21, 2)
-                                : nir_ior(b, nir_ubitfield_extract_imm(b, pck, 23, 1),
-                                          nir_ishl_imm(b, nir_ushr_imm(b, pck, 31), 1));
-         nir_def *k = nir_bcsel(b, nir_ieq_imm(b, code, 2), nir_imm_int(b, 0), nir_imm_int(b, 1));
-         rg[c] = nir_bcsel(b, nir_ieq_imm(b, code, 0), raw0, nir_bcsel(b, nir_ieq_imm(b, code, 1), raw1, k));
-         srg[c] = nir_bcsel(b, nir_ieq_imm(b, code, 0), sraw0, nir_bcsel(b, nir_ieq_imm(b, code, 1), sraw1, k));
+      /*
+       * 2026-12-10: kinds 5 / 6 with any view swizzle (pvr_arch_tex_state.c): a data lane (bits 27..30, the UNORM
+       * kinds' data lanes) takes the high half when its bit in 21 / 22 / 23 / 31 is set, else the low half; another
+       * lane is that bit, the swizzle's 0 / 1. The data lane tests are shared with the UNORM rebuild above. Opt-in,
+       * G4P_RG16SWZ=1: even this much pushed robustness2 programs at the register limit over it (refused, gate
+       * vkf-50: 2 lost for 1 gained).
+       */
+      nir_def *rg[4] = { raw0, raw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
+      nir_def *srg[4] = { sraw0, sraw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
+      static const unsigned hi_pos[4] = { 21, 22, 23, 31 };
+      for (unsigned c = 0; c < result->num_components && g4p_opt(RG16SWZ); c++) {
+         nir_def *hb = nir_ine_imm(b, nir_iand_imm(b, pck, 1u << hi_pos[c]), 0);
+         nir_def *k = nir_b2i32(b, hb);
+         rg[c] = nir_bcsel(b, dlane[c], nir_bcsel(b, hb, raw1, raw0), k);
+         srg[c] = nir_bcsel(b, dlane[c], nir_bcsel(b, hb, sraw1, sraw0), k);
       }
       nir_def *a10[4] = { nir_iand_imm(b, w, 0x3ff), nir_iand_imm(b, nir_ushr_imm(b, w, 10), 0x3ff),
                           nir_iand_imm(b, nir_ushr_imm(b, w, 20), 0x3ff), nir_ushr_imm(b, w, 30) };

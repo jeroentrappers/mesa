@@ -67,7 +67,7 @@
    X(NOIAPACKED16, OFF, "16-bit packed input attachments are not loaded packed")                                     \
    X(NOIAFBFETCH, OFF, "an on-chip input attachment read keeps the opaque pass type")                                \
    X(NODSLOADOPCLEAR, OFF, "a depth / stencil clear in a render without load ops is drawn as geometry")              \
-   X(NORG16SWZ, OFF, "an RG16 integer view with a swizzle keeps the R16G16 integer state")                           \
+   X(RG16SWZ, EXP, "RG16 integer views with a swizzle as the raw word, the swizzle in the shader")                   \
    X(NOBGRACLR, OFF, "a BGRA8 geometry clear keeps its constants in memory order")                                   \
    X(FILLSAMPLE0, OFF, "a CPU fill of a multisampled surface writes sample 0 only")                                  \
    X(RGB32RT, EXP, "R32G32B32 formats offered as render targets")                                                    \
