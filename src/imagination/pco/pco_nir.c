@@ -2605,7 +2605,11 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
       t->texture_index = tex->texture_index;
       t->sampler_index = tex->sampler_index;
       t->backend_flags = tex->backend_flags;
-      if (border_emul && tex->is_shadow)
+      /*
+       * 2026-12-11: and every non-shadow gather's (texel centres: the ordinary samples' clamp-to-border emulation,
+       * pco_nir_tex.c, is not for them; on GLES3.1 gather 2d_array cases it hung the GPU)
+       */
+      if ((border_emul && tex->is_shadow) || !tex->is_shadow)
          t->backend_flags |= APPLE_GATHER;
       unsigned n = 0;
       for (unsigned s = 0; s < tex->num_srcs; s++) {
@@ -2865,6 +2869,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    tex->is_array = true;
    tex->coord_components = 3;
+   tex->backend_flags |= APPLE_CUBEFACE;
    return true;
 }
 

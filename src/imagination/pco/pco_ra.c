@@ -393,6 +393,8 @@ static void setup_spill_base(pco_shader *shader,
  * threads); a shader the A8 encoder refused is compiled again with fewer (pvr_arch_pipeline.c)
  */
 __thread unsigned pco_apple_temp_cut;
+__thread unsigned pco_apple_border_emitted;
+__thread bool pco_apple_no_border;
 
 /*
  * apple-g4p (2026-12-02): vector spilling for compute programs as well, for the compiles that set it (the

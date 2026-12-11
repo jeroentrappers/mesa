@@ -977,6 +977,7 @@ static VkResult pvr_compute_pipeline_compile(
 
    VkResult result;
 
+   pco_apple_border_emitted = 0;
    result =
       vk_pipeline_shader_stage_to_nir(&device->vk,
                                       compute_pipeline->base.pipeline_flags,
@@ -1039,6 +1040,20 @@ static VkResult pvr_compute_pipeline_compile(
       }
       mesa_loge("g4p: compute compiled again with %u fewer temporaries: %s", cut,
                 pco_shader_data(cs)->common.apple_stub ? "still refused" : "encoded");
+   }
+   /*
+    * apple-g4p (2026-12-11): still refused with clamp-to-border emulations in it (their registers): compiled again
+    * without them (clamp to edge in those samples, as before the emulation)
+    */
+   if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub && pco_apple_border_emitted &&
+       !pco_apple_no_border) {
+      ralloc_free(shader_mem_ctx);
+      pco_apple_no_border = true;
+      result = pvr_compute_pipeline_compile(device, cache, pCreateInfo, allocator, compute_pipeline);
+      pco_apple_no_border = false;
+      mesa_loge("g4p: compute compiled again without clamp-to-border emulation: %s",
+                result == VK_SUCCESS ? "created" : "still refused");
+      return result;
    }
    if (pvr_apple_stub_refused(device, cs)) {
       result = VK_ERROR_INITIALIZATION_FAILED;
@@ -4359,6 +4374,9 @@ static bool pvr_apple_fs_primitive_id_zero(nir_builder *b, nir_intrinsic_instr *
    return true;
 }
 
+/* apple-g4p (2026-12-11): the last graphics compile of this thread failed for a refusal with border emulations */
+static __thread bool pvr_apple_border_refused;
+
 static VkResult
 pvr_graphics_pipeline_compile(struct pvr_device *const device,
                               struct vk_pipeline_cache *cache,
@@ -4377,6 +4395,9 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    struct pvr_fragment_shader_state *fragment_state =
       &gfx_pipeline->shader_state.fragment;
    struct usc_mrt_setup mrt_setup = { 0 };
+
+   pco_apple_border_emitted = 0;
+   pvr_apple_border_refused = false;
 
    /*
     * apple-g4p (2026-12-02): G4P_POLYPIPE=1: geometry / tessellation pipelines are measured, not created (M1);
@@ -4712,6 +4733,14 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          }
          mesa_loge("g4p: stage %d compiled again with %u fewer temporaries: %s", stage, cut,
                    pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+      }
+      /* apple-g4p (2026-12-11): refused with clamp-to-border emulations in the pipeline: the caller compiles it again
+       * without them */
+      if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub && pco_apple_border_emitted &&
+          !pco_apple_no_border) {
+         pvr_apple_border_refused = true;
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         goto err_free_build_context;
       }
       if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub) {
          gfx_pipeline->apple_stub = true;
@@ -5109,6 +5138,21 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       result = pvr_graphics_pipeline_compile(device, cache, pCreateInfo, allocator, gfx_pipeline, &state);
       pvr_poly_force_tes_passthrough = false;
       mesa_loge("g4p poly: tessellation pipeline compiled again with the TES as compute: %s",
+                result == VK_SUCCESS ? "created" : "still refused");
+   }
+   /*
+    * apple-g4p (2026-12-11): a stage refused with clamp-to-border emulations in the pipeline (their registers: the
+    * robustness2 null_descriptor sampled_image fragment programs spill past the 96 homes) is compiled again without
+    * them, clamp to edge in those samples as before the emulation
+    */
+   if (result == VK_ERROR_INITIALIZATION_FAILED && pvr_apple_border_refused) {
+      pvr_poly_pipeline_destroy(device, allocator, gfx_pipeline);
+      gfx_pipeline->apple_stub = false;
+      pvr_apple_border_refused = false;
+      pco_apple_no_border = true;
+      result = pvr_graphics_pipeline_compile(device, cache, pCreateInfo, allocator, gfx_pipeline, &state);
+      pco_apple_no_border = false;
+      mesa_loge("g4p: pipeline compiled again without clamp-to-border emulation: %s",
                 result == VK_SUCCESS ? "created" : "still refused");
    }
    if (result != VK_SUCCESS)

@@ -3382,5 +3382,10 @@ static inline unsigned pco_nir_blend_load_to_mask(nir_intrinsic_op op)
  * outside the texture on a clamp-to-border axis reads the sampler's border colour (pco_nir_tex.c), no PCF
  */
 #define APPLE_GATHER (1u << 27)
+/*
+ * apple-g4p: a 2D-array face sample lowered from a cube (pco_nir.c apple_lower_tex_cube): cube sampling ignores the
+ * address modes, so no clamp-to-border emulation (pco_nir_tex.c)
+ */
+#define APPLE_CUBEFACE (1u << 26)
 
 #endif /* PCO_INTERNAL_H */
