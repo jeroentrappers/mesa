@@ -739,7 +739,14 @@ static bool shader_demotes(nir_shader *shader);
 static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 {
    nir_shader *shader = b->shader;
-   if ((shader->info.writes_memory || state->fs->z_replicate != ~0u) &&
+   /*
+    * apple-g4p (2026-12-11): Rogue feeds the interpolated depth back for programs with side effects; the A8 encoder
+    * has no depth feedback in a program that also discards (pco_apple_frag.c apple_enc_depthf_group), which refused
+    * every discarding program that writes memory (Vulkan terminate_invocation, frag_side_effects): the discard
+    * feedback alone there. G4P_DISCDEPTHF=1: the depth too (refused, as before).
+    */
+   const bool apple_disc_only = state->fs->apple && shader_demotes(shader) && !g4p_opt(DISCDEPTHF);
+   if (((shader->info.writes_memory && !apple_disc_only) || state->fs->z_replicate != ~0u) &&
        !state->depth_feedback_src) {
       nir_variable *var_pos = nir_get_variable_with_location(shader,
                                                              nir_var_shader_in,
