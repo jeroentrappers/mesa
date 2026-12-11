@@ -459,6 +459,12 @@ static bool lower_pfo_store(nir_builder *b,
             /* sRGB targets: the colour channels encoded here (the A8's PBE stores them unconverted, 9.67) */
             if (util_format_is_srgb(apple_orig) && u < 3)
                ch = nir_format_linear_to_srgb(b, ch);
+            /*
+             * 2026-12-11: the single-target path hands the PBE f16 pairs, so a target rendered alone rounds from the
+             * f16 value; quantised here too, multi-target renders match it bit for bit (output_location arrays highp)
+             */
+            if (!g4p_opt(PACK8F32))
+               ch = nir_channel(b, nir_unpack_half_2x16(b, nir_pack_half_2x16(b, nir_vec2(b, ch, nir_imm_float(b, 0.0f)))), 0);
             const unsigned bits = pdesc->channel[i].size;
             const float max = (float)((1u << bits) - 1);
             nir_def *q = nir_f2u32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, ch), max), 0.5f)));

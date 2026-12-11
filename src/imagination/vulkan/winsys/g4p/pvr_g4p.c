@@ -2018,7 +2018,11 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * does it, 0x60a00000 BGRA8 against 0x68800000 (9.05, 9.29). The page's format word does not affect the
        * stored order.
        */
-      const bool bgra = pbe_flags & 1;
+      /*
+       * 2026-12-11: not for a packed target 0 (pack8: the shader's raw word, its bytes already in the format's memory
+       * order; swapped again, output_location array b8g8r8a8 came out red for blue)
+       */
+      const bool bgra = (pbe_flags & 1) && !(mrtn && t0_packed && !g4p_opt(PACK8SWAP));
       /*
        * 9.67: the 3D PBE slot word is the channel selectors (3 bits each from bit 20: R G B A, 4 = one, 5 = zero);
        * the pack follows the number of output registers emitted (fmt_regs: 1 for R / RG targets, iOS clearfmt-r8 /

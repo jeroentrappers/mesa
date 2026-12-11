@@ -75,6 +75,8 @@
    X(NOBORDEREMU, OFF, "clamp to border sampled as clamp to edge in ordinary samples (old)")                         \
    X(FSIGNNAN, OFF, "sign(NaN) returns the NaN (old)")                                                               \
    X(DISCDEPTHF, OFF, "discarding programs with side effects feed the interpolated depth back (refused)")            \
+   X(PACK8SWAP, OFF, "a packed BGRA8 target 0 of a multi-target render is stored with red and blue swapped (old)")   \
+   X(PACK8F32, OFF, "multi-target RGBA8 / BGRA8 packs round from the 32-bit float, not the f16 value (old)")         \
    X(NOCUBEARRAYTXS, OFF, "textureSize of a twiddled cube array returns its face count (old)")                       \
    X(TXSLOD0, OFF, "size queries of texel fetches at level 0 (old)")                                                 \
    X(NOTG4OFFSPLIT, OFF, "textureGatherOffsets split after the A8 gather emulation")                                 \
