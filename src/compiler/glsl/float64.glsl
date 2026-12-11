@@ -1631,8 +1631,9 @@ __ftrunc64(uint64_t __a)
    zLo = maskLo & a.x;
    zHi = maskHi & a.y;
 
+   /* |a| < 1: a zero of a's sign (trunc(-0.5) and trunc(-0) are -0) */
    zLo = mix(zLo, 0u, unbiasedExp < 0);
-   zHi = mix(zHi, 0u, unbiasedExp < 0);
+   zHi = mix(zHi, a.y & 0x80000000u, unbiasedExp < 0);
    zLo = mix(zLo, a.x, unbiasedExp > 52);
    zHi = mix(zHi, a.y, unbiasedExp > 52);
    return packUint2x32(uvec2(zLo, zHi));
@@ -1673,9 +1674,7 @@ __fround64(uint64_t __a)
 
    if (unbiasedExp < 20) {
       if (unbiasedExp < 0) {
-         if ((aHi & 0x80000000u) != 0u && aLo == 0u) {
-            return 0ul;
-         }
+         /* |a| < 1 rounds to a zero of a's sign, or to +-1 above one half (below) */
          aHi &= 0x80000000u;
          if ((a.y & 0x000FFFFFu) == 0u && a.x == 0u) {
             aLo = 0u;
