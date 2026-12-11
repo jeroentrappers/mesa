@@ -78,6 +78,8 @@
    X(PACK8SWAP, OFF, "a packed BGRA8 target 0 of a multi-target render is stored with red and blue swapped (old)")   \
    X(PACK8F32, OFF, "multi-target RGBA8 / BGRA8 packs round from the 32-bit float, not the f16 value (old)")         \
    X(NOPACK11F, OFF, "B10G11R11 targets are not packed in multi-target renders (only the first is stored) (old)")    \
+   X(PACK11FSHL, OFF, "packed B10G11R11 channels placed by integer shifts (doubling adds) (old)")                    \
+   X(PACK8SLOT, OFF, "a packed target 0 keeps its format's channel selectors (B10G11R11: top byte one) (old)")       \
    X(NOCUBEARRAYTXS, OFF, "textureSize of a twiddled cube array returns its face count (old)")                       \
    X(TXSLOD0, OFF, "size queries of texel fetches at level 0 (old)")                                                 \
    X(NOTG4OFFSPLIT, OFF, "textureGatherOffsets split after the A8 gather emulation")                                 \
