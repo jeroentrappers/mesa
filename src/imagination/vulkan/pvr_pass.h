@@ -159,7 +159,13 @@ static inline bool pvr_apple_mrt_ok(const VkFormat *f, unsigned n, bool load)
          return false;
       regs += pvr_apple_mrt_regs(f[i]);
    }
-   return regs <= 4;
+   if (regs <= 4)
+      return true;
+   /* 2026-12-11: or the shader packs the 8-bit / packed-float targets into one register each (pack8) */
+   enum pipe_format pf[4];
+   for (unsigned i = 0; i < n; i++)
+      pf[i] = vk_format_to_pipe_format(f[i]);
+   return pvr_apple_mrt_pack8(pf, n);
 }
 
 #endif /* PVR_PASS */

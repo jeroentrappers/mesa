@@ -15,6 +15,7 @@
 #include "nir/nir_builder.h"
 #include "nir/nir_format_convert.h"
 #include "nir/nir_conversion_builder.h"
+#include "common/pvr_apple_pack.h"
 #include "pco/pco.h"
 #include "pco/pco_common.h"
 #include "pco/pco_data.h"
@@ -1046,6 +1047,8 @@ static bool apple_load_packed(const struct usc_mrt_resource *r)
 /* the packed word of a colour, as pco_nir_pvfio.c packs a pack8 target: channels in memory order, sRGB encoded */
 static nir_def *apple_pack8_word(nir_builder *b, nir_def *c, enum pipe_format pf)
 {
+   if (pf == PIPE_FORMAT_R11G11B10_FLOAT)
+      return pvr_apple_pack_11f11f10f(b, c);
    const struct util_format_description *d = util_format_description(pf);
    nir_def *acc = nir_imm_int(b, 0);
    unsigned shift = 0;

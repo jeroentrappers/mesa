@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include "util/format/u_format.h"
+#include "common/pvr_apple_options.h"
 
 /*
  * apple-g4p (9.69): the output registers a colour target of a multi-target render takes on the A8, the rule of the
@@ -40,7 +41,8 @@ static inline bool pvr_apple_mrt_pack8_fmt(enum pipe_format f)
 {
    /* every 32-bit normalised / packed-float target the shader can pack itself (sRGB: the shader encodes on the A8) */
    return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_R8G8B8A8_SRGB ||
-          f == PIPE_FORMAT_B8G8R8A8_SRGB || f == PIPE_FORMAT_R10G10B10A2_UNORM; /* not R11G11B10F: its pack has ops pco lacks */
+          f == PIPE_FORMAT_B8G8R8A8_SRGB || f == PIPE_FORMAT_R10G10B10A2_UNORM ||
+          (f == PIPE_FORMAT_R11G11B10_FLOAT && !g4p_opt(NOPACK11F)); /* 2026-12-11: common/pvr_apple_pack.h */
 }
 
 static inline bool pvr_apple_mrt_pack8(const enum pipe_format *f, unsigned n)

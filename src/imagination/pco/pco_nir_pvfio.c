@@ -11,6 +11,7 @@
  */
 
 #include "common/pvr_apple_mrt.h"
+#include "common/pvr_apple_pack.h"
 #include "compiler/glsl_types.h"
 #include "compiler/shader_enums.h"
 #include "nir.h"
@@ -448,7 +449,7 @@ static bool lower_pfo_store(nir_builder *b,
        */
       nir_def *acc = nir_imm_int(b, 0);
       if (apple_orig == PIPE_FORMAT_R11G11B10_FLOAT) {
-         acc = nir_format_pack_11f11f10f(b, nir_trim_vector(b, input, 3));
+         acc = pvr_apple_pack_11f11f10f(b, input);
       } else {
          unsigned shift = 0;
          for (unsigned i = 0; i < pdesc->nr_channels; ++i) {
