@@ -73,6 +73,7 @@
    X(RGB32RT, EXP, "R32G32B32 formats offered as render targets")                                                    \
    X(DRAW0INST, OFF, "a draw of no instances is still emitted (drew one)")                                           \
    X(NOBORDEREMU, OFF, "clamp to border sampled as clamp to edge in ordinary samples (old)")                         \
+   X(FSIGNNAN, OFF, "sign(NaN) returns the NaN (old)")                                                               \
    X(NOCUBEARRAYTXS, OFF, "textureSize of a twiddled cube array returns its face count (old)")                       \
    X(TXSLOD0, OFF, "size queries of texel fetches at level 0 (old)")                                                 \
    X(NOTG4OFFSPLIT, OFF, "textureGatherOffsets split after the A8 gather emulation")                                 \

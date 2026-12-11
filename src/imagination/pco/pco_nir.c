@@ -2357,10 +2357,13 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * 2026-12-01: fsign as selects (v3d's ntq_fsign: 1 / -1 / the input itself for zero and NaN). pco's group is
     * (x >= 0 as s32) ? sat(x * inf) : -1, and on the A8 0 * inf = NaN survives the saturate: sign(0) was NaN (dEQP precision.sign,
     * and acos / asinh through NIR's asin / vtn's asinh, which multiply by sign(x): the one NaN at input 0).
+    * 2026-12-11: zero and NaN give the input's sign bit (+-0): sign(NaN) is -1, -0, +0 or +1 (float_controls2
+    * sign_testedWithout_NotNaN_*_res_signNan returned NaN); G4P_FSIGNNAN=1: the input itself (old).
     */
    case nir_op_fsign: {
       r = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), a), nir_imm_float(b, 1.0f),
-                    nir_bcsel(b, nir_flt(b, a, nir_imm_float(b, 0.0f)), nir_imm_float(b, -1.0f), a));
+                    nir_bcsel(b, nir_flt(b, a, nir_imm_float(b, 0.0f)), nir_imm_float(b, -1.0f),
+                              g4p_opt(FSIGNNAN) ? a : nir_iand_imm(b, a, 1ull << (a->bit_size - 1))));
       break;
    }
    /*
