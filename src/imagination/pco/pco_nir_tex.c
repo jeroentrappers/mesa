@@ -53,7 +53,8 @@ static bool lower_tex_query_basic(nir_builder *b,
                                   nir_tex_instr *tex,
                                   nir_def *tex_state,
                                   nir_def *tex_meta,
-                                  pco_data *data)
+                                  pco_data *data,
+                                  bool apple)
 {
    nir_def *new_def;
 
@@ -97,6 +98,19 @@ static bool lower_tex_query_basic(nir_builder *b,
       data->common.uses.usclib = true;
 
       new_def = nir_trim_vector(b, size_comps, tex->def.num_components);
+      /*
+       * apple-g4p (2026-12-10): a twiddled cube-array view is a 2D-array state of its faces (pvr_arch_tex_state.c:
+       * its depth counts faces) without a valid meta word (linear views have one, and tex.cl divides by 6 there):
+       * textureSize returned the face count (Vulkan query.texturesize *cubearray*: 8 Fail). G4P_NOCUBEARRAYTXS=1: as
+       * before.
+       */
+      if (apple && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && tex->is_array && tex->def.num_components == 3 &&
+          !g4p_opt(NOCUBEARRAYTXS)) {
+         nir_def *meta = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+         nir_def *valid = nir_ine_imm(b, nir_iand_imm(b, meta, 0x80000000), 0);
+         nir_def *z = nir_channel(b, new_def, 2);
+         new_def = nir_vector_insert_imm(b, new_def, nir_bcsel(b, valid, z, nir_udiv_imm(b, z, 6)), 2);
+      }
       break;
    }
 
@@ -659,7 +673,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                              .binding = tex_binding);
 
    if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
-      return lower_tex_query_basic(b, tex, tex_state, tex_meta, data);
+      return lower_tex_query_basic(b, tex, tex_state, tex_meta, data, ctx->apple_usc);
 
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
