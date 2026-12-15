@@ -333,6 +333,17 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
 
    data->fs.uses.fbfetch = nir->info.fs.uses_fbfetch_output;
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
+   /*
+    * apple-g4p (2026-12-11): a colour target the draw does not write (write mask 0: nir_lower_blend drops the store)
+    * keeps what is under the draw, so the draw is not opaque: as opaque, hidden surface removal dropped the earlier
+    * draws' colour and the tile kept the clear (renderpass1 low_resolution_z.blend.color_masked_after_color_depth).
+    * G4P_MASK0OPAQUE=1: as before.
+    */
+   if (data->fs.apple && !g4p_opt(MASK0OPAQUE)) {
+      for (unsigned u = 0; u < ARRAY_SIZE(data->fs.blend_opts.rt); u++)
+         if (data->fs.blend_opts.rt[u].format != PIPE_FORMAT_NONE && !data->fs.blend_opts.rt[u].colormask)
+            data->fs.uses.fbfetch = true;
+   }
 
    data->fs.uses.sample_shading |= nir->info.fs.uses_sample_shading;
    data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
