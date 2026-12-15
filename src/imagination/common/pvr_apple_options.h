@@ -71,6 +71,7 @@
    X(MASK0OPAQUE, OFF, "a draw with a colour target masked off (write mask 0) keeps the opaque pass type")           \
    X(NODSLOADOPCLEAR, OFF, "a depth / stencil clear in a render without load ops is drawn as geometry")              \
    X(RG16SWZ, EXP, "RG16 integer views with a swizzle as the raw word, the swizzle in the shader")                   \
+   X(NOCOVMASK, OFF, "discard drops sample 0 only (r0 = cond ^ 1), no sample mask / alpha to coverage feedback")     \
    X(NOBGRACLR, OFF, "a BGRA8 geometry clear keeps its constants in memory order")                                   \
    X(FILLSAMPLE0, OFF, "a CPU fill of a multisampled surface writes sample 0 only")                                  \
    X(RGB32RT, EXP, "R32G32B32 formats offered as render targets")                                                    \

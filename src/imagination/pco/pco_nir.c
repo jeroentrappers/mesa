@@ -16,6 +16,7 @@
 #include "nir/nir_xfb_info.h"
 #include "pco.h"
 #include "pco_internal.h"
+#include "pvr_iface.h"
 #include "pvr_limits.h"
 
 #include <stdio.h>
@@ -3558,6 +3559,48 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-15): alpha to coverage (Apple writes it from the fragment program: iOS's 3D state is the same with
+ * it on or off): the first round(sat(alpha) x 4) samples are kept, the rest dropped through the coverage feedback
+ * (pco_nir_pvfio.c, a demote_samples of the drop mask). Enabled dynamically through the fs meta bit, as Rogue.
+ */
+static bool apple_lower_alpha_to_coverage(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_block *block = nir_impl_last_block(impl);
+   nir_intrinsic_instr *store = NULL;
+   nir_foreach_instr_reverse (instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_store_output)
+         continue;
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      if (sem.location == FRAG_RESULT_DATA0 && !sem.dual_source_blend_index) {
+         store = intr;
+         break;
+      }
+   }
+   if (!store || store->src[0].ssa->num_components < 4)
+      return nir_no_progress(impl);
+
+   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
+   nir_def *alpha = nir_channel(&b, store->src[0].ssa, 3);
+   if (alpha->bit_size != 32)
+      alpha = nir_f2f32(&b, alpha);
+   nir_def *on = nir_ine_imm(&b,
+                             nir_ubitfield_extract_imm(&b,
+                                                       nir_load_fs_meta_pco(&b),
+                                                       PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET,
+                                                       PVR_FS_META_ALPHA_TO_COVERAGE_LENGTH),
+                             0);
+   nir_def *n = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, alpha), 4.0f)));
+   nir_def *keep = nir_iadd_imm(&b, nir_ishl(&b, nir_imm_int(&b, 1), n), -1);
+   nir_def *drop = nir_bcsel(&b, on, nir_inot(&b, keep), nir_imm_int(&b, 0));
+   nir_demote_samples(&b, drop);
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* G4P_PERSAMPLE=1: at the FULL rate gl_SampleMaskIn is the running sample's bit (coverage of it assumed) */
 static bool apple_lower_sample_mask_in_persample(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
@@ -4024,6 +4067,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->fs.apple = ctx->apple_usc;
       if (!internal && !ctx->apple_usc)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+      if (!internal && ctx->apple_usc && data->fs.uses.alpha_to_coverage && !g4p_opt(NOCOVMASK))
+         NIR_PASS(_, nir, apple_lower_alpha_to_coverage);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
 

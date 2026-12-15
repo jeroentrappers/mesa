@@ -38,6 +38,12 @@ struct pfo_state {
    /* Src for depth feedback (NULL if unused). */
    nir_def *depth_feedback_src;
 
+   /*
+    * apple-g4p (2026-12-15): samples to drop, ORed into the discard feedback (lower_isp_fb): ~gl_SampleMask, the
+    * alpha to coverage demote_samples (NULL if none)
+    */
+   nir_def *apple_drop;
+
    pco_fs_data *fs; /** Fragment-specific data. */
 };
 
@@ -673,6 +679,19 @@ static bool lower_pfo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       if (sem.location >= FRAG_RESULT_DATA0)
          return lower_pfo_store(b, intr, state);
 
+      /*
+       * apple-g4p (2026-12-15): gl_SampleMask: the samples it clears are dropped through the coverage feedback (the
+       * A8's 6004 keeps the samples set in r0, probed on the phone); stores are in the last block
+       * (nir_lower_io_to_temporaries). G4P_NOCOVMASK=1: ignored as before.
+       */
+      if (sem.location == FRAG_RESULT_SAMPLE_MASK && state->fs->apple && !g4p_opt(NOCOVMASK) &&
+          intr->instr.block == nir_impl_last_block(b->impl)) {
+         nir_def *drop = nir_inot(b, nir_u2u32(b, intr->src[0].ssa));
+         state->apple_drop = state->apple_drop ? nir_ior(b, state->apple_drop, drop) : drop;
+         nir_instr_remove(&intr->instr);
+         return true;
+      }
+
       if (sem.location == FRAG_RESULT_DEPTH) {
          assert(!state->depth_feedback_src);
          state->depth_feedback_src = intr->src[0].ssa;
@@ -692,6 +711,17 @@ static bool lower_pfo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    case nir_intrinsic_load_output:
       return lower_pfo_load(b, intr, state);
+
+   /* apple-g4p (2026-12-15): alpha to coverage (pco_nir.c): its samples to drop */
+   case nir_intrinsic_demote_samples:
+      if (!state->fs->apple || intr->instr.block != nir_impl_last_block(b->impl))
+         return false;
+      {
+         nir_def *drop = nir_u2u32(b, intr->src[0].ssa);
+         state->apple_drop = state->apple_drop ? nir_ior(b, state->apple_drop, drop) : drop;
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
 
    default:
       break;
@@ -793,6 +823,30 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    /* 2026-12-02: Apple A8 (G4P_DEPTHF): the discard feedback only in programs that discard */
    if (state->fs->apple && !shader_demotes(shader))
       discard_cond = NULL;
+   /*
+    * apple-g4p (2026-12-15): the A8's discard feedback takes the samples to keep (pco_apple_frag.c: r0 = ~cond), so
+    * its condition is a 32-bit drop mask here: all samples when discarded, plus those gl_SampleMask, alpha to
+    * coverage or the pipeline sample mask (fs meta) drop.
+    */
+   if (state->fs->apple && !g4p_opt(NOCOVMASK)) {
+      nir_def *drop = state->apple_drop;
+      if (discard_cond) {
+         nir_def *all = nir_bcsel(b, discard_cond, nir_imm_int(b, ~0), nir_imm_int(b, 0));
+         drop = drop ? nir_ior(b, drop, all) : all;
+      }
+      if (state->fs->uses.apple_sample_mask) {
+         nir_def *smask = nir_ubitfield_extract_imm(b,
+                                                    nir_load_fs_meta_pco(b),
+                                                    PVR_FS_META_SAMPLE_MASK_OFFSET,
+                                                    PVR_FS_META_SAMPLE_MASK_LENGTH);
+         nir_def *sdrop = nir_inot(b, smask);
+         drop = drop ? nir_ior(b, drop, sdrop) : sdrop;
+      }
+      /* one feedback only with a depth (pco_apple_frag.c): a program that does not discard keeps its depth */
+      if (state->depth_feedback_src && !shader_demotes(shader))
+         drop = NULL;
+      discard_cond = drop;
+   }
 
    /* Drop depth writes and discard cond if early fragment tests. */
    if (shader->info.fs.early_fragment_tests) {
@@ -1121,7 +1175,8 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
     */
    if (!shader->info.internal &&
        (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader)) ||
-        (state.depth_feedback_src)))
+        (state.depth_feedback_src) ||
+        (!g4p_opt(NOCOVMASK) && (state.apple_drop || fs->uses.apple_sample_mask))))
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)

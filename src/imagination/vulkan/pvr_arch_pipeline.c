@@ -2932,6 +2932,20 @@ pvr_preprocess_shader_data(pco_data *data,
       if (state->ms)
          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
 
+      /* apple-g4p (2026-12-15): see pco_fs_data.uses.apple_sample_mask */
+      data->fs.uses.apple_sample_mask = false;
+      /*
+       * not with a dynamic sample count (Zink's pipelines: every GLES fragment program would carry the feedback and
+       * lose the opaque pass): those keep ignoring the mask, as before
+       */
+      if (state->ms && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
+         const unsigned ns = MAX2(state->ms->rasterization_samples, 1);
+         if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK))
+            data->fs.uses.apple_sample_mask = ns > 1;
+         else
+            data->fs.uses.apple_sample_mask = (state->ms->sample_mask & BITFIELD_MASK(ns)) != BITFIELD_MASK(ns);
+      }
+
       if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
           (state->cb && state->cb->color_write_enables !=
                            BITFIELD_MASK(MESA_VK_MAX_COLOR_ATTACHMENTS))) {

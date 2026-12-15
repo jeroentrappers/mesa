@@ -617,24 +617,27 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
        */
       nir_def *w = nir_channel(b, result, 0); /* the raw word: before the UNORM rebuild above */
       nir_def *raw0 = nir_iand_imm(b, w, 0xffff), *raw1 = nir_ushr_imm(b, w, 16);
-      nir_def *sraw0 = nir_isub(b, raw0, nir_bcsel(b, nir_uge_imm(b, raw0, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
-      nir_def *sraw1 = nir_isub(b, raw1, nir_bcsel(b, nir_uge_imm(b, raw1, 0x8000), nir_imm_int(b, 0x10000), nir_imm_int(b, 0)));
       /*
        * 2026-12-10: kinds 5 / 6 with any view swizzle (pvr_arch_tex_state.c): a data lane (bits 27..30, the UNORM
        * kinds' data lanes) takes the high half when its bit in 21 / 22 / 23 / 31 is set, else the low half; another
-       * lane is that bit, the swizzle's 0 / 1. The data lane tests are shared with the UNORM rebuild above. Opt-in,
-       * G4P_RG16SWZ=1: even this much pushed robustness2 programs at the register limit over it (refused, gate
+       * lane is that bit, the swizzle's 0 / 1. The data lane tests are shared with the UNORM rebuild above
+       * Opt-in, G4P_RG16SWZ=1: this much pushes robustness2 programs at the register limit over it (refused, gate
        * vkf-50: 2 lost for 1 gained).
        */
       nir_def *rg[4] = { raw0, raw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
-      nir_def *srg[4] = { sraw0, sraw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
       static const unsigned hi_pos[4] = { 21, 22, 23, 31 };
       for (unsigned c = 0; c < result->num_components && g4p_opt(RG16SWZ); c++) {
          nir_def *hb = nir_ine_imm(b, nir_iand_imm(b, pck, 1u << hi_pos[c]), 0);
-         nir_def *k = nir_b2i32(b, hb);
-         rg[c] = nir_bcsel(b, dlane[c], nir_bcsel(b, hb, raw1, raw0), k);
-         srg[c] = nir_bcsel(b, dlane[c], nir_bcsel(b, hb, sraw1, sraw0), k);
+         rg[c] = nir_bcsel(b, dlane[c], nir_bcsel(b, hb, raw1, raw0), nir_b2i32(b, hb));
       }
+      /*
+       * 2026-12-15: RG16I's channels are RG16UI's sign-extended from 16 bits ((x ^ 0x8000) - 0x8000), not a second
+       * set of selects. Still opt-in: on by default it made the shim refuse 12 of 543 robustness2 fragment cases for
+       * registers instead of 8 (vkf-62: the same 2 null_descriptor 1d.frag lost), a shift form did not help
+       */
+      nir_def *srg[4];
+      for (unsigned c = 0; c < 4; c++)
+         srg[c] = nir_iadd_imm(b, nir_ixor(b, rg[c], nir_imm_int(b, 0x8000)), -0x8000);
       nir_def *a10[4] = { nir_iand_imm(b, w, 0x3ff), nir_iand_imm(b, nir_ushr_imm(b, w, 10), 0x3ff),
                           nir_iand_imm(b, nir_ushr_imm(b, w, 20), 0x3ff), nir_ushr_imm(b, w, 30) };
       nir_def *rk[4];

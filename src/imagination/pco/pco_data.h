@@ -148,6 +148,11 @@ typedef struct _pco_fs_data {
       bool sample_shading;
       bool sample_locations;
       bool alpha_to_coverage;
+      /*
+       * apple-g4p (2026-12-15): the pipeline sample mask can drop samples (static and partial, or dynamic with more
+       * than one sample): the fragment program writes it into its coverage feedback (pco_nir_pvfio.c lower_isp_fb)
+       */
+      bool apple_sample_mask;
       bool olchk_skip;
    } uses;
 
