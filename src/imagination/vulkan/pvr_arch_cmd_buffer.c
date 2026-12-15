@@ -13259,6 +13259,14 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                        pDependencyInfo->imageMemoryBarrierCount,
                                        pDependencyInfo->pImageMemoryBarriers);
 
+   /*
+    * apple-g4p (2026-12-11): no store / reload split on the A8: its barrier store and load run Rogue's SPM end-of-tile
+    * and background programs, which faulted at 0x1000 (renderpass1 formats.d32_sfloat_s8_uint.input *self_dep*: 18
+    * device losses). G4P_STENCILSPM=1: split anyway.
+    */
+   if (is_stencil_store_load_needed && cmd_buffer->device->ws->features.apple_usc && !g4p_opt(STENCILSPM))
+      is_stencil_store_load_needed = false;
+
    if (is_stencil_store_load_needed) {
       assert(render_pass);
       result = pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,

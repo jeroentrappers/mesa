@@ -167,6 +167,7 @@
    X(NOINT64, OFF, "no shaderInt64")                                                                                 \
    X(NORETRY, OFF, "no recompile with fewer registers after a refusal")                                              \
    X(NOZREPFC, OFF, "no z-replicate for depth / stencil feedback")                                                   \
+   X(STENCILSPM, OFF, "an in-pass barrier that needs the stencil in memory splits the render (Rogue SPM)")           \
    X(NULLGUARD, EXP, "null-descriptor guards for Zink too")                                                          \
    X(REFUSEABORT, TOOL, "an encoder refusal ends the process with its reason (shim triage)")                         \
    X(REFUSEPIPE, TOOL, "pipeline creation fails on a refusal (the Vulkan CTS runs)")                                 \
