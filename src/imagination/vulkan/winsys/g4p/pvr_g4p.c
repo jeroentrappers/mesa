@@ -2029,12 +2029,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * rg8 / r16f). (The PBE page's format word 0 does not change the store.)
        */
       /*
-       * 2026-12-11: a packed target 0 (pack8) stores the shader's raw word: all four bytes (B10G11R11's RGB1 selectors
-       * made its top byte the integer one, output_location array b10g11r11 vec3). G4P_PACK8SLOT=1: the format's.
+       * 2026-12-11: a packed 32-bit target 0 (pack8) stores the shader's raw word: all four bytes (B10G11R11's RGB1
+       * selectors made its top byte the integer one, output_location array b10g11r11 vec3). Smaller packed targets
+       * keep their format's selectors. G4P_PACK8SLOT=1: the format's for every packed target.
        */
-      uint32_t slot = tf0.slot && !(mrtn && t0_packed && !g4p_opt(PACK8SLOT)) ? tf0.slot
-                      : bgra                                                  ? G4P_SLOT_BGRA
-                                                                              : G4P_SLOT_RGBA;
+      const bool t0_rgba = mrtn && t0_packed && vk_format_get_blocksize(fmt0) == 4 && !g4p_opt(PACK8SLOT);
+      uint32_t slot = tf0.slot && !t0_rgba ? tf0.slot : bgra ? G4P_SLOT_BGRA : G4P_SLOT_RGBA;
       if (g4p_opt(SLOTWORD))
          slot = (uint32_t)strtoul(g4p_opt(SLOTWORD), NULL, 16);
       if (g4p_opt(WSIDBG))
