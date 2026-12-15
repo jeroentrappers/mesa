@@ -1933,7 +1933,7 @@ void pco_link_nir(pco_ctx *ctx,
                   pco_data *producer_data,
                   pco_data *consumer_data)
 {
-   pco_nir_link_multiview(producer, consumer, consumer_data);
+   pco_nir_link_multiview(producer, consumer, consumer_data, ctx->apple_usc);
    pco_nir_link_clip_cull_vars(producer, consumer);
 
    nir_lower_io_array_vars_to_elements(producer, consumer);
@@ -1988,6 +1988,19 @@ void pco_link_nir(pco_ctx *ctx,
    if (ctx->apple_usc) {
       apple_split_int_flat(producer, consumer);
       apple_link_ones(producer, consumer, consumer_data);
+   }
+
+   /*
+    * apple-g4p (2026-12-15): where compaction left the view index varying (pco_nir_link_multiview), for loads added
+    * after linking (input attachment layer); before vectorizing merges it into another variable
+    */
+   if (consumer->info.stage == MESA_SHADER_FRAGMENT && consumer_data->common.multiview) {
+      nir_foreach_shader_in_variable (v, consumer) {
+         if (v->name && !strcmp(v->name, "view_index")) {
+            consumer_data->fs.view_index_slot = v->data.location;
+            consumer_data->fs.view_index_frac = v->data.location_frac;
+         }
+      }
    }
 
    NIR_PASS(_, producer, nir_opt_vectorize_io_vars, nir_var_shader_out);

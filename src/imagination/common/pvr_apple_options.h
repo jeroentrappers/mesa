@@ -66,6 +66,7 @@
    X(MSPERM, EXP, "the 4x surface's sample order to try (hex)")                                                      \
    X(NOIAPACKED16, OFF, "16-bit packed input attachments are not loaded packed")                                     \
    X(NOIAFBFETCH, OFF, "an on-chip input attachment read keeps the opaque pass type")                                \
+   X(MVINTVIEW, OFF, "the multiview view index varying is a flat integer (split by the A8 link), not a float")       \
    X(MVLASTPBE, OFF, "every view of a multiview render stores through the last view's PBE state words")              \
    X(MASK0OPAQUE, OFF, "a draw with a colour target masked off (write mask 0) keeps the opaque pass type")           \
    X(NODSLOADOPCLEAR, OFF, "a depth / stencil clear in a render without load ops is drawn as geometry")              \

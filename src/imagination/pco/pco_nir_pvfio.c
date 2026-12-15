@@ -1882,7 +1882,10 @@ static bool lower_load_view_index_fs(struct nir_builder *b,
 
    nir_variable *view_index_var = cb_data;
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def_replace(&intr->def, nir_load_var(b, view_index_var));
+   nir_def *v = nir_load_var(b, view_index_var);
+   if (glsl_type_is_float(view_index_var->type))
+      v = nir_f2u32(b, v);
+   nir_def_replace(&intr->def, v);
    nir_instr_free(&intr->instr);
 
    return true;
@@ -1890,7 +1893,8 @@ static bool lower_load_view_index_fs(struct nir_builder *b,
 
 bool pco_nir_link_multiview(nir_shader *producer,
                             nir_shader *consumer,
-                            pco_data *consumer_data)
+                            pco_data *consumer_data,
+                            bool apple)
 {
    if (producer->info.stage != MESA_SHADER_VERTEX ||
        consumer->info.stage != MESA_SHADER_FRAGMENT ||
@@ -1905,11 +1909,20 @@ bool pco_nir_link_multiview(nir_shader *producer,
    }
    assert(view_index_slot < VARYING_SLOT_MAX);
    consumer_data->fs.view_index_slot = view_index_slot;
+   consumer_data->fs.view_index_frac = 0;
+   /*
+    * apple-g4p (2026-12-15): a flat float (exact for view indices): the A8 link splits flat integers into halves, and
+    * the input attachment layer load added after linking read the slot's raw half, 0 (multiview input_attachments:
+    * every view read layer 0). G4P_MVINTVIEW=1: a flat integer as before.
+    */
+   const bool vi_float = apple && !g4p_opt(MVINTVIEW);
+   consumer_data->fs.view_index_float = vi_float;
+   const struct glsl_type *vi_type = vi_float ? glsl_float_type() : glsl_uint_type();
 
    /* Create output variable in the producer. */
    nir_variable *view_index_var = nir_variable_create(producer,
                                                       nir_var_shader_out,
-                                                      glsl_uint_type(),
+                                                      vi_type,
                                                       "view_index");
    view_index_var->data.location = view_index_slot;
    view_index_var->data.interpolation = INTERP_MODE_FLAT;
@@ -1918,12 +1931,13 @@ bool pco_nir_link_multiview(nir_shader *producer,
    /* Store view index in the producer. */
    nir_builder b = nir_builder_at(nir_after_block(
       nir_impl_last_block(nir_shader_get_entrypoint(producer))));
-   nir_store_var(&b, view_index_var, nir_load_view_index(&b), 1);
+   nir_def *vi = nir_load_view_index(&b);
+   nir_store_var(&b, view_index_var, vi_float ? nir_u2f32(&b, vi) : vi, 1);
 
    /* Create input variable in the consumer. */
    view_index_var = nir_variable_create(consumer,
                                         nir_var_shader_in,
-                                        glsl_uint_type(),
+                                        vi_type,
                                         "view_index");
    view_index_var->data.location = view_index_slot;
    view_index_var->data.interpolation = INTERP_MODE_FLAT;

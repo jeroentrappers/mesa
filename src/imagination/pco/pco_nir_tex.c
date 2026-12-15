@@ -2218,21 +2218,25 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       if (data->common.multiview) {
          assert(data->fs.view_index_slot >= VARYING_SLOT_VAR0 &&
                 data->fs.view_index_slot < VARYING_SLOT_MAX);
+         const bool vi_float = data->fs.view_index_float;
          layer = nir_load_input(b,
                                 1,
                                 32,
                                 nir_imm_int(b, 0),
-                                .dest_type = nir_type_uint32,
+                                .component = data->fs.view_index_frac,
+                                .dest_type = vi_float ? nir_type_float32 : nir_type_uint32,
                                 .io_semantics = (nir_io_semantics){
                                    .location = data->fs.view_index_slot,
                                    .num_slots = 1,
                                 });
+         if (vi_float)
+            layer = nir_f2u32(b, layer);
 
          nir_variable *view_index_var =
             nir_get_variable_with_location(b->shader,
                                            nir_var_shader_in,
                                            data->fs.view_index_slot,
-                                           glsl_uint_type());
+                                           vi_float ? glsl_float_type() : glsl_uint_type());
 
          view_index_var->data.interpolation = INTERP_MODE_FLAT;
       }

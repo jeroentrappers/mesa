@@ -129,6 +129,13 @@ typedef struct _pco_fs_data {
    pco_range sample_locations;
 
    gl_varying_slot view_index_slot;
+   /*
+    * apple-g4p (2026-12-15): the view index varying's component, and whether it is a flat float (u2f in the vertex
+    * program): a flat integer is split into halves by the A8 link (apple_split_int_flat), which a load added after
+    * linking (input attachment layer, pco_nir_tex.c) does not see
+    */
+   uint8_t view_index_frac;
+   bool view_index_float;
 
    struct {
       bool w; /** Whether the shader uses pos.w. */
