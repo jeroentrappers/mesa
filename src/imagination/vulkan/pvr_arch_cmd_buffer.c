@@ -2073,7 +2073,20 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          /* Configure the job view state */
          job->view_state.view[view_idx].pds_pixel_event_data_offset =
             pds_pixel_event_program.data_offset;
+         /*
+          * apple-g4p (2026-12-15): the winsys stores through the stream tail's PBE state words, not this view's pixel
+          * event program: keep each view's words (they hold its layer's address). Only the last view's were kept, so
+          * every view of a multiview render stored to the last view's layer (multiview view_mask_iteration.15:
+          * layers 0..2 empty).
+          */
+         for (unsigned k = 0; k < MIN2(emit_state.emit_count, 4); k++)
+            memcpy(job->view_state.view[view_idx].apple_pbe_cs_words[k],
+                   emit_state.pbe_cs_words[k],
+                   sizeof(job->view_state.view[view_idx].apple_pbe_cs_words[k]));
       }
+      job->view_state.apple_pbe_cs_per_view =
+         cmd_buffer->device->ws->features.frag_stream_pbe_state_tail && util_bitcount(hw_render->view_mask) > 1 &&
+         !g4p_opt(MVLASTPBE);
 
       job->z_only_render = !hw_render->eot_surface_count &&
                            !sub_cmd->frag_has_side_effects &&

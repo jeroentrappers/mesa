@@ -1295,9 +1295,13 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
     */
    if (device->ws->features.frag_stream_pbe_state_tail && job->has_pbe_cs_words0 &&
        (uint8_t *)(stream_ptr + 8) <= state->fw_stream + ARRAY_SIZE(state->fw_stream)) {
+      const bool per_view = job->view_state.apple_pbe_cs_per_view;
+      const uint32_t(*view_cs)[ROGUE_NUM_PBESTATE_STATE_WORDS] =
+         job->view_state.view[job->view_state.view_index].apple_pbe_cs_words;
+      const uint32_t *cs0 = per_view ? view_cs[0] : job->pbe_cs_words0;
       *stream_ptr++ = 0x47345000U | 3U;
-      *stream_ptr++ = job->pbe_cs_words0[0];
-      *stream_ptr++ = job->pbe_cs_words0[1];
+      *stream_ptr++ = cs0[0];
+      *stream_ptr++ = cs0[1];
       *stream_ptr++ = (job->pbe_swap_rb0 ? 1U : 0U) | (job->apple_load_usc ? 2U : 0U) | (job->apple_unstorable ? 8U : 0U) |
                       (job->pbe_wide0 ? 0x10U : 0U) | pvr_apple_out_reg_flags(job->pbe_out_reg[0]) |
                       ((uint32_t)job->pbe_format0 & 0xffffffU) << 8;
@@ -1312,8 +1316,9 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          if ((uint8_t *)(stream_ptr + 4) > state->fw_stream + ARRAY_SIZE(state->fw_stream))
             break;
          *stream_ptr++ = 0x47345000U | (3U + k);
-         *stream_ptr++ = job->pbe_cs_wordsn[k - 1][0];
-         *stream_ptr++ = job->pbe_cs_wordsn[k - 1][1];
+         const uint32_t *csk = per_view ? view_cs[k] : job->pbe_cs_wordsn[k - 1];
+         *stream_ptr++ = csk[0];
+         *stream_ptr++ = csk[1];
          *stream_ptr++ = (job->pbe_swap_rbn[k - 1] ? 1U : 0U) | (job->pbe_widen[k - 1] ? 0x10U : 0U) |
                          pvr_apple_out_reg_flags(job->pbe_out_reg[k]) |
                          ((uint32_t)job->pbe_formatn[k - 1] & 0xffffffU) << 8;

@@ -177,7 +177,15 @@ struct pvr_render_job {
          uint32_t pds_pixel_event_data_offset;
          uint64_t pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
          uint64_t pr_pds_bgnd_reg_values[ROGUE_NUM_CR_PDS_BGRND_WORDS];
+         /* apple-g4p (2026-12-15): this view's PBE state words of emits 0..3 (apple_pbe_cs_per_view) */
+         uint32_t apple_pbe_cs_words[4][ROGUE_NUM_PBESTATE_STATE_WORDS];
       } view[PVR_MAX_MULTIVIEW];
+
+      /*
+       * apple-g4p: the stream tail takes the PBE state words from view[view_index] (a render of several views:
+       * each view stores to its own layer), not pbe_cs_words0 / pbe_cs_wordsn
+       */
+      bool apple_pbe_cs_per_view : 1;
 
       /* True if pds_pixel_event_data_offset should be taken from the first
        * element of the view array. Otherwise view_index should be used.
