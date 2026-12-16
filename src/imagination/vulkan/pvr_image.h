@@ -20,6 +20,7 @@
 
 #include "pvr_common.h"
 #include "pvr_types.h"
+#include "common/pvr_apple_options.h"
 
 #define PVR_MAX_PLANE_COUNT 3
 
@@ -242,5 +243,16 @@ void pvr_image_init(struct pvr_device *device,
                     const VkImageCreateInfo *pCreateInfo,
                     struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
+
+/*
+ * 2026-12-16: the A8's render-pass load of a twiddled volume's slice (a 2D view of a 3DTWIDDLED image) samples the
+ * whole volume's 3D state at the slice's z (pvr_arch_image.c, pvr_arch_cmd_buffer.c, pvr_usc.c)
+ */
+static inline bool pvr_apple_load_3d_slice(bool apple_usc, const struct pvr_image *image, VkImageViewType view_type)
+{
+   return apple_usc && image->vk.image_type == VK_IMAGE_TYPE_3D &&
+          image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(NOTW3DSLICE) &&
+          (view_type == VK_IMAGE_VIEW_TYPE_2D || view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+}
 
 #endif /* PVR_IMAGE_H */

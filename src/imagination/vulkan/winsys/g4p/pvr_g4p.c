@@ -1710,6 +1710,13 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          default:
             break;
          }
+         /*
+          * 2026-12-16: a twiddled volume's slice: Mesa's program (a 3D sample at the slice; Apple's samples 2D). The
+          * load constants' image meta word 2 (PCO_IMAGE_META_Z_SLICE, after the 4 state dwords) is the slice's
+          * normalised z then, 0 for every other load (pvr_arch_cmd_buffer.c pvr_setup_texture_state_words).
+          */
+         if (col && !zero_bg && !g4p_opt(NOTW3DSLICE) && col[4 + 2])
+            mesa_load_fmt = true;
          if (load_usc && col && !mrtn && !mesa_load_fmt && !(dbg && strstr(dbg, "noload")) &&
              !(dbg && strstr(dbg, "mesaload"))) {
             /*

@@ -1311,8 +1311,8 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
           * apple-g4p (9.62): no unnormalised sample known on the A8: the pixel position times (1 / width,
           * 1 / height) from the image meta words (pvr_setup_texture_state_words), sampled normalised
           */
-         const bool apple_norm = pvr_apple_f16_outputs && !msaa && !addr_override &&
-                                 !(load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(rt_idx));
+         /* 2026-12-16: a twiddled volume's slice too: x, y normalised, z the slice's normalised centre (meta) */
+         const bool apple_norm = pvr_apple_f16_outputs && !msaa && !addr_override;
          nir_def *smp_coords = coords;
          /*
           * 2026-11-28: measured (tools/gl/g4pdemo, a reload after a two-target pass): the normalised sample read the

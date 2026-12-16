@@ -149,6 +149,19 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    }
 
    /*
+    * 2026-12-16: a 2D view of a twiddled 3D image (a GL layer attachment) is a 3D state of the whole volume (the
+    * packer makes 3DTWIDDLED states 3D): its slices are interleaved, so base_array_layer x layer_size (whole
+    * volumes) pointed past the image (the render-pass load: MMU fault, GLES3 fbo.color.tex3d.*: 12 crashes). The
+    * slice is the load's z (pvr_setup_texture_state_words). G4P_NOTW3DSLICE=1: off.
+    */
+   if (device->ws->features.apple_usc && image->vk.image_type == VK_IMAGE_TYPE_3D &&
+       image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(NOTW3DSLICE) &&
+       (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D || iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) {
+      info.offset = 0;
+      info.z_slice = iview->vk.base_array_layer;
+   }
+
+   /*
     * apple-g4p (9.69): 2D (array) views of linear 3D images (the A8's): slices are one level pitch x height_pitch
     * apart, not layer_size (the whole volume): the slice offset and the layer stride (the render-pass load of a 3D
     * slice read past the image: MMU fault, GLES3.1 copy_image ... texture3d)

@@ -764,6 +764,14 @@ static VkResult pvr_setup_texture_state_words(
        image->vk.image_type == VK_IMAGE_TYPE_3D) {
       descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
          fui(image_view->vk.base_array_layer);
+      /*
+       * 2026-12-16: the A8's load samples normalised (below): the slice's centre over the level's depth. Non-zero,
+       * which also tells the winsys this load is a 3D one (pvr_g4p.c: Mesa's load program, Apple's is 2D).
+       */
+      if (pvr_apple_load_3d_slice(device->ws->features.apple_usc, image, image_view->vk.view_type))
+         descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
+            fui((image_view->vk.base_array_layer + 0.5f) /
+                MAX2(u_minify(image->vk.extent.depth, image_view->vk.base_mip_level), 1));
    }
 
    pvr_csb_pack (&descriptor->sampler.words[0],

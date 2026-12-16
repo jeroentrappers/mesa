@@ -355,9 +355,12 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
       if (image->vk.samples > VK_SAMPLE_COUNT_1_BIT)
          load_op->clears_loads_state.unresolved_msaa_mask |= BITFIELD_BIT(i);
 
+      /* 2026-12-16: on the A8 only twiddled volumes: a linear one's slice view is a 2D state of the slice */
       if (rp_info->attachments[color_init->index]->vk.view_type ==
              VK_IMAGE_VIEW_TYPE_2D &&
-          image->vk.image_type == VK_IMAGE_TYPE_3D) {
+          image->vk.image_type == VK_IMAGE_TYPE_3D &&
+          (!device->ws->features.apple_usc ||
+           pvr_apple_load_3d_slice(device->ws->features.apple_usc, image, VK_IMAGE_VIEW_TYPE_2D))) {
          load_op->clears_loads_state.rt_2d_view_3d_mask |= BITFIELD_BIT(i);
       }
 
