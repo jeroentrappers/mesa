@@ -155,7 +155,7 @@
    X(SHMR4, EXP, "shared memory: the corpus words with the address in r4")                                           \
    X(SHMX4, EXP, "shared memory: the byte address")                                                                  \
    X(SMP44, EXP, "samples up to shared register 44")                                                                 \
-   X(SMPBIAS2D, EXP, "fragment 2D bias as the per-lane 0998 form (inferred)")                                        \
+   X(NOSMPBIAS2D, OFF, "fragment 2D bias in the plain sample form (drops the bias; old)")                            \
    X(SMPDBG, DEBUG, "the sample encoder's refusing line")                                                            \
    X(TAOINPLACE, EXP, "the texture address override in place")                                                       \
    X(TAP, DEBUG, "replace the outputs with hardware register n as f16")                                              \

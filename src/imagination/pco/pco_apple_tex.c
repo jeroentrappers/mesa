@@ -310,16 +310,18 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     * 0 0.25 0 0). fragment 3D / cube bias as the per-lane 09d8 (inferred:
     * 01d8 + bit 11, as 2D's 0998), default since 2026-12-03 (phone: GLES3 3D
     * / cube texture cases 78 -> 87 / 87, Vulkan 24 -> 52 / 52);
-    *   G4P_SMPBIAS2D=1: fragment 2D bias as the per-lane 0998 (the address
-    * override's bias form without W1 bit 15; the plain 0188 drops the bias:
-    * GLES3 mipmap.2d.bias). fragment 3D / cube textureGrad as 01f8
+    *   fragment 2D bias as the per-lane 0998 (the address override's bias
+    * form without W1 bit 15; the plain 0188 drops the bias: GLES3
+    * mipmap.2d.bias), default since 2026-12-16 (phone: GLES3
+    * texture.mipmap.2d.bias.nearest_nearest Fail -> Pass, 136 texture /
+    * mipmap cases otherwise unchanged); G4P_NOSMPBIAS2D=1: the plain form. fragment 3D / cube textureGrad as 01f8
     * (captured), default. G4P_SMPGRAD2D=1: 2D as 01b8 (inferred, vector u,
     * v, dPdx.x, dPdy.x, dPdx.y, dPdy.y). Off: the gradients become a level
     * (pco_nir.c), as before.
     */
    const bool fs_stage = e->shader->stage == MESA_SHADER_FRAGMENT;
    const bool xbias = fs_stage && lod == PCO_LOD_MODE_BIAS && !tao && !arr &&
-                      (cube || g4p_opt(SMPBIAS2D));
+                      (cube || !g4p_opt(NOSMPBIAS2D));
    const bool xgrad = fs_stage && lod == PCO_LOD_MODE_GRADIENTS && !tao &&
                       !arr && (cube || g4p_opt(SMPGRAD2D));
    if (cube && ((e->shader->stage != MESA_SHADER_FRAGMENT &&
