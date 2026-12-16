@@ -3559,6 +3559,32 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
    return true;
 }
 
+/* apple-g4p (2026-12-16): whether a fragment program reads a multisampled input attachment */
+static bool apple_reads_subpass_ms(nir_shader *nir)
+{
+   nir_foreach_variable_with_modes (var, nir, nir_var_uniform | nir_var_image) {
+      const struct glsl_type *t = glsl_without_array(var->type);
+      if ((glsl_type_is_image(t) || glsl_type_is_sampler(t) || glsl_type_is_texture(t)) &&
+          glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_SUBPASS_MS)
+         return true;
+   }
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+               return true;
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (nir_intrinsic_has_image_dim(intr) && nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_SUBPASS_MS)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 /*
  * apple-g4p (2026-12-15): alpha to coverage (Apple writes it from the fragment program: iOS's 3D state is the same with
  * it on or off): the first round(sat(alpha) x 4) samples are kept, the rest dropped through the coverage feedback
@@ -3956,6 +3982,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       /* a texture and a sampler both at dynamic indices: the second pass ladders the sampler in each clone */
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_dyn_deref, nir_metadata_none, NULL);
    }
+   /* 2026-12-16: before the input attachments are lowered (the per-sample decision below) */
+   const bool apple_ms_ia = ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT && apple_reads_subpass_ms(nir);
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
    NIR_PASS(_, nir, pco_nir_lower_io, data);
 
@@ -4083,11 +4111,19 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * from the hardware, pco_apple.c) and runs at the FULL rate (pvr_arch_cmd_buffer.c); gl_SampleMask is then
        * Rogue's per-sample discard and gl_SampleMaskIn this sample's bit
        */
-      const bool apple_persample = ctx->apple_usc && !internal && g4p_opt(PERSAMPLE) &&
+      /*
+       * 2026-12-16: on by default for programs that read a multisampled input attachment (subpassLoad of the running
+       * sample: renderpass formats.*.input.*.store.self_dep_*_ms read sample 0 for every sample); the global switch
+       * lost 7 GLES3.1 cases on 12-02. G4P_NOMSIAPS=1: not for those either.
+       */
+      const bool apple_persample = ctx->apple_usc && !internal &&
+                                   (g4p_opt(PERSAMPLE) || (!g4p_opt(NOMSIAPS) && apple_ms_ia)) &&
                                    (nir->info.fs.uses_sample_shading ||
-                                    nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK));
+                                    nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK) ||
+                                    apple_ms_ia);
       if (apple_persample)
          data->fs.uses.sample_shading = true;
+      data->fs.uses.apple_persample = apple_persample;
       if (ctx->apple_usc) /* single-sampled: sample / centroid at the centre */
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_sample_sysvals, nir_metadata_control_flow,
                   apple_persample ? (void *)data : NULL);

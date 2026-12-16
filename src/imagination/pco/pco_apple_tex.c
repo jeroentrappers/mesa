@@ -17,7 +17,7 @@
  */
 bool apple_is_samp_num(struct apple_enc *e, pco_ref ref)
 {
-   return e->fs && g4p_opt(PERSAMPLE) && pco_ref_is_reg(ref) &&
+   return e->fs && e->shader->data.fs.uses.apple_persample && pco_ref_is_reg(ref) &&
           pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SPEC &&
           pco_ref_get_reg_index(ref) == PCO_SR_SAMP_NUM &&
           !apple_ref_has_mods(ref);

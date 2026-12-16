@@ -153,6 +153,8 @@ typedef struct _pco_fs_data {
        * than one sample): the fragment program writes it into its coverage feedback (pco_nir_pvfio.c lower_isp_fb)
        */
       bool apple_sample_mask;
+      /* apple-g4p (2026-12-16): runs per sample (full rate), its sample index read from the hardware */
+      bool apple_persample;
       bool olchk_skip;
    } uses;
 

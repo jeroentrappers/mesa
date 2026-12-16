@@ -8804,9 +8804,9 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
     * gl_SampleMask: fs.uses.sample_shading, pco_nir.c) runs at the FULL rate, as Apple's 4x end of tile does (task
     * word 1 0x14, re/MSAA-A8.md section 3), and reads its sample from the end of tile's source (pco_apple.c)
     */
-   if (cmd_buffer->device->ws->features.apple_usc && g4p_opt(PERSAMPLE) &&
+   if (cmd_buffer->device->ws->features.apple_usc &&
        dynamic_state->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT &&
-       state->gfx_pipeline->fs_data.fs.uses.sample_shading)
+       state->gfx_pipeline->fs_data.fs.uses.apple_persample)
       doutu_src.sample_rate = ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL;
 
    ROGUE_PDSINST_DOUTU_SRC0_pack(
