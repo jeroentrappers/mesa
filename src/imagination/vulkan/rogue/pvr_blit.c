@@ -973,12 +973,18 @@ static bool apple_img_span(const struct pvr_image *img,
        vk_format_is_compressed(img->vk.format) || vk_format_is_depth_or_stencil(img->vk.format) ||
        (off.z && !is3d))
       return false;
+   /*
+    * 2026-12-15: a multisampled image keeps each pixel's samples next to each other (pvr_image.c), so its rows are
+    * samples x pitch bytes and a pixel samples x bpp (copy_and_blit resolve_image *copy_before_resolving: copies of 4x
+    * images moved a quarter of each row; the caller scales its row bytes the same way)
+    */
+   const uint32_t ns = MAX2(img->vk.samples, 1);
    out->addr = PVR_DEV_ADDR_OFFSET(img->dev_addr,
                                    plane->offset +
                                       pvr_image_subresource_offset(img, plane, sub->mipLevel,
                                                                    is3d ? (uint32_t)off.z : sub->baseArrayLayer) +
-                                      (uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp);
-   out->pitch = mip->pitch;
+                                      ((uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp) * ns);
+   out->pitch = mip->pitch * ns;
    out->layer = pvr_image_subresource_stride(img, plane, sub->mipLevel);
    return true;
 }
@@ -1078,7 +1084,8 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
           apple_img_span(src, &r->srcSubresource, r->srcOffset, &ss) &&
           apple_img_span(dst, &r->dstSubresource, r->dstOffset, &ds) &&
           apple_copy_layers(cmd_buffer, ss.addr, ss.pitch, ss.layer, ds.addr, ds.pitch, ds.layer,
-                            r->extent.width * vk_format_get_blocksize(src->vk.format), r->extent.height,
+                            r->extent.width * vk_format_get_blocksize(src->vk.format) * MAX2(src->vk.samples, 1),
+                            r->extent.height,
                             ncopy, &result)) {
          if (result != VK_SUCCESS)
             break;
