@@ -999,6 +999,11 @@ zink_init_screen_caps(struct zink_screen *screen)
       screen->info.tf_props.maxTransformFeedbackBuffers : 0;
    caps->stream_output_pause_resume =
    caps->stream_output_interleave_buffers = screen->info.have_EXT_transform_feedback;
+   /* components a separate transform feedback buffer can take: the Vulkan per-buffer data size limit (the default
+    * is the GL minimum, 4: separate captures of arrays / matrices were not supported) */
+   if (screen->info.have_EXT_transform_feedback && !getenv("ZINK_XFB_SEP4"))
+      caps->max_stream_output_separate_components =
+         MIN2(screen->info.tf_props.maxTransformFeedbackBufferDataSize / 4, 64);
 
    caps->max_texture_array_layers = screen->info.props.limits.maxImageArrayLayers;
 
