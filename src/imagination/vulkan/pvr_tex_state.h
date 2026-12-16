@@ -54,6 +54,8 @@ struct pvr_texture_state_info {
    VkImageViewType type;
    VkImageAspectFlags aspect_mask;
    bool is_cube;
+   /* apple-g4p: a depth cube view packed as a native CUBE state (pvr_image_view::apple_cube_native) */
+   bool apple_depth_cube_native;
    enum pvr_texture_state tex_state_type;
    VkExtent3D extent;
 

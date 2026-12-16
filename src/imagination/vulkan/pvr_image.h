@@ -206,6 +206,10 @@ struct pvr_image_view {
     * attachment cases.
     */
    struct pvr_image_descriptor image_state[PVR_TEXTURE_STATE_MAX_ENUM];
+   /* apple-g4p (2026-12-16): a depth cube view's native CUBE state, for samplers without compare (the sample state is
+    * the faces' 2D array, which shadow samples need) */
+   struct pvr_image_descriptor apple_cube_native;
+   bool apple_has_cube_native;
 
    /* Prepacked Sampler Words with YCbCr plane addresses */
    uint64_t sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];

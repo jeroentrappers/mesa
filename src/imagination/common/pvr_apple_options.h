@@ -72,6 +72,7 @@
    X(NODSLOADOPCLEAR, OFF, "a depth / stencil clear in a render without load ops is drawn as geometry")              \
    X(RG16SWZ, EXP, "RG16 integer views with a swizzle as the raw word, the swizzle in the shader")                   \
    X(NOMSIAPS, OFF, "no per-sample shading for programs reading multisampled input attachments")                     \
+   X(NODCNATIVE, OFF, "depth cube views: no native cube state for samplers without compare (old)")                   \
    X(NOCOVMASK, OFF, "discard drops sample 0 only (r0 = cond ^ 1), no sample mask / alpha to coverage feedback")     \
    X(NOBGRACLR, OFF, "a BGRA8 geometry clear keeps its constants in memory order")                                   \
    X(FILLSAMPLE0, OFF, "a CPU fill of a multisampled surface writes sample 0 only")                                  \

@@ -226,7 +226,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    const bool apple_native_cube = device->ws->features.apple_usc &&
                                   mem_layout == PVR_MEMLAYOUT_TWIDDLED && iview_type == VK_IMAGE_VIEW_TYPE_CUBE &&
                                   /* 2026-12-01: default (GLES3 texture.shadow.cube 11 Fail -> 2 Pass + 6 Warn) */
-                                  !vk_format_has_depth(info->format);
+                                  (!vk_format_has_depth(info->format) || info->apple_depth_cube_native);
    if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_TWIDDLED &&
        !(info->flags & PVR_TEXFLAGS_BUFFER) && !apple_native_cube &&
        (iview_type == VK_IMAGE_VIEW_TYPE_CUBE || iview_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY))

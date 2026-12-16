@@ -280,6 +280,23 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    if (result != VK_SUCCESS)
       goto err_vk_image_view_destroy;
 
+   /*
+    * apple-g4p (2026-12-16): depth cube views sample as the faces' 2D array (shadow samples take the face-layer path,
+    * pvr_arch_tex_state.c), so a plain (no compare) sample, which is native, read that state as a cube (GLES3
+    * texture.format.sized.cube.depth_component32f_pot): the native state too, chosen per combined image sampler at
+    * descriptor write (pvr_arch_descriptor_set.c). G4P_NODCNATIVE=1: off.
+    */
+   if (device->ws->features.apple_usc && info.tex_state_type == PVR_TEXTURE_STATE_SAMPLE &&
+       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE && image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+       vk_format_has_depth(info.format) && !g4p_opt(NODCNATIVE)) {
+      struct pvr_texture_state_info ninfo = info;
+      ninfo.apple_depth_cube_native = true;
+      result = pvr_arch_pack_tex_state(device, &ninfo, &iview->apple_cube_native);
+      if (result != VK_SUCCESS)
+         goto err_vk_image_view_destroy;
+      iview->apple_has_cube_native = true;
+   }
+
    /* Create an additional texture state for cube type if storage
     * usage flag is set.
     */
