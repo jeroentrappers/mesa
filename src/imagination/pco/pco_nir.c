@@ -1138,6 +1138,115 @@ static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *da
    return t == nir_type_int || t == nir_type_uint ? 32 : 0;
 }
 
+/*
+ * 2026-12-17 (apple-g4p): a break nested two or more ifs deep in a loop (GLES3 shaders.switch
+ * conditional_fall_through_2_dynamic: a switch is a loop, its "if (c == 4) break;" sits in a case's if) is
+ * mis-encoded: lanes that broke come back at the inner if's pop. The encoder handles a break whose if sits in the
+ * loop body itself, so a nested break becomes flag = true, the rest of every enclosing if body runs under
+ * if (!flag), and if (flag) break; follows the outermost if. Runs on variables (before nir_lower_vars_to_ssa), as
+ * nir_lower_returns does. G4P_NOBRKFLAG=1: off.
+ */
+struct apple_brk_state {
+   nir_builder b;
+   nir_variable *flag;
+   bool *changed; /* the shader's: also set by inner loops, whose breaks do not concern the enclosing ifs */
+};
+
+/*
+ * depth: the number of ifs between list and the innermost loop's body (0 = the body itself). Returns whether a
+ * break of that loop was turned into a store of its flag in list.
+ */
+static bool apple_brk_list(struct exec_list *list, unsigned depth, struct apple_brk_state *st);
+
+static void apple_brk_loop(nir_loop *loop, struct apple_brk_state *st)
+{
+   struct apple_brk_state inner = { .b = st->b, .changed = st->changed };
+
+   assert(!nir_loop_has_continue_construct(loop));
+   inner.flag = nir_local_variable_create(st->b.impl, glsl_bool_type(), "apple_brk");
+   if (!apple_brk_list(&loop->body, 0, &inner))
+      return;
+   *st->changed = true;
+   st->b.cursor = nir_before_cf_node(&loop->cf_node);
+   nir_store_var(&st->b, inner.flag, nir_imm_false(&st->b), 1);
+}
+
+static bool apple_brk_list(struct exec_list *list, unsigned depth, struct apple_brk_state *st)
+{
+   bool progress = false;
+
+   for (nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(list), node);
+        node && !exec_node_is_tail_sentinel(&node->node);
+        node = nir_cf_node_next(node)) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_instr *last = nir_block_last_instr(block);
+         nir_cf_list dead;
+
+         if (depth < 2 || !last || last->type != nir_instr_type_jump ||
+             nir_instr_as_jump(last)->type != nir_jump_break)
+            break;
+         nir_instr_remove(last);
+         st->b.cursor = nir_after_block(block);
+         nir_store_var(&st->b, st->flag, nir_imm_true(&st->b), 1);
+         /* anything after the break in this list was unreachable */
+         nir_cf_extract(&dead, nir_after_block(block), nir_after_cf_list(list));
+         nir_cf_delete(&dead);
+         return true;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool p = apple_brk_list(&nif->then_list, depth + 1, st);
+
+         p |= apple_brk_list(&nif->else_list, depth + 1, st);
+         if (!p)
+            break;
+         progress = true;
+         st->b.cursor = nir_after_cf_node_and_phis(node);
+         if (depth == 0) {
+            /* the loop body: a top-level conditional break, which the encoder handles */
+            nir_push_if(&st->b, nir_load_var(&st->b, st->flag));
+            nir_jump(&st->b, nir_jump_break);
+            nir_pop_if(&st->b, NULL);
+         } else {
+            /* the rest of this list runs only where no lane broke */
+            nir_if *guard = nir_push_if(&st->b, nir_inot(&st->b, nir_load_var(&st->b, st->flag)));
+            nir_cf_list rest;
+
+            nir_pop_if(&st->b, NULL);
+            nir_cf_extract(&rest, nir_after_cf_node(&guard->cf_node), nir_after_cf_list(list));
+            nir_cf_reinsert(&rest, nir_before_cf_list(&guard->then_list));
+            apple_brk_list(&guard->then_list, depth + 1, st);
+            return true;
+         }
+         break;
+      }
+      case nir_cf_node_loop:
+         apple_brk_loop(nir_cf_node_as_loop(node), st);
+         break;
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+static bool apple_lower_nested_breaks(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, nir) {
+      bool changed = false;
+      struct apple_brk_state st = { .b = nir_builder_create(impl), .changed = &changed };
+
+      /* outside any loop: no flag, and no break to lower (depth counts from the function body harmlessly) */
+      apple_brk_list(&impl->body, 0, &st);
+      progress |= nir_progress(changed, impl, nir_metadata_none);
+   }
+   return progress;
+}
+
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -1174,6 +1283,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_lower_halt_to_return);
       NIR_PASS(_, nir, nir_lower_returns);
    }
+
+   if (ctx->apple_usc && !g4p_opt(NOBRKFLAG))
+      NIR_PASS(_, nir, apple_lower_nested_breaks);
 
    NIR_PASS(_, nir, nir_lower_system_values);
 
