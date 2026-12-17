@@ -75,6 +75,7 @@
    X(NODCNATIVE, OFF, "depth cube views: no native cube state for samplers without compare (old)")                   \
    X(NORAWCONST, OFF, "raw-word integer kinds drop to the native state for a swizzle with 0 / 1 lanes (old)")        \
    X(NOTW3DSLICE, OFF, "a twiddled 3D slice's load reads offset whole volumes (old: past the image)")                \
+   X(NODSTCLAMP, OFF, "a unorm / snorm target read back from the f16 registers unclamped (old)")                     \
    X(NOCOVMASK, OFF, "discard drops sample 0 only (r0 = cond ^ 1), no sample mask / alpha to coverage feedback")     \
    X(NOBGRACLR, OFF, "a BGRA8 geometry clear keeps its constants in memory order")                                   \
    X(FILLSAMPLE0, OFF, "a CPU fill of a multisampled surface writes sample 0 only")                                  \

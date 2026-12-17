@@ -643,6 +643,21 @@ static bool lower_pfo_load(nir_builder *b,
          if (util_format_is_srgb(state->fs->output_formats[location]) && location >= FRAG_RESULT_DATA0)
             for (unsigned u = 0; u < 3; ++u) /* 9.67: stored sRGB-encoded by the shader */
                l[u] = nir_format_srgb_to_linear(b, l[u]);
+         /*
+          * 2026-12-16: the f16 registers hold what the previous draw's blend computed, unclamped (nir_lower_blend
+          * clamps its inputs; the PBE clamps only the store to memory): a unorm / snorm target read back (blending's
+          * dst, an input attachment) is clamped to its range here, as the stored value would be (GLES3 fragment_ops
+          * interaction.basic_shader.* / random.*: a 1.15 alpha blended again). G4P_NODSTCLAMP=1: off.
+          */
+         if (!g4p_opt(NODSTCLAMP) && util_format_is_unorm(format)) {
+            for (unsigned u = 0; u < nc; ++u)
+               if (desc->swizzle[u] <= PIPE_SWIZZLE_W)
+                  l[desc->swizzle[u]] = nir_fsat(b, l[desc->swizzle[u]]);
+         } else if (!g4p_opt(NODSTCLAMP) && util_format_is_snorm(format)) {
+            for (unsigned u = 0; u < nc; ++u)
+               if (desc->swizzle[u] <= PIPE_SWIZZLE_W)
+                  l[desc->swizzle[u]] = nir_fclamp(b, l[desc->swizzle[u]], nir_imm_float(b, -1.0f), nir_imm_float(b, 1.0f));
+         }
          repl = nir_vec(b, l, intr->def.num_components);
       } else {
          repl = unpack_from_format(b,
