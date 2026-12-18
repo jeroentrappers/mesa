@@ -1556,6 +1556,24 @@ stand_in:
       e.failed = true;
       goto stand_in;
    }
+   /*
+    * 2026-12-18: a workgroup with Apple's barrier (more than one task) runs only if all its tasks' registers fit at
+    * once: tasks x registers per instance (in the kick's units of 4) <= 128. Measured on the phone with G4P_CSTEMPSMIN:
+    * 4 tasks pass at 32 registers and hang (sleeping tasks wait for ones that never start) at 36; 2 tasks pass at 64,
+    * hang at 68 (GLES3.1 inter_invocation ssbo_alias_overwrite: 56 registers, 4 tasks). Refused here; the pipeline
+    * is compiled again without the barrier (pvr_arch_pipeline.c). G4P_TGBARNOBUDGET=1: not checked.
+    */
+   if (e.cs && shader->data.cs.apple_tgbar_kick && shader->data.cs.apple_tgbar_tasks > 1 &&
+       !g4p_opt(TGBARNOBUDGET)) {
+      const unsigned regs = ALIGN_POT(MAX2(shader->data.common.temps, e.max_temp), 4);
+      if (regs * shader->data.cs.apple_tgbar_tasks > 128) {
+         mesa_logw("pco/apple: barrier workgroup of %u tasks with %u registers each, over the budget of 128",
+                   shader->data.cs.apple_tgbar_tasks, regs);
+         shader->data.common.apple_tgbar_budget_refusal = true; /* the retries with fewer temporaries first */
+         e.failed = true;
+         goto stand_in;
+      }
+   }
    /* the registers the program uses, for the USC allocation */
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);
    if (g4p_opt(MINTEMPS) && shader->stage == MESA_SHADER_FRAGMENT &&

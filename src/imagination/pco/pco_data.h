@@ -274,6 +274,7 @@ typedef struct _pco_common_data {
     */
    unsigned apple_spill_group_bytes;
    bool apple_form_refusal; /* apple-g4p: refused for an instruction form fewer temporaries cannot fix (no retry) */
+   bool apple_tgbar_budget_refusal; /* apple-g4p: a barrier workgroup over the register budget (pco_apple.c) */
    bool apple_cf_scratch_refusal; /* apple-g4p: refused for want of the fragment control-flow compare pair (retried) */
    unsigned apple_pc_skip; /* apple-g4p: push-constant dwords not DMA'd (compute: the workgroup count alone) */
    void *apple_wg_ids; /* apple-g4p: compile-time only, the rebuilt workgroup IDs (pco_nir.c) */

@@ -208,15 +208,18 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
    struct pco_barrier_ctx ctx = {
       .uses_usclib = &data->common.uses.usclib,
       .cnt_seq_offset = ~0,
-      .apple = apple && g4p_opt(TGBARRIER),
    };
    /*
-    * apple-g4p (2026-12-02): G4P_TGBARRIER=1: Apple's barrier (common-store barrier word, sleep / wake); =spin: the
-    * shared-memory spin barrier of cs.diff v1 (hung the phone); unset: pco's mutex barrier (refused) as before
+    * apple-g4p (2026-12-02): Apple's barrier (common-store barrier word, sleep / wake); G4P_TGBARRIER=spin: the
+    * shared-memory spin barrier of cs.diff v1 (hung the phone); =0: pco's mutex barrier (refused), the default before
+    * 2026-12-18. Default since 2026-12-18 (iOS capture cdm-20261218: one workgroup of n per task group, KERNEL8
+    * (n - 1) << 18): GLES3.1 shared_var.work_group_size 3 -> 21 / 21 on the phone.
     */
    const char *tgb = g4p_opt(TGBARRIER);
-   ctx.apple_hw = ctx.apple && tgb && strcmp(tgb, "spin") && shader->info.stage == MESA_SHADER_COMPUTE;
-   ctx.apple = ctx.apple && tgb && !strcmp(tgb, "spin");
+   const bool tgb_off = g4p_tgbarrier_off();
+   const bool tgb_spin = tgb && !strcmp(tgb, "spin");
+   ctx.apple_hw = apple && !tgb_off && !tgb_spin && shader->info.stage == MESA_SHADER_COMPUTE;
+   ctx.apple = apple && tgb_spin;
    /*
     * 2026-12-02 (cs-v4): the barrier word is threadgroup memory, not a separate store: the phone probe (cs-v3
     * bartrace*) read and wrote the shader's own t[0] through `1516 .. 4000` and t[2] through `.. 4004` (16-bit units,

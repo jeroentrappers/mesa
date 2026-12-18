@@ -1042,6 +1042,21 @@ static VkResult pvr_compute_pipeline_compile(
                 pco_shader_data(cs)->common.apple_stub ? "still refused" : "encoded");
    }
    /*
+    * apple-g4p (2026-12-18): over the register budget of Apple's workgroup barrier (pco_apple.c): compiled again
+    * without it, as before the barrier was the default (the shared-memory clear without a barrier; a shader's own
+    * barrier refused)
+    */
+   if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
+       pco_shader_data(cs)->common.apple_tgbar_budget_refusal && !pvr_apple_tgbar_fallback) {
+      ralloc_free(shader_mem_ctx);
+      pvr_apple_tgbar_fallback = true;
+      result = pvr_compute_pipeline_compile(device, cache, pCreateInfo, allocator, compute_pipeline);
+      pvr_apple_tgbar_fallback = false;
+      mesa_loge("g4p: compute compiled again without the workgroup barrier (register budget): %s",
+                result == VK_SUCCESS ? "created" : "still refused");
+      return result;
+   }
+   /*
     * apple-g4p (2026-12-11): still refused with clamp-to-border emulations in it (their registers): compiled again
     * without them (clamp to edge in those samples, as before the emulation)
     */

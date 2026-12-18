@@ -6,6 +6,9 @@
 #ifndef PVR_APPLE_OPTIONS_H
 #define PVR_APPLE_OPTIONS_H
 
+#include <stdbool.h>
+#include <string.h>
+
 /**
  * \file pvr_apple_options.h
  *
@@ -110,10 +113,11 @@
    X(NOSHSEL, OFF, "dynamic shared-register reads use idx0 instead of a select chain")                               \
    /* --- compiler: workgroup barriers (pco_nir_sync.c) --- */                                                        \
    X(TGBARKICK, EXP, "the barrier kick form (1 or 2) whatever the shader reads")                                     \
+   X(TGBARNOBUDGET, EXP, "no register budget check for barrier workgroups (hangs past it)")                          \
    X(TGBARNORESV, EXP, "no reserved words for the barrier")                                                          \
    X(TGBARNOTAG, EXP, "the untagged barrier counter")                                                                \
    X(TGBARPROBE, EXP, "extra reads of the barrier word (probe)")                                                     \
-   X(TGBARRIER, EXP, "workgroup barrier implementation (spin: the software barrier)")                                \
+   X(TGBARRIER, OFF, "workgroup barrier: Apple's form by default; 0: none (refused), spin: the software barrier")    \
    X(TGBARSPINMAX, EXP, "bound the barrier's loops at n rounds")                                                     \
    X(TGBARSPINZERO, EXP, "zero the barrier word in the spin barrier")                                                \
    /* --- compiler: the A8 encoder (pco_apple.c) --- */                                                               \
@@ -309,5 +313,21 @@ const char *pvr_apple_option(enum pvr_apple_option opt);
 
 /** G4P_<name>'s value, or NULL: g4p_opt(WSIDBG) for G4P_WSIDBG. */
 #define g4p_opt(name) pvr_apple_option(PVR_APPLE_OPT_##name)
+
+/**
+ * Set while a compute pipeline is compiled again without Apple's workgroup barrier: its program was over the barrier's
+ * register budget (pco_apple.c, pvr_arch_pipeline.c).
+ */
+extern __thread bool pvr_apple_tgbar_fallback;
+
+/**
+ * G4P_TGBARRIER=0 (or off), or the budget fallback above: no workgroup barrier for programs past one task (the A8
+ * encoder refuses pco's).
+ */
+static inline bool g4p_tgbarrier_off(void)
+{
+   const char *t = g4p_opt(TGBARRIER);
+   return pvr_apple_tgbar_fallback || (t && (!strcmp(t, "0") || !strcmp(t, "off")));
+}
 
 #endif /* PVR_APPLE_OPTIONS_H */

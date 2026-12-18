@@ -79,6 +79,8 @@ static void read_options(void)
    }
 }
 
+__thread bool pvr_apple_tgbar_fallback;
+
 const char *pvr_apple_option(enum pvr_apple_option opt)
 {
    util_call_once(&options_once, read_options);

@@ -3835,8 +3835,8 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
  * index was honoured (shm_keep_idx). Here the program clears it itself first, as nir_zero_initialize_shared_memory
  * does (hk, radv, nvk ...): one word per lane per round.
  * Up to one task (32 lanes, which run together): the workgroup's lanes split the words, no barrier needed. Past one
- * task with a workgroup barrier available (G4P_TGBARRIER): split, then a barrier. Past one task without (the default
- * barrier is refused by the A8 encoder): every task clears all the words with its own 32 lanes, so a task never reads
+ * task with a workgroup barrier available (the default since 2026-12-18): split, then a barrier. Past one task without
+ * (G4P_TGBARRIER=0: pco's barrier, refused by the A8 encoder): every task clears all the words with its own 32 lanes, so a task never reads
  * a word another task has yet to clear (a task's own later stores can still meet another task's clearing: only a
  * barrier orders tasks). The size is known only once the shared variables are laid out (pco_lower_nir, below): the
  * loop bound is a placeholder constant patched there.
@@ -3846,7 +3846,7 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
 static unsigned apple_zero_shared_begin(nir_shader *nir, nir_load_const_instr *bounds[3])
 {
    const unsigned wg = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
-   const bool split = wg <= ROGUE_MAX_INSTANCES_PER_TASK || (g4p_opt(TGBARRIER) && !g4p_opt(SHMZERONOBAR));
+   const bool split = wg <= ROGUE_MAX_INSTANCES_PER_TASK || (!g4p_tgbarrier_off() && !g4p_opt(SHMZERONOBAR));
    const unsigned lanes = split ? wg : ROGUE_MAX_INSTANCES_PER_TASK;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
@@ -3866,7 +3866,7 @@ static unsigned apple_zero_shared_begin(nir_shader *nir, nir_load_const_instr *b
       nir_break_if(&b, nir_uge(&b, k, rounds));
       nir_def *off = nir_iadd(&b, nir_imul_imm(&b, li, 4), nir_imul_imm(&b, k, 4 * lanes));
       /* cs-v5: and not below the barrier's reserved words (patched with the size, apple_zero_bound[2]) */
-      if (g4p_opt(TGBARRIER)) {
+      if (!g4p_tgbarrier_off()) {
          nir_def *resv = nir_imm_int(&b, APPLE_SHM_ZERO_PLACEHOLDER - 1); /* distinct from the other placeholders */
          bounds[2] = nir_def_as_load_const(resv);
          nir_push_if(&b, nir_iand(&b, nir_ult(&b, off, size), nir_uge(&b, off, resv)));
