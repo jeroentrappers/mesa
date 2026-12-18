@@ -43,7 +43,17 @@ void apple_unsupported(struct apple_enc *e, const char *what, unsigned arg)
          pco_print_igrp(e->shader, e->cur_igrp);
          fflush(stdout);
       }
-   } else if (!e->failed)
+   } else if (!e->failed && g4p_opt(WSIDBG)) /* 2026-12-18: shown with G4P_WSIDBG (a refused load program ran its stand-in) */
+   {
+      mesa_loge("pco/apple: internal shader '%s': %s (%u) not encodable yet",
+                e->shader->name ? e->shader->name : "", what, arg);
+      if (e->cur_igrp) {
+         fflush(stdout);
+         pco_print_igrp(e->shader, e->cur_igrp);
+         fflush(stdout);
+      }
+   }
+   else if (!e->failed)
       mesa_logd("pco/apple: internal shader: %s (%u) not encodable yet",
                 what,
                 arg);

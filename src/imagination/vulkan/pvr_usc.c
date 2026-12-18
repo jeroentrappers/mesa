@@ -1350,6 +1350,14 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             params.coords = nir_pad_vector(&b, params.coords, 3);
             nir_def *z_slice = nir_channel(&b, tex_meta, PCO_IMAGE_META_Z_SLICE);
             params.coords = nir_vector_insert_imm(&b, params.coords, z_slice, 2);
+            /*
+             * 2026-12-18: on the A8 the three-coordinate sample is the native form (pco_nir_tex.c apple_cube): without
+             * it the encoder emitted the 2D form, which read the 3D-twiddled volume at (x, y) only: a partial render
+             * into a slice reloaded garbage around it (GLES3.1 copy_image ..._to_texture3d between formats, Zink's
+             * copy by rendering; tools/gl/g4pgl3drt). G4P_NOTW3DNATIVE=1: as before.
+             */
+            if (pvr_apple_f16_outputs && !g4p_opt(NOTW3DNATIVE))
+               params.apple_native = true;
          }
 
          nir_intrinsic_instr *smp = pco_emit_nir_smp(&b, &params);
