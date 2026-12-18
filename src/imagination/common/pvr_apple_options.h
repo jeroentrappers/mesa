@@ -225,7 +225,7 @@
    X(LAYERS, EXP, "keep the layers past the first in clears")                                                        \
    X(PBEDBG, DEBUG, "each target's subresource and address")                                                         \
    X(PBERESOLVE2, EXP, "the second PBE emit for resolves")                                                           \
-   X(PERSAMPLE, EXP, "per-sample shading")                                                                           \
+   X(NOPERSAMPLE, OFF, "no per-sample shading (except multisampled input attachments)")                            \
    X(POLYCHECK, TOOL, "check the poly kernels against the prebuilt ones")                                            \
    X(POLYCHECK_ONLY, TOOL, "check only the named poly kernel")                                                       \
    X(POLYCHECK_SPEC, TOOL, "check a specialised tessellator (mode,partitioning,points)")                             \

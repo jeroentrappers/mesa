@@ -3598,7 +3598,17 @@ static nir_def *apple_sample_pos_4x(nir_builder *b, nir_def *s)
    nir_def *sh = nir_ishl_imm(b, nir_iand_imm(b, s, 3), 2);
    nir_def *x = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, 0xa2e6), sh), 15);
    nir_def *y = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, 0xea62), sh), 15);
-   return nir_fmul_imm(b, nir_u2f32(b, nir_vec2(b, x, y)), 1.0f / 16.0f);
+   nir_def *pos = nir_fmul_imm(b, nir_u2f32(b, nir_vec2(b, x, y)), 1.0f / 16.0f);
+   /*
+    * 2026-12-18: the same program draws single-sampled targets too (instance rate, sample 0): the pixel centre there,
+    * from the fragment meta word's sample-shading bit (set for multisampled draws of such programs), for
+    * gl_SamplePosition and sample interpolation alike (GLES3.1 sample_pos.distribution.singlesample_* /
+    * default_framebuffer read (6, 2) / 16)
+    */
+   return nir_bcsel(b,
+                    nir_i2b(b, nir_ubitfield_extract_imm(b, nir_load_fs_meta_pco(b), PVR_FS_META_SAMPLE_SHADING,
+                                                         PVR_FS_META_SAMPLE_SHADING_LENGTH)),
+                    pos, nir_imm_vec2(b, 0.5f, 0.5f));
 }
 
 static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -4228,8 +4238,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * sample: renderpass formats.*.input.*.store.self_dep_*_ms read sample 0 for every sample); the global switch
        * lost 7 GLES3.1 cases on 12-02. G4P_NOMSIAPS=1: not for those either.
        */
+      /*
+       * 2026-12-18: on by default for every such program (G4P_NOPERSAMPLE=1: only the input-attachment ones): with
+       * single-sampled draws at the pixel centre (apple_sample_pos_4x) the GLES3.1 multisample list (558, 353
+       * supported) went 293 -> 322 with nothing lost; the 12-02 losses were the single-sampled positions.
+       */
       const bool apple_persample = ctx->apple_usc && !internal &&
-                                   (g4p_opt(PERSAMPLE) || (!g4p_opt(NOMSIAPS) && apple_ms_ia)) &&
+                                   (!g4p_opt(NOPERSAMPLE) || (!g4p_opt(NOMSIAPS) && apple_ms_ia)) &&
                                    (nir->info.fs.uses_sample_shading ||
                                     nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK) ||
                                     apple_ms_ia);
