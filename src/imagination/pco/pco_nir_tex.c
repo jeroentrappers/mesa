@@ -1240,6 +1240,39 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
             nir_def *fmeta = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
                                                    .component = PCO_SAMPLER_META_RSVD0);
             nir_def *linear = nir_ine_imm(b, nir_iand_imm(b, fmeta, 3), 0);
+            /*
+             * 2026-12-18: the filter of the level of detail: magnified (<= 0) the mag filter (bit 0), else the min
+             * filter (bit 1), as the 3D slices below. Either linear filtered every pixel (GLES3 shadow.2d_array
+             * nearest_mipmap_nearest.*: min nearest, mag linear). G4P_SHADOWPCFANY=1: either (old).
+             */
+            if (!g4p_opt(SHADOWPCFANY)) {
+               nir_def *lam = NULL;
+               if (tex->op == nir_texop_txl && params.lod_replace) {
+                  lam = params.lod_replace;
+               } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+                  nir_def *size0 = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                                                           nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
+                                                           nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
+                                                           nir_imm_bool(b, false), nir_imm_bool(b, false), nir_imm_int(b, 0));
+                  data->common.uses.usclib = true;
+                  nir_def *dxc[2], *dyc[2];
+                  for (unsigned a = 0; a < 2; a++) {
+                     nir_def *n = nir_u2f32(b, nir_umax(b, nir_channel(b, size0, a), nir_imm_int(b, 1)));
+                     nir_def *c = nir_channel(b, params.coords, a);
+                     dxc[a] = nir_fmul(b, nir_ddx(b, c), n);
+                     dyc[a] = nir_fmul(b, nir_ddy(b, c), n);
+                  }
+                  nir_def *dx = nir_vec(b, dxc, 2), *dy = nir_vec(b, dyc, 2);
+                  nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
+                  lam = nir_fmax(b, nir_fmul_imm(b, nir_flog2(b, rho2), 0.5f), nir_imm_float(b, -1000.0f));
+                  if (tex->op == nir_texop_txb && params.lod_bias)
+                     lam = nir_fadd(b, lam, params.lod_bias);
+               }
+               if (lam) {
+                  nir_def *bit = nir_bcsel(b, nir_fle_imm(b, lam, 0.0f), nir_imm_int(b, 1), nir_imm_int(b, 2));
+                  linear = nir_ine_imm(b, nir_iand(b, fmeta, bit), 0);
+               }
+            }
             nir_def *level = params.lod_replace
                                 ? nir_f2u32(b, nir_fmax(b, nir_fround_even(b, params.lod_replace), nir_imm_float(b, 0)))
                                 : nir_imm_int(b, 0);

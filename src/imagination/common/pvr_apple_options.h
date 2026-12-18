@@ -180,6 +180,7 @@
    X(TAP, DEBUG, "replace the outputs with hardware register n as f16")                                              \
    X(TILELD2, EXP, "the 211c tile load form")                                                                        \
    X(TILELDLATE, OFF, "the tile load at the first output read, not first (old: it overwrote a live r0)")             \
+   X(SHADOWPCFANY, OFF, "shadow PCF when the mag or the min filter is linear, whatever the level of detail (old)")   \
    X(VINUP, EXP, "relocate vertex inputs upwards")                                                                   \
    X(VSATOM, EXP, "vertex 32-bit atomics in the probe encoding")                                                     \
    X(VSMASK, EXP, "the execution mask stack in vertex programs")                                                     \
