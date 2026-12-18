@@ -603,7 +603,42 @@ static bool lower_pfo_load(nir_builder *b,
       const bool apple_packed16 = state->fs->apple && (location >= FRAG_RESULT_DATA0 || ia) && odesc &&
                                   ofmt != PIPE_FORMAT_NONE && odesc->block.bits == 16 && odesc->nr_channels >= 3 &&
                                   !util_format_is_pure_integer(ofmt);
-      if (apple_packed16) {
+      /*
+       * 2026-12-18: a pack8 target of a multi-target render (lower_pfo_store: one raw register in the format's
+       * layout) read back for blending or a colour mask (nir_lower_blend keeps masked channels from it): unpacked
+       * here. Read as f16 pairs it took two registers, the second another target's (GLES3 draw_buffers_indexed
+       * random.max_required_draw_buffers.12: RGBA8 with mask (0, 1, 1, 0), masked channels 0). G4P_NOPACK8LOAD=1: off.
+       */
+      const bool apple_pack8 = state->fs->apple && location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + 4 &&
+                               !g4p_opt(NOPACK8LOAD) && pvr_apple_mrt_pack8_fmt(ofmt) &&
+                               pvr_apple_mrt_pack8_slots(&state->fs->output_formats[FRAG_RESULT_DATA0]);
+      if (apple_pack8) {
+         nir_def *w = packed_comps[0];
+         nir_def *l[4] = { nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
+                           nir_imm_float(b, 1.0f) };
+         if (ofmt == PIPE_FORMAT_R11G11B10_FLOAT) {
+            nir_def *rgb = nir_format_unpack_11f11f10f(b, w);
+            for (unsigned u = 0; u < 3; ++u)
+               l[u] = nir_channel(b, rgb, u);
+         } else {
+            unsigned shift = 0;
+            for (unsigned i = 0; i < odesc->nr_channels; ++i) {
+               const unsigned bits = odesc->channel[i].size;
+               nir_def *field = shift ? nir_ushr(b, w, nir_imm_int(b, shift)) : w;
+               if (shift + bits < 32)
+                  field = nir_iand_imm(b, field, (1u << bits) - 1);
+               nir_def *f = nir_fmul_imm(b, nir_u2f32(b, field), 1.0f / (float)((1u << bits) - 1));
+               for (unsigned u = 0; u < 4; ++u)
+                  if (odesc->swizzle[u] == i)
+                     l[u] = f;
+               shift += bits;
+            }
+            if (util_format_is_srgb(ofmt))
+               for (unsigned u = 0; u < 3; ++u) /* stored sRGB-encoded by the shader (9.67) */
+                  l[u] = nir_format_srgb_to_linear(b, l[u]);
+         }
+         repl = nir_vec(b, l, intr->def.num_components);
+      } else if (apple_packed16) {
          /* 9.67: stored raw by the shader's packing: unorm fields of the first register (shifts / masks, no pck) */
          unsigned bits[4];
          for (unsigned i = 0; i < odesc->nr_channels; ++i)

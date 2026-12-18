@@ -1100,6 +1100,28 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
    e->emit_word = (uint16_t)(npo << 12 | 0x11c);
 }
 
+/* whether a fragment program reads its pixel outputs (blending, colour masks, framebuffer fetch) */
+static bool apple_fs_reads_pixout(pco_shader *shader)
+{
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_block_in_func (blk, f) {
+         pco_foreach_igrp_in_block (g, blk) {
+            for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); i++)
+               if (pco_ref_is_reg(g->srcs.s[i]) && pco_ref_get_reg_class(g->srcs.s[i]) == PCO_REG_CLASS_PIXOUT)
+                  return true;
+            for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++) {
+               if (!g->instrs[p])
+                  continue;
+               pco_foreach_instr_src (ps, g->instrs[p])
+                  if (pco_ref_is_reg(*ps) && pco_ref_get_reg_class(*ps) == PCO_REG_CLASS_PIXOUT)
+                     return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 /*
  * The compute register layout: the temporaries from CS_TEMPS, the frame (its
  * mask register below r32) when the program has ifs, padding, shared atomics or
@@ -1434,6 +1456,22 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    if (e.cov_reg)
       /* the coverage (G4P_FSSTGUARD=5), wait */
       EMIT(&e, 0x8104, (uint16_t)(2 * e.cov_reg), A8_WAIT(0));
+   /*
+    * 2026-12-18: the tile load (`211c 2900 0200`, the pixel position's `211c 6800` form) writes r0 too: issued at the
+    * first output read, it overwrote a live r0 with the first target's tile value (GLES3 draw_buffers_indexed
+    * random.max_implementation_draw_buffers.12; g4pglmrt MRT_VARY=1 MRT_MASK=3:0010 MRT_NONE=1). Now first, as in
+    * iOS's blend programs, but after the position / coverage reads: before them it lost 9 Vulkan renderpass
+    * self_dep_* cases (a write to r0 right after the load spoils output 0: keeping r0 in a spare register around a
+    * late load did the same). G4P_TILELDLATE=1: at the first read (old).
+    */
+   if (e.fs && !g4p_opt(TILELDLATE) && apple_fs_reads_pixout(shader)) {
+      EMIT(&e,
+           e.emit_word && !g4p_opt(TILELD2) ? (uint16_t)((e.emit_word & 0xf000) | 0x11c) : 0x211c,
+           0x2900,
+           0x0200,
+           A8_WAIT(0));
+      e.tile_loaded = true;
+   }
    if (shader->stage == MESA_SHADER_FRAGMENT && !e.pos_reg && !e.cov_reg &&
        apple_enc_varying_passthrough(&e, shader)) {
       /* done */

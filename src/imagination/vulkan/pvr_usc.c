@@ -1379,7 +1379,30 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16B16A16_SINT: bits = 16; sgn = true; break;
             default: break;
             }
-            if (pvr_apple_f16_outputs && bits && !msaa) {
+            /*
+             * 2026-12-18: RG16UI / RG16I and RGB10A2UI are sampled as their raw 32-bit word (pvr_arch_tex_state.c
+             * kinds 5..7): split into the channels here. As channel 0 alone, a load kept red only (green 0: GLES3
+             * draw_buffers_indexed random.max_implementation_draw_buffers.12, a masked RG16UI target after a load).
+             * G4P_NORAWLOAD=1: as before.
+             */
+            const bool raw_rg16 = lf == VK_FORMAT_R16G16_UINT || lf == VK_FORMAT_R16G16_SINT;
+            if (pvr_apple_f16_outputs && !msaa && !g4p_opt(NORAWLOAD) &&
+                (raw_rg16 || lf == VK_FORMAT_A2B10G10R10_UINT_PACK32)) {
+               nir_def *w = nir_channel(&b, &smp->def, 0);
+               static const unsigned rg16[2] = { 16, 16 }, rgb10a2[4] = { 10, 10, 10, 2 };
+               const unsigned *fb = raw_rg16 ? rg16 : rgb10a2, nf = raw_rg16 ? 2 : 4;
+               nir_def *ch[4];
+               for (unsigned i = 0, sh = 0; i < nf; sh += fb[i], i++) {
+                  nir_def *f = sh ? nir_ushr(&b, w, nir_imm_int(&b, sh)) : w;
+                  ch[i] = sh + fb[i] < 32 ? nir_iand_imm(&b, f, (1u << fb[i]) - 1) : f;
+                  if (lf == VK_FORMAT_R16G16_SINT) /* sign-extended: the store keeps the low 16 bits either way */
+                     ch[i] = nir_isub(&b, ch[i], nir_bcsel(&b, nir_uge_imm(&b, ch[i], 0x8000), nir_imm_int(&b, 0x10000),
+                                                          nir_imm_int(&b, 0)));
+               }
+               for (unsigned i = nf; i < 4; i++) /* the store writes chans components */
+                  ch[i] = nir_imm_int(&b, 0);
+               smp_data = nir_vec(&b, ch, chans);
+            } else if (pvr_apple_f16_outputs && bits && !msaa) {
                const float scale = (float)((1u << bits) - 1);
                nir_def *u = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, smp_data, scale), 0.5f));
                if (sgn) {

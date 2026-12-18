@@ -68,6 +68,9 @@
    X(MEMVEC16, TUNE, "memory accesses of up to 16 words instead of 4")                                               \
    X(MSPERM, EXP, "the 4x surface's sample order to try (hex)")                                                      \
    X(NOIAPACKED16, OFF, "16-bit packed input attachments are not loaded packed")                                     \
+   X(NOPACK8LOAD, OFF, "a pack8 target read back (blending, colour masks) as f16 pairs (old)")                       \
+   X(NORAWLOAD, OFF, "loads of RG16 / RGB10A2UI targets: the raw sampled word as red only (old)")                    \
+   X(NOMASK0KEEP, OFF, "a write-mask-0 target of a multi-target draw not stored back (old: register garbage)")       \
    X(NOIAFBFETCH, OFF, "an on-chip input attachment read keeps the opaque pass type")                                \
    X(MVINTVIEW, OFF, "the multiview view index varying is a flat integer (split by the A8 link), not a float")       \
    X(MVLASTPBE, OFF, "every view of a multiview render stores through the last view's PBE state words")              \
@@ -176,6 +179,7 @@
    X(TAOINPLACE, EXP, "the texture address override in place")                                                       \
    X(TAP, DEBUG, "replace the outputs with hardware register n as f16")                                              \
    X(TILELD2, EXP, "the 211c tile load form")                                                                        \
+   X(TILELDLATE, OFF, "the tile load at the first output read, not first (old: it overwrote a live r0)")             \
    X(VINUP, EXP, "relocate vertex inputs upwards")                                                                   \
    X(VSATOM, EXP, "vertex 32-bit atomics in the probe encoding")                                                     \
    X(VSMASK, EXP, "the execution mask stack in vertex programs")                                                     \

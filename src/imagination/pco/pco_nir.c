@@ -3716,6 +3716,63 @@ static bool apple_reads_subpass_ms(nir_shader *nir)
    return false;
 }
 
+/* the colour targets (bit u: FRAG_RESULT_DATA0 + u) a fragment shader stores */
+static uint32_t apple_fs_stored_targets(nir_shader *nir)
+{
+   uint32_t m = 0;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_output)
+               continue;
+            const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+            if (loc >= FRAG_RESULT_DATA0 && loc < FRAG_RESULT_DATA0 + 8)
+               m |= BITFIELD_BIT(loc - FRAG_RESULT_DATA0);
+         }
+      }
+   }
+   return m;
+}
+
+/*
+ * apple-g4p (2026-12-18): a colour target with write mask 0 loses its store in nir_lower_blend, but in a multi-target
+ * render the pixel emit still covers its output registers, which then hold whatever the program left there, not
+ * the tile's value (g4pglmrt MRT_MASK=0:0000 rg16ui r32ui rgba8: 0 0 for 5 5). Its value is read back and stored
+ * again, as a partly masked target's masked channels are. Only while another target is still stored (otherwise
+ * nothing is emitted). G4P_NOMASK0KEEP=1: off.
+ */
+static bool apple_keep_masked_targets(nir_shader *nir, const nir_lower_blend_options *opts, uint32_t stored_before)
+{
+   const uint32_t stored = apple_fs_stored_targets(nir);
+   uint32_t keep = 0;
+   for (unsigned u = 0; u < ARRAY_SIZE(opts->rt); u++)
+      if ((stored_before & BITFIELD_BIT(u)) && !(stored & BITFIELD_BIT(u)) && !opts->rt[u].colormask &&
+          opts->rt[u].format != PIPE_FORMAT_NONE)
+         keep |= BITFIELD_BIT(u);
+   if (!keep || !stored)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_block_before_jump(nir_impl_last_block(impl)));
+   u_foreach_bit (u, keep) {
+      const enum pipe_format f = opts->rt[u].format;
+      const nir_alu_type t = util_format_is_pure_sint(f)   ? nir_type_int32
+                             : util_format_is_pure_uint(f) ? nir_type_uint32
+                                                           : nir_type_float32;
+      const unsigned nc = util_format_get_nr_components(f);
+      nir_io_semantics sem = { .location = FRAG_RESULT_DATA0 + u, .num_slots = 1, .fb_fetch_output = true };
+      nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
+      nir->info.fs.uses_fbfetch_output = true;
+      nir_def *dst = nir_load_output(&b, 4, 32, nir_imm_int(&b, 0), .dest_type = t, .io_semantics = sem);
+      sem.fb_fetch_output = false;
+      nir_store_output(&b, nir_trim_vector(&b, dst, nc), nir_imm_int(&b, 0), .src_type = t,
+                       .write_mask = BITFIELD_MASK(nc), .io_semantics = sem);
+   }
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 /*
  * apple-g4p (2026-12-15): alpha to coverage (Apple writes it from the fragment program: iOS's 3D state is the same with
  * it on or off): the first round(sat(alpha) x 4) samples are kept, the rest dropped through the coverage feedback
@@ -4229,7 +4286,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (!internal && ctx->apple_usc && data->fs.uses.alpha_to_coverage && !g4p_opt(NOCOVMASK))
          NIR_PASS(_, nir, apple_lower_alpha_to_coverage);
 
+      const uint32_t stored_before = apple_fs_stored_targets(nir);
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+      if (ctx->apple_usc && !internal && !g4p_opt(NOMASK0KEEP))
+         NIR_PASS(_, nir, apple_keep_masked_targets, &data->fs.blend_opts, stored_before);
 
       nir_opt_peephole_select_options peep_opts = {
          .limit = 0,
