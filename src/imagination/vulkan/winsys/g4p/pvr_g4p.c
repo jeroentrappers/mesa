@@ -1491,7 +1491,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x69c, bgobjvals);
    w32(td, 0x3b8, 0x1f);
    w32(td, 0x3c4, 0x202);
-   w32(td, 0x3c8, ms4 ? 0x35007 : 0x1700f);
+   /* G4P_3C8=hex (probe, 2026-12-18): iOS 0x1500f with over four output registers (cap1218 mix4-*), 0x1700f else */
+   w32(td, 0x3c8, g4p_opt(3C8) ? (uint32_t)strtoul(g4p_opt(3C8), NULL, 16) : ms4 ? 0x35007 : 0x1700f);
    w32(td, 0x3cc, 0x1fc);
    w32(td, 0x678, 0x202);
    w32(td, 0x68c, 0x202);
@@ -1602,6 +1603,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                    pbe[k][2]);
       if (mrtn)
          fmt_regs = mt_regs;
+      /* G4P_EOTEMITN=n (probe, 2026-12-18): the end of tile's emit count (iOS: up to 7, cap1218 d18-mrt-mix4-144) */
+      if (g4p_opt(EOTEMITN))
+         fmt_regs = (unsigned)atoi(g4p_opt(EOTEMITN)) & 0xf;
       const uint16_t emit0 = (uint16_t)(fmt_regs << 12 | 0x11c);
       memset(pb, 0, 0x88);
       pb[0] = linear ? 0xc0002d84 : 0xc0002d81; /* r32 (9.24) */

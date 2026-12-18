@@ -133,6 +133,8 @@
    X(CSLOWMASK, EXP, "compute: the low registers to use as scratch (bit mask)")                                      \
    X(CSLOWSCALL, EXP, "compute: low scratch also in groups that own r0..r2")                                         \
    X(EMIT2, EXP, "a second pixel emit")                                                                              \
+   X(EOTEMITN, EXP, "probe: the end of tile emit's register count")                                                  \
+   X(FSEMITN, EXP, "probe: the fragment emit's register count")                                                      \
    X(FACE, EXP, "facing from special register 24")                                                                   \
    X(FACEINV, EXP, "invert the facing")                                                                              \
    X(FORMGATE, TUNE, "no retry with fewer registers after a form refusal other than tst / ld")                       \
@@ -276,6 +278,7 @@
    X(3DSLICES, EXP, "3D-twiddled transfer slices")                                                                   \
    X(TWXY, EXP, "twiddled texel addresses with x and y swapped")                                                   \
    /* --- winsys (winsys/g4p) --- */                                                                                  \
+   X(3C8, EXP, "probe: 3D +0x3c8 (hex)")                                                                             \
    X(3CC, EXP, "the 0x3cc clear format word for every format")                                                       \
    X(APPLELOADALL, EXP, "Apple's load program for every single target")                                              \
    X(BGCLAMP, DEBUG, "the background program loads at most n shared registers")                                      \

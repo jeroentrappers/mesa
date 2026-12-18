@@ -1093,6 +1093,9 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
    }
    if (g4p_opt(EMIT2))
       npo = 2;
+   /* G4P_FSEMITN=n (probe, 2026-12-18): the fragment emit's register count (iOS emits 3, 6, 7: cap1218 d18-mrt-*) */
+   if (g4p_opt(FSEMITN))
+      npo = (unsigned)atoi(g4p_opt(FSEMITN)) & 0xf;
    e->emit_word = (uint16_t)(npo << 12 | 0x11c);
 }
 
