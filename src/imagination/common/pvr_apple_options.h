@@ -203,6 +203,7 @@
    X(FMTDBG, DEBUG, "which image shapes are refused")                                                                \
    X(INT16, EXP, "shaderInt16 (16-bit integers in 32 bits)")                                                         \
    X(MRT, EXP, "any number of colour targets (bring-up)")                                                            \
+   X(MRTCLEAR1, EXP, "multi-target clears read one clear word per target (old)")                                     \
    X(MRTLOAD, EXP, "load ops of several targets through Mesa's load program")                                        \
    X(MSTWIDDLE, EXP, "multisampled images twiddled")                                                                 \
    X(NOMSAA, OFF, "one sample only")                                                                                 \
@@ -234,6 +235,7 @@
    X(LAYERS, EXP, "keep the layers past the first in clears")                                                        \
    X(PBEDBG, DEBUG, "each target's subresource and address")                                                         \
    X(PBERESOLVE2, EXP, "the second PBE emit for resolves")                                                           \
+   X(OUTREGS4, OFF, "multi-target renders in four output registers (old), not eight")                                \
    X(NOPERSAMPLE, OFF, "no per-sample shading (except multisampled input attachments)")                            \
    X(POLYCHECK, TOOL, "check the poly kernels against the prebuilt ones")                                            \
    X(POLYCHECK_ONLY, TOOL, "check only the named poly kernel")                                                       \
@@ -294,6 +296,9 @@
    X(LCY, EXP, "the line centre's y (float)")                                                                        \
    X(PB20, EXP, "the first target's first output register in the format word")                                       \
    X(PB21, EXP, "the format word's bit 21")                                                                          \
+   X(PBW100OLD, EXP, "end-of-tile format word bit 8 for two-register targets, not bits 8..9 = the index")            \
+   X(PBXK, EXP, "probe: the target G4P_PBX1 applies to")                                                             \
+   X(PBX1, EXP, "probe: bits XOR-ed into target G4P_PBXK's (1) end-of-tile format word")                             \
    X(POC, EXP, "the pixel output control word")                                                                      \
    X(RENDER_TIMEOUT, TUNE, "a render's timeout in ms (the kernel's default: 2 s)")                                   \
    X(RGB10A2UI0E, EXP, "the RGB10A2UI pack mode 0x0e")                                                               \

@@ -5496,6 +5496,9 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          }
          if (pvr_apple_mrt_ok(f, n, load))
             n = 1;
+         else if (g4p_opt(WSIDBG))
+            mesa_loge("apple-g4p: rendering refused: %u targets, formats %d %d %d %d, load %d", n, f[0], f[1],
+                      n > 2 ? f[2] : 0, n > 3 ? f[3] : 0, load);
       }
       /* 9.69: other shapes store the first target only (pvr_arch_pass.c) */
       if (n > 1)

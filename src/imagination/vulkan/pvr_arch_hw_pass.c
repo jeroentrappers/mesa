@@ -402,9 +402,9 @@ pvr_is_space_in_buffer(const struct pvr_device_info *dev_info,
                        uint32_t pixel_size,
                        bool out_regs)
 {
-   /* apple-g4p (2026-12-01): output registers capped at 4 (pvr_arch_mrt.c pvr_mrt_alloc_from_buffer) */
+   /* apple-g4p (2026-12-01): output registers capped (8 since 2026-12-18; pvr_arch_mrt.c pvr_mrt_alloc_from_buffer) */
    const uint32_t max_out_regs = out_regs && pvr_apple_f16_outputs
-                                    ? MIN2(rogue_get_max_output_regs_per_pixel(dev_info), 4u)
+                                    ? MIN2(rogue_get_max_output_regs_per_pixel(dev_info), pvr_apple_out_regs_max())
                                     : rogue_get_max_output_regs_per_pixel(dev_info);
    uint32_t alignment = 1U;
 

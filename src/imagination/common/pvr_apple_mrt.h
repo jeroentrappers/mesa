@@ -12,8 +12,17 @@
  * winsys's single-target table (pvr_g4p.c g4p_target_format()): 32-bit channels one raw register each; 8 / 16-bit
  * integers packed by the shader, one register (two for RGBA16); 2-byte packed formats one; other normalised / float
  * formats f16 pairs, one register for R / RG, two for more channels. 0: not in a multi-target render. The A8 stores
- * at most 4 registers per pixel (re/A8-GPU-MODEL.md section 12).
+ * up to 8 registers per pixel (re/A8-GPU-MODEL.md section 12; 4 was a probe artifact, pvr_apple_out_regs_max()).
  */
+/*
+ * 2026-12-18: the output registers a pixel's targets may take: 8 (probe P5: the end of tile stores from r4+ once the
+ * fragment and end-of-tile emits cover them; iOS emits up to 7, cap1218 d18-mrt-*). G4P_OUTREGS4=1: 4, as before.
+ */
+static inline unsigned pvr_apple_out_regs_max(void)
+{
+   return g4p_opt(OUTREGS4) ? 4u : 8u;
+}
+
 static inline unsigned pvr_apple_mrt_regs_pipe(enum pipe_format f)
 {
    const struct util_format_description *d = util_format_description(f);
@@ -57,7 +66,7 @@ static inline bool pvr_apple_mrt_pack8(const enum pipe_format *f, unsigned n)
       wide += r;
       packed += pvr_apple_mrt_pack8_fmt(f[i]) ? 1 : r;
    }
-   return wide > 4 && packed <= 4;
+   return wide > pvr_apple_out_regs_max() && packed <= pvr_apple_out_regs_max();
 }
 
 /*

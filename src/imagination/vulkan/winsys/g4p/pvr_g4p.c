@@ -52,6 +52,8 @@
 #include "util/log.h"
 #include "util/os_file.h"
 #include "util/format/u_format.h"
+#include "util/half_float.h"
+#include "pvr_formats.h" /* the accumulation formats of Mesa's clear words */
 #include "util/format_srgb.h"
 #include "util/u_debug_stack.h"
 #include "vk_format.h"
@@ -1069,6 +1071,8 @@ struct g4p_mrt_target {
    unsigned reg;  /* first output register */
    bool swap;     /* red / blue swapped (BGRA) */
    uint32_t slot; /* the channel selectors (0: RGBA / BGRA by swap) */
+   bool raw16;    /* a 16-bit packed format, packed by the shader (565 / 5551 / 4444) */
+   bool packed;   /* packed by the shader into one raw register in the format's layout (pack8) */
 };
 
 /* the formats a multi-target end of tile takes (their single-target words, pvr_g4p.c / 9.67) */
@@ -1078,8 +1082,62 @@ static bool g4p_mrt_format(struct g4p_mrt_target *t)
    t->word = f.word;
    t->regs = f.regs;
    t->slot = f.slot;
+   t->raw16 = f.raw16;
+   t->packed = false;
    /* every format of the single-target table (the compiler's rule: common/pvr_apple_mrt.h) */
    return f.mrt || (f.regs);
+}
+
+/*
+ * 2026-12-18: a target's clear in its output registers, from Mesa's words for it (pvr_get_hw_clear_color(): RGBA
+ * in the target's accumulation format, in RGBA order whatever the format's). The registers as the fragment shader
+ * fills them (pco_nir_pvfio.c): integers and 32-bit channels as Mesa packs them; 16-bit packed formats (565 / 5551 /
+ * 4444) and pack8 targets in the format's own layout; the others f16 pairs in RGBA order (sRGB encoded: the PBE does
+ * not encode, 9.67). The BGRA swap is the slot word's (an earlier swap here gave rgb8 red and blue swapped). Returns
+ * the registers set (0: not handled).
+ */
+static unsigned g4p_mrt_clear_regs(const struct g4p_mrt_target *t, const uint32_t *w, unsigned words, uint32_t *r)
+{
+   const enum pipe_format pf = vk_format_to_pipe_format(t->fmt);
+   const enum pvr_pbe_accum_format acc = pvr_rogue_get_pbe_accum_format(t->fmt);
+   if (pf == PIPE_FORMAT_NONE || !t->regs || t->regs > 4)
+      return 0;
+   if (util_format_is_pure_integer(pf) || acc == PVR_PBE_ACCUM_FORMAT_F32 || acc == PVR_PBE_ACCUM_FORMAT_UINT32 ||
+       acc == PVR_PBE_ACCUM_FORMAT_SINT32) {
+      if (t->regs > words)
+         return 0;
+      memcpy(r, w, 4 * t->regs);
+      return t->regs;
+   }
+   float c[4] = { 0, 0, 0, 1 };
+   const uint8_t *b8 = (const uint8_t *)w;
+   const uint16_t *b16 = (const uint16_t *)w;
+   const unsigned nc = MIN2(4, util_format_get_nr_components(pf));
+   for (unsigned i = 0; i < 4 && i < 4 * words; i++) {
+      switch (acc) {
+      case PVR_PBE_ACCUM_FORMAT_U8: c[i] = b8[i] / 255.0f; break;
+      case PVR_PBE_ACCUM_FORMAT_S8: c[i] = MAX2((int8_t)b8[i] / 127.0f, -1.0f); break;
+      case PVR_PBE_ACCUM_FORMAT_U16: if (2 * i < 4 * words) c[i] = b16[i] / 65535.0f; break;
+      case PVR_PBE_ACCUM_FORMAT_S16: if (2 * i < 4 * words) c[i] = MAX2((int16_t)b16[i] / 32767.0f, -1.0f); break;
+      case PVR_PBE_ACCUM_FORMAT_F16: if (2 * i < 4 * words) c[i] = _mesa_half_to_float(b16[i]); break;
+      default: return 0;
+      }
+   }
+   /* channels the accumulation words do not hold (Mesa sizes them by the format's components) */
+   for (unsigned i = nc; i < 4; i++)
+      c[i] = i == 3 ? 1.0f : 0.0f;
+   if (t->raw16 || t->packed) {
+      uint32_t v = 0;
+      util_format_pack_rgba(pf, &v, c, 1);
+      r[0] = v;
+      return 1;
+   }
+   if (util_format_is_srgb(pf))
+      for (unsigned i = 0; i < 3; i++)
+         c[i] = util_format_linear_to_srgb_float(c[i]);
+   r[0] = g4p_f16(c[0]) | (uint32_t)g4p_f16(c[1]) << 16;
+   r[1] = g4p_f16(c[2]) | (uint32_t)g4p_f16(c[3]) << 16;
+   return MIN2(t->regs, 2);
 }
 
 /*
@@ -1551,7 +1609,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       /* 2026-11-28: RGBA8 / BGRA8 targets as the shader's packed raw word when the f16 pairs do not fit
        * (common/pvr_apple_mrt.h, the same decision as the compiler's): RGBA8UI's word, one register */
       bool t0_packed = false;
-      if (mrtn && mt_regs > 4) {
+      if (mrtn && mt_regs > pvr_apple_out_regs_max()) {
          enum pipe_format fl[4];
          for (unsigned k = 0; k < nt; k++)
             fl[k] = vk_format_to_pipe_format(mt[k].fmt);
@@ -1561,6 +1619,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                if (pvr_apple_mrt_pack8_fmt(fl[k])) {
                   t0_packed |= k == 0;
                   mt[k].word = 0 << 16 | 8;
+                  mt[k].packed = true;
                   mt[k].regs = 1;
                   mt[k].slot = 0;
                   mt[k].swap = false;
@@ -1570,10 +1629,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             }
          }
       }
-      mrtn = mrtn && mt_regs <= 4;
+      mrtn = mrtn && mt_regs <= pvr_apple_out_regs_max();
       /*
        * 2026-12-02 (common/pvr_apple_mrt.h): each target's first output register from the render's layout (Mesa's
-       * tail flags bit 7, bits 5..6), when every target has one and they neither overlap nor pass the four: unused
+       * tail flags bit 7, bits 5..6, 2), when every target has one and they neither overlap nor pass the eight: unused
        * colour slots or targets not stored between them. Same as the cumulative registers otherwise.
        */
       if (mrtn) {
@@ -1581,8 +1640,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          bool ok = true;
          for (unsigned k = 0; ok && k < nt; k++) {
             const uint32_t fl = k ? pbe_flagsn[k - 1] : pbe_flags;
-            given[k] = (fl >> 5) & 3;
-            ok = (fl & 0x80) && given[k] + mt[k].regs <= 4 && !(used & BITFIELD_RANGE(given[k], mt[k].regs));
+            given[k] = ((fl >> 5) & 3) | ((fl >> 2) & 1) << 2; /* bit 2: the register's bit 2 (2026-12-18) */
+            ok = (fl & 0x80) && given[k] + mt[k].regs <= pvr_apple_out_regs_max() &&
+                 !(used & BITFIELD_RANGE(given[k], mt[k].regs));
             used |= ok ? BITFIELD_RANGE(given[k], mt[k].regs) : 0;
             end = MAX2(end, given[k] + mt[k].regs);
          }
@@ -1631,10 +1691,20 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          pb[18 + 4 * k] = (uint32_t)mt[k].addr;
          pb[19 + 4 * k] = (uint32_t)(mt[k].addr >> 32);
          /*
-          * bits 4..5: the target's first output register (g4pvk MRT=4: four R32F targets 4096 / 4096 each with
-          * 1 << 4, 2 << 4, 3 << 4; Apple's mrt2 RGBA8 word 0x122 is 0x100 | 2 << 4 | 2). 0x100: Apple's, kept for RGBA8.
+          * bits 4..6: the target's first output register (g4pvk MRT=4: four R32F targets 4096 / 4096 each with
+          * 1 << 4, 2 << 4, 3 << 4; Apple's mrt2 RGBA8 word 0x122 is 1 << 8 | 2 << 4 | 2, 1 its index).
           */
-         pb[20 + 4 * k] = mt[k].word | mt[k].reg << 4 | (mt[k].regs == 2 ? 0x100 : 0);
+         /*
+          * 2026-12-18: bits 8..9 are the target's index (tools/gl/g4pglmrt, every value of the field for the last
+          * target of ten layouts: only k stored right in each; the 0x100 below was k for the usual second target). A
+          * wrong one stores the first register or 16 bits only (r32ui r32ui rgba32ui: 3001 0 0 1.0), or nothing.
+          * G4P_PBW100OLD=1: 0x100 for two-register targets, as before.
+          */
+         pb[20 + 4 * k] = mt[k].word | mt[k].reg << 4 |
+                          (g4p_opt(PBW100OLD) ? (mt[k].regs == 2 ? 0x100 : 0) : k << 8);
+         /* G4P_PBX1=bits, G4P_PBXK=k (probe, 2026-12-18): bits XOR-ed into target k's (1) format word */
+         if (g4p_opt(PBX1) && k == (g4p_opt(PBXK) ? (unsigned)atoi(g4p_opt(PBXK)) : 1))
+            pb[20 + 4 * k] ^= (uint32_t)strtoul(g4p_opt(PBX1), NULL, 0);
       }
       for (unsigned k = 0; mrtn && k < nt && g4p_opt(WSIDBG); k++)
          mesa_loge("g4p: target %u: format word %08x (reg %u, %u regs, t0 packed %d)", k, pb[20 + 4 * k], mt[k].reg,
@@ -1961,12 +2031,34 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                if (fmt_regs > 1)
                   n += g4p_mov_imm(prog + n, 0x0102, g4p_f16(c4[2]) | (uint32_t)g4p_f16(c4[3]) << 16);
             }
-            if (mrtn) { /* 9.69: every target's clear (Mesa's packed words, one per target) in its output registers */
+            if (mrtn) { /* 9.69: every target's clear (Mesa's packed words) in its output registers */
                n = 0;
+               /*
+                * 2026-12-18: Mesa packs each cleared target's words one after the other, its accumulation format's
+                * size each (pvr_arch_cmd_buffer.c, pvr_get_hw_clear_color): RG32 2, RGBA32 4, RGBA8 1. Read as one
+                * word per target, every target after a wide one got the wrong words (g4pglmrt MRT_CLEAR=1 rgba8ui
+                * rg16ui rg32ui rg32i, GLES3 draw_buffers_indexed). A target with as many words as output registers
+                * takes them as they are (32-bit channels, 16-bit pairs). G4P_MRTCLEAR1=1: one word each, as before.
+                */
+               unsigned cw = 0;
                for (unsigned k = 0; k < nt; k++) {
-                  const uint32_t v = col[k];
+                  const unsigned words =
+                     g4p_opt(MRTCLEAR1) ? 1 : MAX2(1, DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(mt[k].fmt), 4));
+                  const uint32_t v = col[cw];
                   const uint16_t o = (uint16_t)(0x0100 | 2 * mt[k].reg);
-                  if (mt[k].regs == 1) { /* R32: the value (float bits or integer) */
+                  const unsigned first = cw;
+                  cw += words;
+                  uint32_t rv[4];
+                  const unsigned nr = g4p_opt(MRTCLEAR1) ? 0 : g4p_mrt_clear_regs(&mt[k], &col[first], words, rv);
+                  for (unsigned r = 0; r < nr; r++)
+                     n += g4p_mov_imm(prog + n, (uint16_t)(o + 2 * r), rv[r]);
+                  if (nr)
+                     continue;
+                  /* formats g4p_mrt_clear_regs() does not take (and G4P_MRTCLEAR1): the 9.69 forms */
+                  if (words > 1 && words == mt[k].regs) {
+                     for (unsigned r = 0; r < words; r++)
+                        n += g4p_mov_imm(prog + n, (uint16_t)(o + 2 * r), col[first + r]);
+                  } else if (mt[k].regs == 1) { /* R32: the value (float bits or integer) */
                      n += g4p_mov_imm(prog + n, o, v);
                   } else {
                      float d4[4];
@@ -2068,8 +2160,19 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          }
       }
       pixel_output_ctrl = rgba8 ? fmt_regs : 2;
+      /*
+       * 2026-12-18: over four output registers as iOS (cap1218 d18-mrt-mix4-*, 6 / 7 registers): +0x6a0 = 8 (4 below),
+       * +0x3cc = 0x3e (0x1fd), +0x3c8 = 0x1500f (0x1700f)
+       */
+      if (fmt_regs > 4) {
+         pixel_output_ctrl = 8;
+         if (!g4p_opt(3CC))
+            w32(td, 0x3cc, 0x3e);
+         if (!g4p_opt(3C8))
+            w32(td, 0x3c8, 0x1500f);
+      }
       /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */
-      if ((rgba8 && fmt_regs > 2) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
+      if ((rgba8 && fmt_regs > 2 && fmt_regs <= 4) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
          w32(td, 0x3cc, g4p_opt(3CC) ? (uint32_t)strtoul(g4p_opt(3CC), NULL, 16) : 0x1fd);
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
    } else {

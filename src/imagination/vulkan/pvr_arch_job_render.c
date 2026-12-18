@@ -898,12 +898,15 @@ static inline uint32_t pvr_frag_km_stream_pds_eot_data_addr_offset(
    return PVR_DW_TO_BYTES(offset);
 }
 
-/* apple-g4p (2026-12-02): a target's first output register for the stream tail flags (bit 7 + bits 5..6) */
+/*
+ * apple-g4p (2026-12-02): a target's first output register for the stream tail flags (bit 7 + bits 5..6, and since
+ * 2026-12-18 bit 2 as its bit 2: registers 4..7, common/pvr_apple_mrt.h pvr_apple_out_regs_max)
+ */
 static inline uint32_t pvr_apple_out_reg_flags(uint32_t reg)
 {
-   if (reg > 3)
+   if (reg > 7)
       return 0;
-   return 0x80U | reg << 5;
+   return 0x80U | (reg & 3) << 5 | (reg >> 2) << 2;
 }
 
 static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,

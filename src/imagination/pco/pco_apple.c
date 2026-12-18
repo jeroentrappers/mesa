@@ -1003,7 +1003,8 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
       }
    }
    e->fs_noout = !npo;
-   npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : 4;
+   /* 2026-12-18: past four the emit covers every register written (iOS: out.6 / out.7, cap1218 d18-mrt-mix4-*) */
+   npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : npo <= 4 ? 4 : npo;
    /*
     * Colour targets: the end of tile takes up to four (the layouts below); a
     * shader whose targets it cannot take is not encoded (its pipeline is not
@@ -1047,14 +1048,14 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
          mrt2 = false;
       mrt_reg += regs;
    }
-   if (mrt_reg > 4)
+   if (mrt_reg > pvr_apple_out_regs_max())
       mrt2 = false;
    /*
     * 2026-12-02 (common/pvr_apple_mrt.h): unused colour slots between
     * targets (or a first slot the shader does not write): any layout whose
-    * targets' registers do not overlap and fit in the four. Each target's
+    * targets' registers do not overlap and fit in the eight. Each target's
     * first register goes to the end of tile from the render's layout
-    * (bits 4..5 of its format word, pvr_g4p.c).
+    * (bits 4..6 of its format word, pvr_g4p.c).
     */
    if (ntargets > 1 && !mrt2) {
       const bool pack8 = pvr_apple_mrt_pack8_slots(
@@ -1071,7 +1072,7 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
                                   ? 1
                                   : pvr_apple_mrt_regs_pipe(f);
          const unsigned start = shader->data.fs.outputs[i].start;
-         if (!regs || start + regs > 4 || (used & BITFIELD_RANGE(start, regs)))
+         if (!regs || start + regs > pvr_apple_out_regs_max() || (used & BITFIELD_RANGE(start, regs)))
             mrt2 = false;
          else
             used |= BITFIELD_RANGE(start, regs);
