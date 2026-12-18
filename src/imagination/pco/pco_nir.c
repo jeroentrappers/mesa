@@ -2857,11 +2857,13 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
  * apple-g4p (iOS phase-B capture 2026-12-02, B3): fragment 3D / cube samples with a bias (default since 2026-12-03,
  * per-lane 09d8 inferred) or gradients (default, 01f8 captured), and 2D gradients (G4P_SMPGRAD2D=1, 01b8 inferred) left
  * as they are for the A8's own forms (pco_apple.c); otherwise made a level below, as before. No offsets (the native
- * forms have no lookup word) and no compares.
+ * forms have no lookup word) and no compares, except shadow cubes (2026-12-18: the depth cube's native state is bound
+ * with compare samplers too, the compare after the sample; G4P_NOCUBESHADOWNATIVE=1: old).
  */
 static bool apple_smp_native_lod(nir_builder *b, nir_tex_instr *tex)
 {
-   if (b->shader->info.stage != MESA_SHADER_FRAGMENT || tex->is_shadow || tex->is_array ||
+   if (b->shader->info.stage != MESA_SHADER_FRAGMENT ||
+       (tex->is_shadow && (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || g4p_opt(NOCUBESHADOWNATIVE))) || tex->is_array ||
        nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
@@ -2906,7 +2908,14 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
     * vertex too (the cube state is native for every stage): implicit / explicit level (pco_apple.c: 05e8 inferred as
     * 05a8 + bit 6, the per-lane level 0de8 measured for 3D)
     */
-   if (!tex->is_shadow && !tex->is_array &&
+   /*
+    * 2026-12-18: shadow cube samples native too (G4P_NOCUBESHADOWNATIVE=1: the old face-layer path), the compare
+    * after the (filtered) sample
+    * (pco_nir_tex.c): iOS compares in the shader as well (cap1218 d18-a8-cmp-cube, a gather form, tail 8600, not
+    * encoded yet); the depth cube's native state with compare samplers too (pvr_arch_descriptor_set.c)
+    */
+   if ((!tex->is_shadow || !g4p_opt(NOCUBESHADOWNATIVE)) &&
+       !tex->is_array &&
        ((b->shader->info.stage == MESA_SHADER_FRAGMENT &&
          (tex->op == nir_texop_tex || (tex->op == nir_texop_txl))) ||
         (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {

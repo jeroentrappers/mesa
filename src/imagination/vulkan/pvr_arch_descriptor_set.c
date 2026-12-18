@@ -127,9 +127,9 @@ write_image_sampler(const struct pvr_descriptor_set *set,
       VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
       image_sampler_desc.image =
          image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
-      /* apple-g4p: a depth cube without compare samples natively (pvr_arch_image.c) */
+      /* apple-g4p: a depth cube samples natively, with compare too (pco_nir.c apple_lower_tex_cube) */
       if (image_view->apple_has_cube_native &&
-          sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] == VK_COMPARE_OP_NEVER)
+          (sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] == VK_COMPARE_OP_NEVER || !g4p_opt(NOCUBESHADOWNATIVE)))
          image_sampler_desc.image = image_view->apple_cube_native;
 
       bool sampler_words_present = false;
