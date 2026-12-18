@@ -75,6 +75,7 @@
    X(NODCNATIVE, OFF, "depth cube views: no native cube state for samplers without compare (old)")                   \
    X(NORAWCONST, OFF, "raw-word integer kinds drop to the native state for a swizzle with 0 / 1 lanes (old)")        \
    X(NOTW3DSLICE, OFF, "a twiddled 3D slice's load reads offset whole volumes (old: past the image)")                \
+   X(S8NATIVE, OFF, "stencil-only (S8) images sampled with their own state (old: unorm values in usamplers)")      \
    X(NOTW3DNATIVE, OFF, "a twiddled 3D slice's load in the 2D sample form (old: read (x, y) only)")               \
    X(NOBRKFLAG, OFF, "a break nested two ifs deep in a loop is encoded as is (not as a flag + top-level break)")     \
    X(NODSTCLAMP, OFF, "a unorm / snorm target read back from the f16 registers unclamped (old)")                     \

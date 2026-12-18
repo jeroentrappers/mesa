@@ -124,6 +124,13 @@ static VkFormat pvr_apple_int_as_unorm(VkFormat f, uint32_t *kind)
    switch (f) {
    case VK_FORMAT_R8_UINT: *kind = 1; return VK_FORMAT_R8_UNORM;
    case VK_FORMAT_R8_SINT: *kind = 2; return VK_FORMAT_R8_UNORM;
+   /*
+    * 2026-12-18: stencil-only images too (GLES3.1 stencil_texturing.format.stencil_index8_*: usampler reads returned
+    * 1 / 255's float bits for stencil 1); D24S8 / D32S8 stencil views read right already. G4P_S8NATIVE=1: as before.
+    */
+   case VK_FORMAT_S8_UINT:
+      *kind = g4p_opt(S8NATIVE) ? 0 : 1;
+      return *kind ? VK_FORMAT_R8_UNORM : f;
    case VK_FORMAT_R8G8_UINT: *kind = 1; return VK_FORMAT_R8G8_UNORM;
    case VK_FORMAT_R8G8_SINT: *kind = 2; return VK_FORMAT_R8G8_UNORM;
    case VK_FORMAT_R8G8B8A8_UINT: *kind = 1; return VK_FORMAT_R8G8B8A8_UNORM;
@@ -299,7 +306,11 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
        * to avoid this.
        */
       word0.texformat =
-         pvr_arch_get_tex_format_aspect(apple_tex_format, info->aspect_mask);
+         pvr_arch_get_tex_format_aspect(apple_tex_format,
+                                        /* 2026-12-18: an S8 view sampled as R8 UNORM: the colour format's entry */
+                                        info->format == VK_FORMAT_S8_UINT && apple_tex_format != info->format
+                                           ? VK_IMAGE_ASPECT_COLOR_BIT
+                                           : info->aspect_mask);
 
       if (info->swap_chroma) {
          word0.texformat = pvr_chroma_swap_format(word0.texformat);
