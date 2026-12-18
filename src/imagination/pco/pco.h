@@ -56,6 +56,11 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 /* apple-g4p: temporaries taken off the register-allocation limits (thread-local), for the encoder's retry */
 extern __thread unsigned pco_apple_temp_cut;
+/*
+ * apple-g4p (2026-12-18): a compute program compiled again to fit the register budget of Apple's workgroup barrier
+ * (pco_apple.c): fewer RA temporaries, every spill in memory, the spill address below r32
+ */
+extern __thread bool pco_apple_tgbar_budget;
 extern __thread char pco_apple_refusal[96];
 /*
  * apple-g4p (2026-12-11): clamp-to-border emulations emitted in this compile (counted), and set: none emitted (a

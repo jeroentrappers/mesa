@@ -1261,8 +1261,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    bool mem_homes = false;
    const bool mem_ok = e.cs && !g4p_opt(NOMEMHOMES) && !g4p_opt(NOHOMEREUSE);
    if (shader->data.common.spilled_temps && !g4p_opt(NOHOMEREUSE)) {
-      if (mem_ok && g4p_opt(MEMHOMECAP))
-         mem_homes = true;
+      if (mem_ok && (g4p_opt(MEMHOMECAP) || pco_apple_tgbar_budget))
+         mem_homes = true; /* 2026-12-18: the barrier's budget mode: every home in memory */
       else if (!apple_map_homes(&e, shader, PCO_APPLE_MAX_HOMES, false)) {
          if (mem_ok)
             mem_homes = true;
@@ -1291,6 +1291,16 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       e.ring_base = e.nscratch;
       e.ring_blocks = MIN2(4, (APPLE_MAX_REG + 1 - 6 - e.nscratch) / 3);
       e.nscratch += 3 * e.ring_blocks;
+   }
+   /*
+    * 2026-12-18: in the barrier's budget mode the spill address takes the two registers after the RA's, below r32
+    * (the homes' place above r31 would cost the registers up to it)
+    */
+   const bool mem_low = e.cs && mem_homes && pco_apple_tgbar_budget;
+   if (mem_low) {
+      e.mem_base = e.nscratch;
+      e.nscratch += 2;
+      e.max_temp = MAX2(e.max_temp, e.nscratch);
    }
    /* scratch registers for constants: the first ones the shader does not use */
    const unsigned scratch = e.nscratch;
@@ -1331,6 +1341,8 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
                         : 0;
       if (g4p_opt(MEMHOMECAP))
          cap = MIN2(cap, (unsigned)atoi(g4p_opt(MEMHOMECAP)));
+      if (mem_low)
+         cap = 0;
       if (si->count < 2 || si->start + 1 >= 256 ||
           !apple_map_homes(&e, shader, cap, true)) {
          mesa_loge(
@@ -1340,7 +1352,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
             si->start,
             si->count);
          e.failed = true;
-      } else if (e.mem_slots) {
+      } else if (e.mem_slots && !mem_low) {
          e.mem_base = 32 + e.home_skip + e.nhomes;
          e.nhomes += 2;
          e.max_temp = MAX2(e.max_temp, e.mem_base + 2);

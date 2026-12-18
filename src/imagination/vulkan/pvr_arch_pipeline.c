@@ -1047,6 +1047,23 @@ static VkResult pvr_compute_pipeline_compile(
     * barrier refused)
     */
    if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
+       pco_shader_data(cs)->common.apple_tgbar_budget_refusal && !pco_apple_tgbar_budget &&
+       !pvr_apple_tgbar_fallback && g4p_opt(TGBARBUDGETMODE)) {
+      /*
+       * G4P_TGBARBUDGETMODE=1 (experiment): first fewer registers, the spills in memory (pco_apple_tgbar_budget).
+       * It fits the budget (inter_invocation *_alias_overwrite: 28-32 registers) but still hangs the GPU on the phone
+       * (2026-12-18; not the register count, not the shared-register load (G4P_TGBARSD=1)): memory homes with the
+       * barrier kick are suspect
+       */
+      ralloc_free(shader_mem_ctx);
+      pco_apple_tgbar_budget = true;
+      result = pvr_compute_pipeline_compile(device, cache, pCreateInfo, allocator, compute_pipeline);
+      pco_apple_tgbar_budget = false;
+      mesa_loge("g4p: compute compiled again in the barrier's register budget: %s",
+                result == VK_SUCCESS ? "created" : "refused");
+      return result;
+   }
+   if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
        pco_shader_data(cs)->common.apple_tgbar_budget_refusal && !pvr_apple_tgbar_fallback) {
       ralloc_free(shader_mem_ctx);
       pvr_apple_tgbar_fallback = true;

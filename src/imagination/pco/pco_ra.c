@@ -393,6 +393,13 @@ static void setup_spill_base(pco_shader *shader,
  * threads); a shader the A8 encoder refused is compiled again with fewer (pvr_arch_pipeline.c)
  */
 __thread unsigned pco_apple_temp_cut;
+__thread bool pco_apple_tgbar_budget;
+
+/* the RA temporaries of a compute program in the barrier's budget mode (G4P_TGBARBUDGETTEMPS=n, default 12) */
+static unsigned apple_tgbar_budget_temps(void)
+{
+   return g4p_opt(TGBARBUDGETTEMPS) ? (unsigned)atoi(g4p_opt(TGBARBUDGETTEMPS)) : 12u;
+}
 __thread unsigned pco_apple_border_emitted;
 __thread bool pco_apple_no_border;
 
@@ -1842,6 +1849,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          if (func->parent_shader->stage == MESA_SHADER_COMPUTE)
             ctx->allocable_temps =
                MIN2(ctx->allocable_temps, g4p_opt(CSTEMPS) ? (unsigned)atoi(g4p_opt(CSTEMPS)) :
+                                          pco_apple_tgbar_budget ? apple_tgbar_budget_temps() :
                                           16u - MIN2(pco_apple_temp_cut, 8u));
          ctx->spill_data = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->allocable_temps -= APPLE_RELOAD_REGS;
@@ -2490,6 +2498,7 @@ bool pco_ra(pco_shader *shader)
                            shader->stage == MESA_SHADER_FRAGMENT ? (g4p_opt(FSTEMPS) ? atoi(g4p_opt(FSTEMPS)) : 22) : /* 22 (9.64): at 18 glmark2 terrain's noise came out wrong (19 homes; cause open), exact at 22 / 24; scratch below r32 then comes from the reload temporaries when short */
                            shader->stage == MESA_SHADER_VERTEX
                               ? MAX2(10, MIN2(24, 25 - MIN2(MIN2(nvi, PCO_APPLE_VIN_KEEP), 15)))
+                              : pco_apple_tgbar_budget ? apple_tgbar_budget_temps()
                               : 24; /* selects need 6 scratch (compute: r0..r4 borrowed); the rest goes to homes */
       /* the encoder's retry (pco_apple_temp_cut, pvr_arch_pipeline.c): fewer temporaries, more scratch */
       const unsigned lim2 = pco_apple_temp_cut ? MAX2(8u, lim > pco_apple_temp_cut ? lim - pco_apple_temp_cut : 0u) : lim;

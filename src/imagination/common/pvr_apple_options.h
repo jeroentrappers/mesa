@@ -113,6 +113,8 @@
    X(NOSHSEL, OFF, "dynamic shared-register reads use idx0 instead of a select chain")                               \
    /* --- compiler: workgroup barriers (pco_nir_sync.c) --- */                                                        \
    X(TGBARKICK, EXP, "the barrier kick form (1 or 2) whatever the shader reads")                                     \
+   X(TGBARBUDGETMODE, EXP, "over the barrier budget: retry with the spills in memory first (hangs, open)")           \
+   X(TGBARBUDGETTEMPS, TUNE, "RA temporaries of barrier programs compiled for the register budget (12)")             \
    X(TGBARNOBUDGET, EXP, "no register budget check for barrier workgroups (hangs past it)")                          \
    X(TGBARNORESV, EXP, "no reserved words for the barrier")                                                          \
    X(TGBARNOTAG, EXP, "the untagged barrier counter")                                                                \
