@@ -494,6 +494,28 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       if (g4p_opt(POLYDBG))
          mesa_loge("g4p poly: index count %u patched in before the render", *cp->word);
    }
+   /* apple-g4p (2026-12-19): indirect draws, their parameters read now (struct pvr_apple_draw_patch) */
+   util_dynarray_foreach (&sub_cmd->apple_draw_patches, struct pvr_apple_draw_patch, dp) {
+      const volatile uint32_t *src = dp->src;
+      const uint32_t count = src[0], instances = src[1], first = src[2];
+      const uint32_t offset = dp->indexed ? src[3] : first; /* vertex offset / first vertex */
+      if (!count || !instances || count > (1u << 24) || instances > (1u << 16) || first > (1u << 26)) {
+         dp->list[0] = dp->link[0];
+         dp->list[1] = dp->link[1];
+      } else {
+         dp->list[0] = dp->saved[0];
+         dp->list[1] = dp->saved[1];
+         unsigned w = 1;
+         if (dp->indexed)
+            dp->list[w++] = dp->index_base + first * dp->index_stride;
+         dp->list[w++] = count;
+         dp->list[w++] = instances - 1;
+         dp->list[w++] = offset;
+      }
+      if (g4p_opt(WSIDBG))
+         mesa_loge("apple-g4p: indirect draw %u x %u from %u (offset %d) read at submission", count, instances, first,
+                   (int32_t)offset);
+   }
    __sync_synchronize();
 
    if (sub_cmd->apple_layers > 1)
@@ -544,6 +566,27 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
          mesa_logw_once("apple-g4p: a patched grid past 65536 groups was cut");
       if (g4p_opt(POLYDBG))
          mesa_loge("g4p poly: grid %u x %u x %u patched in before the pre-pass", x, y, z);
+   }
+   /* apple-g4p (2026-12-19): indirect dispatches, their counts read now (struct pvr_apple_indirect_patch) */
+   util_dynarray_foreach (&sub_cmd->apple_indirect_patches, struct pvr_apple_indirect_patch, ip) {
+      const volatile uint32_t *src = ip->src;
+      const uint32_t x = src[0], y = src[1], z = src[2];
+      if (!x || !y || !z) {
+         ip->kernel[0] = 1u << 30 | (uint32_t)(ip->next_va >> 32 & 0xff); /* STREAM_LINK0 */
+         ip->kernel[1] = (uint32_t)ip->next_va & ~3u;                      /* STREAM_LINK1 */
+      } else {
+         ip->kernel[0] = ip->k01[0];
+         ip->kernel[1] = ip->k01[1];
+         /* as a direct dispatch (pvr_compute_update_kernel_apple): the groups in one dimension */
+         ip->kernel[3] = (uint32_t)MIN2((uint64_t)x * y * z, (uint64_t)UINT32_MAX) - 1u;
+         if (ip->num_wgs) {
+            ip->num_wgs[0] = x;
+            ip->num_wgs[1] = y;
+            ip->num_wgs[2] = z;
+         }
+      }
+      if (g4p_opt(WSIDBG))
+         mesa_loge("apple-g4p: indirect dispatch %u x %u x %u read at submission", x, y, z);
    }
    __sync_synchronize();
 

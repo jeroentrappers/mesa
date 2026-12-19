@@ -183,6 +183,39 @@ struct pvr_apple_grid_patch {
 };
 
 /*
+ * apple-g4p (2026-12-19): an indirect dispatch, its group counts read at submission (the A8's jobs are synchronous: a
+ * compute shader that wrote them earlier in the command buffer has run; the dispatch is a compute job of its own).
+ * @kernel: its CDMCTRL_KERNEL0..5 words (direct form, KERNEL8 after them; the A8's grid is KERNEL3 = groups - 1, the
+ * program forms its group ID from the num-workgroups push constants), @k01: KERNEL0 / 1 as recorded, @next_va:
+ * the address of the record after the kernel. A zero count turns KERNEL0 / 1 into a stream link to @next_va (nothing
+ * runs).
+ */
+/*
+ * apple-g4p (2026-12-19): an indirect draw, its parameters read at submission (the render job runs after the compute
+ * jobs before it, which may have written them). @list: its VDMCTRL_INDEX_LIST0..4 words (LIST1 only when indexed;
+ * LIST3 and LIST4 always present), @saved: LIST0 and the word after it as recorded, @link: a stream link to the
+ * record after LIST4 (written over them for a draw of no vertices / instances). Indexed: LIST1 = @index_base +
+ * first index x @index_stride. The base instance stays the one read at record time.
+ */
+struct pvr_apple_draw_patch {
+   uint32_t *list;
+   uint32_t saved[2];
+   uint32_t link[2];
+   const uint32_t *src; /* VkDrawIndirectCommand / VkDrawIndexedIndirectCommand */
+   bool indexed;
+   uint32_t index_base;
+   uint32_t index_stride;
+};
+
+struct pvr_apple_indirect_patch {
+   uint32_t *kernel;
+   uint32_t k01[2];
+   uint64_t next_va;
+   uint32_t *num_wgs; /* NULL: the program does not read it */
+   const uint32_t *src;
+};
+
+/*
  * apple-g4p (2026-12-04, M6): tessellation + GS: before the second pre-pass is submitted, @fn reads the index count
  * the tessellator wrote (@out_draws, CPU view) and fills the TES's poly_vertex_params and the GS's
  * poly_geometry_params (@tvp / @gp, CPU views) as poly_gs_setup_indirect would, within the buffers the draw
@@ -307,6 +340,7 @@ struct pvr_sub_cmd_gfx {
     * synchronous, so the pre-pass has run)
     */
    struct util_dynarray apple_count_patches;
+   struct util_dynarray apple_draw_patches; /* struct pvr_apple_draw_patch (2026-12-19) */
    struct util_dynarray apple_layer_jobs;     /* struct pvr_apple_layer_job, one per layer */
    uint32_t apple_ri_skip, apple_ri_count;    /* the start-of-render deferred layer clears (cmd_buffer->deferred_clears) */
    bool apple_layer_pr_pbe; /* the partial render stores with the render's PBE words (no requires_frag_pr) */
@@ -350,6 +384,7 @@ struct pvr_sub_cmd_compute {
    /* apple-g4p (2026-12-04, M6): the last dispatch's CDMCTRL_KERNEL3 word, and grids patched at submission */
    uint32_t *apple_last_kernel3;
    struct util_dynarray apple_grid_patches;
+   struct util_dynarray apple_indirect_patches; /* struct pvr_apple_indirect_patch */
    struct util_dynarray apple_tessgs_fixups; /* struct pvr_apple_tessgs_fixup, run before the grid patches */
 };
 
@@ -724,6 +759,12 @@ struct pvr_cmd_buffer_state {
    uint32_t pds_compute_descriptor_data_offset;
    /* apple-g4p (2026-12-01): the dispatch's workgroup count, for the compute spill buffer (pco apple_spill_group_bytes) */
    uint64_t apple_cs_groups;
+   /*
+    * apple-g4p (2026-12-19): the next index list is patched at submission (pvr_apple_draw_patch): every word
+    * present; @apple_patch_list: where it went
+    */
+   bool apple_patch_draw;
+   uint32_t *apple_patch_list;
    /*
     * apple-g4p (2026-12-05): the tessellation heap every tessellated draw of this command buffer allocates from on
     * the GPU (poly_heap at apple_tess_heap, its memory at apple_tess_heap_mem): 0 until the first such draw

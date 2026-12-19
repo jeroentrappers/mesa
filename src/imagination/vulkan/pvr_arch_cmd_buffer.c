@@ -151,6 +151,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
          util_dynarray_fini(&sub_cmd->gfx.apple_layer_words);
          util_dynarray_fini(&sub_cmd->gfx.apple_count_patches);
+         util_dynarray_fini(&sub_cmd->gfx.apple_draw_patches);
          util_dynarray_fini(&sub_cmd->gfx.apple_layer_jobs);
          pvr_csb_finish(&sub_cmd->gfx.control_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
@@ -169,6 +170,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       case PVR_SUB_CMD_TYPE_QUERY:
          pvr_csb_finish(&sub_cmd->compute.control_stream);
          util_dynarray_fini(&sub_cmd->compute.apple_grid_patches);
+         util_dynarray_fini(&sub_cmd->compute.apple_indirect_patches);
          util_dynarray_fini(&sub_cmd->compute.apple_tessgs_fixups);
          break;
 
@@ -3345,6 +3347,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.unbound_deferred_clears = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_layer_words = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_count_patches = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.apple_draw_patches = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_layer_jobs = UTIL_DYNARRAY_INIT;
       break;
 
@@ -7919,6 +7922,68 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                     (uint32_t[]){ groupCountX, groupCountY, groupCountZ });
 }
 
+static bool state_cs_no_spill(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_compute_pipeline *cp = cmd_buffer->state.compute_pipeline;
+   return cp && !cp->cs_data.common.apple_spill_group_bytes;
+}
+
+/*
+ * apple-g4p (2026-12-19): an indirect dispatch whose group counts are read at submission (struct
+ * pvr_apple_indirect_patch): a compute job of its own, so a compute shader that wrote them earlier in the command
+ * buffer has run (the A8's jobs are synchronous). The counts read at record time were the buffer before any of the
+ * command buffer ran (GLES3.1 indirect_dispatch.gen_in_compute.*). G4P_INDIRECTREC=1: at record time, as before.
+ */
+static void pvr_apple_dispatch_indirect_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t *src)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_winsys *ws = cmd_buffer->device->ws;
+   /* a placeholder grid (6 groups) */
+   static const uint32_t grid[PVR_WORKGROUP_DIMENSIONS] = { 1, 2, 3 };
+
+   if (state->current_sub_cmd && state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+       pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+      return;
+   if (pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE) != VK_SUCCESS)
+      return;
+   struct pvr_sub_cmd_compute *sub = &state->current_sub_cmd->compute;
+   sub->apple_last_kernel3 = NULL;
+   pvr_cmd_dispatch(cmd_buffer, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, grid);
+   if (state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_COMPUTE || &state->current_sub_cmd->compute != sub)
+      return;
+
+   uint32_t *k3 = sub->apple_last_kernel3;
+   struct pvr_csb *csb = &sub->control_stream;
+   /* the A8's grid is one-dimensional (KERNEL3 = groups - 1; the program forms its group ID from the count) */
+   if (!k3 || k3[0] != 5 || k3[1] != 0 || k3[2] != 0 || (k3[-3] >> 30) != 0 || !csb->pvr_bo ||
+       (uint8_t *)(k3 - 3) < (uint8_t *)csb->start || (uint8_t *)(k3 + 4) > (uint8_t *)csb->next) {
+      mesa_logw_once("apple-g4p: an indirect dispatch's kernel words were not found: dispatched once");
+      return;
+   }
+   const struct pvr_push_constants *up = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
+   uint64_t avail = 0;
+   uint32_t *m = state->compute_pipeline->cs_data.common.apple_num_wgs && ws->ops->apple_cpu_ptr && up->dev_addr.addr
+                    ? (uint32_t *)ws->ops->apple_cpu_ptr(ws, up->dev_addr.addr, &avail)
+                    : NULL;
+   const uint64_t k0_va = csb->pvr_bo->vma->dev_addr.addr + ((uint8_t *)(k3 - 3) - (uint8_t *)csb->start);
+   const struct pvr_apple_indirect_patch ip = {
+      .kernel = k3 - 3,
+      .k01 = { k3[-3], k3[-2] },
+      .next_va = k0_va + 7 * 4,
+      .num_wgs = m && avail >= PVR_APPLE_NUM_WGS_OFFSET + 12 ? m + PVR_APPLE_NUM_WGS_OFFSET / 4 : NULL,
+      .src = src,
+   };
+   if (state->compute_pipeline->cs_data.common.apple_num_wgs && !ip.num_wgs)
+      mesa_logw_once("apple-g4p: an indirect dispatch's workgroup count push constants were not found");
+   util_dynarray_append(&sub->apple_indirect_patches, ip);
+   /* the next dispatch uploads its own push constants (these are patched at submission) */
+   struct pvr_push_constants *pc = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
+   memset(&pc->data[PVR_APPLE_NUM_WGS_OFFSET], 0xff, 12);
+   pc->dirty = true;
+   /* and runs in a job after this one */
+   pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+}
+
 void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
                                        VkBuffer _buffer,
                                        VkDeviceSize offset)
@@ -7933,6 +7998,10 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
       /* apple-g4p (9.69): the group count at record time (CmdDrawIndirect's note) */
       uint64_t avail = 0;
       const uint32_t *g = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset, &avail);
+      if (g && avail >= 12 && !g4p_opt(INDIRECTREC) && state_cs_no_spill(cmd_buffer)) {
+         pvr_apple_dispatch_indirect_patched(cmd_buffer, g);
+         return;
+      }
       if (g && avail >= 12) {
          mesa_logw_once("apple-g4p: indirect dispatches emulated with the group count at record time");
          if (g[0] && g[1] && g[2] && (uint64_t)g[0] * g[1] * g[2] <= 65535)
@@ -10403,10 +10472,10 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
 
    list_hdr.index_count_present = true;
 
-   if (instance_count > 1)
+   if (instance_count > 1 || state->apple_patch_draw)
       list_hdr.index_instance_count_present = true;
 
-   if (index_offset)
+   if (index_offset || state->apple_patch_draw)
       list_hdr.index_offset_present = true;
 
    if (state->draw_state.draw_indexed) {
@@ -10472,6 +10541,8 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    pvr_csb_clear_relocation_mark(csb);
+   if (state->apple_patch_draw && !csb->status)
+      state->apple_patch_list = (uint32_t *)csb->next - (list_hdr.index_addr_present ? 5 : 4);
 }
 
 /*
@@ -12040,6 +12111,69 @@ static const uint32_t *apple_indirect_params(struct pvr_cmd_buffer *cmd_buffer, 
    return p;
 }
 
+/*
+ * apple-g4p (2026-12-19): indirect draws with their parameters read at submission (struct pvr_apple_draw_patch): the
+ * render job runs after the compute jobs before it (the A8's jobs are synchronous), so parameters a compute shader
+ * wrote earlier in the command buffer are in memory then. Read at record time they were the buffer before any of the
+ * command buffer ran (GLES3.1 draw_indirect.compute_interop.*_compute_cmd*). Not with transform feedback or a
+ * geometry pipeline (their draws are split / emulated): those keep the record-time path. G4P_INDIRECTREC=1: every
+ * draw at record time, as before.
+ */
+static bool apple_draw_patchable(struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   return !g4p_opt(INDIRECTREC) && state->gfx_pipeline && !state->gfx_pipeline->apple_poly &&
+          !state->xfb_state.apple_active;
+}
+
+static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t *d, bool indexed)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkCommandBuffer cb = pvr_cmd_buffer_to_handle(cmd_buffer);
+
+   /* the record-time values where plausible (the base instance stays), one vertex / instance otherwise */
+   const bool ok = d[0] && d[1] && d[0] <= (1u << 24) && d[1] <= (1u << 16) && d[2] <= (1u << 26);
+   state->apple_patch_draw = true;
+   state->apple_patch_list = NULL;
+   if (indexed)
+      PVR_PER_ARCH(CmdDrawIndexed)(cb, ok ? d[0] : 1, ok ? d[1] : 1, ok ? d[2] : 0, ok ? (int32_t)d[3] : 0, d[4]);
+   else
+      PVR_PER_ARCH(CmdDraw)(cb, ok ? d[0] : 1, ok ? d[1] : 1, ok ? d[2] : 0, d[3]);
+   state->apple_patch_draw = false;
+
+   uint32_t *list = state->apple_patch_list;
+   struct pvr_sub_cmd *sub = state->current_sub_cmd;
+   if (!list || !sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+      mesa_logw_once("apple-g4p: an indirect draw's index list was not found: drawn with the record-time parameters");
+      return;
+   }
+   struct pvr_csb *csb = &sub->gfx.control_stream;
+   const unsigned nwords = indexed ? 5 : 4;
+   if (!csb->pvr_bo || (uint8_t *)list < (uint8_t *)csb->start || (uint8_t *)(list + nwords) > (uint8_t *)csb->next) {
+      mesa_logw_once("apple-g4p: an indirect draw's index list was not found: drawn with the record-time parameters");
+      return;
+   }
+   const uint64_t next_va = csb->pvr_bo->vma->dev_addr.addr + ((uint8_t *)(list + nwords) - (uint8_t *)csb->start);
+   struct pvr_apple_draw_patch dp = {
+      .list = list,
+      .saved = { list[0], list[1] },
+      .src = d,
+      .indexed = indexed,
+   };
+   pvr_csb_pack (&dp.link[0], VDMCTRL_STREAM_LINK0, link) {
+      link.link_addrmsb = PVR_DEV_ADDR(next_va);
+   }
+   pvr_csb_pack (&dp.link[1], VDMCTRL_STREAM_LINK1, link) {
+      link.link_addrlsb = PVR_DEV_ADDR(next_va);
+   }
+   if (indexed) {
+      dp.index_stride = vk_index_type_to_bytes(state->index_buffer_binding.type);
+      dp.index_base = list[1] - (ok ? d[2] : 0) * dp.index_stride;
+   }
+   util_dynarray_append(&sub->gfx.apple_draw_patches, dp);
+}
+
+
 void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
                                           VkBuffer _buffer,
                                           VkDeviceSize offset,
@@ -12063,6 +12197,12 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
       return;
 
    const uint32_t *ap = apple_indirect_params(cmd_buffer, buffer, offset);
+   if (ap && apple_draw_patchable(cmd_buffer)) {
+      for (uint32_t i = 0; i < drawCount; i++)
+         apple_draw_patched(cmd_buffer, (const uint32_t *)((const uint8_t *)ap + (size_t)i * (drawCount > 1 ? stride : 20)),
+                            true);
+      return;
+   }
    if (ap) {
       for (uint32_t i = 0; i < drawCount; i++) {
          const uint32_t *d = (const uint32_t *)((const uint8_t *)ap + (size_t)i * (drawCount > 1 ? stride : 20));
@@ -12127,6 +12267,12 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
       return;
 
    const uint32_t *ap = apple_indirect_params(cmd_buffer, buffer, offset);
+   if (ap && apple_draw_patchable(cmd_buffer)) {
+      for (uint32_t i = 0; i < drawCount; i++)
+         apple_draw_patched(cmd_buffer, (const uint32_t *)((const uint8_t *)ap + (size_t)i * (drawCount > 1 ? stride : 16)),
+                            false);
+      return;
+   }
    if (ap) {
       for (uint32_t i = 0; i < drawCount; i++) {
          const uint32_t *d = (const uint32_t *)((const uint8_t *)ap + (size_t)i * (drawCount > 1 ? stride : 16));
@@ -12637,6 +12783,7 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       /* M6: the secondary's GPU-written index counts are applied with the primary's render */
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_count_patches, &sec_sub_cmd->gfx.apple_count_patches);
+      util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_draw_patches, &sec_sub_cmd->gfx.apple_draw_patches);
 
       if (sec_sub_cmd->gfx.query_pool) {
          primary_sub_cmd->gfx.query_pool = sec_sub_cmd->gfx.query_pool;
