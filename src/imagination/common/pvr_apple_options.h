@@ -144,6 +144,8 @@
    X(NOMEMDEPTHF, OFF, "programs writing memory keep the early depth test (old; no depth feedback)")                 \
    X(ZWORDER, OFF, "fragment coefficients: Z before W when both (old; perspective varyings then refused)")           \
    X(NORG16SWZ, OFF, "RG16 integer views with a swizzle sampled unswizzled (old; the swizzle in the shader now)")    \
+   X(TEXDYNEARLY, OFF, "texture ops at a dynamic array index cloned per element before lowering (old)")              \
+   X(DYNSTATECHAIN, OFF, "dynamic-element state reads as a compare chain, not a bit tree (old)")                     \
    X(FSBASE8, EXP, "fragment registers from r8")                                                                     \
    X(FSSTGUARD, EXP, "the fragment store guard variant (default 5, 0: none)")                                        \
    X(FSSTGUARDOLDMASK, EXP, "the fragment store guard's old mask register")                                          \

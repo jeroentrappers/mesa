@@ -1539,6 +1539,9 @@ static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void 
       dsrc = &intr->src[0];
    } else if (instr->type == nir_instr_type_tex) {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
+      /* 2026-12-19: laddered after the texture lowering instead (apple_lower_dyn_smp) */
+      if (!g4p_opt(TEXDYNEARLY))
+         return false;
       /*
        * the texture's index first; 2026-11-28: then a separate sampler's (binding_model descriptorset_random
        * dynindexed: sampler arrays at a dynamic index could not move to the low slots, refused past sh60).
@@ -1582,6 +1585,128 @@ static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void 
    if (odef && res)
       nir_def_rewrite_uses(odef, res);
    nir_instr_remove(instr);
+   return true;
+}
+
+/*
+ * apple-g4p (2026-12-19): texture ops on a descriptor array at a dynamic index, after pco_nir_lower_tex: the texture
+ * lowering ran once with the dynamic element (its fix-ups: integer formats, border emulation, 3D wrap, RG16 swizzle),
+ * and only the hardware sample is laddered over the elements (its states must sit at constant shared slots); state /
+ * meta words read as data at a dynamic element become a select chain of constant-element reads. Before, the whole
+ * texture op was cloned per element (apple_lower_dyn_deref): GLES3.1 opaque_type_indexing.sampler.* vertex programs
+ * of 4 x 8 samples spilled 431..1095 values and were refused. G4P_TEXDYNEARLY=1: old.
+ */
+static bool apple_is_state_load(nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_load_tex_state_pco || intr->intrinsic == nir_intrinsic_load_smp_state_pco ||
+          intr->intrinsic == nir_intrinsic_load_tex_meta_pco || intr->intrinsic == nir_intrinsic_load_smp_meta_pco;
+}
+
+static unsigned apple_state_elems(nir_shader *nir, pco_data *data, nir_intrinsic_instr *ld)
+{
+   const unsigned set = nir_intrinsic_desc_set(ld), binding = nir_intrinsic_binding(ld);
+   if (set < ARRAY_SIZE(data->common.desc_sets) && data->common.desc_sets[set].bindings &&
+       binding < data->common.desc_sets[set].binding_count) {
+      const pco_range *r = &data->common.desc_sets[set].bindings[binding].range;
+      if (r->stride && r->count >= r->stride)
+         return r->count / r->stride;
+   }
+   return apple_desc_array_len(nir, set, binding);
+}
+
+/* a clone of the state load @ld at the constant element k */
+static nir_def *apple_state_load_at(nir_builder *b, nir_intrinsic_instr *ld, unsigned k)
+{
+   nir_def *kk = nir_imm_int(b, k); /* before the clone that uses it */
+   nir_intrinsic_instr *c = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &ld->instr));
+   nir_builder_instr_insert(b, &c->instr);
+   nir_src_rewrite(&c->src[0], kk);
+   return &c->def;
+}
+
+static bool apple_dyn_state(nir_intrinsic_instr *intr, unsigned s)
+{
+   nir_intrinsic_instr *ld = nir_src_as_intrinsic(intr->src[s]);
+   return ld && apple_is_state_load(ld) && !nir_src_is_const(ld->src[0]);
+}
+
+static nir_def *apple_smp_ladder(nir_builder *b, pco_data *data, nir_intrinsic_instr *smp, unsigned s, unsigned k,
+                                 unsigned n)
+{
+   nir_intrinsic_instr *ld = nir_src_as_intrinsic(smp->src[s]);
+   nir_def *elem = ld->src[0].ssa;
+   const bool last = k == n - 1;
+   if (!last)
+      nir_push_if(b, nir_ieq_imm(b, elem, k));
+   nir_def *st = apple_state_load_at(b, ld, k); /* before the sample that uses it */
+   nir_intrinsic_instr *c = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &smp->instr));
+   nir_builder_instr_insert(b, &c->instr);
+   nir_src_rewrite(&c->src[s], st);
+   nir_def *a = nir_intrinsic_infos[smp->intrinsic].has_dest ? &c->def : NULL;
+   /* the sampler's state at a dynamic element too: ladder it inside (s == 1 first) */
+   if (s == 1 && apple_dyn_state(c, 2)) {
+      nir_intrinsic_instr *sl = nir_src_as_intrinsic(c->src[2]);
+      const unsigned m = CLAMP(apple_state_elems(b->shader, data, sl), 1, 16);
+      nir_def *r = apple_smp_ladder(b, data, c, 2, 0, m);
+      if (a)
+         nir_def_rewrite_uses(a, r);
+      nir_instr_remove(&c->instr);
+      a = r;
+   }
+   if (last)
+      return a;
+   nir_push_else(b, NULL);
+   nir_def *o = apple_smp_ladder(b, data, smp, s, k + 1, n);
+   nir_pop_if(b, NULL);
+   return a ? nir_if_phi(b, a, o) : NULL;
+}
+
+static bool apple_lower_dyn_smp(nir_builder *b, nir_intrinsic_instr *intr, void *cb)
+{
+   pco_data *data = cb;
+   if (intr->intrinsic != nir_intrinsic_smp_pco && intr->intrinsic != nir_intrinsic_smp_raw_pco &&
+       intr->intrinsic != nir_intrinsic_smp_coeffs_pco && intr->intrinsic != nir_intrinsic_smp_write_pco)
+      return false;
+   const unsigned s = apple_dyn_state(intr, 1) ? 1 : apple_dyn_state(intr, 2) ? 2 : 0;
+   if (!s)
+      return false;
+   const unsigned n = CLAMP(apple_state_elems(b->shader, data, nir_src_as_intrinsic(intr->src[s])), 1, 16);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *r = apple_smp_ladder(b, data, intr, s, 0, n);
+   if (r)
+      nir_def_rewrite_uses(&intr->def, r);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static nir_def *apple_state_tree(nir_builder *b, nir_intrinsic_instr *ld, nir_def *elem, unsigned lo, unsigned cnt)
+{
+   if (cnt == 1)
+      return apple_state_load_at(b, ld, lo);
+   const unsigned half = 1u << (util_last_bit(cnt - 1) - 1); /* the largest power of two below cnt */
+   nir_def *a = apple_state_tree(b, ld, elem, lo, half);
+   nir_def *c = apple_state_tree(b, ld, elem, lo + half, cnt - half);
+   return nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, elem, half)), c, a);
+}
+
+/* the remaining dynamic-element state / meta reads (data: sizes, levels, kinds): a select chain */
+static bool apple_lower_dyn_state_load(nir_builder *b, nir_intrinsic_instr *intr, void *cb)
+{
+   pco_data *data = cb;
+   if (!apple_is_state_load(intr) || nir_src_is_const(intr->src[0]))
+      return false;
+   const unsigned n = CLAMP(apple_state_elems(b->shader, data, intr), 1, 16);
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *elem = intr->src[0].ssa, *res;
+   if (g4p_opt(DYNSTATECHAIN)) {
+      res = apple_state_load_at(b, intr, 0);
+      for (unsigned k = 1; k < n; k++)
+         res = nir_bcsel(b, nir_ieq_imm(b, elem, k), apple_state_load_at(b, intr, k), res);
+   } else {
+      /* a tree on the index bits, depth first: log2(n) tests instead of n - 1 compares, log2(n) values live */
+      res = apple_state_tree(b, intr, elem, 0, n);
+   }
+   nir_def_replace(&intr->def, res);
    return true;
 }
 
@@ -4308,6 +4433,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                .lower_tg4_offsets = true,
             });
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+   if (ctx->apple_usc && !g4p_opt(TEXDYNEARLY)) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_smp, nir_metadata_none, data);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_state_load, nir_metadata_control_flow, data);
+   }
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       data->fs.apple = ctx->apple_usc;
