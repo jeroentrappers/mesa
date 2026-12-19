@@ -589,17 +589,20 @@ bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    const unsigned d = apple_hw_reg(e, apple_group_src(igrp, instr->dest[0])),
                   lo = apple_hw_reg(e, ad);
    /*
-    * 2026-11-28 (G4P_FSATOM=1, probe): fragment programs, whose r0..r2 are
-    * live: the address / value in three scratch registers named by the
-    * address field (0x6000 | 2 a), the fragment bank-1 words (W0 bit 10 and
-    * the destination's bit 10 clear: as the fragment load, iOS 8110)
+    * 2026-12-19: fragment programs, whose r0..r2 are live: the address / value
+    * in three scratch registers named by the address field, the operand also in
+    * r2 (as the vertex form), the fragment bank-1 words (W0 bit 10 and the
+    * destination's bit 10 clear, as the fragment load and store) and the address
+    * word's bank 4 (0x4000 | 2 a; 6 and 8 did not operate: tools/gl/g4pvsat
+    * VA_FS=ssbo). Inside the stores' coverage guard: a task's helper / invalid
+    * lanes ran it too (+3 on a 1x1 quad, +2w on a w x w strip's diagonal).
+    * G4P_NOFSATOM=1: refused (old).
     */
-   if (e->fs && g4p_opt(FSATOM) && aop != PCO_ATOM_OP_CMPXCHG &&
+   if (e->fs && !g4p_opt(NOFSATOM) && aop != PCO_ATOM_OP_CMPXCHG &&
        aop <= PCO_ATOM_OP_XOR && d <= APPLE_MAX_REG &&
        lo + 2 <= APPLE_MAX_REG && !apple_ref_has_mods(ad)) {
       const unsigned a3 = e->nscratch;
-      /* 2026-12-19: the operand in r2, saved around the atomic (as the vertex form below) */
-      const bool r2op = !g4p_opt(VSATOMNOR2) && lo + 2 != 2;
+      const bool r2op = lo + 2 != 2;
       const bool save = r2op && d != 2;
       if (a3 + 3 + save > APPLE_MAX_REG + 1)
          return false;
@@ -608,20 +611,28 @@ bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          apple_enc_alu2(e, apple_reg_word(e, a3 + c), lo + c, lo + c, ALU_OR);
       if (save)
          apple_enc_alu2(e, apple_reg_word(e, a3 + 3), 2, 2, ALU_OR);
+      /*
+       * the old value 0 in the lanes the guard leaves out (helper / invalid lanes): they kept the destination's stale
+       * value (often the address), and a load indexed by it (Vulkan atomic_operations *_fragment: idx = atomicAdd(),
+       * then input[idx]) read a wild address and hung the 3D
+       */
+      if (d != 2 || !r2op)
+         apple_enc_mov_imm(e, apple_reg_word(e, d), 0);
       if (r2op)
          apple_enc_alu2(e, REG(2), a3 + 2, a3 + 2, ALU_OR);
+      /* the guard's own registers (a scratch pair when the prologue has none) past ours */
+      const unsigned ns = e->nscratch;
+      e->nscratch = a3 + 3 + save;
+      const bool guard = apple_fsst_guard_begin(e);
+      if (!guard && g4p_opt(WSIDBG))
+         mesa_loge("pco/apple: fragment atomic unguarded (helper lanes run it)");
       if (aop)
-         EMIT(e,
-              0x2110,
-              (uint16_t)(0x0100 | 2 * d),
-              (uint16_t)(0x6100 | 2 * a3),
-              (uint16_t)(aop << 9));
+         EMIT(e, 0x2110, (uint16_t)(0x0100 | 2 * d), (uint16_t)(0x4100 | 2 * a3), (uint16_t)(aop << 9));
       else
-         EMIT(e,
-              0x2110,
-              (uint16_t)(0x0100 | 2 * d),
-              (uint16_t)(0x6000 | 2 * a3));
+         EMIT(e, 0x2110, (uint16_t)(0x0100 | 2 * d), (uint16_t)(0x4000 | 2 * a3));
       EMIT(e, A8_WAIT(0));
+      apple_fsst_guard_end(e, guard);
+      e->nscratch = ns;
       if (save)
          apple_enc_alu2(e, REG(2), a3 + 3, a3 + 3, ALU_OR);
       return true;

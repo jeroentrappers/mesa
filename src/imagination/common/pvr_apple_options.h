@@ -141,7 +141,9 @@
    X(FACE, EXP, "facing from special register 24")                                                                   \
    X(FACEINV, EXP, "invert the facing")                                                                              \
    X(FORMGATE, TUNE, "no retry with fewer registers after a form refusal other than tst / ld")                       \
-   X(FSATOM, EXP, "fragment 32-bit atomics in the probe encoding")                                                   \
+   X(NOFSATOM, OFF, "fragment 32-bit atomics refused (old: their pipelines' draws skipped)")                         \
+   X(NOMEMDEPTHF, OFF, "programs writing memory keep the early depth test (old; no depth feedback)")                 \
+   X(ZWORDER, OFF, "fragment coefficients: Z before W when both (old; perspective varyings then refused)")           \
    X(FSBASE8, EXP, "fragment registers from r8")                                                                     \
    X(FSSTGUARD, EXP, "the fragment store guard variant (default 5, 0: none)")                                        \
    X(FSSTGUARDOLDMASK, EXP, "the fragment store guard's old mask register")                                          \

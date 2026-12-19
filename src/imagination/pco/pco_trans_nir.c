@@ -479,6 +479,27 @@ static pco_ref fs_is_single_sampled(trans_ctx *tctx)
  * \param[in] dest Instruction destination.
  * \return The translated PCO instruction.
  */
+/*
+ * apple-g4p (2026-12-19): the A8's perspective iterate takes W from coefficient set 0 (pco_apple_tex.c enc_iterate),
+ * so with both Z and W the A8 puts W first and Z in set 1 (the coefficient program in pvr_arch_pipeline.c the same):
+ * with Z first, every program reading gl_FragCoord.z (or the late depth of pco_nir_pvfio.c) with a perspective varying
+ * was refused. G4P_ZWORDER=1: Z first (old).
+ */
+static inline bool pco_apple_w_first(const pco_fs_data *fs_data)
+{
+   return fs_data->apple && fs_data->uses.z && fs_data->uses.w && !g4p_opt(ZWORDER);
+}
+
+static inline unsigned pco_fs_z_set(const pco_fs_data *fs_data)
+{
+   return pco_apple_w_first(fs_data) ? 1 : 0;
+}
+
+static inline unsigned pco_fs_w_set(const pco_fs_data *fs_data)
+{
+   return pco_apple_w_first(fs_data) ? 0 : (fs_data->uses.z ? 1 : 0);
+}
+
 static pco_instr *trans_load_input_fs(trans_ctx *tctx,
                                       nir_intrinsic_instr *intr,
                                       pco_ref dest,
@@ -569,12 +590,12 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
 
       case 2:
          assert(fs_data->uses.z);
-         component = 0;
+         component = pco_fs_z_set(fs_data);
          break;
 
       case 3:
          assert(fs_data->uses.w);
-         component = fs_data->uses.z ? 1 : 0;
+         component = pco_fs_w_set(fs_data);
          break;
 
       default:
@@ -604,8 +625,7 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    case INTERP_MODE_SMOOTH: {
       assert(fs_data->uses.w);
 
-      unsigned wcoeffs_index = fs_data->uses.z ? ROGUE_USC_COEFFICIENT_SET_SIZE
-                                               : 0;
+      unsigned wcoeffs_index = pco_fs_w_set(fs_data) * ROGUE_USC_COEFFICIENT_SET_SIZE;
 
       pco_ref wcoeffs = pco_ref_hwreg_vec(wcoeffs_index,
                                           PCO_REG_CLASS_COEFF,
@@ -669,14 +689,14 @@ trans_load_fs_coeffs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
       if (component == 2) {
          assert(fs_data->uses.z);
 
-         pco_ref zcoeffs = pco_ref_hwreg_vec(0, PCO_REG_CLASS_COEFF, chans);
+         pco_ref zcoeffs =
+            pco_ref_hwreg_vec(pco_fs_z_set(fs_data) * ROGUE_USC_COEFFICIENT_SET_SIZE, PCO_REG_CLASS_COEFF, chans);
 
          return pco_mov(&tctx->b, dest, zcoeffs, .rpt = chans);
       } else if (component == 3) {
          assert(fs_data->uses.w);
 
-         unsigned wcoeffs_index =
-            fs_data->uses.z ? ROGUE_USC_COEFFICIENT_SET_SIZE : 0;
+         unsigned wcoeffs_index = pco_fs_w_set(fs_data) * ROGUE_USC_COEFFICIENT_SET_SIZE;
 
          pco_ref wcoeffs =
             pco_ref_hwreg_vec(wcoeffs_index, PCO_REG_CLASS_COEFF, chans);

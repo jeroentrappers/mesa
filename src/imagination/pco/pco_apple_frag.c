@@ -58,7 +58,7 @@ bool apple_shader_has_fs_store(pco_shader *shader)
       pco_foreach_block_in_func (blk, f)
          pco_foreach_igrp_in_block (g, blk)
             for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++)
-               if (g->instrs[p] && g->instrs[p]->op == PCO_OP_ST)
+               if (g->instrs[p] && (g->instrs[p]->op == PCO_OP_ST || g->instrs[p]->op == PCO_OP_ATOMIC))
                   return true;
    return false;
 }

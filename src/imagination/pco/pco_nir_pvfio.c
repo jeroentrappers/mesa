@@ -1223,9 +1223,15 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
     * Apple A8: discard feedback (9.48) and depth feedback (pco_apple.c enc_depthf_group; on the phone 2026-12-02: GLES3
     * shaders.fragdepth 3 -> 15 / 17).
     */
+   /*
+    * apple-g4p (2026-12-19): and programs that write memory without early_fragment_tests, as Rogue: their depth test
+    * after the program (the interpolated depth fed back), or the hardware's early test skipped fragments whose side
+    * effects GL / Vulkan require (GLES3.1 no_early_fragment_tests_depth: 496 of 1024 ran). G4P_NOMEMDEPTHF=1: old.
+    */
    if (!shader->info.internal &&
        (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader)) ||
         (state.depth_feedback_src) ||
+        (shader->info.writes_memory && !shader->info.fs.early_fragment_tests && !g4p_opt(NOMEMDEPTHF)) ||
         (!g4p_opt(NOCOVMASK) && (state.apple_drop || fs->uses.apple_sample_mask))))
       progress |= lower_isp_fb(&b, &state);
 

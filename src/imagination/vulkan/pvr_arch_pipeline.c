@@ -1538,43 +1538,48 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
    unsigned fpu = 0;
    unsigned dest = 0;
 
-   if (fs_data->uses.z) {
-      pvr_csb_pack (&frag_coeff_program->FPU_iterators[fpu],
-                    PDSINST_DOUT_FIELDS_DOUTI_SRC,
-                    douti_src) {
-         /* TODO: define instead of sizeof(uint16_t). */
-         douti_src.f32_offset = fs_data->uses.w ? 1 * sizeof(uint16_t) : 0;
-         douti_src.f16_offset = douti_src.f32_offset;
-         douti_src.shademodel = ROGUE_PDSINST_DOUTI_SHADEMODEL_GOURUAD;
-         douti_src.size = ROGUE_PDSINST_DOUTI_SIZE_1D;
-      }
+   /* apple-g4p (2026-12-19): W first when both (pco_trans_nir.c pco_apple_w_first; G4P_ZWORDER=1: Z first) */
+   const bool w_first = fs_data->apple && fs_data->uses.z && fs_data->uses.w && !g4p_opt(ZWORDER);
+   frag_coeff_program->z_iterator = ~0u;
+   for (unsigned zw = 0; zw < 2; zw++) {
+      if ((zw == 0) != w_first) {
+         if (fs_data->uses.z) {
+            pvr_csb_pack (&frag_coeff_program->FPU_iterators[fpu],
+                          PDSINST_DOUT_FIELDS_DOUTI_SRC,
+                          douti_src) {
+               /* TODO: define instead of sizeof(uint16_t). */
+               douti_src.f32_offset = fs_data->uses.w ? 1 * sizeof(uint16_t) : 0;
+               douti_src.f16_offset = douti_src.f32_offset;
+               douti_src.shademodel = ROGUE_PDSINST_DOUTI_SHADEMODEL_GOURUAD;
+               douti_src.size = ROGUE_PDSINST_DOUTI_SIZE_1D;
+            }
 
-      frag_coeff_program->z_iterator = fpu;
-      frag_coeff_program->destination[fpu++] = dest++;
-   } else {
-      frag_coeff_program->z_iterator = ~0u;
-   }
+            frag_coeff_program->z_iterator = fpu;
+            frag_coeff_program->destination[fpu++] = dest++;
+         }
+      } else {
+         if (fs_data->uses.w) {
+            pvr_csb_pack (&frag_coeff_program->FPU_iterators[fpu],
+                          PDSINST_DOUT_FIELDS_DOUTI_SRC,
+                          douti_src) {
+               douti_src.f32_offset = 0;
+               douti_src.f16_offset = douti_src.f32_offset;
+               douti_src.shademodel = ROGUE_PDSINST_DOUTI_SHADEMODEL_GOURUAD;
+               douti_src.size = ROGUE_PDSINST_DOUTI_SIZE_1D;
+               /*
+                * apple-g4p: noperspective but no perspective inputs: the W slot from the vertex output fixed at 1.0
+                * (pco_nir.c apple_link_ones); offsets as the varyings' below (past pos.z / w)
+                */
+               if (fs_data->apple_ones_loc && vs_data->varyings[fs_data->apple_ones_loc].count) {
+                  unsigned vo = vs_data->varyings[fs_data->apple_ones_loc].start - 2 - !fs_data->uses.z;
+                  douti_src.f32_offset = vo * sizeof(uint16_t);
+                  douti_src.f16_offset = douti_src.f32_offset;
+               }
+            }
 
-   if (fs_data->uses.w) {
-      pvr_csb_pack (&frag_coeff_program->FPU_iterators[fpu],
-                    PDSINST_DOUT_FIELDS_DOUTI_SRC,
-                    douti_src) {
-         douti_src.f32_offset = 0;
-         douti_src.f16_offset = douti_src.f32_offset;
-         douti_src.shademodel = ROGUE_PDSINST_DOUTI_SHADEMODEL_GOURUAD;
-         douti_src.size = ROGUE_PDSINST_DOUTI_SIZE_1D;
-         /*
-          * apple-g4p: noperspective but no perspective inputs: the W slot from the vertex output fixed at 1.0
-          * (pco_nir.c apple_link_ones); offsets as the varyings' below (past pos.z / w)
-          */
-         if (fs_data->apple_ones_loc && vs_data->varyings[fs_data->apple_ones_loc].count) {
-            unsigned vo = vs_data->varyings[fs_data->apple_ones_loc].start - 2 - !fs_data->uses.z;
-            douti_src.f32_offset = vo * sizeof(uint16_t);
-            douti_src.f16_offset = douti_src.f32_offset;
+            frag_coeff_program->destination[fpu++] = dest++;
          }
       }
-
-      frag_coeff_program->destination[fpu++] = dest++;
    }
 
    if (fs_data->uses.pntc) {
