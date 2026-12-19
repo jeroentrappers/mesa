@@ -274,6 +274,11 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
    return progress;
 }
 
+struct apple_atomic_ctx {
+   bool *uses_usclib;
+   bool apple;
+};
+
 static bool
 lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -281,7 +286,10 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        intr->intrinsic != nir_intrinsic_global_atomic_swap_pco)
       return false;
 
-   bool *uses_usclib = cb_data;
+   const struct apple_atomic_ctx *actx = cb_data;
+   bool *uses_usclib = actx->uses_usclib;
+   /* apple-g4p (2026-12-19): the A8's lock-free lane loop (usclib sync.cl); G4P_CASMUTEX=1: pco's mutex form (old) */
+   const bool nolock = actx->apple && !g4p_opt(CASMUTEX);
 
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -299,7 +307,8 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       *uses_usclib = true;
       nir_def *emulated =
-         usclib_emu_ssbo_atomic_comp_swap(b, buffer, offset, value, value_swap);
+         nolock ? usclib_emu_ssbo_atomic_comp_swap_nolock(b, buffer, offset, value, value_swap)
+                : usclib_emu_ssbo_atomic_comp_swap(b, buffer, offset, value, value_swap);
       nir_def_rewrite_uses(&intr->def, emulated);
       nir_instr_remove(&intr->instr);
       return true;
@@ -317,7 +326,8 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    *uses_usclib = true;
 
    nir_def *emulated =
-      usclib_emu_global_atomic_comp_swap(b, addr, value, value_swap);
+      nolock ? usclib_emu_global_atomic_comp_swap_nolock(b, addr, value, value_swap)
+             : usclib_emu_global_atomic_comp_swap(b, addr, value, value_swap);
    nir_def_rewrite_uses(&intr->def, emulated);
    nir_instr_remove(&intr->instr);
    return true;
@@ -378,9 +388,10 @@ static bool lower_global_atomic_intrinsic(nir_builder *b,
  * \param[in,out] shader NIR shader.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data)
+bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data, bool apple)
 {
    bool progress = false;
+   struct apple_atomic_ctx actx = { .uses_usclib = &data->common.uses.usclib, .apple = apple };
 
    progress |= nir_shader_intrinsics_pass(shader,
                                           lower_global_atomic_intrinsic,
@@ -389,7 +400,7 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data)
    progress |= nir_shader_intrinsics_pass(shader,
                                           lower_usclib_atomic,
                                           nir_metadata_none,
-                                          &data->common.uses.usclib);
+                                          &actx);
 
    return progress;
 }

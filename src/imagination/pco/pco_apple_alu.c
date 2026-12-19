@@ -178,6 +178,16 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
       return true;
    }
    /*
+    * 2026-12-19: the lane index (pco's INST_NUM: usclib's lane-serialised atomics, subgroup invocation IDs) is
+    * special 16, read as the facing's special 24 below: the iOS corpus kernel mem.atomic_cas loops i over 0..31 and
+    * runs the lanes where `1181 0d21 0110 a1bd 0070` (i == special 16) holds. G4P_NOLANEID=1: refused (old).
+    */
+   if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_SPEC && pco_ref_get_reg_index(src) == PCO_SR_INST_NUM &&
+       !g4p_opt(NOLANEID) && (dst & 0xff) / 2 <= APPLE_MAX_REG) {
+      EMIT(e, 0x0198, dst, 0x0121, 0x0110, A8_MOV_TAIL);
+      return true;
+   }
+   /*
     * 2026-12-02 (experiment, G4P_FACE=1): the facing (pco's sr44 FACE_ORIENT,
     * read as "counter-clockwise" by lower_front_face). Apple's A9 reads two
     * specials with one move form, the shaded sample (index 12, our

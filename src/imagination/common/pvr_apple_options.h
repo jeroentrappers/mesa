@@ -182,6 +182,8 @@
    X(TILELDLATE, OFF, "the tile load at the first output read, not first (old: it overwrote a live r0)")             \
    X(SHADOWPCFANY, OFF, "shadow PCF when the mag or the min filter is linear, whatever the level of detail (old)")   \
    X(ATOM2DTWIDDLE, OFF, "plain 2D image atomics at the twiddled offset (old; A8 storage images are linear)")        \
+   X(CASMUTEX, OFF, "device compare-and-swap through the pco mutex (old: refused on the A8)")                        \
+   X(NOLANEID, OFF, "no lane index (special 16) move: programs reading INST_NUM refused (old)")                      \
    X(VINUP, EXP, "relocate vertex inputs upwards")                                                                   \
    X(VSATOM, EXP, "vertex 32-bit atomics in the probe encoding")                                                     \
    X(VSMASK, EXP, "the execution mask stack in vertex programs")                                                     \

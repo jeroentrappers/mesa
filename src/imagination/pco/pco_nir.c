@@ -4269,7 +4269,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_txf, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
-   NIR_PASS(_, nir, pco_nir_lower_atomics, data);
+   NIR_PASS(_, nir, pco_nir_lower_atomics, data, ctx->apple_usc);
    NIR_PASS(_,
             nir,
             nir_lower_tex,

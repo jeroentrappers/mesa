@@ -55,6 +55,47 @@ usclib_emu_global_atomic_comp_swap(uint2 addr, uint compare, uint data)
    return result;
 }
 
+/*
+ * apple-g4p (2026-12-19): the A8 has no pco mutexes (its encoder refused the ATOMIC_EMU lock, so every program with a
+ * device compare-and-swap was refused: GLES3.1 ssbo.atomic.compswap.*, image_load_store.*.atomic.comp_swap_*).
+ * Apple's own A8 form (iOS corpus mem.atomic_cas) is this lane-serialised loop without a lock.
+ */
+#define usclib_foreach_instance_nolock()                                                                                   \
+   for (uint __u = 0; __u < ROGUE_MAX_INSTANCES_PER_TASK; ++__u)                                                           \
+      if (__u == nir_load_instance_num_pco())
+
+uint32_t
+usclib_emu_ssbo_atomic_comp_swap_nolock(uint2 ssbo_buffer, uint ssbo_offset, uint compare, uint data)
+{
+   uint32_t result;
+
+   usclib_foreach_instance_nolock() {
+      uint32_t pre_val = nir_load_ssbo(ssbo_buffer, ssbo_offset, ACCESS_COHERENT, 4, 0, 0);
+      result = pre_val;
+
+      uint32_t post_val = (pre_val == compare) ? data : pre_val;
+      nir_store_ssbo(post_val, ssbo_buffer, ssbo_offset, 0x1, ACCESS_COHERENT, 4, 0, 0);
+   }
+
+   return result;
+}
+
+uint32_t
+usclib_emu_global_atomic_comp_swap_nolock(uint2 addr, uint compare, uint data)
+{
+   uint32_t result;
+
+   usclib_foreach_instance_nolock() {
+      uint32_t pre_val = nir_dma_ld_pco(1, addr);
+      result = pre_val;
+
+      uint32_t post_val = (pre_val == compare) ? data : pre_val;
+      nir_dma_st_pco(false, addr, post_val);
+   }
+
+   return result;
+}
+
 void
 usclib_barrier(uint num_slots, uint counter_offset, uint sequence_offset)
 {
