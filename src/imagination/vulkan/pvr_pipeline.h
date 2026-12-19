@@ -138,6 +138,7 @@ struct pvr_apple_poly_pipeline {
    uint32_t gs_mode;                /* rasterised primitive, enum mesa_prim */
    uint32_t gs_shape;               /* enum poly_gs_shape */
    uint32_t gs_max_indices;
+   uint32_t gs_atomic_results; /* slots per GS invocation for its atomics' results (pvr_poly_atomic_results) */
    uint8_t gs_topology[64];         /* POLY_GS_SHAPE_STATIC_INDEXED: the indices, 0xff restarts */
    uint64_t vs_outputs;             /* poly_vertex_params.outputs */
    uint8_t vbo_slot[PVR_MAX_VERTEX_INPUT_BINDINGS]; /* binding -> PVR_POLY_PC_VBO slot + 1 */

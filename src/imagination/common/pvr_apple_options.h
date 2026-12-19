@@ -190,6 +190,7 @@
    X(INDIRECTREC, OFF, "indirect draw / dispatch parameters read at record time (old)")                              \
    X(NOVSATOM, OFF, "vertex 32-bit atomics refused (old: their pipelines' draws skipped)")                           \
    X(VSATOMNOR2, OFF, "vertex atomics without their operand moved to r2 (old)")                                      \
+   X(GSATOMUNDEF, OFF, "a GS atomic's result undefined in the rast VS (old: not passed from gs-main)")               \
    X(VINUP, EXP, "relocate vertex inputs upwards")                                                                   \
    X(VSMASK, EXP, "the execution mask stack in vertex programs")                                                     \
    /* --- Vulkan: pipelines and shaders --- */                                                                        \

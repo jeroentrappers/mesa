@@ -988,6 +988,99 @@ static void pvr_poly_fold_static_state(nir_shader *nir, const struct pvr_poly_st
  */
 #define PVR_POLY_UNROLL_CAP 6144
 
+static bool pvr_poly_is_user_atomic(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      return true;
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap: {
+      nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+      return d && nir_deref_mode_may_be(d, nir_var_mem_ssbo | nir_var_mem_global | nir_var_image);
+   }
+   default:
+      return false;
+   }
+}
+
+/*
+ * apple-g4p (2026-12-19): the GS's atomics run in gs-main only (pvr_poly_strip_user_writes below), but the rast VS
+ * recomputes the outputs and needs their results (GLES3.1 / Vulkan opaque_type_indexing.atomic_counter.*_geometry:
+ * the outputs were undefined). Before poly's lowering, each atomic whose result is used stores it to a slot and the
+ * uses take the slot's value: gs-main keeps the atomic and the store, the rast VS (and the count program) lose both
+ * (a global store, stripped as the GS's own) and read what gs-main wrote. The slot: the GS invocation (instance x
+ * primitives per instance + primitive, both lowered alike in every variant) x the slots per invocation + a counter
+ * of the atomics executed so far (loops, instancing: the same sequence in every variant), clamped to the buffer
+ * (struct pvr_poly_atomic_results after poly_geometry_params). Returns the slots per invocation (0: no such atomic).
+ */
+static unsigned pvr_poly_pass_atomic_results(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned n = 0;
+   bool loops = false;
+
+   nir_foreach_block (block, impl) {
+      if (nir_block_get_following_loop(block))
+         loops = true;
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (pvr_poly_is_user_atomic(intr) && nir_def_is_unused(&intr->def) == false &&
+             intr->def.bit_size == 32 && intr->def.num_components == 1)
+            n++;
+      }
+   }
+   if (!n || g4p_opt(GSATOMUNDEF))
+      return 0;
+   const unsigned per = MIN2(n * (loops ? 8 : 1) * MAX2(nir->info.gs.invocations, 1u), 256u);
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_variable *cnt = nir_local_variable_create(impl, glsl_uint_type(), "g4p_atomic_count");
+   nir_store_var(&b, cnt, nir_imm_int(&b, 0), 1);
+
+   nir_foreach_block_safe (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (!pvr_poly_is_user_atomic(intr) || nir_def_is_unused(&intr->def) || intr->def.bit_size != 32 ||
+             intr->def.num_components != 1)
+            continue;
+         b.cursor = nir_after_instr(instr);
+         nir_def *idx = nir_load_var(&b, cnt);
+         nir_store_var(&b, cnt, nir_iadd_imm(&b, idx, 1), 1);
+         nir_def *gpb = nir_load_geometry_param_buffer_poly(&b);
+         nir_def *ext = nir_iadd_imm(&b, gpb, PVR_POLY_ATOMIC_RESULTS_OFFSET);
+         nir_def *slots = nir_load_global_constant(&b, 1, 64, ext, .align_mul = 8);
+         nir_def *count = nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, ext, 8), .align_mul = 4);
+         nir_def *per_inv = nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, ext, 12), .align_mul = 4);
+         nir_def *grid0 = nir_load_global_constant(
+            &b, 1, 32, nir_iadd_imm(&b, gpb, offsetof(struct poly_geometry_params, grid)), .align_mul = 4);
+         nir_def *inv = nir_iadd(&b, nir_imul(&b, nir_load_instance_id(&b), grid0), nir_load_primitive_id(&b));
+         nir_def *slot = nir_iadd(&b, nir_imul(&b, inv, per_inv),
+                                  nir_umin(&b, idx, nir_iadd_imm(&b, per_inv, -1)));
+         slot = nir_umin(&b, slot, nir_iadd_imm(&b, count, -1));
+         nir_def *addr = nir_iadd(&b, slots, nir_u2u64(&b, nir_imul_imm(&b, slot, 4)));
+         /* a 2x32 address: global derefs are lowered with nir_address_format_2x32bit_global (pco) */
+         nir_deref_instr *d =
+            nir_build_deref_cast(&b, nir_unpack_64_2x32(&b, addr), nir_var_mem_global, glsl_uint_type(), 4);
+         nir_store_deref(&b, d, &intr->def, 1);
+         nir_def *val = nir_load_deref(&b, d);
+         nir_def_rewrite_uses_after(&intr->def, val);
+      }
+   }
+   nir_progress(true, impl, nir_metadata_none);
+   return per;
+}
+
 /*
  * apple-g4p (2026-12-04): the GS's own memory writes (SSBO / image stores and atomics, still in their ssbo / image /
  * deref forms here) out of poly's derived programs. poly_nir_lower_gs strips side effects from the rast VS and the
@@ -1823,6 +1916,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
       }
 
       pvr_poly_lower_io(gs);
+      const unsigned gs_atomic_results = pvr_poly_pass_atomic_results(gs);
       NIR_PASS(_, gs, poly_nir_lower_gs, &count, &rast, &pre, &gs_info);
 
       pvr_poly_make_compute(gs, 1);
@@ -1832,6 +1926,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
       if (info) {
          info->gs = gs_info;
          info->has_gs = true;
+         info->gs_atomic_results = gs_atomic_results;
          info->gs_main_empty = pvr_poly_impl_empty(gs);
          info->prim_id_slot = VARYING_SLOT_MAX;
       }

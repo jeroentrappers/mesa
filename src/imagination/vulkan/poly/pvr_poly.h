@@ -55,9 +55,22 @@ struct vk_graphics_pipeline_state;
  * G4P_POLYGS=1): poly's GS info, the VS's output mask (poly_vertex_params.outputs), the rasterised vertex stage's
  * gl_PrimitiveID slot and the vertex buffer bindings the VS as compute reads (binding -> PVR_POLY_PC_VBO slot + 1)
  */
+/*
+ * apple-g4p (2026-12-19): the GS's atomic results, gs-main -> rast VS (pvr_poly_pass_atomic_results), placed after
+ * poly_geometry_params in its allocation: @slots: 32-bit slots, @count of them, @per_invocation per GS invocation
+ * (input primitive x instance)
+ */
+struct pvr_poly_atomic_results {
+   uint64_t slots;
+   uint32_t count;
+   uint32_t per_invocation;
+};
+#define PVR_POLY_ATOMIC_RESULTS_OFFSET ALIGN_POT(sizeof(struct poly_geometry_params), 8)
+
 struct pvr_poly_build_info {
    struct poly_gs_info gs;
    bool has_gs;
+   unsigned gs_atomic_results; /* slots per GS invocation for its atomics' results (0: none) */
    bool gs_main_empty; /* the GS main program does nothing (static topology, no side effects): not dispatched */
    uint64_t vs_outputs;
    gl_varying_slot prim_id_slot; /* VARYING_SLOT_MAX: the rast VS does not write gl_PrimitiveID */

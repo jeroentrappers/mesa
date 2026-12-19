@@ -11036,6 +11036,42 @@ static uint64_t pvr_apple_poly_alloc(struct pvr_cmd_buffer *cmd_buffer, uint64_t
    return bo->dev_addr.addr;
 }
 
+/*
+ * apple-g4p (2026-12-19): poly_geometry_params followed by the GS's atomic results block (struct
+ * pvr_poly_atomic_results, pvr_poly_pass_atomic_results): @invocations GS invocations' slots (input primitives x
+ * instances; with GPU-side counts a cap, the slots are clamped to it)
+ */
+#define PVR_APPLE_POLY_ATOMIC_TESS_INVOCATIONS 65536u
+#define PVR_APPLE_POLY_ATOMIC_MAX_SLOTS (4u << 20)
+static VkResult pvr_apple_poly_upload_gp_bo(struct pvr_cmd_buffer *cmd_buffer, const struct poly_geometry_params *gp,
+                                            const struct pvr_apple_poly_pipeline *p, uint64_t invocations,
+                                            struct pvr_suballoc_bo **bo_out)
+{
+   uint8_t buf[PVR_POLY_ATOMIC_RESULTS_OFFSET + sizeof(struct pvr_poly_atomic_results)];
+   struct pvr_poly_atomic_results ar = { 0 };
+
+   memset(buf, 0, sizeof(buf));
+   memcpy(buf, gp, sizeof(*gp));
+   if (p->gs_atomic_results) {
+      const uint64_t n = MIN2(MAX2(invocations, 1) * p->gs_atomic_results, PVR_APPLE_POLY_ATOMIC_MAX_SLOTS);
+      ar.slots = pvr_apple_poly_alloc(cmd_buffer, n * 4);
+      if (!ar.slots)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      ar.count = (uint32_t)n;
+      ar.per_invocation = p->gs_atomic_results;
+   }
+   memcpy(buf + PVR_POLY_ATOMIC_RESULTS_OFFSET, &ar, sizeof(ar));
+   return pvr_arch_cmd_buffer_upload_general(cmd_buffer, buf, sizeof(buf), bo_out);
+}
+
+static uint64_t pvr_apple_poly_upload_gp(struct pvr_cmd_buffer *cmd_buffer, const struct poly_geometry_params *gp,
+                                         const struct pvr_apple_poly_pipeline *p, uint64_t invocations)
+{
+   struct pvr_suballoc_bo *bo;
+
+   return pvr_apple_poly_upload_gp_bo(cmd_buffer, gp, p, invocations, &bo) == VK_SUCCESS ? bo->dev_addr.addr : 0;
+}
+
 
 /*
  * apple-g4p debug (G4P_POLYDUMP=1): the VS-as-compute output buffers of the draws recorded since the last graphics
@@ -11262,7 +11298,7 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
 
    struct pvr_suballoc_bo *tvp_bo, *gp_bo;
    if (pvr_arch_cmd_buffer_upload_general(cmd_buffer, &tvp, sizeof(tvp), &tvp_bo) != VK_SUCCESS ||
-       pvr_arch_cmd_buffer_upload_general(cmd_buffer, &gp, sizeof(gp), &gp_bo) != VK_SUCCESS)
+       pvr_apple_poly_upload_gp_bo(cmd_buffer, &gp, p, PVR_APPLE_POLY_ATOMIC_TESS_INVOCATIONS, &gp_bo) != VK_SUCCESS)
       return;
    struct poly_vertex_params *tvp_map = pvr_bo_suballoc_get_map_addr(tvp_bo);
    struct poly_geometry_params *gp_map = pvr_bo_suballoc_get_map_addr(gp_bo);
@@ -11788,7 +11824,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
                    total, p->xfb_static_prims, fit, (uint64_t)gp.xfb_base[0]);
    }
    const uint64_t vp_addr = pvr_apple_poly_upload(cmd_buffer, &vp, sizeof(vp));
-   const uint64_t gp_addr = pvr_apple_poly_upload(cmd_buffer, &gp, sizeof(gp));
+   const uint64_t gp_addr = pvr_apple_poly_upload_gp(cmd_buffer, &gp, p, (uint64_t)gp.input_primitives);
    if (!ro_sink || !vp_addr || !gp_addr || !vp.output_buffer || (idx_bytes && !gp.output_index_buffer))
       return true;
    if (dbg)

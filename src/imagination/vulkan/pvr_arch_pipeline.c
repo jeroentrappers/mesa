@@ -4288,6 +4288,7 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    p->gs_mode = info.gs.mode;
    p->gs_shape = info.gs.shape;
    p->gs_max_indices = info.gs.max_indices;
+   p->gs_atomic_results = info.gs_atomic_results;
    memcpy(p->gs_topology, info.gs.topology, sizeof(p->gs_topology));
    p->vs_outputs = info.vs_outputs;
    memcpy(p->vbo_slot, info.vbo_slot, sizeof(p->vbo_slot));
