@@ -324,6 +324,7 @@
    X(SLOTWORD, EXP, "the slot word to try")                                                                          \
    X(STOREALL, EXP, "run renders whose stores are refused")                                                          \
    X(TDDUMP, DEBUG, "append each render's command words to FILE")                                                    \
+   X(INVDUMP, DEBUG, "the N most common words of each invalidated mapped range (readbacks)")                         \
    X(VDMDUMP, DEBUG, "the vertex control stream dumped")                                                             \
    X(WSIDBG, DEBUG, "winsys and encoder decisions logged")
 /* clang-format on */

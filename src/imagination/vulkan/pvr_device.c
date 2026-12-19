@@ -524,6 +524,43 @@ pvr_InvalidateMappedMemoryRanges(VkDevice _device,
                                  uint32_t memoryRangeCount,
                                  const VkMappedMemoryRange *pMemoryRanges)
 {
+   /* apple-g4p (2026-12-20): G4P_INVDUMP=n: the n most common 32-bit words of each invalidated range (readbacks) */
+   if (g4p_opt(INVDUMP)) {
+      const unsigned top = MAX2(atoi(g4p_opt(INVDUMP)), 1);
+      for (uint32_t r = 0; r < memoryRangeCount; r++) {
+         VK_FROM_HANDLE(pvr_device_memory, mem, pMemoryRanges[r].memory);
+         if (!mem->bo || !mem->bo->map)
+            continue;
+         const uint64_t off = pMemoryRanges[r].offset;
+         uint64_t size = pMemoryRanges[r].size == VK_WHOLE_SIZE ? mem->bo->size - off : pMemoryRanges[r].size;
+         size = MIN2(size, 1u << 20) / 4;
+         const uint32_t *w = (const uint32_t *)((const uint8_t *)mem->bo->map + off);
+         uint32_t val[64], cnt[64], n = 0;
+         for (uint64_t i = 0; i < size; i++) {
+            unsigned k = 0;
+            while (k < n && val[k] != w[i])
+               k++;
+            if (k == n && n < 64) {
+               val[n] = w[i];
+               cnt[n++] = 0;
+            }
+            if (k < n)
+               cnt[k]++;
+         }
+         mesa_loge("g4p invdump: %" PRIu64 " words, %u distinct (first 64 kept)", size, n);
+         for (unsigned t = 0; t < top && t < n; t++) {
+            unsigned b = t;
+            for (unsigned k = t + 1; k < n; k++)
+               if (cnt[k] > cnt[b])
+                  b = k;
+            uint32_t tv = val[t], tc = cnt[t];
+            val[t] = val[b], cnt[t] = cnt[b], val[b] = tv, cnt[b] = tc;
+            mesa_loge("g4p invdump:   0x%08x x %u", val[t], cnt[t]);
+         }
+         for (unsigned i = 0; i < MIN2(size, 16u); i++)
+            mesa_loge("g4p invdump:   [%u] 0x%08x", i, w[i]);
+      }
+   }
    return VK_SUCCESS;
 }
 
