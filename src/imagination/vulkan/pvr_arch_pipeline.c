@@ -2646,6 +2646,13 @@ static void pvr_setup_descriptors(pco_data *data,
          for (unsigned u = 0; u < layout->push_range_count; ++u)
             if (mesa_to_vk_shader_stage(stage) & layout->push_ranges[u].stageFlags)
                pc = MAX2(pc, layout->push_ranges[u].offset + layout->push_ranges[u].size);
+         /*
+          * 2026-12-19: a known count is what gets allocated (below): a geometry program's rasterization VS uses
+          * the geometry stage's ranges, which the vertex stage's flags miss (GLES3.1 opaque_type_indexing.sampler
+          * geometry: 50 dwords not counted, the set's address at sh274 through idx0)
+          */
+         if (data->common.push_consts.used != ~0U)
+            pc = MAX2(pc, data->common.push_consts.used * 4);
          /* compute: the workgroup count, three dwords (the dwords before it are skipped: apple_pc_skip) */
          need += pc / 4 + (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs ? 3 : 0);
       }
@@ -2701,6 +2708,9 @@ static void pvr_setup_descriptors(pco_data *data,
          desc_set_range->count = desc_set_size_dw;
          data->common.shareds += desc_set_size_dw;
       }
+      if (g4p_opt(SHDBG))
+         mesa_loge("apple-g4p: stage %d set %u at sh%u (%u dwords)%s", stage, desc_set, desc_set_range->start,
+                   desc_set_size_dw, apple_mem[desc_set] ? " in memory" : "");
       /* in memory, or read at a dynamic index (apple_dynidx): the set's address */
       if (apple_mem[desc_set] || (data->common.apple_desc_mem && desc_set_data->apple_dyn)) {
          /* + the address of the dynamic descriptors' upload when the set has any (two more) */
@@ -3180,6 +3190,9 @@ static void pvr_postprocess_shader_data(pco_data *data,
    }
 
    if (data->common.uses.preamble) {
+      if (g4p_opt(SHDBG))
+         mesa_loge("apple-g4p: stage %d preamble at sh%u (%u dwords)", nir->info.stage, data->common.shareds,
+                   data->common.preamble.count);
       data->common.preamble.start = data->common.shareds;
       data->common.shareds += data->common.preamble.count;
    }
