@@ -188,8 +188,9 @@
    X(NOMASKINMETA, OFF, "gl_SampleMaskIn of pixel-rate programs 1 always, not the sample mask state (old)")          \
    X(NOMSLOAD, OFF, "4x loads with Apple's 2D load program once per pixel (old: one sample into all four)")          \
    X(INDIRECTREC, OFF, "indirect draw / dispatch parameters read at record time (old)")                              \
+   X(NOVSATOM, OFF, "vertex 32-bit atomics refused (old: their pipelines' draws skipped)")                           \
+   X(VSATOMNOR2, OFF, "vertex atomics without their operand moved to r2 (old)")                                      \
    X(VINUP, EXP, "relocate vertex inputs upwards")                                                                   \
-   X(VSATOM, EXP, "vertex 32-bit atomics in the probe encoding")                                                     \
    X(VSMASK, EXP, "the execution mask stack in vertex programs")                                                     \
    /* --- Vulkan: pipelines and shaders --- */                                                                        \
    X(DESCMEM, TOOL, "every used descriptor set in memory")                                                           \
