@@ -621,12 +621,23 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
        * 2026-12-10: kinds 5 / 6 with any view swizzle (pvr_arch_tex_state.c): a data lane (bits 27..30, the UNORM
        * kinds' data lanes) takes the high half when its bit in 21 / 22 / 23 / 31 is set, else the low half; another
        * lane is that bit, the swizzle's 0 / 1. The data lane tests are shared with the UNORM rebuild above
-       * Opt-in, G4P_RG16SWZ=1: this much pushes robustness2 programs at the register limit over it (refused, gate
-       * vkf-50: 2 lost for 1 gained).
+       * (Was opt-in: this much pushes robustness2 programs at the register limit over it, gate vkf-50: 2 lost for 1.)
        */
       nir_def *rg[4] = { raw0, raw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
       static const unsigned hi_pos[4] = { 21, 22, 23, 31 };
-      for (unsigned c = 0; c < result->num_components && g4p_opt(RG16SWZ); c++) {
+      /*
+       * 2026-12-19: default (G4P_NORG16SWZ=1: off); counted with the border emulations, so a program refused for
+       * registers is compiled again without them too (pvr_arch_pipeline.c, pco_apple_no_border): such a program reads
+       * an RG16 view with a swizzle unswizzled, as before
+       */
+      /* at most 16 per program: Zink's dynamically indexed sampler arrays sample at dozens of sites (GLES3.1
+       * opaque_type_indexing.sampler.*.compute.usampler2d compiled in 182 s instead of 114 s, over the run's limit; not in
+       * compute either: 126 s with the cap) */
+      const bool rg16swz = !g4p_opt(NORG16SWZ) && !pco_apple_no_border && pco_apple_border_emitted < 16 &&
+                           b->shader->info.stage != MESA_SHADER_COMPUTE;
+      if (rg16swz)
+         pco_apple_border_emitted++;
+      for (unsigned c = 0; c < result->num_components && rg16swz; c++) {
          nir_def *hb = nir_ine_imm(b, nir_iand_imm(b, pck, 1u << hi_pos[c]), 0);
          rg[c] = nir_bcsel(b, dlane[c], nir_bcsel(b, hb, raw1, raw0), nir_b2i32(b, hb));
       }

@@ -76,7 +76,6 @@
    X(MVLASTPBE, OFF, "every view of a multiview render stores through the last view's PBE state words")              \
    X(MASK0OPAQUE, OFF, "a draw with a colour target masked off (write mask 0) keeps the opaque pass type")           \
    X(NODSLOADOPCLEAR, OFF, "a depth / stencil clear in a render without load ops is drawn as geometry")              \
-   X(RG16SWZ, EXP, "RG16 integer views with a swizzle as the raw word, the swizzle in the shader")                   \
    X(NOMSIAPS, OFF, "no per-sample shading for programs reading multisampled input attachments")                     \
    X(NOCUBESHADOWNATIVE, OFF, "shadow cube samples on the face-layer path (old), not native")                        \
    X(NODCNATIVE, OFF, "depth cube views: no native cube state for samplers without compare (old)")                   \
@@ -144,6 +143,7 @@
    X(NOFSATOM, OFF, "fragment 32-bit atomics refused (old: their pipelines' draws skipped)")                         \
    X(NOMEMDEPTHF, OFF, "programs writing memory keep the early depth test (old; no depth feedback)")                 \
    X(ZWORDER, OFF, "fragment coefficients: Z before W when both (old; perspective varyings then refused)")           \
+   X(NORG16SWZ, OFF, "RG16 integer views with a swizzle sampled unswizzled (old; the swizzle in the shader now)")    \
    X(FSBASE8, EXP, "fragment registers from r8")                                                                     \
    X(FSSTGUARD, EXP, "the fragment store guard variant (default 5, 0: none)")                                        \
    X(FSSTGUARDOLDMASK, EXP, "the fragment store guard's old mask register")                                          \

@@ -178,7 +178,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * limit their registers: vkf-68). G4P_NORAWCONST=1: off.
     */
    bool apple_raw_const = false;
-   if (apple_int_kind >= 7 || (apple_int_kind >= 5 && !g4p_opt(RG16SWZ))) {
+   if (apple_int_kind >= 7 || (apple_int_kind >= 5 && g4p_opt(NORG16SWZ))) {
       const uint8_t *fsw = vk_format_description(info->format)->swizzle;
       bool keep = !g4p_opt(NORAWCONST) && info->swizzle[0] == fsw[0]; /* lane 0 carries the raw word */
       for (unsigned l = 0; l < 4 && keep; l++)
@@ -318,7 +318,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 
       word0.smpcnt = util_logbase2(info->sample_count);
       /* 2026-12-10: RG16 integer as the raw word (kinds 5 / 6): lane 0 is the word, the shader applies the swizzle */
-      word0.swiz0 = (apple_int_kind == 5 || apple_int_kind == 6) && g4p_opt(RG16SWZ)
+      word0.swiz0 = (apple_int_kind == 5 || apple_int_kind == 6) && !g4p_opt(NORG16SWZ)
                        ? pvr_get_hw_swizzle(VK_COMPONENT_SWIZZLE_R, PIPE_SWIZZLE_X)
                        : pvr_get_hw_swizzle(VK_COMPONENT_SWIZZLE_R, info->swizzle[0]);
       word0.swiz1 =
@@ -484,7 +484,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * swizzle's red / green lanes, and bits 21 / 22 / 23 / 31 per lane say green (data lane) or one (other lane; the
     * format's missing alpha is one, blue zero) (pco_nir_tex.c apple_int_unorm_fixup)
     */
-   if ((apple_int_kind == 5 || apple_int_kind == 6) && g4p_opt(RG16SWZ)) {
+   if ((apple_int_kind == 5 || apple_int_kind == 6) && !g4p_opt(NORG16SWZ)) {
       static const unsigned hi_pos[4] = { 21, 22, 23, 31 };
       uint32_t m = state->meta[PCO_IMAGE_META_PCK_INFO] & ~(0xfu << 27);
       for (unsigned l = 0; l < 4; l++) {
