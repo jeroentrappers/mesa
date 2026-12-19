@@ -184,6 +184,8 @@
    X(ATOM2DTWIDDLE, OFF, "plain 2D image atomics at the twiddled offset (old; A8 storage images are linear)")        \
    X(CASMUTEX, OFF, "device compare-and-swap through the pco mutex (old: refused on the A8)")                        \
    X(NOLANEID, OFF, "no lane index (special 16) move: programs reading INST_NUM refused (old)")                      \
+   X(NOATSAMPLE, OFF, "interpolateAtSample in pixel-rate programs at the pixel centre (old)")                        \
+   X(NOMASKINMETA, OFF, "gl_SampleMaskIn of pixel-rate programs 1 always, not the sample mask state (old)")          \
    X(VINUP, EXP, "relocate vertex inputs upwards")                                                                   \
    X(VSATOM, EXP, "vertex 32-bit atomics in the probe encoding")                                                     \
    X(VSMASK, EXP, "the execution mask stack in vertex programs")                                                     \

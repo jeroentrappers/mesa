@@ -1543,9 +1543,24 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    const bool apple = cb_data != NULL;
    b->cursor = nir_before_instr(&intr->instr);
 
-   /* Apple A8 (9.48): single sample, no vertex-mask read yet: every invocation is covered */
+   /*
+    * Apple A8 (9.48): single sample, no vertex-mask read yet: every invocation is covered. 2026-12-19: on a
+    * multisampled draw (the fragment meta word's sample-shading bit, set for programs reading the mask, pco_nir.c)
+    * the samples the sample mask state lets through (GLES3.1 sample_mask_in.sample_mask.*: no bit outside
+    * SAMPLE_MASK); G4P_NOMASKINMETA=1: 1 always.
+    */
    if (apple && intr->intrinsic == nir_intrinsic_load_sample_mask_in) {
-      nir_def_rewrite_uses(&intr->def, nir_imm_int(b, 1));
+      nir_def *r = nir_imm_int(b, 1);
+      if (!g4p_opt(NOMASKINMETA)) {
+         nir_def *meta = nir_load_fs_meta_pco(b);
+         nir_def *ms = nir_ubitfield_extract_imm(b, meta, PVR_FS_META_SAMPLE_SHADING, PVR_FS_META_SAMPLE_SHADING_LENGTH);
+         nir_def *mask = nir_iand_imm(b,
+                                      nir_ubitfield_extract_imm(b, meta, PVR_FS_META_SAMPLE_MASK_OFFSET,
+                                                                PVR_FS_META_SAMPLE_MASK_LENGTH),
+                                      0xf);
+         r = nir_bcsel(b, nir_i2b(b, ms), mask, r);
+      }
+      nir_def_rewrite_uses(&intr->def, r);
       nir_instr_remove(&intr->instr);
       return true;
    }

@@ -3620,6 +3620,34 @@ static nir_def *apple_sample_pos_4x(nir_builder *b, nir_def *s)
                     pos, nir_imm_vec2(b, 0.5f, 0.5f));
 }
 
+/*
+ * 2026-12-19: interpolateAtSample at that sample's offset in pixel-rate programs too (it fixes the sample index, the
+ * program needs no per-sample run): it took the pixel centre (GLES3.1 multisample_interpolation.interpolate_at_sample.*
+ * found 2 shades of n + 1). G4P_NOATSAMPLE=1: the pixel centre again.
+ */
+static bool apple_at_sample_ok(void)
+{
+   return !g4p_opt(NOATSAMPLE);
+}
+
+/* interpolateAtSample / gl_SampleMaskIn: read the fragment meta word's sample-shading bit (multisampled draw) */
+static bool apple_reads_at_sample(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if ((op == nir_intrinsic_load_barycentric_at_sample && apple_at_sample_ok()) ||
+                (op == nir_intrinsic_load_sample_mask_in && !g4p_opt(NOMASKINMETA)))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    b->cursor = nir_before_instr(&intr->instr);
@@ -3655,9 +3683,8 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
          return false;
       nir_intrinsic_instr *bi = nir_instr_as_intrinsic(nir_def_instr(bary));
       nir_def *off;
-      if (persample && bary->bit_size == 32 &&
-          (bi->intrinsic == nir_intrinsic_load_barycentric_at_sample ||
-           bi->intrinsic == nir_intrinsic_load_barycentric_sample)) {
+      if (bary->bit_size == 32 && ((persample && bi->intrinsic == nir_intrinsic_load_barycentric_sample) ||
+                                   (apple_at_sample_ok() && bi->intrinsic == nir_intrinsic_load_barycentric_at_sample))) {
          /* per sample: interpolateAtSample / sample-qualified inputs as the offset of that sample from the centre */
          nir_def *s = bi->intrinsic == nir_intrinsic_load_barycentric_at_sample ? bi->src[0].ssa : nir_load_sample_id(b);
          off = nir_fadd_imm(b, apple_sample_pos_4x(b, s), -0.5f);
@@ -3676,6 +3703,9 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
    }
    /* interpolation at a sample / the centroid of a single-sampled pixel: at the pixel centre */
    case nir_intrinsic_load_barycentric_at_sample:
+      if (apple_at_sample_ok() && intr->def.bit_size == 32)
+         return false; /* its loads were rewritten above */
+      FALLTHROUGH;
    case nir_intrinsic_load_barycentric_sample:
       if (persample && intr->def.bit_size == 32)
          return false; /* their loads were rewritten above (the barycentric is visited first: left for them) */
@@ -4318,6 +4348,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                                     nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK) ||
                                     apple_ms_ia);
       if (apple_persample)
+         data->fs.uses.sample_shading = true;
+      /* the fragment meta word's sample-shading bit tells interpolateAtSample a multisampled draw (apple_sample_pos_4x) */
+      if (ctx->apple_usc && !internal && apple_reads_at_sample(nir))
          data->fs.uses.sample_shading = true;
       data->fs.uses.apple_persample = apple_persample;
       if (ctx->apple_usc) /* single-sampled: sample / centroid at the centre */
