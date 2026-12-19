@@ -4342,11 +4342,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * single-sampled draws at the pixel centre (apple_sample_pos_4x) the GLES3.1 multisample list (558, 353
        * supported) went 293 -> 322 with nothing lost; the 12-02 losses were the single-sampled positions.
        */
-      const bool apple_persample = ctx->apple_usc && !internal &&
-                                   (!g4p_opt(NOPERSAMPLE) || (!g4p_opt(NOMSIAPS) && apple_ms_ia)) &&
-                                   (nir->info.fs.uses_sample_shading ||
-                                    nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK) ||
-                                    apple_ms_ia);
+      /* 2026-12-19: also an internal program that asks for it (pvr_usc.c: a multisampled render-pass load) */
+      const bool apple_persample = (ctx->apple_usc && internal && data->fs.uses.apple_persample) ||
+                                   (ctx->apple_usc && !internal &&
+                                    (!g4p_opt(NOPERSAMPLE) || (!g4p_opt(NOMSIAPS) && apple_ms_ia)) &&
+                                    (nir->info.fs.uses_sample_shading ||
+                                     nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK) ||
+                                     apple_ms_ia));
       if (apple_persample)
          data->fs.uses.sample_shading = true;
       /* the fragment meta word's sample-shading bit tells interpolateAtSample a multisampled draw (apple_sample_pos_4x) */

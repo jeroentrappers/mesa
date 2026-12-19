@@ -186,6 +186,7 @@
    X(NOLANEID, OFF, "no lane index (special 16) move: programs reading INST_NUM refused (old)")                      \
    X(NOATSAMPLE, OFF, "interpolateAtSample in pixel-rate programs at the pixel centre (old)")                        \
    X(NOMASKINMETA, OFF, "gl_SampleMaskIn of pixel-rate programs 1 always, not the sample mask state (old)")          \
+   X(NOMSLOAD, OFF, "4x loads with Apple's 2D load program once per pixel (old: one sample into all four)")          \
    X(VINUP, EXP, "relocate vertex inputs upwards")                                                                   \
    X(VSATOM, EXP, "vertex 32-bit atomics in the probe encoding")                                                     \
    X(VSMASK, EXP, "the execution mask stack in vertex programs")                                                     \

@@ -1259,6 +1259,14 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
                         load_op->clears_loads_state.rt_load_mask;
 
       b.shader->info.fs.uses_sample_shading = msaa;
+      /*
+       * apple-g4p (2026-12-19): a multisampled load runs per sample (the winsys's full-rate background task) and
+       * fetches the running sample, its index read from the hardware (pco_nir.c apple_persample): a load or partial
+       * render's reload of a 4x target copied one sample into all four (GLES3.1 texture.multisample.*.sample_mask_*,
+       * 256 draws, tools/gl/g4pglsm). G4P_NOMSLOAD=1: as before.
+       */
+      if (msaa && pvr_apple_f16_outputs && !g4p_opt(NOMSLOAD))
+         data.fs.uses.apple_persample = true;
 
       shared_regs = ALIGN_POT(shared_regs, 4);
 

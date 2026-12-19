@@ -1791,6 +1791,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
           */
          if (col && !zero_bg && !g4p_opt(NOTW3DSLICE) && col[4 + 2])
             mesa_load_fmt = true;
+         /*
+          * 2026-12-19: a 4x target: Mesa's program, per sample (pvr_usc.c: it fetches the running sample; below: the
+          * task at the full rate). Apple's samples 2D once per pixel: a load, or a partial render's reload (the same
+          * background), copied one sample into all four. G4P_NOMSLOAD=1: as before.
+          */
+         const bool ms_load = ms4 && !g4p_opt(NOMSLOAD);
+         if (ms_load)
+            mesa_load_fmt = true;
          if (load_usc && col && !mrtn && !mesa_load_fmt && !(dbg && strstr(dbg, "noload")) &&
              !(dbg && strstr(dbg, "mesaload"))) {
             /*
@@ -1878,7 +1886,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
              * G4P_BGT1=value: forced.
              */
             t[1] = g4p_opt(BGT1) ? strtoul(g4p_opt(BGT1), NULL, 0)
-                                      : 0x10 | MIN2(DIV_ROUND_UP(MAX2(load_temps, 1u), 32), 2u) << 6;
+                                      : 0x10 | MIN2(DIV_ROUND_UP(MAX2(load_temps, 1u), 32), 2u) << 6 |
+                                           (ms_load ? 0x4 : 0); /* 0x4: the full sample rate (the 4x end of tile's 0x14) */
             if (load_temps > 64)
                mesa_logw_once("apple-g4p: load program with %u temporaries (more than 64 not measured)", load_temps);
             if (dbg && strstr(dbg, "loadr9")) {
