@@ -511,6 +511,10 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
          dp->list[w++] = count;
          dp->list[w++] = instances - 1;
          dp->list[w++] = offset;
+         if (dp->base_instance)
+            *dp->base_instance = src[dp->indexed ? 4 : 3];
+         if (dp->base_vertex)
+            *dp->base_vertex = offset;
       }
       if (g4p_opt(WSIDBG))
          mesa_loge("apple-g4p: indirect draw %u x %u from %u (offset %d) read at submission", count, instances, first,

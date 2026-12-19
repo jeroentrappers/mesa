@@ -195,13 +195,15 @@ struct pvr_apple_grid_patch {
  * jobs before it, which may have written them). @list: its VDMCTRL_INDEX_LIST0..4 words (LIST1 only when indexed;
  * LIST3 and LIST4 always present), @saved: LIST0 and the word after it as recorded, @link: a stream link to the
  * record after LIST4 (written over them for a draw of no vertices / instances). Indexed: LIST1 = @index_base +
- * first index x @index_stride. The base instance stays the one read at record time.
+ * first index x @index_stride. The draw has a vertex PDS data section of its own, its base instance / vertex words
+ * patched too.
  */
 struct pvr_apple_draw_patch {
    uint32_t *list;
    uint32_t saved[2];
    uint32_t link[2];
    const uint32_t *src; /* VkDrawIndirectCommand / VkDrawIndexedIndirectCommand */
+   uint32_t *base_instance, *base_vertex; /* the vertex PDS data section's words, or NULL */
    bool indexed;
    uint32_t index_base;
    uint32_t index_stride;
@@ -765,6 +767,7 @@ struct pvr_cmd_buffer_state {
     */
    bool apple_patch_draw;
    uint32_t *apple_patch_list;
+   uint32_t *apple_patch_base_instance, *apple_patch_base_vertex; /* in its vertex PDS data section, or NULL */
    /*
     * apple-g4p (2026-12-05): the tessellation heap every tessellated draw of this command buffer allocates from on
     * the GPU (poly_heap at apple_tess_heap, its memory at apple_tess_heap_mem): 0 until the first such draw

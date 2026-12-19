@@ -6034,6 +6034,8 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
                    state->draw_state.base_instance,
                    base_instance->const_offset,
                    pds_info->data_size_in_dwords);
+         if (state->apple_patch_draw)
+            state->apple_patch_base_instance = &dword_buffer[base_instance->const_offset];
 
          entries += sizeof(*base_instance);
          break;
@@ -6047,6 +6049,8 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
                    state->draw_state.base_vertex,
                    base_instance->const_offset,
                    pds_info->data_size_in_dwords);
+         if (state->apple_patch_draw)
+            state->apple_patch_base_vertex = &dword_buffer[base_instance->const_offset];
 
          entries += sizeof(*base_instance);
          break;
@@ -8039,6 +8043,9 @@ pvr_update_draw_state(struct pvr_cmd_buffer_state *const state,
    } else if (state->draw_state.base_instance != draw_state->base_instance) {
       state->dirty.draw_base_instance = true;
    }
+   /* apple-g4p (2026-12-19): a draw patched at submission has its own base instance program and data section */
+   if (state->apple_patch_draw)
+      state->dirty.draw_variant = true;
 
    state->draw_state = *draw_state;
 }
@@ -10114,7 +10121,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
       if (state->draw_state.draw_indirect)
          prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_DRAW_INDIRECT;
-      else if (state->draw_state.base_instance)
+      else if (state->draw_state.base_instance || state->apple_patch_draw)
          prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_BASE_INSTANCE;
       else
          prog_type = PVR_PDS_VERTEX_ATTRIB_PROGRAM_BASIC;
@@ -12122,8 +12129,9 @@ static const uint32_t *apple_indirect_params(struct pvr_cmd_buffer *cmd_buffer, 
 static bool apple_draw_patchable(struct pvr_cmd_buffer *cmd_buffer)
 {
    const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   /* not in a secondary whose control stream is copied into the primary (the patches point at this copy) */
    return !g4p_opt(INDIRECTREC) && state->gfx_pipeline && !state->gfx_pipeline->apple_poly &&
-          !state->xfb_state.apple_active;
+          !state->xfb_state.apple_active && !pvr_cmd_uses_deferred_cs_cmds(cmd_buffer);
 }
 
 static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t *d, bool indexed)
@@ -12135,11 +12143,14 @@ static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t
    const bool ok = d[0] && d[1] && d[0] <= (1u << 24) && d[1] <= (1u << 16) && d[2] <= (1u << 26);
    state->apple_patch_draw = true;
    state->apple_patch_list = NULL;
+   state->apple_patch_base_instance = state->apple_patch_base_vertex = NULL;
    if (indexed)
       PVR_PER_ARCH(CmdDrawIndexed)(cb, ok ? d[0] : 1, ok ? d[1] : 1, ok ? d[2] : 0, ok ? (int32_t)d[3] : 0, d[4]);
    else
       PVR_PER_ARCH(CmdDraw)(cb, ok ? d[0] : 1, ok ? d[1] : 1, ok ? d[2] : 0, d[3]);
    state->apple_patch_draw = false;
+   /* the next draw writes its own data section again (this one's words change at submission) */
+   state->dirty.draw_variant = true;
 
    uint32_t *list = state->apple_patch_list;
    struct pvr_sub_cmd *sub = state->current_sub_cmd;
@@ -12158,6 +12169,8 @@ static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t
       .list = list,
       .saved = { list[0], list[1] },
       .src = d,
+      .base_instance = state->apple_patch_base_instance,
+      .base_vertex = state->apple_patch_base_vertex,
       .indexed = indexed,
    };
    pvr_csb_pack (&dp.link[0], VDMCTRL_STREAM_LINK0, link) {
