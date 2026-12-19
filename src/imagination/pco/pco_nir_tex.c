@@ -2033,9 +2033,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        * (y * stride + x) * 4 + layer * layer bytes, the layer size from the meta word (bit 31: the A8's "tall" layer
        * count in rows). Rogue's twiddled offset plus the raw meta word as a byte stride put every layer past 0 far
        * outside the image (GLES3.1 image_load_store.{2d_array,cube,3d}.atomic.*: wrong results, 3D faults).
-       * 2D images keep the twiddle path (they pass on the phone).
+       * 2026-12-19: plain 2D images too: they are linear as well, and Rogue's twiddled offset put each atomic at
+       * another pixel (GLES3.1 image_load_store.2d.atomic.*_result: pixel (1, 0) held pixel (0, 1)'s sum; the
+       * return values passed). G4P_ATOM2DTWIDDLE=1: the twiddle path (old).
        */
-      if (ctx->apple_usc && (is_array || image_dim == GLSL_SAMPLER_DIM_3D)) {
+      const bool plain2d = image_dim == GLSL_SAMPLER_DIM_2D && !is_array && !g4p_opt(ATOM2DTWIDDLE);
+      if (ctx->apple_usc && (is_array || image_dim == GLSL_SAMPLER_DIM_3D || plain2d)) {
          nir_def *tm = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
                                              .binding = binding);
          /*
@@ -2046,7 +2049,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          const bool one_d = image_dim == GLSL_SAMPLER_DIM_1D;
          nir_def *x = nir_channel(b, coords, 0);
          nir_def *y = one_d ? nir_imm_int(b, 0) : nir_channel(b, coords, 1);
-         nir_def *layer = nir_channel(b, coords, one_d ? 1 : 2);
+         nir_def *layer = plain2d ? nir_imm_int(b, 0) : nir_channel(b, coords, one_d ? 1 : 2);
          /*
           * the last layer from the meta word (usclib_tex_state_array_max_m, as the A8 samples): the A8's tall stride
           * state has no depth field, so Rogue's array_max read 0 there and clamped every layer to 0 (phone,
