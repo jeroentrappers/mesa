@@ -1339,6 +1339,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    const uint32_t *clear_regs = c.p;
    c.p += USC_CLEAR_REGISTER_DWORDS;
    pixel_output_ctrl = rd32(&c);
+   const uint32_t mesa_poc = pixel_output_ctrl;
+   /*
+    * 2026-12-20: the render's outputs pass register 3 (Mesa's USC_PIXEL_OUTPUT_CTRL width 8REGISTERS = 2, from every
+    * colour output of the render, stored or not). G4P_NOPOC8=1: ignored (old).
+    */
+   const bool mesa_poc8 = (pixel_output_ctrl & 3) == 2 && !g4p_opt(NOPOC8);
    bgobjdepth = rd32(&c);
    bgobjvals = rd32(&c);
    const uint32_t isp_aa = rd32(&c); /* ISP_AA: mode = log2(samples) */
@@ -2217,7 +2223,11 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * 2026-12-18: over four output registers as iOS (cap1218 d18-mrt-mix4-*, 6 / 7 registers): +0x6a0 = 8 (4 below),
        * +0x3cc = 0x3e (0x1fd), +0x3c8 = 0x1500f (0x1700f)
        */
-      if (fmt_regs > 4) {
+      if (g4p_opt(WSIDBG))
+         mesa_loge("g4p: Mesa's pixel output control %#x (8 registers %d), %u target registers", mesa_poc, mesa_poc8,
+                   fmt_regs);
+      /* the multi-target end of tile only: one stored target in 8 mode lost RG16I's load (attachment.4.543) */
+      if (fmt_regs > 4 || (rgba8 && mrtn && mesa_poc8)) {
          pixel_output_ctrl = 8;
          if (!g4p_opt(3CC))
             w32(td, 0x3cc, 0x3e);
@@ -2225,7 +2235,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             w32(td, 0x3c8, 0x1500f);
       }
       /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */
-      if ((rgba8 && fmt_regs > 2 && fmt_regs <= 4) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
+      if ((rgba8 && fmt_regs > 2 && fmt_regs <= 4 && !(mrtn && mesa_poc8)) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
          w32(td, 0x3cc, g4p_opt(3CC) ? (uint32_t)strtoul(g4p_opt(3CC), NULL, 16) : 0x1fd);
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
    } else {

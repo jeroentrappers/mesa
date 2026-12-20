@@ -35,7 +35,8 @@
 
 #define PVR_CLEAR_VERTEX_COUNT 4
 #define PVR_CLEAR_VERTEX_COORDINATES 3
-#define PVR_NUM_CLEAR_ATTACH_SHADERS 20U
+/* apple-g4p (2026-12-20): 16 more for outputs 4..7 (the A8 has 8 output registers, pvr_usc.h) */
+#define PVR_NUM_CLEAR_ATTACH_SHADERS 36U
 
 /* These can be used as offsets within a PVR_STATIC_CLEAR_PDS_STATE_COUNT dwords
  * sized array to get the respective state word.

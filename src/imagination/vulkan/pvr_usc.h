@@ -202,6 +202,14 @@ pvr_uscgen_clear_attach_index(struct pvr_clear_attach_props *props)
    INDEX(3, 1, true, 18);
    INDEX(4, 0, true, 19);
 
+   /*
+    * apple-g4p (2026-12-20): outputs past register 3 in output registers (the A8 has 8: re/A8-GPU-MODEL.md, probe
+    * P5): a clear of a target there was skipped (renderpasses ...attachment.4.555 / 3.348)
+    */
+   if (!props->uses_tile_buffer && props->dword_count >= 1 && props->dword_count <= 4 &&
+       props->offset + props->dword_count > 4 && props->offset + props->dword_count <= 8)
+      return 20 + (props->dword_count - 1) * 4 + (props->offset - (5 - props->dword_count));
+
    /* 9.69: no precompiled program (upstream: UNREACHABLE, which aborted the Vulkan CTS); the caller skips the clear */
    return ~0u;
 }

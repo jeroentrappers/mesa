@@ -1495,7 +1495,8 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
       props->dword_count,
       props->offset);
 
-   assert(props->dword_count + props->offset <= 4);
+   /* apple-g4p (2026-12-20): output registers up to 8 (rogue/pvr_clear.c) */
+   assert(props->dword_count + props->offset <= (props->uses_tile_buffer ? 4 : 8));
 
    if (props->uses_tile_buffer) {
       nir_def *valid_mask = nir_load_savmsk_vm_pco(&b);

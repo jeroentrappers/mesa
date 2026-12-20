@@ -32,6 +32,7 @@
 #include "pvr_cmd_buffer.h"
 #include "pvr_device.h"
 #include "pvr_pds.h"
+#include "common/pvr_apple_options.h"
 #include "pvr_physical_device.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
@@ -261,7 +262,7 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
    uint32_t pds_texture_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
    uint32_t pds_pixel_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
    uint32_t usc_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
-   pco_shader *shaders[PVR_NUM_CLEAR_ATTACH_SHADERS];
+   pco_shader *shaders[PVR_NUM_CLEAR_ATTACH_SHADERS] = { 0 };
    struct pvr_clear_attach_props props;
    uint64_t usc_upload_offset;
    uint64_t pds_upload_offset;
@@ -271,10 +272,12 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
 
    /* Build and upload USC fragment shaders. */
    for (unsigned dword_count = 1; dword_count <= 4; ++dword_count) {
-      for (unsigned offset = 0; offset <= 3; ++offset) {
+      for (unsigned offset = 0; offset <= 7; ++offset) {
          for (unsigned uses_tile_buffer = 0; uses_tile_buffer <= 1;
               ++uses_tile_buffer) {
-            if (dword_count + offset > 4)
+            /* apple-g4p (2026-12-20): output registers up to 8 (pvr_usc.h); G4P_NOCLEAROUT8=1: 4 (old) */
+            const unsigned lim = device->ws->features.apple_usc && !uses_tile_buffer && !g4p_opt(NOCLEAROUT8) ? 8 : 4;
+            if (dword_count + offset > lim)
                continue;
 
             props.dword_count = dword_count;
@@ -306,6 +309,8 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
 
    unsigned offset = 0;
    for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u) {
+      if (!shaders[u])
+         continue;
       unsigned shader_size = pco_shader_binary_size(shaders[u]);
 
       usc_program_offsets[u] = offset;
@@ -319,6 +324,8 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
    alloc_size = 0;
 
    for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u) {
+      if (!shaders[u])
+         continue;
       struct pvr_pds_pixel_shader_sa_program texture_pds_program;
       struct pvr_pds_kickusc_program pixel_shader_pds_program;
       uint32_t program_size;
@@ -371,6 +378,8 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
       pvr_bo_suballoc_get_map_addr(clear_state->pds_clear_attachment_programs);
 
    for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u) {
+      if (!shaders[u])
+         continue;
       struct pvr_pds_pixel_shader_sa_program texture_pds_program;
       struct pvr_pds_kickusc_program pixel_shader_pds_program;
 

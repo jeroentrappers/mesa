@@ -2248,7 +2248,8 @@ static VkResult pvr_clear_color_attachment_static(
       output_offset = mrt_resource->reg.output_reg;
    }
 
-   assert(has_eight_output_registers || out_reg_count + output_offset <= 4);
+   assert(has_eight_output_registers || cmd_buffer->device->ws->features.apple_usc ||
+          out_reg_count + output_offset <= 4);
 
    struct pvr_clear_attach_props props = {
       .dword_count = out_reg_count,
@@ -2257,6 +2258,10 @@ static VkResult pvr_clear_color_attachment_static(
    };
 
    program_idx = pvr_uscgen_clear_attach_index(&props);
+   /* the programs for outputs 4..7 exist on the A8 only (rogue/pvr_clear.c) */
+   if (program_idx != ~0u && program_idx >= 20 &&
+       (!cmd_buffer->device->ws->features.apple_usc || g4p_opt(NOCLEAROUT8)))
+      program_idx = ~0u;
    if (program_idx == ~0u) {
       mesa_logw_once("pvr: attachment clear of %u dwords at output %u not supported, skipped", out_reg_count,
                      output_offset);
