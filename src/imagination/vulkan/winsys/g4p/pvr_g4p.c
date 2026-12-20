@@ -2188,11 +2188,19 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                    fmt_word);
       if (rgba8)
          pb[0] = bgra ? (linear ? 0x60008864 : 0x60008861) : (linear ? 0x60000a64 : 0x60000a61);
+      /*
+       * 2026-12-20: the selector words replace REG_WORD0's low half, which holds the render area's min x clip (bits
+       * 6..19, Mesa's pvr_pbe_pack_state): it was dropped, so a render area at x > 0 stored its rows from x = 0 (the
+       * pixels left of it with the tile's clear / don't-care contents: renderpasses ...attachment.1.0 / 1.75, render
+       * area (3, 17)). Kept now. G4P_NOMINCLIPX=1: dropped (old).
+       */
+      const uint32_t mcx_mask = g4p_opt(NOMINCLIPX) ? 0 : 0x3fffu << 6;
       for (unsigned sl = 0; sl < 3; sl++) {
          static const unsigned slots[3] = { 0x118, 0x4c0, 0x540 };
-         w32(td, slots[sl], !rgba8 ? 0x96800000 : slot);
+         w32(td, slots[sl], (!rgba8 ? 0x96800000 : slot) | ((uint32_t)pbe[0][0] & mcx_mask));
          for (unsigned k = 1; mrtn && k < nt; k++) /* the targets' channel selectors (their PBE register words: Mesa's) */
-            w32(td, slots[sl] + 0x10 * k, mt[k].slot ? mt[k].slot : mt[k].swap ? G4P_SLOT_BGRA : G4P_SLOT_RGBA);
+            w32(td, slots[sl] + 0x10 * k,
+                (mt[k].slot ? mt[k].slot : mt[k].swap ? G4P_SLOT_BGRA : G4P_SLOT_RGBA) | ((uint32_t)pbe[k][0] & mcx_mask));
          /*
           * 9.69: targets the end of tile does not store (more than it takes): their slots empty, as for unused
           * targets (Mesa's register words there hung the GPU before the multi-target end of tile existed)

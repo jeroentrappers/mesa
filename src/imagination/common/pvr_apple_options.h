@@ -151,6 +151,7 @@
    X(HOMEIFNOT, OFF, "loop-local homes: not for values written in both sides of an if (old)")                        \
    X(NOVREGSPILLGFX, OFF, "no vreg spills in vertex / fragment programs that failed allocation (old)")               \
    X(VREGSPILLGFXMAX, TUNE,"spill rounds after which vertex / fragment vreg spilling stops (160)")                   \
+   X(NOMINCLIPX, OFF, "end of tile: drop the render area's min x clip from the PBE word (old)")                      \
    X(NOCFBORROWRETRY, OFF, "no last retry with the control-flow compare pair borrowed (old)")                        \
    X(TEXBUFALPHA1, OFF, "out-of-bounds texel-buffer fetches return alpha 1 for every format (old)")                  \
    X(NOLATEUSUBSAT, OFF, "no second usub_sat lowering at the end of the NIR passes (old)")                           \
