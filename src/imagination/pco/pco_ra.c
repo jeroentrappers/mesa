@@ -757,6 +757,32 @@ struct apple_hl {
    unsigned lo, hi;
 };
 
+/* the side (PCO_CF_NODE_FLAG_*) of if pif that blk is in, -1 if outside it */
+static int apple_if_side(const pco_block *blk, const pco_cf_node *pif)
+{
+   for (const pco_cf_node *c = &blk->cf_node; c->parent; c = c->parent)
+      if (c->parent == pif)
+         return c->flag;
+   return -1;
+}
+
+/* a home's first write may start its lifetime in this iteration: directly in the body of loop l, or directly in the
+ * then side of an if directly in that body (then the else side has to write it first as well), vertex / fragment
+ * only (compute: robustness2 sampled_image null_descriptor .comp crashed with it); *pif: that if */
+static bool apple_iter_start(const pco_block *blk, const pco_cf_node *l, const pco_cf_node **pif, bool gfx)
+{
+   const pco_cf_node *p = blk->cf_node.parent;
+   *pif = NULL;
+   if (p == l)
+      return blk->cf_node.flag == PCO_CF_NODE_FLAG_BODY;
+   if (gfx && !g4p_opt(HOMEIFNOT) && p && p->type == PCO_CF_NODE_TYPE_IF && blk->cf_node.flag == PCO_CF_NODE_FLAG_IF_THEN &&
+       p->parent == l && p->flag == PCO_CF_NODE_FLAG_BODY) {
+      *pif = p;
+      return true;
+   }
+   return false;
+}
+
 static unsigned apple_loop_chain(const pco_block *blk, const pco_cf_node **chain, unsigned max)
 {
    unsigned k = 0;
@@ -796,15 +822,16 @@ static void apple_home_ranges_in_loops(pco_func *func, unsigned *first, unsigned
       }
    }
    unsigned *rf = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 3);
-   const pco_cf_node **rl_loop = malloc(sizeof(*rl_loop) * PCO_APPLE_HOME_INDICES);
+   const pco_cf_node **rl_loop = malloc(sizeof(*rl_loop) * PCO_APPLE_HOME_INDICES * 2);
    bool *elig = calloc(PCO_APPLE_HOME_INDICES, sizeof(bool));
    if (!rf || !rl_loop || !elig) {
       free(rf), free(rl_loop), free(elig);
       return;
    }
    unsigned *rl = rf + PCO_APPLE_HOME_INDICES, *ext = rl + PCO_APPLE_HOME_INDICES;
+   const pco_cf_node **pend_if = rl_loop + PCO_APPLE_HOME_INDICES;
    for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
-      rf[h] = ~0U, rl[h] = 0, ext[h] = 0, rl_loop[h] = NULL;
+      rf[h] = ~0U, rl[h] = 0, ext[h] = 0, rl_loop[h] = NULL, pend_if[h] = NULL;
    n = 0;
    pco_foreach_block_in_func (blk, func) {
       const pco_cf_node *chain[16];
@@ -839,7 +866,20 @@ static void apple_home_ranges_in_loops(pco_func *func, unsigned *first, unsigned
                      read_too |= rd[r] == h;
                   rf[h] = n;
                   rl_loop[h] = k ? chain[0] : NULL;
-                  elig[h] = k && pass == 0 && !read_too && uncond && blk->cf_node.parent == chain[0];
+                  elig[h] = k && pass == 0 && !read_too && uncond && apple_iter_start(blk, chain[0], &pend_if[h],
+                                                                                    func->parent_shader->stage != MESA_SHADER_COMPUTE);
+               } else if (elig[h] && pend_if[h]) {
+                  /* inside the if until its else side wrote it */
+                  const int side = apple_if_side(blk, pend_if[h]);
+                  if (side == PCO_CF_NODE_FLAG_IF_ELSE && blk->cf_node.parent == pend_if[h] && pass == 0 && uncond) {
+                     bool read_too = false;
+                     for (unsigned r = 0; r < nrd; r++)
+                        read_too |= rd[r] == h;
+                     elig[h] = !read_too;
+                     pend_if[h] = NULL;
+                  } else if (side != PCO_CF_NODE_FLAG_IF_THEN || !k || chain[0] != rl_loop[h]) {
+                     elig[h] = false;
+                  }
                } else if (elig[h]) {
                   unsigned i = 0;
                   while (i < k && chain[i] != rl_loop[h])
@@ -857,8 +897,9 @@ static void apple_home_ranges_in_loops(pco_func *func, unsigned *first, unsigned
          n++;
       }
    }
+
    for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
-      if (elig[h] && first[h] != ~0U && ext[h] != ~0U) {
+      if (elig[h] && first[h] != ~0U && ext[h] != ~0U) { /* still pending: only referenced in the then side */
          first[h] = rf[h];
          last[h] = MAX2(rl[h], ext[h]);
       }
@@ -1041,14 +1082,29 @@ static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_grap
     * 2026-12-08: vertex / fragment programs as well, once allocation failed (nothing else left to spill): their
     * homes are registers above r31 like compute's first 96, and the shaders that reach this were refused before
     * (robustness2 sampled_image ...3d / cube_array .vert: 73 vregs, "nothing left to spill"). Programs that allocate
-    * are unchanged. Opt-in (G4P_VREGSPILL_GFX=1) until vertex / fragment memory homes: on the f20 shim sample every
-    * program it let allocate still needed more than 96 live homes (refused by the encoder), and one took 118 s
-    * instead of 14 s to be refused (613 rounds, 1912 homes).
+    * are unchanged. It was opt-in: on the f20 shim sample every program it let allocate still needed more than 96
+    * live homes (refused by the encoder), and one took 118 s instead of 14 s to be refused (613 rounds, 1912 homes).
+    * 2026-12-20: the default, with the loop-local home rules (apple_home_ranges_in_loops) and the bounds below:
+    * robustness2 ...sampled_image...null_descriptor...cube_array.frag encodes and passes on the A8.
+    * G4P_NOVREGSPILLGFX=1: off.
     */
    if (!apple_homes(func, ctx) || !apple_cs_spills(failed) ||
-       (func->parent_shader->stage != MESA_SHADER_COMPUTE && (!failed || !g4p_opt(VREGSPILL_GFX))) ||
+       (func->parent_shader->stage != MESA_SHADER_COMPUTE && (!failed || g4p_opt(NOVREGSPILLGFX))) ||
        !num_vregs)
       return false;
+   /*
+    * 2026-12-20: vertex / fragment: stop where the other spills stop (more than 96 homes live: the encoder refuses
+    * it), and after G4P_VREGSPILLGFXMAX rounds (default 160): robustness2 ...unroll...sampled_image...2d_array.frag
+    * spent more than 15 minutes in vreg rounds (one allocation each) before this.
+    */
+   if (func->parent_shader->stage != MESA_SHADER_COMPUTE) {
+      const char *mx = g4p_opt(VREGSPILLGFXMAX);
+      if (ctx->spill_rounds >= (mx ? (unsigned)atoi(mx) : 160u))
+         return false;
+      if (ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !g4p_opt(NOLIVEHOMECAP) &&
+          apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES)
+         return false;
+   }
    unsigned *vuses = rzalloc_array_size(NULL, sizeof(*vuses), num_vregs);
    pco_foreach_instr_in_func (instr, func) {
       pco_foreach_instr_src_vreg (psrc, instr)

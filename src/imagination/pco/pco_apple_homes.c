@@ -115,6 +115,32 @@ struct apple_hl {
    unsigned lo, hi;
 };
 
+/* the side (PCO_CF_NODE_FLAG_*) of if pif that blk is in, -1 if outside it */
+static int apple_if_side(const pco_block *blk, const pco_cf_node *pif)
+{
+   for (const pco_cf_node *c = &blk->cf_node; c->parent; c = c->parent)
+      if (c->parent == pif)
+         return c->flag;
+   return -1;
+}
+
+/* a home's first write may start its lifetime in this iteration: directly in the body of loop l, or directly in the
+ * then side of an if directly in that body (then the else side has to write it first as well), vertex / fragment
+ * only (compute: robustness2 sampled_image null_descriptor .comp crashed with it); *pif: that if */
+static bool apple_iter_start(const pco_block *blk, const pco_cf_node *l, const pco_cf_node **pif, bool gfx)
+{
+   const pco_cf_node *p = blk->cf_node.parent;
+   *pif = NULL;
+   if (p == l)
+      return blk->cf_node.flag == PCO_CF_NODE_FLAG_BODY;
+   if (gfx && !g4p_opt(HOMEIFNOT) && p && p->type == PCO_CF_NODE_TYPE_IF && blk->cf_node.flag == PCO_CF_NODE_FLAG_IF_THEN &&
+       p->parent == l && p->flag == PCO_CF_NODE_FLAG_BODY) {
+      *pif = p;
+      return true;
+   }
+   return false;
+}
+
 static unsigned apple_loop_chain(const pco_block *blk, const pco_cf_node **chain, unsigned max)
 {
    unsigned k = 0;
@@ -156,15 +182,16 @@ static void apple_homes_in_loops(pco_shader *shader, unsigned *first, unsigned *
       }
    }
    unsigned *rf = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 3);
-   const pco_cf_node **rl_loop = malloc(sizeof(*rl_loop) * PCO_APPLE_HOME_INDICES);
+   const pco_cf_node **rl_loop = malloc(sizeof(*rl_loop) * PCO_APPLE_HOME_INDICES * 2);
    bool *elig = calloc(PCO_APPLE_HOME_INDICES, sizeof(bool));
    if (!rf || !rl_loop || !elig) {
       free(rf), free(rl_loop), free(elig);
       return;
    }
    unsigned *rl = rf + PCO_APPLE_HOME_INDICES, *ext = rl + PCO_APPLE_HOME_INDICES;
+   const pco_cf_node **pend_if = rl_loop + PCO_APPLE_HOME_INDICES;
    for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
-      rf[h] = ~0U, rl[h] = 0, ext[h] = 0, rl_loop[h] = NULL;
+      rf[h] = ~0U, rl[h] = 0, ext[h] = 0, rl_loop[h] = NULL, pend_if[h] = NULL;
    n = 0;
    pco_foreach_func_in_shader (f, shader) {
       pco_foreach_block_in_func (blk, f) {
@@ -211,7 +238,20 @@ static void apple_homes_in_loops(pco_shader *shader, unsigned *first, unsigned *
                         read_too |= rd[r] == h;
                      rf[h] = n;
                      rl_loop[h] = k ? chain[0] : NULL;
-                     elig[h] = k && pass == 0 && !read_too && uncond && blk->cf_node.parent == chain[0];
+                     elig[h] = k && pass == 0 && !read_too && uncond && apple_iter_start(blk, chain[0], &pend_if[h],
+                                                                                    shader->stage != MESA_SHADER_COMPUTE);
+                  } else if (elig[h] && pend_if[h]) {
+                     /* inside the if until its else side wrote it */
+                     const int side = apple_if_side(blk, pend_if[h]);
+                     if (side == PCO_CF_NODE_FLAG_IF_ELSE && blk->cf_node.parent == pend_if[h] && pass == 0 && uncond) {
+                        bool read_too = false;
+                        for (unsigned r = 0; r < nrd; r++)
+                           read_too |= rd[r] == h;
+                        elig[h] = !read_too;
+                        pend_if[h] = NULL;
+                     } else if (side != PCO_CF_NODE_FLAG_IF_THEN || !k || chain[0] != rl_loop[h]) {
+                        elig[h] = false;
+                     }
                   } else if (elig[h]) {
                      unsigned i = 0;
                      while (i < k && chain[i] != rl_loop[h])
@@ -231,7 +271,7 @@ static void apple_homes_in_loops(pco_shader *shader, unsigned *first, unsigned *
       }
    }
    for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
-      if (elig[h] && first[h] != ~0U && ext[h] != ~0U) {
+      if (elig[h] && first[h] != ~0U && ext[h] != ~0U) { /* still pending: only referenced in the then side */
          first[h] = rf[h];
          last[h] = MAX2(rl[h], ext[h]);
       }
