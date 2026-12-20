@@ -6424,8 +6424,73 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
    return true;
 }
 
+/*
+ * 2026-12-20: a 1:1 same-format copy between 2D twiddled / linear surfaces straight between the mappings: the 8 x 8
+ * blocks read and write them in 256-byte runs (bpp 4), so staging both surfaces in cached memory (two whole-surface
+ * memcpys, ~2.2 of ~4.6 ms for a 1024 x 1024 upload) only costs. False: not this case, nothing written.
+ * G4P_NODIRECTXFER=1: off.
+ */
+static bool apple_surf_direct_ok(const struct pvr_transfer_cmd_surface *s)
+{
+   return (s->mem_layout == PVR_MEMLAYOUT_LINEAR || s->mem_layout == PVR_MEMLAYOUT_TWIDDLED) &&
+          MAX2(s->sample_count, 1) == 1 && !s->apple_slot && s->depth <= 1;
+}
+
+static bool apple_cpu_transfer_direct(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
+{
+   if (g4p_opt(NODIRECTXFER) || g4p_opt(NOTWBLOCKS) || g4p_opt(XFERTIME) || cmd->source_count != 1 ||
+       (cmd->flags & (PVR_TRANSFER_CMD_FLAGS_FILL | PVR_TRANSFER_CMD_FLAGS_DSMERGE | PVR_TRANSFER_CMD_FLAGS_PICKD)))
+      return false;
+   const struct pvr_transfer_cmd_source *src = &cmd->sources[0];
+   if (src->surface.vk_format != cmd->dst.vk_format || !apple_surf_direct_ok(&src->surface) ||
+       !apple_surf_direct_ok(&cmd->dst) || !src->mapping_count)
+      return false;
+   const int32_t x0 = MAX2(cmd->scissor.offset.x, 0), y0 = MAX2(cmd->scissor.offset.y, 0);
+   const int32_t x1 = MIN2(cmd->scissor.offset.x + (int32_t)cmd->scissor.extent.width, (int32_t)cmd->dst.width);
+   const int32_t y1 = MIN2(cmd->scissor.offset.y + (int32_t)cmd->scissor.extent.height, (int32_t)cmd->dst.height);
+   const int32_t sw = src->surface.width, sh = src->surface.height;
+   for (uint32_t m = 0; m < src->mapping_count; m++) {
+      const VkRect2D *sr = &src->mappings[m].src_rect, *dr = &src->mappings[m].dst_rect;
+      const int32_t ox = sr->offset.x - dr->offset.x, oy = sr->offset.y - dr->offset.y;
+      const int32_t dx0 = MAX2(dr->offset.x, x0), dy0 = MAX2(dr->offset.y, y0);
+      const int32_t dx1 = MIN2(dr->offset.x + (int32_t)dr->extent.width, x1);
+      const int32_t dy1 = MIN2(dr->offset.y + (int32_t)dr->extent.height, y1);
+      if (sr->extent.width != dr->extent.width || sr->extent.height != dr->extent.height || src->mappings[m].flip_x ||
+          src->mappings[m].flip_y || dx0 >= dx1 || dy0 >= dy1 || dx0 + ox < 0 || dy0 + oy < 0 || dx1 + ox > sw ||
+          dy1 + oy > sh)
+         return false;
+      /* the block path takes it (twiddled on at least one end, the square part 8 x 8 or more) */
+      const bool stw = src->surface.mem_layout == PVR_MEMLAYOUT_TWIDDLED, dtw = cmd->dst.mem_layout == PVR_MEMLAYOUT_TWIDDLED;
+      if (!stw && !dtw)
+         return false;
+      if (stw && dtw && ((ox & 7) || (oy & 7)))
+         return false;
+   }
+   uint32_t dbpp = 0, sbpp = 0;
+   uint8_t *dst = apple_surface_ptr(device->ws, &cmd->dst, &dbpp);
+   const uint8_t *sp = dst ? apple_surface_ptr(device->ws, &src->surface, &sbpp) : NULL;
+   if (!dst || !sp || dbpp != sbpp || dbpp > 16)
+      return false;
+   for (uint32_t m = 0; m < src->mapping_count; m++) {
+      const VkRect2D *sr = &src->mappings[m].src_rect, *dr = &src->mappings[m].dst_rect;
+      const int32_t ox = sr->offset.x - dr->offset.x, oy = sr->offset.y - dr->offset.y;
+      const int32_t dx0 = MAX2(dr->offset.x, x0), dy0 = MAX2(dr->offset.y, y0);
+      const int32_t dx1 = MIN2(dr->offset.x + (int32_t)dr->extent.width, x1);
+      const int32_t dy1 = MIN2(dr->offset.y + (int32_t)dr->extent.height, y1);
+      if (!apple_copy_tw_blocks(dst, &cmd->dst, sp, &src->surface, dx0, dy0, dx1, dy1, ox, oy, dbpp)) {
+         if (m)
+            mesa_logw("apple-g4p: direct transfer refused after %u of %u rectangles (redone staged)", m,
+                      src->mapping_count);
+         return false;
+      }
+   }
+   return true;
+}
+
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
+   if (apple_cpu_transfer_direct(device, cmd))
+      return true;
    struct apple_dst_stage st = { 0 };
    const int64_t t0 = g4p_opt(XFERTIME) ? os_time_get_nano() : 0;
    apple_t_src = apple_t_dstin = 0;

@@ -160,6 +160,7 @@
    X(NOUSCCACHE, OFF, "internal USC programs: compile every time (no cache; old)")                                           \
    X(NOTWBLOCKS, OFF, "CPU transfers: twiddled <-> linear copies a texel at a time (old)")                                   \
    X(NOBLITFAST, OFF, "CPU transfers: 8-bit filtered blits address every tap (old)")                                         \
+   X(NODIRECTXFER, OFF, "CPU transfers: stage 1:1 twiddle-block copies in cached memory (old)")                              \
    X(NOCFBORROWRETRY, OFF, "no last retry with the control-flow compare pair borrowed (old)")                        \
    X(TEXBUFALPHA1, OFF, "out-of-bounds texel-buffer fetches return alpha 1 for every format (old)")                  \
    X(NOLATEUSUBSAT, OFF, "no second usub_sat lowering at the end of the NIR passes (old)")                           \
