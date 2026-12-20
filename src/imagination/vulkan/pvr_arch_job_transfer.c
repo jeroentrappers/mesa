@@ -6341,6 +6341,89 @@ static inline void apple_copy_texel(uint8_t *d, const uint8_t *s, unsigned n)
    }
 }
 
+/*
+ * 2026-12-20: a 1:1 copy between a 2D-twiddled and a linear surface in aligned 8 x 8 blocks: a block is 64 texels in
+ * a row of the twiddled order, so it moves as one burst (memcpy of 64 texels) and the reorder happens in a cached
+ * buffer on the stack, where the per-texel loop read / wrote the uncached mapping a texel at a time in a scattered
+ * order (readback / upload through Zink). Partial blocks at the rectangle's edges: per texel. False: not this case
+ * (the caller's loop). G4P_NOTWBLOCKS=1: off.
+ */
+static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_surface *dsurf, const uint8_t *src,
+                                 const struct pvr_transfer_cmd_surface *ssurf, int32_t dx0, int32_t dy0, int32_t dx1,
+                                 int32_t dy1, int32_t ox, int32_t oy, unsigned bpp)
+{
+   struct apple_addr da, sa;
+   if (g4p_opt(NOTWBLOCKS) || bpp > 16 || !apple_addr_init(&da, dsurf) || !apple_addr_init(&sa, ssurf) ||
+       dx0 >= dx1 || dy0 >= dy1)
+      return false;
+   if (da.tw && sa.tw) {
+      /* both twiddled, offsets a multiple of 8: block for block (64 texels in a row on both ends) */
+      if (da.lm < 3 || sa.lm < 3 || (ox & 7) || (oy & 7))
+         return false;
+      for (int32_t by = dy0 & ~7; by < dy1; by += 8)
+         for (int32_t bx = dx0 & ~7; bx < dx1; bx += 8) {
+            if (bx >= dx0 && by >= dy0 && bx + 8 <= dx1 && by + 8 <= dy1) {
+               memcpy(dst + (apple_addr_row(&da, by) + apple_addr_col(&da, bx)) * bpp,
+                      src + (apple_addr_row(&sa, by + oy) + apple_addr_col(&sa, bx + ox)) * bpp, 64 * bpp);
+               continue;
+            }
+            for (int32_t y = MAX2(by, dy0); y < MIN2(by + 8, dy1); y++)
+               for (int32_t x = MAX2(bx, dx0); x < MIN2(bx + 8, dx1); x++)
+                  apple_copy_texel(dst + (apple_addr_row(&da, y) + apple_addr_col(&da, x)) * bpp,
+                                   src + (apple_addr_row(&sa, y + oy) + apple_addr_col(&sa, x + ox)) * bpp, bpp);
+         }
+      return true;
+   }
+   if (da.tw == sa.tw)
+      return false;
+   const bool tdst = da.tw;
+   const struct apple_addr *ta = tdst ? &da : &sa, *la = tdst ? &sa : &da;
+   if (ta->lm < 3)
+      return false;
+   /* the twiddled side's coordinates: t = d + (tdst ? 0 : o); the linear side's: t - toff */
+   const int32_t tox = tdst ? 0 : ox, toy = tdst ? 0 : oy; /* t = d + to */
+   const int32_t lox = tdst ? ox : 0, loy = tdst ? oy : 0; /* linear = d + lo */
+   uint32_t lt[8][8];
+   for (unsigned j = 0; j < 8; j++)
+      for (unsigned i = 0; i < 8; i++)
+         lt[j][i] = (uint32_t)(apple_addr_row(ta, j) | apple_addr_col(ta, i));
+   uint8_t tmp[64 * 16];
+   const int32_t tx0 = dx0 + tox, ty0 = dy0 + toy, tx1 = dx1 + tox, ty1 = dy1 + toy;
+   uint8_t *tbase = tdst ? dst : (uint8_t *)src;
+   for (int32_t by = ty0 & ~7; by < ty1; by += 8) {
+      for (int32_t bx = tx0 & ~7; bx < tx1; bx += 8) {
+         const bool full = bx >= tx0 && by >= ty0 && bx + 8 <= tx1 && by + 8 <= ty1;
+         if (full) {
+            uint8_t *tp = tbase + (apple_addr_row(ta, by) + apple_addr_col(ta, bx)) * bpp;
+            const int32_t ldx = bx - tox, ldy = by - toy; /* destination coordinates of the block */
+            if (tdst) {
+               for (unsigned j = 0; j < 8; j++) {
+                  const uint8_t *lp = src + (apple_addr_row(la, ldy + loy + j) + (ldx + lox)) * bpp;
+                  for (unsigned i = 0; i < 8; i++)
+                     apple_copy_texel(tmp + lt[j][i] * bpp, lp + i * bpp, bpp);
+               }
+               memcpy(tp, tmp, 64 * bpp);
+            } else {
+               memcpy(tmp, tp, 64 * bpp);
+               for (unsigned j = 0; j < 8; j++) {
+                  uint8_t *lp = dst + (apple_addr_row(la, ldy + j) + ldx) * bpp;
+                  for (unsigned i = 0; i < 8; i++)
+                     apple_copy_texel(lp + i * bpp, tmp + lt[j][i] * bpp, bpp);
+               }
+            }
+            continue;
+         }
+         for (int32_t ty = MAX2(by, ty0); ty < MIN2(by + 8, ty1); ty++)
+            for (int32_t tx = MAX2(bx, tx0); tx < MIN2(bx + 8, tx1); tx++) {
+               const int32_t dx = tx - tox, dy = ty - toy;
+               apple_copy_texel(dst + (apple_addr_row(&da, dy) + apple_addr_col(&da, dx)) * bpp,
+                                src + (apple_addr_row(&sa, dy + oy) + apple_addr_col(&sa, dx + ox)) * bpp, bpp);
+            }
+      }
+   }
+   return true;
+}
+
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
    struct apple_dst_stage st = { 0 };
@@ -6561,6 +6644,10 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
          const int32_t ox = sr->offset.x - dr->offset.x, oy = sr->offset.y - dr->offset.y;
          const bool rows = src->surface.mem_layout == PVR_MEMLAYOUT_LINEAR &&
                            cmd->dst.mem_layout == PVR_MEMLAYOUT_LINEAR && sslot == sbpp && dslot == dbpp;
+         if (sslot == sbpp && dslot == dbpp && dbpp == sbpp && dx0 + ox >= 0 && dx1 + ox <= sw && dy0 + oy >= 0 &&
+             dy1 + oy <= sh &&
+             apple_copy_tw_blocks(dst, &cmd->dst, sp, &src->surface, dx0, dy0, dx1, dy1, ox, oy, dbpp))
+            continue;
          for (int32_t dy = dy0; dy < dy1; dy++) {
             const int32_t sy = CLAMP(dy + oy, 0, sh - 1);
             if (rows && dx0 + ox >= 0 && dx1 + ox <= sw) {
@@ -6584,6 +6671,57 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
             }
          }
          continue;
+      }
+      /*
+       * 2026-12-20: the 8-bit UNORM filtered blit (same format, single-sampled, 2D) with each column's two source
+       * offsets and weights and each row's computed once (apple_texel per tap was ~318 ns a pixel: glperf 1024 ->
+       * 512 blit 85 ms); the same float filter and rounding as below. G4P_NOBLITFAST=1: off.
+       */
+      struct apple_addr bda, bsa;
+      const int32_t bw = dx1 - dx0;
+      if (linear && unorm8 && !lz && ss == 1 && ds == 1 && dx0 < dx1 && dy0 < dy1 && sbpp == sslot &&
+          dbpp == dslot && sbpp <= 16 && bw <= 16384 && !g4p_opt(NOBLITFAST) && apple_addr_init(&bda, &cmd->dst) &&
+          apple_addr_init(&bsa, &src->surface)) {
+         uint64_t *col = malloc(sizeof(uint64_t) * 2 * bw + sizeof(float) * bw);
+         if (col) {
+            float *cw = (float *)(col + 2 * bw);
+            for (int32_t dx = dx0; dx < dx1; dx++) {
+               float u = (dx - dr->offset.x + 0.5f) / dr->extent.width;
+               if (src->mappings[m].flip_x)
+                  u = 1.0f - u;
+               const float gx = sr->offset.x + u * sr->extent.width - 0.5f;
+               const int32_t ix = (int32_t)floorf(gx);
+               cw[dx - dx0] = gx - ix;
+               col[2 * (dx - dx0)] = apple_addr_col(&bsa, CLAMP(ix, 0, sw - 1)) * sbpp;
+               col[2 * (dx - dx0) + 1] = apple_addr_col(&bsa, CLAMP(ix + 1, 0, sw - 1)) * sbpp;
+            }
+            for (int32_t dy = dy0; dy < dy1; dy++) {
+               float v = (dy - dr->offset.y + 0.5f) / dr->extent.height;
+               if (src->mappings[m].flip_y)
+                  v = 1.0f - v;
+               const float gy = sr->offset.y + v * sr->extent.height - 0.5f;
+               const int32_t iy = (int32_t)floorf(gy);
+               const float wy = gy - iy;
+               const uint8_t *r0 = sp + apple_addr_row(&bsa, CLAMP(iy, 0, sh - 1)) * sbpp;
+               const uint8_t *r1 = sp + apple_addr_row(&bsa, CLAMP(iy + 1, 0, sh - 1)) * sbpp;
+               const uint64_t drow = apple_addr_row(&bda, dy);
+               for (int32_t dx = dx0; dx < dx1; dx++) {
+                  const unsigned c = dx - dx0;
+                  const float wx = cw[c];
+                  const float w[4] = { (1.0f - wx) * (1.0f - wy), wx * (1.0f - wy), (1.0f - wx) * wy, wx * wy };
+                  const uint8_t *t[4] = { r0 + col[2 * c], r0 + col[2 * c + 1], r1 + col[2 * c], r1 + col[2 * c + 1] };
+                  uint8_t *dp = dst + (drow + apple_addr_col(&bda, dx)) * dbpp;
+                  for (unsigned i = 0; i < dbpp; i++) {
+                     float b = 0.0f;
+                     for (unsigned k = 0; k < 4; k++)
+                        b += w[k] * t[k][i];
+                     dp[i] = (uint8_t)CLAMP(b + 0.5f, 0.0f, 255.0f);
+                  }
+               }
+            }
+            free(col);
+            continue;
+         }
       }
       for (int32_t dy = dy0; dy < dy1; dy++) {
          float v = (dy - dr->offset.y + 0.5f) / dr->extent.height;
