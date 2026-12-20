@@ -106,6 +106,139 @@ static unsigned ref_home(pco_ref ref)
 }
 
 /*
+ * 2026-12-20: a home one loop iteration writes before reading is not live
+ * around the back edge (the rule and its conditions: pco_ra.c
+ * apple_home_ranges_in_loops, which must match). Here in instruction groups.
+ */
+struct apple_hl {
+   const pco_cf_node *loop;
+   unsigned lo, hi;
+};
+
+static unsigned apple_loop_chain(const pco_block *blk, const pco_cf_node **chain, unsigned max)
+{
+   unsigned k = 0;
+   for (const pco_cf_node *c = &blk->cf_node; c->parent && k < max; c = c->parent)
+      if (c->parent->type == PCO_CF_NODE_TYPE_LOOP)
+         chain[k++] = c->parent;
+   return k;
+}
+
+static struct apple_hl *apple_hl_find(struct apple_hl *loops, unsigned n, const pco_cf_node *l)
+{
+   for (unsigned i = 0; i < n; i++)
+      if (loops[i].loop == l)
+         return &loops[i];
+   return NULL;
+}
+
+static void apple_homes_in_loops(pco_shader *shader, unsigned *first, unsigned *last)
+{
+   struct apple_hl loops[128];
+   unsigned nloops = 0, n = 0;
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_block_in_func (blk, f) {
+         const pco_cf_node *chain[16];
+         const unsigned k = apple_loop_chain(blk, chain, ARRAY_SIZE(chain));
+         pco_foreach_igrp_in_block (g, blk) {
+            for (unsigned i = 0; i < k; i++) {
+               struct apple_hl *l = apple_hl_find(loops, nloops, chain[i]);
+               if (!l) {
+                  if (nloops == ARRAY_SIZE(loops))
+                     return;
+                  l = &loops[nloops++];
+                  *l = (struct apple_hl){ chain[i], ~0U, 0 };
+               }
+               l->lo = MIN2(l->lo, n), l->hi = MAX2(l->hi, n);
+            }
+            n++;
+         }
+      }
+   }
+   unsigned *rf = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 3);
+   const pco_cf_node **rl_loop = malloc(sizeof(*rl_loop) * PCO_APPLE_HOME_INDICES);
+   bool *elig = calloc(PCO_APPLE_HOME_INDICES, sizeof(bool));
+   if (!rf || !rl_loop || !elig) {
+      free(rf), free(rl_loop), free(elig);
+      return;
+   }
+   unsigned *rl = rf + PCO_APPLE_HOME_INDICES, *ext = rl + PCO_APPLE_HOME_INDICES;
+   for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
+      rf[h] = ~0U, rl[h] = 0, ext[h] = 0, rl_loop[h] = NULL;
+   n = 0;
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_block_in_func (blk, f) {
+         const pco_cf_node *chain[16];
+         const unsigned k = apple_loop_chain(blk, chain, ARRAY_SIZE(chain));
+         pco_foreach_igrp_in_block (g, blk) {
+            unsigned rd[64], nrd = 0, wr[64], nwr = 0;
+            bool uncond = true;
+            for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); i++) {
+               const unsigned h = ref_home(g->srcs.s[i]);
+               if (h != ~0U && nrd < 64)
+                  rd[nrd++] = h;
+            }
+            for (unsigned i = 0; i < ARRAY_SIZE(g->iss.is); i++) {
+               const unsigned h = ref_home(g->iss.is[i]);
+               if (h != ~0U && nrd < 64)
+                  rd[nrd++] = h;
+            }
+            for (unsigned i = 0; i < ARRAY_SIZE(g->dests.w); i++) {
+               const unsigned h = ref_home(g->dests.w[i]);
+               if (h != ~0U && nwr < 64)
+                  wr[nwr++] = h;
+            }
+            pco_foreach_instr_in_igrp (in, g) {
+               uncond &= !pco_instr_has_mod(in, PCO_OP_MOD_EXEC_CND) || pco_instr_get_exec_cnd(in) == PCO_EXEC_CND_E1_ZX;
+               pco_foreach_instr_dest (pd, in) {
+                  const unsigned h = ref_home(*pd);
+                  if (h != ~0U && nwr < 64)
+                     wr[nwr++] = h;
+               }
+               pco_foreach_instr_src (ps, in) {
+                  const unsigned h = ref_home(*ps);
+                  if (h != ~0U && nrd < 64)
+                     rd[nrd++] = h;
+               }
+            }
+            for (unsigned pass = 0; pass < 2; pass++) {
+               const unsigned *hs = pass ? rd : wr, nh = pass ? nrd : nwr;
+               for (unsigned j = 0; j < nh; j++) {
+                  const unsigned h = hs[j];
+                  if (rf[h] == ~0U) {
+                     bool read_too = false;
+                     for (unsigned r = 0; r < nrd; r++)
+                        read_too |= rd[r] == h;
+                     rf[h] = n;
+                     rl_loop[h] = k ? chain[0] : NULL;
+                     elig[h] = k && pass == 0 && !read_too && uncond && blk->cf_node.parent == chain[0];
+                  } else if (elig[h]) {
+                     unsigned i = 0;
+                     while (i < k && chain[i] != rl_loop[h])
+                        i++;
+                     if (i == k) {
+                        elig[h] = false;
+                     } else if (i > 0) {
+                        const struct apple_hl *d = apple_hl_find(loops, nloops, chain[i - 1]);
+                        ext[h] = MAX2(ext[h], d ? d->hi : ~0U);
+                     }
+                  }
+                  rl[h] = MAX2(rl[h], n);
+               }
+            }
+            n++;
+         }
+      }
+   }
+   for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
+      if (elig[h] && first[h] != ~0U && ext[h] != ~0U) {
+         first[h] = rf[h];
+         last[h] = MAX2(rl[h], ext[h]);
+      }
+   free(rf), free(rl_loop), free(elig);
+}
+
+/*
  * Home reuse (9.63, after brkosebay's home_reuse): pco_ra gives every spilled
  * temporary its own home index, so a shader with more than 96 spills (glmark2
  * terrain: 113) ran out of registers above r31. Values whose lifetimes do not
@@ -194,6 +327,8 @@ bool apple_map_homes(struct apple_enc *e,
          }
       }
    }
+   if (!g4p_opt(HOMELOOPWIDE))
+      apple_homes_in_loops(shader, first, last);
    /* linear scan in order of first use */
    unsigned busy_until[PCO_APPLE_MAX_HOMES], owner[PCO_APPLE_MAX_HOMES];
    bool used[PCO_APPLE_MAX_HOMES] = { false };

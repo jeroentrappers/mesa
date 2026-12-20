@@ -393,6 +393,7 @@ static void setup_spill_base(pco_shader *shader,
  * threads); a shader the A8 encoder refused is compiled again with fewer (pvr_arch_pipeline.c)
  */
 __thread unsigned pco_apple_temp_cut;
+__thread bool pco_apple_cf_borrow;
 __thread bool pco_apple_tgbar_budget;
 
 /* the RA temporaries of a compute program in the barrier's budget mode (G4P_TGBARBUDGETTEMPS=n, default 12) */
@@ -744,6 +745,127 @@ static unsigned apple_ref_home(pco_ref ref)
 }
 
 /*
+ * apple-g4p (2026-12-20): a home that one loop iteration writes before reading is not live around the back edge:
+ * its first reference is an unconditional write directly in the body of its innermost loop L, every reference is
+ * inside L and none after it. Such a home lives from that write to its last reference (to the end of any loop
+ * inside L that references it), not over the whole outermost loop: graphicsfuzz cov-loop-struct-array-field-set-
+ * value-self-dependency's in-iteration temporaries counted as live across both loops, "more than 96 homes live"
+ * (167 with the cap off). Shared rule with the encoder (pco_apple_homes.c). G4P_HOMELOOPWIDE=1: off.
+ */
+struct apple_hl {
+   const pco_cf_node *loop;
+   unsigned lo, hi;
+};
+
+static unsigned apple_loop_chain(const pco_block *blk, const pco_cf_node **chain, unsigned max)
+{
+   unsigned k = 0;
+   for (const pco_cf_node *c = &blk->cf_node; c->parent && k < max; c = c->parent)
+      if (c->parent->type == PCO_CF_NODE_TYPE_LOOP)
+         chain[k++] = c->parent;
+   return k;
+}
+
+static const struct apple_hl *apple_hl_find(const struct apple_hl *loops, unsigned n, const pco_cf_node *l)
+{
+   for (unsigned i = 0; i < n; i++)
+      if (loops[i].loop == l)
+         return &loops[i];
+   return NULL;
+}
+
+static void apple_home_ranges_in_loops(pco_func *func, unsigned *first, unsigned *last)
+{
+   struct apple_hl loops[128];
+   unsigned nloops = 0, n = 0;
+   pco_foreach_block_in_func (blk, func) {
+      const pco_cf_node *chain[16];
+      const unsigned k = apple_loop_chain(blk, chain, ARRAY_SIZE(chain));
+      pco_foreach_instr_in_block (instr, blk) {
+         for (unsigned i = 0; i < k; i++) {
+            struct apple_hl *l = (struct apple_hl *)apple_hl_find(loops, nloops, chain[i]);
+            if (!l) {
+               if (nloops == ARRAY_SIZE(loops))
+                  return;
+               l = &loops[nloops++];
+               *l = (struct apple_hl){ chain[i], ~0U, 0 };
+            }
+            l->lo = MIN2(l->lo, n), l->hi = MAX2(l->hi, n);
+         }
+         n++;
+      }
+   }
+   unsigned *rf = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 3);
+   const pco_cf_node **rl_loop = malloc(sizeof(*rl_loop) * PCO_APPLE_HOME_INDICES);
+   bool *elig = calloc(PCO_APPLE_HOME_INDICES, sizeof(bool));
+   if (!rf || !rl_loop || !elig) {
+      free(rf), free(rl_loop), free(elig);
+      return;
+   }
+   unsigned *rl = rf + PCO_APPLE_HOME_INDICES, *ext = rl + PCO_APPLE_HOME_INDICES;
+   for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
+      rf[h] = ~0U, rl[h] = 0, ext[h] = 0, rl_loop[h] = NULL;
+   n = 0;
+   pco_foreach_block_in_func (blk, func) {
+      const pco_cf_node *chain[16];
+      const unsigned k = apple_loop_chain(blk, chain, ARRAY_SIZE(chain));
+      pco_foreach_instr_in_block (instr, blk) {
+         unsigned rd[16], nrd = 0;
+         pco_foreach_instr_src (ps, instr) {
+            const unsigned h = apple_ref_home(*ps);
+            if (h != ~0U && nrd < ARRAY_SIZE(rd))
+               rd[nrd++] = h;
+         }
+         const bool uncond = !pco_instr_has_mod(instr, PCO_OP_MOD_EXEC_CND) ||
+                            pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX;
+         for (unsigned pass = 0; pass < 2; pass++) {
+            /* pass 0: the writes (dests), pass 1: the reads */
+            unsigned hs[16], nh = 0;
+            if (pass == 0) {
+               pco_foreach_instr_dest (pd, instr) {
+                  const unsigned h = apple_ref_home(*pd);
+                  if (h != ~0U && nh < ARRAY_SIZE(hs))
+                     hs[nh++] = h;
+               }
+            } else {
+               memcpy(hs, rd, sizeof(unsigned) * nrd);
+               nh = nrd;
+            }
+            for (unsigned j = 0; j < nh; j++) {
+               const unsigned h = hs[j];
+               if (rf[h] == ~0U) {
+                  bool read_too = false;
+                  for (unsigned r = 0; r < nrd; r++)
+                     read_too |= rd[r] == h;
+                  rf[h] = n;
+                  rl_loop[h] = k ? chain[0] : NULL;
+                  elig[h] = k && pass == 0 && !read_too && uncond && blk->cf_node.parent == chain[0];
+               } else if (elig[h]) {
+                  unsigned i = 0;
+                  while (i < k && chain[i] != rl_loop[h])
+                     i++;
+                  if (i == k) {
+                     elig[h] = false;
+                  } else if (i > 0) {
+                     const struct apple_hl *d = apple_hl_find(loops, nloops, chain[i - 1]);
+                     ext[h] = MAX2(ext[h], d ? d->hi : ~0U);
+                  }
+               }
+               rl[h] = MAX2(rl[h], n);
+            }
+         }
+         n++;
+      }
+   }
+   for (unsigned h = 0; h < PCO_APPLE_HOME_INDICES; h++)
+      if (elig[h] && first[h] != ~0U && ext[h] != ~0U) {
+         first[h] = rf[h];
+         last[h] = MAX2(rl[h], ext[h]);
+      }
+   free(rf), free(rl_loop), free(elig);
+}
+
+/*
  * apple-g4p (2026-12-08): each home's lifetime by the encoder's rule (pco_apple.c apple_map_homes: the first and
  * last reference in program order, over the whole outermost loop for one inside a loop), in instructions (the
  * encoder counts instruction groups, which keep the order). first[h] = ~0: home h unused. Returns the number of
@@ -806,6 +928,8 @@ static unsigned apple_home_ranges(pco_func *func, unsigned *first, unsigned *las
          n++;
       }
    }
+   if (!g4p_opt(HOMELOOPWIDE))
+      apple_home_ranges_in_loops(func, first, last);
    return total;
 }
 

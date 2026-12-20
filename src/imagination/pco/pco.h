@@ -56,6 +56,8 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 /* apple-g4p: temporaries taken off the register-allocation limits (thread-local), for the encoder's retry */
 extern __thread unsigned pco_apple_temp_cut;
+/* apple-g4p (2026-12-20): the control-flow compare pair borrowed (pco_apple_cf.c), the pipeline's last retry */
+extern __thread bool pco_apple_cf_borrow;
 /*
  * apple-g4p (2026-12-18): a compute program compiled again to fit the register budget of Apple's workgroup barrier
  * (pco_apple.c): fewer RA temporaries, every spill in memory, the spill address below r32

@@ -422,7 +422,8 @@ static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
 
    e->cf_borrow = 0;
    if (sc + 2 > APPLE_MAX_REG + 1) {
-      if (g4p_opt(CFBORROW)) {
+      /* 2026-12-20: also the pipeline's last retry of a fragment program (pvr_arch_pipeline.c) */
+      if (g4p_opt(CFBORROW) || (pco_apple_cf_borrow && e->shader->stage == MESA_SHADER_FRAGMENT)) {
          for (unsigned r = APPLE_MAX_REG - 1; r >= 1; r--) {
             bool skip = false;
             for (unsigned q = r; q <= r + 1 && !skip; q++)

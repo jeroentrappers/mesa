@@ -4778,6 +4778,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
        * encode at 6 fewer (soft-fp64 float_controls fp64 rounding_rte_add / sub _frag, 103 rounds, +0.1 s on the
        * laptop)
        */
+      /* any attempt refused for the control-flow compare pair (a later cut may fail allocation instead) */
+      bool apple_cf_seen = pco_shader_data(*pco)->common.apple_cf_scratch_refusal;
       for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
                              !pco_shader_data(*pco)->common.apple_form_refusal &&
                              (pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() ||
@@ -4796,7 +4798,31 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
             result = VK_ERROR_INITIALIZATION_FAILED;
             goto err_free_build_context;
          }
+         apple_cf_seen |= pco_shader_data(*pco)->common.apple_cf_scratch_refusal;
          mesa_loge("g4p: stage %d compiled again with %u fewer temporaries: %s", stage, cut,
+                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+      }
+      /*
+       * apple-g4p (2026-12-20): a fragment program still short of the control-flow compare pair below r32 borrows one
+       * (pco_apple_cf.c: saved above the homes around the compare). Verified on the A8 with graphicsfuzz
+       * cov-loop-struct-array-field-set-value-self-dependency (Pass). G4P_NOCFBORROWRETRY=1: off.
+       */
+      if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+          apple_cf_seen && stage == MESA_SHADER_FRAGMENT &&
+          !g4p_opt(NORETRY) && !g4p_opt(NOCFBORROWRETRY)) {
+         pco_apple_cf_borrow = true;
+         ralloc_free(*pco);
+         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
+         if (*pco) {
+            pco_process_ir(pco_ctx, *pco);
+            pco_encode_ir(pco_ctx, *pco);
+         }
+         pco_apple_cf_borrow = false;
+         if (!*pco) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto err_free_build_context;
+         }
+         mesa_loge("g4p: stage %d compiled again with the control-flow pair borrowed: %s", stage,
                    pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
       }
       /* apple-g4p (2026-12-11): refused with clamp-to-border emulations in the pipeline: the caller compiles it again
