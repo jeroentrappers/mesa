@@ -163,6 +163,7 @@
    X(TWTILESUP, OFF, "twiddle tiles also when the twiddled side is written (uploads; 512 x 512 was slower)")                 \
    X(NOTWQUADS, OFF, "CPU twiddle reorder per texel (not 2 x 2 quads, NEON zip / unzip of two rows)")                        \
    X(NOBLITFAST, OFF, "CPU transfers: 8-bit filtered blits address every tap (old)")                                         \
+   X(NOBLITHALF, OFF, "exact 2x 8-bit linear blits through the float filter (not the integer (a+b+c+d+2)>>2)")               \
    X(NODIRECTXFER, OFF, "CPU transfers: stage 1:1 twiddle-block copies in cached memory (old)")                              \
    X(NOHIC, OFF, "VK_EXT_host_image_copy not advertised (Zink uploads through staging buffers; old)")                        \
    X(NOCFBORROWRETRY, OFF, "no last retry with the control-flow compare pair borrowed (old)")                        \

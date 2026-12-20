@@ -6633,9 +6633,94 @@ static bool apple_cpu_transfer_direct(struct pvr_device *device, const struct pv
    return true;
 }
 
+/*
+ * 2026-12-20: a linear 8-bit UNORM blit of a whole square power-of-two twiddled surface to its half size (glperf's
+ * 1024 -> 512, a mipmap level from the one above). Texel (2x + i, 2y + j) is at 4 * twiddle(x, y) + twiddle(i, j), so
+ * destination texel k is the average of source texels 4k .. 4k + 3: one sequential pass, (a + b + c + d + 2) >> 2 per
+ * byte, which is what the float filter gives at weight 0.5. Straight between the mappings in 16 KiB pieces through a
+ * cached buffer (the staged path read the source back in twiddled order from a 4 MiB copy: ~10 ms per 1024 -> 512).
+ * G4P_NOBLITHALF=1: off.
+ */
+static void apple_half4(uint8_t *d, const uint8_t *s, size_t dtexels)
+{
+   size_t k = 0;
+#if defined(__aarch64__)
+   /*
+    * a 16-byte load is one quad: widening low + high half gives texels 0 + 2 and 1 + 3 per channel, the two halves
+    * added give the quad's sums (vld4 deinterleaving was 6x slower on the A8: 2.35 vs 0.40 ms per 1024 -> 512)
+    */
+   for (; k + 4 <= dtexels; k += 4, s += 64, d += 16) {
+      const uint8x16_t q0 = vld1q_u8(s), q1 = vld1q_u8(s + 16), q2 = vld1q_u8(s + 32), q3 = vld1q_u8(s + 48);
+      const uint64x2_t b0 = vreinterpretq_u64_u16(vaddl_u8(vget_low_u8(q0), vget_high_u8(q0)));
+      const uint64x2_t b1 = vreinterpretq_u64_u16(vaddl_u8(vget_low_u8(q1), vget_high_u8(q1)));
+      const uint64x2_t b2 = vreinterpretq_u64_u16(vaddl_u8(vget_low_u8(q2), vget_high_u8(q2)));
+      const uint64x2_t b3 = vreinterpretq_u64_u16(vaddl_u8(vget_low_u8(q3), vget_high_u8(q3)));
+      const uint16x8_t s01 =
+         vaddq_u16(vreinterpretq_u16_u64(vzip1q_u64(b0, b1)), vreinterpretq_u16_u64(vzip2q_u64(b0, b1)));
+      const uint16x8_t s23 =
+         vaddq_u16(vreinterpretq_u16_u64(vzip1q_u64(b2, b3)), vreinterpretq_u16_u64(vzip2q_u64(b2, b3)));
+      vst1q_u8(d, vcombine_u8(vrshrn_n_u16(s01, 2), vrshrn_n_u16(s23, 2)));
+   }
+#endif
+   for (; k < dtexels; k++, s += 16, d += 4) {
+      uint32_t t[4];
+      memcpy(t, s, 16);
+      const uint32_t lo = (t[0] & 0x00ff00ffu) + (t[1] & 0x00ff00ffu) + (t[2] & 0x00ff00ffu) + (t[3] & 0x00ff00ffu) +
+                          0x00020002u;
+      const uint32_t hi = ((t[0] >> 8) & 0x00ff00ffu) + ((t[1] >> 8) & 0x00ff00ffu) + ((t[2] >> 8) & 0x00ff00ffu) +
+                          ((t[3] >> 8) & 0x00ff00ffu) + 0x00020002u;
+      const uint32_t r = ((lo >> 2) & 0x00ff00ffu) | (((hi >> 2) & 0x00ff00ffu) << 8);
+      memcpy(d, &r, 4);
+   }
+}
+
+static bool apple_blit_half_direct(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
+{
+   if (g4p_opt(NOBLITHALF) || g4p_opt(XFERTIME) || cmd->source_count != 1 || cmd->sources[0].mapping_count != 1 ||
+       (cmd->flags & (PVR_TRANSFER_CMD_FLAGS_FILL | PVR_TRANSFER_CMD_FLAGS_DSMERGE | PVR_TRANSFER_CMD_FLAGS_PICKD)))
+      return false;
+   const struct pvr_transfer_cmd_source *src = &cmd->sources[0];
+   const struct pvr_transfer_cmd_surface *ss = &src->surface, *ds = &cmd->dst;
+   if (src->filter != PVR_FILTER_LINEAR || ss->vk_format != ds->vk_format ||
+       ss->mem_layout != PVR_MEMLAYOUT_TWIDDLED || ds->mem_layout != PVR_MEMLAYOUT_TWIDDLED || ss->depth > 1 ||
+       ds->depth > 1 || MAX2(ss->sample_count, 1) != 1 || MAX2(ds->sample_count, 1) != 1 || ss->apple_slot ||
+       ds->apple_slot || ss->width != ss->height || !util_is_power_of_two_nonzero(ss->width) || ss->width < 2 ||
+       ds->width * 2 != ss->width || ds->height * 2 != ss->height)
+      return false;
+   const struct util_format_description *fd = util_format_description(vk_format_to_pipe_format(ss->vk_format));
+   if (!fd || fd->layout != UTIL_FORMAT_LAYOUT_PLAIN || fd->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       fd->nr_channels != 4 || fd->block.bits != 32)
+      return false;
+   for (unsigned i = 0; i < 4; i++)
+      if (fd->channel[i].type != UTIL_FORMAT_TYPE_UNSIGNED || !fd->channel[i].normalized || fd->channel[i].size != 8)
+         return false;
+   const VkRect2D *sr = &src->mappings[0].src_rect, *dr = &src->mappings[0].dst_rect;
+   if (src->mappings[0].flip_x || src->mappings[0].flip_y || sr->offset.x || sr->offset.y || dr->offset.x ||
+       dr->offset.y || sr->extent.width != ss->width || sr->extent.height != ss->height ||
+       dr->extent.width != ds->width || dr->extent.height != ds->height || cmd->scissor.offset.x > 0 ||
+       cmd->scissor.offset.y > 0 ||
+       cmd->scissor.offset.x + (int64_t)cmd->scissor.extent.width < (int64_t)ds->width ||
+       cmd->scissor.offset.y + (int64_t)cmd->scissor.extent.height < (int64_t)ds->height)
+      return false;
+   uint32_t dbpp = 0, sbpp = 0;
+   uint8_t *dst = apple_surface_ptr(device->ws, ds, &dbpp);
+   const uint8_t *sp = dst ? apple_surface_ptr(device->ws, ss, &sbpp) : NULL;
+   if (!dst || !sp || dbpp != 4 || sbpp != 4)
+      return false;
+   static __thread uint8_t in[16384], out[4096];
+   const size_t total = (size_t)ds->width * ds->height; /* destination texels */
+   for (size_t k = 0; k < total; k += 1024) {
+      const size_t n = MIN2(total - k, (size_t)1024);
+      memcpy(in, sp + k * 16, n * 16);
+      apple_half4(out, in, n);
+      memcpy(dst + k * 4, out, n * 4);
+   }
+   return true;
+}
+
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
-   if (apple_cpu_transfer_direct(device, cmd))
+   if (apple_blit_half_direct(device, cmd) || apple_cpu_transfer_direct(device, cmd))
       return true;
    struct apple_dst_stage st = { 0 };
    const int64_t t0 = g4p_opt(XFERTIME) ? os_time_get_nano() : 0;
@@ -6906,6 +6991,15 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                col[2 * (dx - dx0)] = apple_addr_col(&bsa, CLAMP(ix, 0, sw - 1)) * sbpp;
                col[2 * (dx - dx0) + 1] = apple_addr_col(&bsa, CLAMP(ix + 1, 0, sw - 1)) * sbpp;
             }
+            /*
+             * 2026-12-20: every column weight 0.5 (an exact 2x reduction: glGenerateMipmap's levels, glperf's 1024 -> 512):
+             * with row weight 0.5 too the float filter below gives floor((a + b + c + d) / 4 + 0.5) exactly (every
+             * product and sum is exact), i.e. (a + b + c + d + 2) >> 2: the same bytes in integers, 4-byte texels two
+             * channels per 32-bit word. G4P_NOBLITHALF=1: always the float filter.
+             */
+            bool halves = !g4p_opt(NOBLITHALF) && (dbpp & 3) == 0;
+            for (int32_t c = 0; c < bw && halves; c++)
+               halves = cw[c] == 0.5f;
             for (int32_t dy = dy0; dy < dy1; dy++) {
                float v = (dy - dr->offset.y + 0.5f) / dr->extent.height;
                if (src->mappings[m].flip_y)
@@ -6916,6 +7010,26 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                const uint8_t *r0 = sp + apple_addr_row(&bsa, CLAMP(iy, 0, sh - 1)) * sbpp;
                const uint8_t *r1 = sp + apple_addr_row(&bsa, CLAMP(iy + 1, 0, sh - 1)) * sbpp;
                const uint64_t drow = apple_addr_row(&bda, dy);
+               if (halves && wy == 0.5f) {
+                  for (int32_t dx = dx0; dx < dx1; dx++) {
+                     const unsigned c = dx - dx0;
+                     uint8_t *dp = dst + (drow + apple_addr_col(&bda, dx)) * dbpp;
+                     for (unsigned i = 0; i < dbpp; i += 4) {
+                        uint32_t t0, t1, t2, t3;
+                        memcpy(&t0, r0 + col[2 * c] + i, 4);
+                        memcpy(&t1, r0 + col[2 * c + 1] + i, 4);
+                        memcpy(&t2, r1 + col[2 * c] + i, 4);
+                        memcpy(&t3, r1 + col[2 * c + 1] + i, 4);
+                        const uint32_t lo = (t0 & 0x00ff00ffu) + (t1 & 0x00ff00ffu) + (t2 & 0x00ff00ffu) +
+                                            (t3 & 0x00ff00ffu) + 0x00020002u;
+                        const uint32_t hi = ((t0 >> 8) & 0x00ff00ffu) + ((t1 >> 8) & 0x00ff00ffu) +
+                                            ((t2 >> 8) & 0x00ff00ffu) + ((t3 >> 8) & 0x00ff00ffu) + 0x00020002u;
+                        const uint32_t r = ((lo >> 2) & 0x00ff00ffu) | (((hi >> 2) & 0x00ff00ffu) << 8);
+                        memcpy(dp + i, &r, 4);
+                     }
+                  }
+                  continue;
+               }
                for (int32_t dx = dx0; dx < dx1; dx++) {
                   const unsigned c = dx - dx0;
                   const float wx = cw[c];
