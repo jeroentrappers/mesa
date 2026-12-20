@@ -28,6 +28,9 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_csb_enum_helpers.h"
@@ -6342,6 +6345,73 @@ static inline void apple_copy_texel(uint8_t *d, const uint8_t *s, unsigned n)
 }
 
 /*
+ * 2026-12-20: 4-byte texels, a T x rows piece (T a multiple of 4, rows even) between linear rows (lin, lstride bytes
+ * apart) and the twiddled order at tw (indices rb(j) | col[i] from there). A 2 x 2 quad is 4 consecutive texels:
+ * with y in index bit 0 (the default) [r0[i], r1[i], r0[i + 1], r1[i + 1]], a zip of two rows (TWXY: x in bit 0,
+ * [r0[i], r0[i + 1], r1[i], r1[i + 1]], the same with 64-bit lanes). Two 4-texel row loads give two quads, 8 texels
+ * per 2 index computations; the per-texel reorder was the CPU cost of an upload once the memory side was fixed.
+ */
+static void apple_tw4_rows(uint8_t *tw, uint8_t *lin, size_t lstride, unsigned T, unsigned rows, const uint32_t *col,
+                           const struct apple_addr *ta, bool to_tw)
+{
+   for (unsigned j = 0; j < rows; j += 2) {
+      const uint32_t rb = (uint32_t)apple_addr_row(ta, j);
+      uint8_t *l0 = lin + j * lstride, *l1 = l0 + lstride;
+      for (unsigned i = 0; i < T; i += 4) {
+         uint8_t *qa = tw + (size_t)(rb | col[i]) * 4, *qb = tw + (size_t)(rb | col[i + 2]) * 4;
+#if defined(__aarch64__)
+         if (to_tw) {
+            const uint32x4_t a = vld1q_u32((const uint32_t *)(l0 + i * 4)), b = vld1q_u32((const uint32_t *)(l1 + i * 4));
+            if (ta->xy) {
+               vst1q_u64((uint64_t *)qa, vzip1q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
+               vst1q_u64((uint64_t *)qb, vzip2q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
+            } else {
+               vst1q_u32((uint32_t *)qa, vzip1q_u32(a, b));
+               vst1q_u32((uint32_t *)qb, vzip2q_u32(a, b));
+            }
+         } else {
+            const uint32x4_t A = vld1q_u32((const uint32_t *)qa), B = vld1q_u32((const uint32_t *)qb);
+            if (ta->xy) {
+               vst1q_u64((uint64_t *)(l0 + i * 4), vuzp1q_u64(vreinterpretq_u64_u32(A), vreinterpretq_u64_u32(B)));
+               vst1q_u64((uint64_t *)(l1 + i * 4), vuzp2q_u64(vreinterpretq_u64_u32(A), vreinterpretq_u64_u32(B)));
+            } else {
+               vst1q_u32((uint32_t *)(l0 + i * 4), vuzp1q_u32(A, B));
+               vst1q_u32((uint32_t *)(l1 + i * 4), vuzp2q_u32(A, B));
+            }
+         }
+#else
+         uint32_t r0[4], r1[4], q[8];
+         if (to_tw) {
+            memcpy(r0, l0 + i * 4, 16);
+            memcpy(r1, l1 + i * 4, 16);
+            for (unsigned k = 0; k < 2; k++) {
+               uint32_t *d = q + 4 * k;
+               if (ta->xy)
+                  d[0] = r0[2 * k], d[1] = r0[2 * k + 1], d[2] = r1[2 * k], d[3] = r1[2 * k + 1];
+               else
+                  d[0] = r0[2 * k], d[1] = r1[2 * k], d[2] = r0[2 * k + 1], d[3] = r1[2 * k + 1];
+            }
+            memcpy(qa, q, 16);
+            memcpy(qb, q + 4, 16);
+         } else {
+            memcpy(q, qa, 16);
+            memcpy(q + 4, qb, 16);
+            for (unsigned k = 0; k < 2; k++) {
+               const uint32_t *d = q + 4 * k;
+               if (ta->xy)
+                  r0[2 * k] = d[0], r0[2 * k + 1] = d[1], r1[2 * k] = d[2], r1[2 * k + 1] = d[3];
+               else
+                  r0[2 * k] = d[0], r1[2 * k] = d[1], r0[2 * k + 1] = d[2], r1[2 * k + 1] = d[3];
+            }
+            memcpy(l0 + i * 4, r0, 16);
+            memcpy(l1 + i * 4, r1, 16);
+         }
+#endif
+      }
+   }
+}
+
+/*
  * 2026-12-20: a 1:1 copy between a 2D-twiddled and a linear surface in aligned 8 x 8 blocks: a block is 64 texels in
  * a row of the twiddled order, so it moves as one burst (memcpy of 64 texels) and the reorder happens in a cached
  * buffer on the stack, where the per-texel loop read / wrote the uncached mapping a texel at a time in a scattered
@@ -6390,12 +6460,87 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
    uint8_t tmp[64 * 16];
    const int32_t tx0 = dx0 + tox, ty0 = dy0 + toy, tx1 = dx1 + tox, ty1 = dy1 + toy;
    uint8_t *tbase = tdst ? dst : (uint8_t *)src;
+   /*
+    * 2026-12-20: whole T x T tiles (T * T texels contiguous in the twiddled order, up to 16 KiB) move as one burst
+    * through a cached thread buffer, the linear side a T-texel row at a time. The 8 x 8 blocks read the uncached
+    * mapping 256 bytes at a time, which the CPU does not prefetch: a 1024 x 1024 read-back's transfer took ~6.9 ms
+    * (one memcpy of the same 4 MiB from that mapping: ~1.3 ms). G4P_NOTWTILES=1: blocks only.
+    */
+   unsigned lt_log = MIN2(ta->lm, 6u);
+   while (lt_log > 3 && (1u << (2 * lt_log)) * bpp > 16384)
+      lt_log--;
+   const int32_t T = 1 << lt_log;
+   const bool tiles = !g4p_opt(NOTWTILES) && T >= 16 && (!tdst || g4p_opt(TWTILESUP));
+#define APPLE_TILE_FULL(x, y)                                                                                       \
+   (tiles && ((x) & ~(T - 1)) >= tx0 && ((y) & ~(T - 1)) >= ty0 && ((x) & ~(T - 1)) + T <= tx1 &&                  \
+    ((y) & ~(T - 1)) + T <= ty1)
+   if (tiles) {
+      static __thread uint8_t tile[16384];
+      uint8_t row[64 * 16];
+      uint32_t col[64];
+      for (int32_t i = 0; i < T; i++)
+         col[i] = (uint32_t)apple_addr_col(ta, i);
+      for (int32_t ty = (ty0 + T - 1) & ~(T - 1); ty + T <= ty1; ty += T)
+         for (int32_t tx = (tx0 + T - 1) & ~(T - 1); tx + T <= tx1; tx += T) {
+            uint8_t *tp = tbase + (apple_addr_row(ta, ty) + apple_addr_col(ta, tx)) * bpp;
+            const int32_t ldx = tx - tox, ldy = ty - toy; /* destination coordinates of the tile */
+            if (!tdst)
+               memcpy(tile, tp, (size_t)T * T * bpp);
+            if (bpp == 4 && !g4p_opt(NOTWQUADS)) {
+               uint8_t *lin = tdst ? (uint8_t *)src + (apple_addr_row(la, ldy + loy) + (ldx + lox)) * 4
+                                   : dst + (apple_addr_row(la, ldy) + ldx) * 4;
+               apple_tw4_rows(tile, lin, (size_t)la->stride * 4, T, T, col, ta, tdst);
+               if (tdst)
+                  memcpy(tp, tile, (size_t)T * T * 4);
+               continue;
+            }
+            for (int32_t j = 0; j < T; j++) {
+               const uint32_t rb = (uint32_t)apple_addr_row(ta, j);
+               if (tdst) {
+                  const uint8_t *lp = src + (apple_addr_row(la, ldy + loy + j) + (ldx + lox)) * bpp;
+                  if (bpp == 4) {
+                     for (int32_t i = 0; i < T; i++)
+                        memcpy(tile + (rb | col[i]) * 4, lp + i * 4, 4);
+                  } else {
+                     for (int32_t i = 0; i < T; i++)
+                        apple_copy_texel(tile + (rb | col[i]) * bpp, lp + i * bpp, bpp);
+                  }
+               } else {
+                  if (bpp == 4) {
+                     for (int32_t i = 0; i < T; i++)
+                        memcpy(row + i * 4, tile + (rb | col[i]) * 4, 4);
+                  } else {
+                     for (int32_t i = 0; i < T; i++)
+                        apple_copy_texel(row + i * bpp, tile + (rb | col[i]) * bpp, bpp);
+                  }
+                  memcpy(dst + (apple_addr_row(la, ldy + j) + ldx) * bpp, row, (size_t)T * bpp);
+               }
+            }
+            if (tdst)
+               memcpy(tp, tile, (size_t)T * T * bpp);
+         }
+   }
    for (int32_t by = ty0 & ~7; by < ty1; by += 8) {
       for (int32_t bx = tx0 & ~7; bx < tx1; bx += 8) {
+         if (APPLE_TILE_FULL(bx, by))
+            continue; /* moved as a tile above */
          const bool full = bx >= tx0 && by >= ty0 && bx + 8 <= tx1 && by + 8 <= ty1;
          if (full) {
             uint8_t *tp = tbase + (apple_addr_row(ta, by) + apple_addr_col(ta, bx)) * bpp;
             const int32_t ldx = bx - tox, ldy = by - toy; /* destination coordinates of the block */
+            if (bpp == 4 && !g4p_opt(NOTWQUADS)) {
+               uint32_t col8[8];
+               for (unsigned i = 0; i < 8; i++)
+                  col8[i] = (uint32_t)apple_addr_col(ta, i);
+               uint8_t *lin = tdst ? (uint8_t *)src + (apple_addr_row(la, ldy + loy) + (ldx + lox)) * 4
+                                   : dst + (apple_addr_row(la, ldy) + ldx) * 4;
+               if (!tdst)
+                  memcpy(tmp, tp, 64 * 4);
+               apple_tw4_rows(tmp, lin, (size_t)la->stride * 4, 8, 8, col8, ta, tdst);
+               if (tdst)
+                  memcpy(tp, tmp, 64 * 4);
+               continue;
+            }
             if (tdst) {
                for (unsigned j = 0; j < 8; j++) {
                   const uint8_t *lp = src + (apple_addr_row(la, ldy + loy + j) + (ldx + lox)) * bpp;
@@ -6422,6 +6567,7 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
       }
    }
    return true;
+#undef APPLE_TILE_FULL
 }
 
 /*
