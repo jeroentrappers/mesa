@@ -1589,6 +1589,93 @@ static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void 
 }
 
 /*
+ * apple-g4p (2026-12-20): a fragment program's colour outputs written as soon as their values exist. The A8's pixel
+ * outputs are r0.. (reserved for the program anyway) and targets past them are tile-buffer stores; NIR keeps every
+ * store_output at the end, so each value stayed in a temporary until then (GLES3.1 opaque_type_indexing
+ * sampler.uniform.fragment.sampler2d: 4 RGBA32UI outputs, 16 words live across the other samples, "fragment
+ * control-flow scratch" at every cut). Only stores in top-level blocks, moved (with a single-use ALU source) to just
+ * after the latest top-level definition they read; programs reading outputs back are left alone.
+ * G4P_FSOUTLATE=1: off.
+ */
+static bool apple_top_level(nir_block *blk)
+{
+   return blk->cf_node.parent->type == nir_cf_node_function;
+}
+
+static bool apple_hoist_fs_outputs(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block (blk, impl)
+      nir_foreach_instr (instr, blk)
+         if (instr->type == nir_instr_type_intrinsic &&
+             (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_output ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_terminate))
+            return false;
+
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_instr_index);
+   bool progress = false;
+   nir_foreach_block_safe (blk, impl) {
+      if (!apple_top_level(blk))
+         continue;
+      nir_foreach_instr_safe (instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+         if (st->intrinsic != nir_intrinsic_store_output || !nir_src_is_const(st->src[1]) ||
+             nir_intrinsic_io_semantics(st).location < FRAG_RESULT_DATA0)
+            continue;
+         nir_instr *src = nir_def_instr(st->src[0].ssa);
+         /* the instructions to move: the store, and its source when an ALU op only it uses */
+         nir_instr *first = st->instr.block == src->block && src->type == nir_instr_type_alu &&
+                                  list_is_singular(&st->src[0].ssa->uses)
+                               ? src
+                               : NULL;
+         /* the latest definition read, in a top-level block before the store */
+         nir_instr *after = first ? NULL : src;
+         bool ok = true;
+         if (first) {
+            nir_alu_instr *alu = nir_instr_as_alu(first);
+            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+               nir_instr *d = nir_def_instr(alu->src[i].src.ssa);
+               if (!after || d->block->index > after->block->index ||
+                   (d->block == after->block && d->index > after->index))
+                  after = d;
+            }
+         }
+         ok &= after && apple_top_level(after->block) && after->type != nir_instr_type_load_const &&
+               after->type != nir_instr_type_undef;
+         if (!ok)
+            continue;
+         /* past the phis of its block */
+         nir_instr *pos = after;
+         if (after->type == nir_instr_type_phi) {
+            nir_phi_instr *last = nir_block_last_phi_instr(after->block);
+            pos = &last->instr;
+         }
+         if (pos->block == st->instr.block && pos->index + 1 >= (first ? first->index : st->instr.index))
+            continue;
+         if (first) {
+            nir_instr_remove(first);
+            nir_instr_insert_after(pos, first);
+            pos = first;
+         }
+         nir_instr_remove(&st->instr);
+         nir_instr_insert_after(pos, &st->instr);
+         /* the constant offset: a load_const defined before the new position */
+         nir_instr *off = nir_def_instr(st->src[1].ssa);
+         if (off->block->index > pos->block->index || (off->block == pos->block && off->index > pos->index)) {
+            nir_builder b = nir_builder_at(nir_before_instr(&st->instr));
+            nir_src_rewrite(&st->src[1], nir_imm_int(&b, nir_src_as_uint(st->src[1])));
+         }
+         progress = true;
+      }
+   }
+   nir_progress(progress, impl, nir_metadata_control_flow);
+   return progress;
+}
+
+/*
  * apple-g4p (2026-12-19): texture ops on a descriptor array at a dynamic index, after pco_nir_lower_tex: the texture
  * lowering ran once with the dynamic element (its fix-ups: integer formats, border emulation, 3D wrap, RG16 swizzle),
  * and only the hardware sample is laddered over the elements (its states must sit at constant shared slots); state /
@@ -4590,6 +4677,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    pco_nir_opt(ctx, nir, data, true);
+
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT && !g4p_opt(FSOUTLATE))
+      NIR_PASS(_, nir, apple_hoist_fs_outputs);
 
    if (pco_should_print_nir(nir)) {
       puts("after pco_lower_nir:");
