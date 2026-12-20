@@ -77,6 +77,8 @@ pco_data *pco_shader_data(pco_shader *shader);
 
 unsigned pco_shader_binary_size(pco_shader *shader);
 const void *pco_shader_binary_data(pco_shader *shader);
+/* apple-g4p (2026-12-20): a shader from a stored data block and binary (vulkan/pvr_usc.c program cache) */
+pco_shader *pco_shader_from_binary(const pco_data *data, const void *binary, unsigned size);
 
 void pco_validate_shader(pco_shader *shader, const char *when);
 

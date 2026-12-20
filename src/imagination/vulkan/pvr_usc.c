@@ -27,6 +27,12 @@
 #include "pvr_pass.h"
 #include "pvr_sampler.h"
 #include "pvr_usc.h"
+#include "common/pvr_apple_options.h"
+#include "compiler/nir/nir_serialize.h"
+#include "util/blob.h"
+#include "util/hash_table.h"
+#include "util/mesa-blake3.h"
+#include "util/simple_mtx.h"
 #include "util/macros.h"
 
 #define PVR_MAX_SAMPLE_COUNT 8
@@ -39,7 +45,101 @@
  * \param data Shader data.
  * \return The finalized PCO shader.
  */
+/*
+ * apple-g4p (2026-12-20): a cache of the compiled internal programs (end of tile, load op, clears, ...), keyed by the
+ * generated NIR, the input data and the compile switches. Dynamic rendering builds a render's end-of-tile and load-op
+ * programs at every vkCmdBeginRendering / vkCmdEndRendering: under Zink every GL render compiled three programs, the
+ * main CPU cost of a small draw (perf: pco_lower_nir, pco_nir_opt, pco_ra_func, ... at the top). A hit returns a
+ * copy (data and binary), which the caller frees as before. Not with PCO_DEBUG_PRINT (dumps every compile).
+ * G4P_NOUSCCACHE=1: off.
+ */
+struct usc_cache_entry {
+   pco_data data;
+   unsigned size;
+   uint8_t binary[];
+};
+
+static simple_mtx_t usc_cache_lock = SIMPLE_MTX_INITIALIZER;
+static struct hash_table *usc_cache;
+
+static uint32_t usc_cache_hash(const void *key)
+{
+   return _mesa_hash_data(key, BLAKE3_OUT_LEN);
+}
+
+static bool usc_cache_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, BLAKE3_OUT_LEN);
+}
+
+static pco_shader *usc_cache_copy(const struct usc_cache_entry *e)
+{
+   return pco_shader_from_binary(&e->data, e->binary, e->size);
+}
+
+static pco_shader *build_shader_uncached(pco_ctx *ctx, nir_shader *nir, pco_data *data);
+
 static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+{
+   static int dbg_print = -1;
+   if (dbg_print < 0)
+      dbg_print = getenv("PCO_DEBUG_PRINT") != NULL;
+   if (g4p_opt(NOUSCCACHE) || dbg_print)
+      return build_shader_uncached(ctx, nir, data);
+
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+   const struct {
+      const void *ctx;
+      unsigned temp_cut;
+      bool cf_borrow, tgbar_budget, no_border, vecspill_cs, tgbar_fallback;
+   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_tgbar_budget, pco_apple_no_border,
+            pco_apple_vecspill_cs, pvr_apple_tgbar_fallback };
+   struct mesa_blake3 h;
+   _mesa_blake3_init(&h);
+   _mesa_blake3_update(&h, blob.data, blob.size);
+   _mesa_blake3_update(&h, data, sizeof(*data));
+   _mesa_blake3_update(&h, &sw, sizeof(sw));
+   uint8_t *key = malloc(BLAKE3_OUT_LEN);
+   _mesa_blake3_final(&h, key);
+   const bool blob_ok = !blob.out_of_memory;
+   blob_finish(&blob);
+
+   simple_mtx_lock(&usc_cache_lock);
+   if (!usc_cache)
+      usc_cache = _mesa_hash_table_create(NULL, usc_cache_hash, usc_cache_equal);
+   struct hash_entry *he = blob_ok ? _mesa_hash_table_search(usc_cache, key) : NULL;
+   if (he) {
+      pco_shader *shader = usc_cache_copy(he->data);
+      simple_mtx_unlock(&usc_cache_lock);
+      free(key);
+      ralloc_free(nir);
+      return shader;
+   }
+   simple_mtx_unlock(&usc_cache_lock);
+
+   pco_shader *shader = build_shader_uncached(ctx, nir, data);
+   const unsigned size = pco_shader_binary_size(shader);
+   struct usc_cache_entry *e = blob_ok && size ? malloc(sizeof(*e) + size) : NULL;
+   if (e) {
+      e->data = *pco_shader_data(shader);
+      e->size = size;
+      memcpy(e->binary, pco_shader_binary_data(shader), size);
+      simple_mtx_lock(&usc_cache_lock);
+      if (!_mesa_hash_table_search(usc_cache, key)) {
+         _mesa_hash_table_insert(usc_cache, key, e);
+         key = NULL;
+         e = NULL;
+      }
+      simple_mtx_unlock(&usc_cache_lock);
+   }
+   free(e);
+   free(key);
+   return shader;
+}
+
+static pco_shader *build_shader_uncached(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_preprocess_nir(ctx, nir, data);
    pco_lower_nir(ctx, nir, data);

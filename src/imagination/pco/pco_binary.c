@@ -170,3 +170,17 @@ const void *pco_shader_binary_data(pco_shader *shader)
       return NULL;
    return shader->binary.data;
 }
+
+/**
+ * \brief Creates an internal shader from stored data and binary (no IR, no NIR), freed with ralloc_free().
+ */
+pco_shader *pco_shader_from_binary(const pco_data *data, const void *binary, unsigned size)
+{
+   pco_shader *shader = rzalloc_size(NULL, sizeof(*shader));
+   shader->data = *data;
+   shader->is_internal = true;
+   list_inithead(&shader->funcs);
+   util_dynarray_init(&shader->binary, shader);
+   util_dynarray_append_array(&shader->binary, uint8_t, binary, size);
+   return shader;
+}
