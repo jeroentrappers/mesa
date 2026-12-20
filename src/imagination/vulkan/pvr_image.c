@@ -516,6 +516,11 @@ void pvr_GetImageSubresourceLayout2(VkDevice device,
    pvr_get_image_subresource_layout(image,
                                     &pSubresource->imageSubresource,
                                     &pLayout->subresourceLayout);
+
+   /* apple-g4p (2026-12-20): VK_HOST_IMAGE_COPY_MEMCPY copies a subresource as stored */
+   VkSubresourceHostMemcpySize *memcpy_size = vk_find_struct(pLayout, SUBRESOURCE_HOST_MEMCPY_SIZE);
+   if (memcpy_size)
+      memcpy_size->size = pLayout->subresourceLayout.size;
 }
 
 void pvr_GetDeviceImageSubresourceLayout(

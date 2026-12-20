@@ -7141,3 +7141,192 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
          }
    }
 }
+
+/*
+ * apple-g4p (2026-12-20): VK_EXT_host_image_copy. Zink writes glTexSubImage2D straight into an idle texture with
+ * vkCopyMemoryToImage instead of a staging buffer, a transfer on the queue and its fence (glperf 1024 x 1024 upload:
+ * Zink's copy, the CPU transfer and the render ran one after another, ~430 MB/s; iOS 1061). The copies use the CPU
+ * transfer's addressing: 8 x 8 twiddle blocks, else texel by texel; wide images' 32-bit slots like the transfers.
+ * Scope: uncompressed colour formats, 1D / 2D (arrays, cubes), one sample (pvr_formats.c refuses the rest when
+ * VK_IMAGE_USAGE_HOST_TRANSFER_BIT is asked for). G4P_NOHIC=1: the extension is not advertised.
+ */
+#include "pvr_entrypoints.h"
+#include "pvr_image.h"
+#include "vk_image.h"
+
+static bool apple_hic_image_surface(struct pvr_device *device, const struct pvr_image *img, uint32_t level,
+                                    uint32_t layer, struct pvr_transfer_cmd_surface *s, uint8_t **ptr)
+{
+   const VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = level, .arrayLayer = layer };
+   VkSubresourceLayout l;
+   uint32_t bpp = 0;
+
+   if (img->vk.image_type == VK_IMAGE_TYPE_3D || img->vk.samples > 1 || vk_format_is_compressed(img->vk.format) ||
+       img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
+      return false;
+   pvr_get_image_subresource_layout(img, &sub, &l);
+   memset(s, 0, sizeof(*s));
+   s->dev_addr = PVR_DEV_ADDR_OFFSET(img->dev_addr, l.offset);
+   s->width = MAX2(img->vk.extent.width >> level, 1u);
+   s->height = MAX2(img->vk.extent.height >> level, 1u);
+   s->depth = 1;
+   s->vk_format = img->vk.format;
+   s->apple_slot = img->apple_wide && vk_format_get_blocksize(img->vk.format) < 4 ? 4 : 0;
+   const uint32_t tb = s->apple_slot ? s->apple_slot : vk_format_get_blocksize(img->vk.format);
+   s->stride = l.rowPitch / tb;
+   s->mem_layout = img->memlayout;
+   s->sample_count = 1;
+   *ptr = apple_surface_ptr(device->ws, s, &bpp);
+   return *ptr != NULL;
+}
+
+static void apple_hic_host_surface(struct pvr_transfer_cmd_surface *s, VkFormat format, uint32_t row_len,
+                                   uint32_t img_h)
+{
+   memset(s, 0, sizeof(*s));
+   s->width = row_len;
+   s->height = img_h;
+   s->depth = 1;
+   s->stride = row_len;
+   s->vk_format = format;
+   s->mem_layout = PVR_MEMLAYOUT_LINEAR;
+   s->sample_count = 1;
+}
+
+/* rectangle (dx, dy) w x h of dst from (sx, sy) of src, both 2D linear / twiddled single-sampled surfaces */
+static bool apple_hic_rect(uint8_t *dst, const struct pvr_transfer_cmd_surface *ds, const uint8_t *src,
+                           const struct pvr_transfer_cmd_surface *ss, int32_t dx, int32_t dy, uint32_t w, uint32_t h,
+                           int32_t sx, int32_t sy)
+{
+   const unsigned bpp = vk_format_get_blocksize(ds->vk_format);
+   const unsigned dslot = ds->apple_slot ? ds->apple_slot : bpp, sslot = ss->apple_slot ? ss->apple_slot : bpp;
+   const int32_t ox = sx - dx, oy = sy - dy;
+   struct apple_addr da, sa;
+
+   if (!w || !h)
+      return true;
+   if (bpp > 16 || !apple_addr_init(&da, ds) || !apple_addr_init(&sa, ss))
+      return false;
+   if (dslot == bpp && sslot == bpp &&
+       apple_copy_tw_blocks(dst, ds, src, ss, dx, dy, dx + (int32_t)w, dy + (int32_t)h, ox, oy, bpp))
+      return true;
+   for (int32_t y = dy; y < dy + (int32_t)h; y++) {
+      const uint64_t drow = apple_addr_row(&da, y), srow = apple_addr_row(&sa, y + oy);
+      if (!da.tw && !sa.tw && dslot == bpp && sslot == bpp) {
+         memcpy(dst + (drow + dx) * bpp, src + (srow + dx + ox) * bpp, (size_t)w * bpp);
+         continue;
+      }
+      for (int32_t x = dx; x < dx + (int32_t)w; x++)
+         apple_copy_texel(dst + (drow + apple_addr_col(&da, x)) * dslot,
+                          src + (srow + apple_addr_col(&sa, x + ox)) * sslot, bpp);
+   }
+   return true;
+}
+
+/* the layers a region names (1D / 2D arrays; 3D is refused) */
+static uint32_t apple_hic_layers(const struct pvr_image *img, const VkImageSubresourceLayers *sub)
+{
+   return vk_image_subresource_layer_count(&img->vk, sub);
+}
+
+static VkResult apple_hic_memory_image(struct pvr_device *device, struct pvr_image *img,
+                                       const VkImageSubresourceLayers *sub, VkOffset3D off, VkExtent3D ext,
+                                       uint32_t row_len, uint32_t img_h, void *host, bool to_image, bool raw)
+{
+   const uint32_t bpp = vk_format_get_blocksize(img->vk.format);
+   row_len = row_len ? row_len : ext.width;
+   img_h = img_h ? img_h : ext.height;
+   for (uint32_t l = 0; l < apple_hic_layers(img, sub); l++) {
+      struct pvr_transfer_cmd_surface is, hs;
+      uint8_t *ip;
+      if (!apple_hic_image_surface(device, img, sub->mipLevel, sub->baseArrayLayer + l, &is, &ip))
+         return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED, "apple-g4p: host image copy: image not addressable");
+      if (raw) {
+         /* VK_HOST_IMAGE_COPY_MEMCPY: the subresource as the image stores it */
+         const VkImageSubresource s = { sub->aspectMask, sub->mipLevel, sub->baseArrayLayer + l };
+         VkSubresourceLayout sl;
+         pvr_get_image_subresource_layout(img, &s, &sl);
+         uint8_t *hp = (uint8_t *)host + (uint64_t)l * sl.size;
+         if (to_image)
+            memcpy(ip, hp, sl.size);
+         else
+            memcpy(hp, ip, sl.size);
+         continue;
+      }
+      uint8_t *hp = (uint8_t *)host + (uint64_t)l * row_len * img_h * bpp;
+      apple_hic_host_surface(&hs, img->vk.format, row_len, img_h);
+      const bool ok = to_image ? apple_hic_rect(ip, &is, hp, &hs, off.x, off.y, ext.width, ext.height, 0, 0)
+                               : apple_hic_rect(hp, &hs, ip, &is, 0, 0, ext.width, ext.height, off.x, off.y);
+      if (!ok)
+         return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED, "apple-g4p: host image copy: layout not handled");
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_rogue_CopyMemoryToImage(VkDevice _device, const VkCopyMemoryToImageInfo *info)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_image, img, info->dstImage);
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkMemoryToImageCopy *r = &info->pRegions[i];
+      VkResult res = apple_hic_memory_image(device, img, &r->imageSubresource, r->imageOffset, r->imageExtent,
+                                            r->memoryRowLength, r->memoryImageHeight, (void *)r->pHostPointer, true,
+                                            info->flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT);
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_rogue_CopyImageToMemory(VkDevice _device, const VkCopyImageToMemoryInfo *info)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_image, img, info->srcImage);
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageToMemoryCopy *r = &info->pRegions[i];
+      VkResult res = apple_hic_memory_image(device, img, &r->imageSubresource, r->imageOffset, r->imageExtent,
+                                            r->memoryRowLength, r->memoryImageHeight, r->pHostPointer, false,
+                                            info->flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT);
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_rogue_CopyImageToImage(VkDevice _device, const VkCopyImageToImageInfo *info)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_image, src, info->srcImage);
+   VK_FROM_HANDLE(pvr_image, dst, info->dstImage);
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageCopy2 *r = &info->pRegions[i];
+      for (uint32_t l = 0; l < apple_hic_layers(src, &r->srcSubresource); l++) {
+         struct pvr_transfer_cmd_surface ss, ds;
+         uint8_t *sp, *dp;
+         if (!apple_hic_image_surface(device, src, r->srcSubresource.mipLevel, r->srcSubresource.baseArrayLayer + l,
+                                      &ss, &sp) ||
+             !apple_hic_image_surface(device, dst, r->dstSubresource.mipLevel, r->dstSubresource.baseArrayLayer + l,
+                                      &ds, &dp))
+            return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED, "apple-g4p: host image copy: image not addressable");
+         if (info->flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
+            const VkImageSubresource s = { r->srcSubresource.aspectMask, r->srcSubresource.mipLevel,
+                                           r->srcSubresource.baseArrayLayer + l };
+            VkSubresourceLayout sl;
+            pvr_get_image_subresource_layout(src, &s, &sl);
+            memcpy(dp, sp, sl.size);
+            continue;
+         }
+         if (!apple_hic_rect(dp, &ds, sp, &ss, r->dstOffset.x, r->dstOffset.y, r->extent.width, r->extent.height,
+                             r->srcOffset.x, r->srcOffset.y))
+            return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED, "apple-g4p: host image copy: layout not handled");
+      }
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_rogue_TransitionImageLayout(VkDevice device, uint32_t transitionCount,
+                                         const VkHostImageLayoutTransitionInfo *pTransitions)
+{
+   /* layouts do not change how an image is stored */
+   return VK_SUCCESS;
+}

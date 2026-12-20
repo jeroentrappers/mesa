@@ -1088,6 +1088,41 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = PVR_MAX_DYNAMIC_BUFFERS,
    };
 
+   /*
+    * apple-g4p (2026-12-20): VK_EXT_host_image_copy (pvr_arch_job_transfer.c): an image's layout never changes how it
+    * is stored, so every layout is a copy layout, and the one memory type serves every image
+    */
+   {
+      static const VkImageLayout hic_layouts[] = {
+         /* KHR_unified_image_layouts: every layout of the extensions advertised */
+         VK_IMAGE_LAYOUT_GENERAL,
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         VK_IMAGE_LAYOUT_PREINITIALIZED,
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+      };
+      properties->pCopySrcLayouts = (VkImageLayout *)hic_layouts;
+      properties->copySrcLayoutCount = ARRAY_SIZE(hic_layouts);
+      properties->pCopyDstLayouts = (VkImageLayout *)hic_layouts;
+      properties->copyDstLayoutCount = ARRAY_SIZE(hic_layouts);
+      properties->identicalMemoryTypeRequirements = true;
+      memset(properties->optimalTilingLayoutUUID, 0, VK_UUID_SIZE);
+      memcpy(properties->optimalTilingLayoutUUID, "apple-g4p-a8-tw1", 16);
+   }
+
    /* apple-g4p (2026-12-02): G4P_POLYPIPE=1 (G4P_POLYGS=1): the Vulkan minimum limits of geometry shaders and tessellation */
    if (g4p_opt(POLYPIPE) || pvr_apple_polygs() || pvr_apple_polytess()) {
       properties->maxTessellationGenerationLevel = 64U;
@@ -1375,6 +1410,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
        */
       supported_features.vertexPipelineStoresAndAtomics = true;
       /* 2026-11-30 test: fragment-stage stores / atomics off */
+      /* 2026-12-20: VK_EXT_host_image_copy (pvr_arch_job_transfer.c); G4P_NOHIC=1: not advertised */
+      supported_extensions.EXT_host_image_copy = !g4p_opt(NOHIC);
+      supported_features.hostImageCopy = !g4p_opt(NOHIC);
    }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,

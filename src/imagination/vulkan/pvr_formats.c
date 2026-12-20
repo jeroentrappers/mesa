@@ -296,15 +296,25 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                                VkFormat vk_format,
                                VkImageTiling vk_tiling)
 {
-   const VkFormatFeatureFlags2 flags = pvr_get_image_format_features2_hw(pdevice, vk_format, vk_tiling);
-   if (flags || !pvr_apple_xfer_only_format(pdevice, vk_format))
-      return flags;
-   /* transfer-only (above): the CPU path filters linearly what is not integer */
-   VkFormatFeatureFlags2 xfer = VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
-                                VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
-   if (!vk_format_is_int(vk_format))
-      xfer |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-   return xfer;
+   VkFormatFeatureFlags2 flags = pvr_get_image_format_features2_hw(pdevice, vk_format, vk_tiling);
+   if (!flags && pvr_apple_xfer_only_format(pdevice, vk_format)) {
+      /* transfer-only (above): the CPU path filters linearly what is not integer */
+      flags = VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+              VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
+      if (!vk_format_is_int(vk_format))
+         flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+   }
+   /*
+    * apple-g4p (2026-12-20): host image copies (VK_EXT_host_image_copy, pvr_arch_job_transfer.c) of uncompressed
+    * colour formats the CPU transfers address (up to 16 bytes a texel)
+    */
+   if (flags && pdevice->ws->features.apple_usc && !g4p_opt(NOHIC) &&
+       (vk_tiling == VK_IMAGE_TILING_OPTIMAL || vk_tiling == VK_IMAGE_TILING_LINEAR) &&
+       (flags & (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT)) &&
+       vk_format_is_color(vk_format) && !vk_format_is_compressed(vk_format) && !vk_format_get_ycbcr_info(vk_format) &&
+       vk_format_get_blocksize(vk_format) <= 16)
+      flags |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+   return flags;
 }
 
 static VkFormatFeatureFlags2
@@ -864,6 +874,13 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       }
    }
 
+   /* apple-g4p (2026-12-20): host image copies of 1D / 2D images (pvr_arch_job_transfer.c) */
+   if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+       (info->type == VK_IMAGE_TYPE_3D || !(tiling_features2 & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT))) {
+      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      goto err_unsupported_format;
+   }
+
    if (info->type == VK_IMAGE_TYPE_3D) {
       const VkImageUsageFlags transfer_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -970,6 +987,10 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       goto err_unsupported_format;
    }
 
+   /* apple-g4p (2026-12-20): host image copies address single-sampled images only */
+   if (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
+      pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+
    /* The spec says maxMipLevels may be 1 when tiling is VK_IMAGE_TILING_LINEAR
     * or VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, so for simplicity don't
     * support miplevels for these tilings.
@@ -1063,6 +1084,13 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
          VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = ext;
          ycbcr_props->combinedImageSamplerDescriptorCount = 1;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY: {
+         /* apple-g4p: no compression, no layout-dependent storage */
+         VkHostImageCopyDevicePerformanceQuery *hic = ext;
+         hic->optimalDeviceAccess = VK_TRUE;
+         hic->identicalMemoryLayout = VK_TRUE;
          break;
       }
       default:
