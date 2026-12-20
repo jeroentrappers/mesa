@@ -79,6 +79,108 @@ static pco_shader *usc_cache_copy(const struct usc_cache_entry *e)
 
 static pco_shader *build_shader_uncached(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 
+/*
+ * apple-g4p (2026-12-21): the cache above still built, serialised and hashed the NIR of every render's end-of-tile
+ * and load-op programs (two eot + one loadop per GL render under Zink): ~36 fresh allocator pages, ~0.4 ms of page
+ * faults and munmaps per render on the driver thread (perf, glperf upload). These two generators look up their
+ * inputs first: the key is every input the generator reads (and the compile switches); a hit returns the same
+ * binary copy as the NIR-keyed cache, and the values the generator also returns (load op shared-register counts)
+ * are kept with it. G4P_NOUSCCACHE=1: off, as the NIR-keyed cache.
+ */
+struct usc_front_key {
+   uint32_t size;
+   uint8_t bytes[];
+};
+
+struct usc_front_entry {
+   struct usc_cache_entry *e;
+   uint32_t extra[4];
+};
+
+static struct hash_table *usc_front;
+
+static uint32_t usc_front_hash(const void *key)
+{
+   const struct usc_front_key *k = key;
+   return _mesa_hash_data(k->bytes, k->size);
+}
+
+static bool usc_front_equal(const void *a, const void *b)
+{
+   const struct usc_front_key *x = a, *y = b;
+   return x->size == y->size && !memcmp(x->bytes, y->bytes, x->size);
+}
+
+static bool usc_front_enabled(void)
+{
+   static int dbg_print = -1;
+   if (dbg_print < 0)
+      dbg_print = getenv("PCO_DEBUG_PRINT") != NULL;
+   return !g4p_opt(NOUSCCACHE) && !dbg_print;
+}
+
+/* the generator inputs as a key: the caller's bytes after the compile switches */
+static struct usc_front_key *usc_front_key(const pco_ctx *ctx, const void *in, uint32_t size)
+{
+   const struct {
+      const void *ctx;
+      unsigned temp_cut;
+      bool cf_borrow, tgbar_budget, no_border, vecspill_cs, tgbar_fallback;
+   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_tgbar_budget, pco_apple_no_border,
+            pco_apple_vecspill_cs, pvr_apple_tgbar_fallback };
+   struct usc_front_key *k = calloc(1, sizeof(*k) + sizeof(sw) + size);
+   if (!k)
+      return NULL;
+   k->size = sizeof(sw) + size;
+   memcpy(k->bytes, &sw, sizeof(sw));
+   memcpy(k->bytes + sizeof(sw), in, size);
+   return k;
+}
+
+static pco_shader *usc_front_get(const struct usc_front_key *k, uint32_t extra[4])
+{
+   if (!k)
+      return NULL;
+   pco_shader *shader = NULL;
+   simple_mtx_lock(&usc_cache_lock);
+   struct hash_entry *he = usc_front ? _mesa_hash_table_search(usc_front, k) : NULL;
+   if (he) {
+      const struct usc_front_entry *f = he->data;
+      shader = usc_cache_copy(f->e);
+      memcpy(extra, f->extra, sizeof(f->extra));
+   }
+   simple_mtx_unlock(&usc_cache_lock);
+   return shader;
+}
+
+/* keeps k (or frees it) */
+static void usc_front_put(struct usc_front_key *k, pco_shader *shader, const uint32_t extra[4])
+{
+   const unsigned size = shader ? pco_shader_binary_size(shader) : 0;
+   struct usc_front_entry *f = k && size ? malloc(sizeof(*f)) : NULL;
+   struct usc_cache_entry *e = f ? malloc(sizeof(*e) + size) : NULL;
+   if (e) {
+      e->data = *pco_shader_data(shader);
+      e->size = size;
+      memcpy(e->binary, pco_shader_binary_data(shader), size);
+      f->e = e;
+      memcpy(f->extra, extra, sizeof(f->extra));
+      simple_mtx_lock(&usc_cache_lock);
+      if (!usc_front)
+         usc_front = _mesa_hash_table_create(NULL, usc_front_hash, usc_front_equal);
+      if (usc_front && !_mesa_hash_table_search(usc_front, k)) {
+         _mesa_hash_table_insert(usc_front, k, f);
+         k = NULL;
+         f = NULL;
+         e = NULL;
+      }
+      simple_mtx_unlock(&usc_cache_lock);
+   }
+   free(e);
+   free(f);
+   free(k);
+}
+
 static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    static int dbg_print = -1;
@@ -185,9 +287,57 @@ nir_shader *pvr_usc_fs_pfo_passthrough_nir(pco_ctx *ctx)
  * \param props End of tile shader properties.
  * \return The end-of-tile shader.
  */
+static pco_shader *pvr_usc_eot_build(pco_ctx *ctx,
+                                     struct pvr_eot_props *props,
+                                     const struct pvr_device_info *dev_info);
+
 pco_shader *pvr_usc_eot(pco_ctx *ctx,
                         struct pvr_eot_props *props,
                         const struct pvr_device_info *dev_info)
+{
+   if (!usc_front_enabled() || props->emit_count > PVR_MAX_COLOR_ATTACHMENTS)
+      return pvr_usc_eot_build(ctx, props, dev_info);
+
+   /* everything pvr_usc_eot_build reads (dev_info is the context's device) */
+   struct {
+      uint32_t gen, emit_count, shared_words, msaa_samples, num_output_regs;
+      struct {
+         uint32_t rta_element_stride, state[2];
+         uint64_t tile_buffer_addr;
+      } u[PVR_MAX_COLOR_ATTACHMENTS];
+   } in;
+   memset(&in, 0, sizeof(in));
+   in.gen = 1;
+   in.emit_count = props->emit_count;
+   in.shared_words = props->shared_words;
+   in.msaa_samples = props->msaa_samples;
+   in.num_output_regs = props->num_output_regs;
+   for (unsigned u = 0; u < props->emit_count; ++u) {
+      in.u[u].rta_element_stride = props->rta_element_stride[u];
+      in.u[u].tile_buffer_addr = props->tile_buffer_addrs[u];
+      if (props->shared_words) {
+         in.u[u].state[0] = props->state_regs[u];
+      } else {
+         in.u[u].state[0] = props->state_words[u * ROGUE_NUM_PBESTATE_STATE_WORDS];
+         in.u[u].state[1] = props->state_words[u * ROGUE_NUM_PBESTATE_STATE_WORDS + 1];
+      }
+   }
+
+   struct usc_front_key *k = usc_front_key(ctx, &in, sizeof(in));
+   uint32_t extra[4] = { 0 };
+   pco_shader *shader = usc_front_get(k, extra);
+   if (shader) {
+      free(k);
+      return shader;
+   }
+   shader = pvr_usc_eot_build(ctx, props, dev_info);
+   usc_front_put(k, shader, extra);
+   return shader;
+}
+
+static pco_shader *pvr_usc_eot_build(pco_ctx *ctx,
+                                     struct pvr_eot_props *props,
+                                     const struct pvr_device_info *dev_info)
 {
    nir_builder b =
       nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -1168,7 +1318,77 @@ static nir_def *apple_pack8_word(nir_builder *b, nir_def *c, enum pipe_format pf
    return acc;
 }
 
+static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *load_op);
+
 pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
+{
+   const struct usc_mrt_setup *mrt_setup = load_op->clears_loads_state.mrt_setup;
+   const unsigned rt_mask = load_op->clears_loads_state.rt_clear_mask | load_op->clears_loads_state.rt_load_mask;
+   const int32_t depth_idx = load_op->clears_loads_state.depth_clear_to_reg;
+   if (!usc_front_enabled() || !mrt_setup || (rt_mask >> PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS))
+      return pvr_uscgen_loadop_build(ctx, load_op);
+
+   /* everything pvr_uscgen_loadop_build reads */
+   struct usc_front_rt {
+      uint32_t format, type, intermediate_size, apple_packed, word[2];
+   };
+   struct {
+      uint32_t gen, clear_mask, load_mask, view_3d_mask, rta_load_clear, msaa_mask;
+      int32_t depth_idx;
+      struct usc_front_rt rt[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS], depth;
+   } in;
+   memset(&in, 0, sizeof(in));
+   in.gen = 2;
+   in.clear_mask = load_op->clears_loads_state.rt_clear_mask;
+   in.load_mask = load_op->clears_loads_state.rt_load_mask;
+   in.view_3d_mask = load_op->clears_loads_state.rt_2d_view_3d_mask;
+   in.rta_load_clear = load_op->clears_loads_state.rta_load_clear;
+   in.msaa_mask = load_op->clears_loads_state.unresolved_msaa_mask;
+   in.depth_idx = depth_idx;
+   const struct usc_mrt_resource *r;
+#define APPLE_FRONT_RT(dst, res)                                                                                     \
+   do {                                                                                                              \
+      r = (res);                                                                                                     \
+      (dst).type = r->type;                                                                                          \
+      (dst).intermediate_size = r->intermediate_size;                                                                \
+      (dst).apple_packed = r->apple_packed;                                                                          \
+      (dst).word[0] = r->reg.output_reg; /* mem.tile_buffer */                                                       \
+      (dst).word[1] = r->reg.offset;     /* mem.offset_dw */                                                         \
+   } while (0)
+   u_foreach_bit (rt_idx, rt_mask) {
+      in.rt[rt_idx].format = load_op->clears_loads_state.dest_vk_format[rt_idx];
+      APPLE_FRONT_RT(in.rt[rt_idx], &mrt_setup->mrt_resources[rt_idx]);
+   }
+   if (depth_idx != PVR_NO_DEPTH_CLEAR_TO_REG)
+      APPLE_FRONT_RT(in.depth, &mrt_setup->mrt_resources[depth_idx]);
+#undef APPLE_FRONT_RT
+
+   /* the values the generator returns in load_op: [0] 1 + num_tile_buffers when set, [1], [2] the shared counts */
+   struct usc_front_key *k = usc_front_key(ctx, &in, sizeof(in));
+   uint32_t extra[4] = { 0 };
+   pco_shader *shader = usc_front_get(k, extra);
+   if (shader) {
+      free(k);
+      if (extra[0])
+         load_op->num_tile_buffers = extra[0] - 1;
+      load_op->const_shareds_count = extra[1];
+      load_op->shareds_count = extra[2];
+      return shader;
+   }
+   const uint32_t tile_buffers_before = load_op->num_tile_buffers;
+   load_op->num_tile_buffers = UINT32_MAX;
+   shader = pvr_uscgen_loadop_build(ctx, load_op);
+   if (load_op->num_tile_buffers == UINT32_MAX)
+      load_op->num_tile_buffers = tile_buffers_before;
+   else
+      extra[0] = load_op->num_tile_buffers + 1;
+   extra[1] = load_op->const_shareds_count;
+   extra[2] = load_op->shareds_count;
+   usc_front_put(k, shader, extra);
+   return shader;
+}
+
+static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *load_op)
 {
    unsigned rt_mask = load_op->clears_loads_state.rt_clear_mask |
                       load_op->clears_loads_state.rt_load_mask;
