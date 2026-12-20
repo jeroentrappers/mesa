@@ -873,7 +873,13 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       lod_set = true;
    }
 
-   if (!lod_set && is_2d_view_of_3d) {
+   /*
+    * apple-g4p (2026-12-20): not on the A8: the forced 0 bias selects the per-pixel bias form (pco_apple_tex.c 0998 /
+    * 09d8), which runs at half the rate; the slice coordinate is constant, so the implicit level is the same. With
+    * image_2d_view_of_3d on (Zink) every 2D sample came here: glperf's textured draws halved when the bias form became
+    * the default (c22, 12-16: 3069 -> 1454 /s at 1024 x 1024). G4P_KEEPBIAS0=1: forced (old).
+    */
+   if (!lod_set && is_2d_view_of_3d && !(ctx->apple_usc && !g4p_opt(KEEPBIAS0))) {
       params.lod_bias = nir_imm_int(b, 0);
       lod_set = true;
    }

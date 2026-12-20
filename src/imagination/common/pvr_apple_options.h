@@ -156,6 +156,7 @@
    X(NORESUMELOAD, OFF, "dynamic rendering: keep the load / store ops of suspended / resumed renders (old)")         \
    X(NOCLEAROUT8, OFF, "attachment clears: precompiled programs for output registers 0..3 only (old)")               \
    X(NOPOC8, OFF, "end of tile: tile registers by the stored targets, not the render's outputs (old)")                       \
+   X(KEEPBIAS0, OFF, "2D views of 3D: force a 0 bias (the half-rate per-pixel bias form; old)")                              \
    X(NOCFBORROWRETRY, OFF, "no last retry with the control-flow compare pair borrowed (old)")                        \
    X(TEXBUFALPHA1, OFF, "out-of-bounds texel-buffer fetches return alpha 1 for every format (old)")                  \
    X(NOLATEUSUBSAT, OFF, "no second usub_sat lowering at the end of the NIR passes (old)")                           \
