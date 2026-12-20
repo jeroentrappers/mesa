@@ -150,6 +150,7 @@
    X(HOMELOOPWIDE, OFF, "every home referenced in a loop live over the whole outermost loop (old)")                  \
    X(NOCFBORROWRETRY, OFF, "no last retry with the control-flow compare pair borrowed (old)")                        \
    X(TEXBUFALPHA1, OFF, "out-of-bounds texel-buffer fetches return alpha 1 for every format (old)")                  \
+   X(NOLATEUSUBSAT, OFF, "no second usub_sat lowering at the end of the NIR passes (old)")                           \
    X(FSBASE8, EXP, "fragment registers from r8")                                                                     \
    X(FSSTGUARD, EXP, "the fragment store guard variant (default 5, 0: none)")                                        \
    X(FSSTGUARDOLDMASK, EXP, "the fragment store guard's old mask register")                                          \

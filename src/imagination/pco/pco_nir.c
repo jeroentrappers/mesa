@@ -2546,7 +2546,9 @@ static bool apple_lower_usub_sat(nir_builder *b, nir_alu_instr *alu, UNUSED void
       return false;
    b->cursor = nir_before_instr(&alu->instr);
    nir_def *a = nir_ssa_for_alu_src(b, alu, 0), *s = nir_ssa_for_alu_src(b, alu, 1);
-   nir_def_replace(&alu->def, nir_bcsel(b, nir_ult(b, a, s), nir_imm_zero(b, a->num_components, 32), nir_isub(b, a, s)));
+   /* iadd of the negation: the late run (pco_postprocess_nir) is past the isub lowering */
+   nir_def_replace(&alu->def, nir_bcsel(b, nir_ult(b, a, s), nir_imm_zero(b, a->num_components, 32),
+                                        nir_iadd(b, a, nir_ineg(b, s))));
    return true;
 }
 
@@ -4916,6 +4918,14 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (ctx->apple_usc) {
       bool late = false;
       NIR_PASS(late, nir, nir_shader_alu_pass, apple_lower_alu, nir_metadata_control_flow, NULL);
+      /*
+       * 2026-12-20: and usub_sat (apple_lower_usub_sat, pco_lower_nir): vertex and fragment programs still had it
+       * here (an SSBO's runtime array length after a header: 0xfffffff0 / stride for a null buffer; every Vulkan
+       * robustness2 storage_buffer* null_descriptor .vert / .frag case failed, compute passed).
+       * G4P_NOLATEUSUBSAT=1: off.
+       */
+      if (!g4p_opt(NOLATEUSUBSAT))
+         NIR_PASS(late, nir, nir_shader_alu_pass, apple_lower_usub_sat, nir_metadata_control_flow, NULL);
       if (late) { /* no nir_opt_algebraic: it could rebuild the forms just lowered */
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_dce);
