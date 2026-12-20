@@ -10,6 +10,8 @@
 #include <assert.h>
 #include <stdint.h>
 
+#include "util/format/u_format.h"
+#include "vk_format.h"
 #include "vk_log.h"
 #include "vk_ycbcr_conversion.h"
 
@@ -439,6 +441,12 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
    result = pvr_arch_pack_tex_state(device, &info, &bview->image_state);
    if (result != VK_SUCCESS)
       goto err_vk_buffer_view_destroy;
+
+   /* apple-g4p (2026-12-20): the out-of-bounds texel's alpha (pco_nir.c apple_bound_texel_buffer, APPLE_TXSALPHA):
+    * 1 for a format without alpha, else 0 (and 0 for a null descriptor, whose meta is zero) */
+   if (device->ws->features.apple_usc)
+      bview->image_state.meta[PCO_IMAGE_META_Z_SLICE] =
+         !util_format_has_alpha(vk_format_to_pipe_format(bview->vk.format));
 
    *pView = pvr_buffer_view_to_handle(bview);
 

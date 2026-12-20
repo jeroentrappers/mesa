@@ -3388,5 +3388,11 @@ static inline unsigned pco_nir_blend_load_to_mask(nir_intrinsic_op op)
  * address modes, so no clamp-to-border emulation (pco_nir_tex.c)
  */
 #define APPLE_CUBEFACE (1u << 26)
+/*
+ * apple-g4p (2026-12-20): a buffer size query that returns whether the view's format lacks alpha instead (meta
+ * PCO_IMAGE_META_Z_SLICE of a buffer view, pvr_arch_image.c): the alpha of an out-of-bounds texel (pco_nir.c
+ * apple_bound_texel_buffer)
+ */
+#define APPLE_TXSALPHA (1u << 25)
 
 #endif /* PCO_INTERNAL_H */

@@ -76,7 +76,9 @@ static bool lower_tex_query_basic(nir_builder *b,
          assert(tex->def.num_components == 1);
          assert(!tex->is_array);
 
-         new_def = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+         new_def = nir_channel(b, tex_meta,
+                               (tex->backend_flags & APPLE_TXSALPHA) ? PCO_IMAGE_META_Z_SLICE
+                                                                     : PCO_IMAGE_META_BUFFER_ELEMS);
          break;
       }
 

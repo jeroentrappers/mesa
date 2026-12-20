@@ -4072,6 +4072,9 @@ static bool apple_lower_sample_mask_in_persample(nir_builder *b, nir_intrinsic_i
  * texture unit reads index x 8 from an address we do not program: robustness.oob_access ..._read_off_256, BIF read
  * fault at VA 0x180 = 48 x 8); Rogue leaves the bound to the hardware. In range: unchanged; out of range: index 0 is
  * fetched and the result replaced by (0, 0, 0, 1) (robustness texel replacement, the formats without alpha).
+ * 2026-12-20: (0, 0, 0, 0) for a format with alpha and for a null descriptor, as robustness2 requires: the view says
+ * which (a second size query, APPLE_TXSALPHA): robustness2 ...rgba32f...uniform_texel_buffer...null_descriptor.
+ * G4P_TEXBUFALPHA1=1: always alpha 1 (old).
  */
 static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -4105,6 +4108,13 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
       }
    nir_def_init(&q->instr, &q->def, 1, 32);
    nir_builder_instr_insert(b, &q->instr);
+   nir_def *no_alpha = NULL;
+   if (tex->def.num_components == 4 && !g4p_opt(TEXBUFALPHA1)) {
+      nir_tex_instr *qa = nir_instr_as_tex(nir_instr_clone(b->shader, &q->instr));
+      qa->backend_flags |= APPLE_TXSALPHA;
+      nir_builder_instr_insert(b, &qa->instr);
+      no_alpha = nir_ine_imm(b, &qa->def, 0);
+   }
 
    nir_def *idx = tex->src[ci].src.ssa;
    nir_def *inb = nir_ult(b, idx, &q->def);
@@ -4117,6 +4127,8 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
       zero[c] = c == 3 ? (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float ? nir_imm_floatN_t(b, 1.0, bs)
                                                                                       : nir_imm_intN_t(b, 1, bs))
                        : nir_imm_intN_t(b, 0, bs);
+   if (no_alpha)
+      zero[3] = nir_bcsel(b, no_alpha, zero[3], nir_imm_intN_t(b, 0, bs));
    nir_def *r = nir_bcsel(b, inb, &tex->def, nir_vec(b, zero, nc));
    nir_def_rewrite_uses_after(&tex->def, r);
    return true;
