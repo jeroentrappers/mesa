@@ -3369,17 +3369,29 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
        * a render pass object (no saved dynamic rendering): the layers past 0 as deferred transfer fills after the
        * render (the A8 renders layer 0 only, so nothing draws them in between); layer 0 continues below
        */
-      if (layered && !state->current_sub_cmd->is_dynamic_render && state->render_pass_info.pass) {
+      /*
+       * 2026-12-20: dynamic rendering too, when the split does not apply (a resumed render, a secondary buffer's
+       * clear replayed in the primary): its layer clears were dropped (renderpasses dynamic_rendering random.seed0,
+       * a one-layer vkCmdClearAttachments of layer 1..3). G4P_NODRLAYERDEFER=1: dropped (old).
+       */
+      const bool dr = state->current_sub_cmd->is_dynamic_render && state->render_pass_info.dr_info &&
+                      state->render_pass_info.attachments && !g4p_opt(NODRLAYERDEFER);
+      if (layered && ((!state->current_sub_cmd->is_dynamic_render && state->render_pass_info.pass) || dr)) {
          const struct pvr_render_pass_info *pi = &state->render_pass_info;
-         const struct pvr_renderpass_hwsetup_subpass *hw_pass = pvr_arch_get_hw_subpass(pi->pass, pi->subpass_idx);
-         const struct pvr_render_subpass *sp = &pi->pass->subpasses[hw_pass->index];
+         const struct pvr_render_subpass *sp = NULL;
+         if (!dr) {
+            const struct pvr_renderpass_hwsetup_subpass *hw_pass = pvr_arch_get_hw_subpass(pi->pass, pi->subpass_idx);
+            sp = &pi->pass->subpasses[hw_pass->index];
+         }
          const struct pvr_renderpass_hwsetup_render *hw_render =
             pvr_arch_pass_info_get_hw_render(pi, sub_cmd->hw_render_idx);
          for (uint32_t a = 0; a < attachmentCount; a++) {
             const VkClearAttachment *ca = &pAttachments[a];
             if (ca->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-               if (ca->colorAttachment >= sp->color_count ||
-                   sp->color_attachments[ca->colorAttachment] == VK_ATTACHMENT_UNUSED)
+               if (dr ? ca->colorAttachment >= pi->dr_info->color_attachment_count ||
+                           pi->dr_info->color_attachments[ca->colorAttachment].index_color == VK_ATTACHMENT_UNUSED
+                      : ca->colorAttachment >= sp->color_count ||
+                           sp->color_attachments[ca->colorAttachment] == VK_ATTACHMENT_UNUSED)
                   continue;
             } else if (hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED) {
                continue;

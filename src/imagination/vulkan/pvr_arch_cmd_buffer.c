@@ -5524,6 +5524,44 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       return;
    }
 
+   /*
+    * apple-g4p (2026-12-20): the A8 winsys runs every submit as a whole render (pvr_arch_queue.c), so a suspended
+    * render and the one resuming it are two renders: the suspended one stores what it drew, the resuming one loads it
+    * instead of applying the load op again (its CLEAR wiped the suspended part's draws: renderpasses
+    * dynamic_rendering random.seed0). G4P_NORESUMELOAD=1: the load / store ops as given (old).
+    */
+   VkRenderingInfo apple_sr_info;
+   VkRenderingAttachmentInfo apple_sr_color[PVR_MAX_COLOR_ATTACHMENTS], apple_sr_depth, apple_sr_stencil;
+   if (device->ws->features.apple_usc && (suspend || resume) && !g4p_opt(NORESUMELOAD) &&
+       pRenderingInfo->colorAttachmentCount <= PVR_MAX_COLOR_ATTACHMENTS) {
+      apple_sr_info = *pRenderingInfo;
+      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+         apple_sr_color[i] = pRenderingInfo->pColorAttachments[i];
+         if (resume)
+            apple_sr_color[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+         if (suspend)
+            apple_sr_color[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      }
+      apple_sr_info.pColorAttachments = apple_sr_color;
+      if (pRenderingInfo->pDepthAttachment) {
+         apple_sr_depth = *pRenderingInfo->pDepthAttachment;
+         if (resume)
+            apple_sr_depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+         if (suspend)
+            apple_sr_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+         apple_sr_info.pDepthAttachment = &apple_sr_depth;
+      }
+      if (pRenderingInfo->pStencilAttachment) {
+         apple_sr_stencil = *pRenderingInfo->pStencilAttachment;
+         if (resume)
+            apple_sr_stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+         if (suspend)
+            apple_sr_stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+         apple_sr_info.pStencilAttachment = &apple_sr_stencil;
+      }
+      pRenderingInfo = &apple_sr_info;
+   }
+
    result =
       pvr_dynamic_render_info_create(cmd_buffer, pRenderingInfo, &dr_info);
    if (result != VK_SUCCESS) {
