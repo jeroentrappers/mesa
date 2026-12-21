@@ -6461,6 +6461,43 @@ static inline void apple_tw4_block8(uint8_t *tw, uint8_t *lin, size_t lstride, c
 #endif
 }
 
+#if defined(__aarch64__)
+/*
+ * 2026-12-21: linear -> one 8 x 8 twiddled block (4-byte texels) straight into the destination in memory order: the
+ * 16 quads are built in registers and stored as one sequential 256-byte run, no staging copy (1024 x 1024 RAM -> GPU
+ * buffer: 1.06 ms against 1.26 ms staged). In-block order: quad (qx, qy) at slot spread(qy) | spread(qx) << 1, or with
+ * xy spread(qx) | spread(qy) << 1 (the tables below; the caller checks the surface's offsets are these).
+ */
+static inline void apple_tw4_block8_seq(uint8_t *tw, const uint8_t *lin, size_t lstride, bool xy)
+{
+   static const uint8_t sx[16] = { 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3 };
+   static const uint8_t sy[16] = { 0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3 };
+   uint32x4_t A[8], B[8];
+#pragma GCC unroll 8
+   for (unsigned r = 0; r < 8; r++) {
+      A[r] = vld1q_u32((const uint32_t *)(lin + r * lstride));
+      B[r] = vld1q_u32((const uint32_t *)(lin + r * lstride + 16));
+   }
+   uint32_t *out = (uint32_t *)tw;
+   if (xy) {
+#pragma GCC unroll 16
+      for (unsigned q = 0; q < 16; q++) {
+         const unsigned x = sy[q], y = sx[q];
+         const uint64x2_t a = vreinterpretq_u64_u32(x < 2 ? A[2 * y] : B[2 * y]);
+         const uint64x2_t b = vreinterpretq_u64_u32(x < 2 ? A[2 * y + 1] : B[2 * y + 1]);
+         vst1q_u32(out + q * 4, vreinterpretq_u32_u64((x & 1) ? vzip2q_u64(a, b) : vzip1q_u64(a, b)));
+      }
+   } else {
+#pragma GCC unroll 16
+      for (unsigned q = 0; q < 16; q++) {
+         const unsigned x = sx[q], y = sy[q];
+         const uint32x4_t a = x < 2 ? A[2 * y] : B[2 * y], b = x < 2 ? A[2 * y + 1] : B[2 * y + 1];
+         vst1q_u32(out + q * 4, (x & 1) ? vzip2q_u32(a, b) : vzip1q_u32(a, b));
+      }
+   }
+}
+#endif
+
 /*
  * 2026-12-20: a 1:1 copy between a 2D-twiddled and a linear surface in aligned 8 x 8 blocks: a block is 64 texels in
  * a row of the twiddled order, so it moves as one burst (memcpy of 64 texels) and the reorder happens in a cached
@@ -6577,6 +6614,27 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
       col8[i] = (uint32_t)apple_addr_col(ta, i);
    for (unsigned j = 0; j < 4; j++)
       rb8[j] = (uint32_t)apple_addr_row(ta, 2 * j);
+   /* the upload direction straight into the destination when the in-block order is the plain twiddle (G4P_NOTWSEQ=1: off) */
+   bool seq8 = false;
+#if defined(__aarch64__)
+   if (quads8 && tdst && !g4p_opt(NOTWSEQ)) {
+      seq8 = true;
+      for (unsigned i = 0; i < 8; i++) {
+         uint32_t sp = 0;
+         for (unsigned b = 0; b < 3; b++)
+            sp |= ((i >> b) & 1u) << (2 * b);
+         if (col8[i] != (ta->xy ? sp : sp << 1))
+            seq8 = false;
+      }
+      for (unsigned j = 0; j < 4; j++) {
+         uint32_t sp = 0;
+         for (unsigned b = 0; b < 3; b++)
+            sp |= (((2 * j) >> b) & 1u) << (2 * b);
+         if (rb8[j] != (ta->xy ? sp << 1 : sp))
+            seq8 = false;
+      }
+   }
+#endif
    for (int32_t by = ty0 & ~7; by < ty1; by += 8) {
       for (int32_t bx = tx0 & ~7; bx < tx1; bx += 8) {
          if (APPLE_TILE_FULL(bx, by))
@@ -6585,6 +6643,13 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
          if (full) {
             uint8_t *tp = tbase + (apple_addr_row(ta, by) + apple_addr_col(ta, bx)) * bpp;
             const int32_t ldx = bx - tox, ldy = by - toy; /* destination coordinates of the block */
+#if defined(__aarch64__)
+            if (seq8) {
+               apple_tw4_block8_seq(tp, src + (apple_addr_row(la, ldy + loy) + (ldx + lox)) * 4, (size_t)la->stride * 4,
+                                    ta->xy);
+               continue;
+            }
+#endif
             if (quads8) {
                uint8_t *lin = tdst ? (uint8_t *)src + (apple_addr_row(la, ldy + loy) + (ldx + lox)) * 4
                                    : dst + (apple_addr_row(la, ldy) + ldx) * 4;
