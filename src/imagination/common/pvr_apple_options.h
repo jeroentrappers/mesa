@@ -157,6 +157,7 @@
    X(NORESUMELOAD, OFF, "dynamic rendering: keep the load / store ops of suspended / resumed renders (old)")         \
    X(NOCLEAROUT8, OFF, "attachment clears: precompiled programs for output registers 0..3 only (old)")               \
    X(NOPOC8, OFF, "end of tile: tile registers by the stored targets, not the render's outputs (old)")                       \
+   X(SPAN8000, OFF, "TA +0x454: always 0x8000, not the render's tile span (old, before 12-22)")                             \
    X(KEEPBIAS0, OFF, "2D views of 3D: force a 0 bias (the half-rate per-pixel bias form; old)")                              \
    X(NOUSCCACHE, OFF, "internal USC programs: compile every time (no cache; old)")                                           \
    X(NOTWBLOCKS, OFF, "CPU transfers: twiddled <-> linear copies a texel at a time (old)")                                   \

@@ -2815,7 +2815,7 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * Integer ops, no select. Once: a floor of a flush (an iand) is left alone. G4P_NOFLRDENORM=1: not (old).
     */
    case nir_op_ffloor: {
-      if (g4p_opt(NOFLRDENORM) || nir_def_is_alu(a) && nir_def_as_alu(a)->op == nir_op_iand)
+      if (g4p_opt(NOFLRDENORM) || (nir_def_is_alu(a) && nir_def_as_alu(a)->op == nir_op_iand))
          return false;
       r = nir_ffloor(b, apple_flush_denorm(b, a));
       break;

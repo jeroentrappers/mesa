@@ -157,15 +157,32 @@ struct g4p_free_list {
 
 /* the TA / 3D scratch buffers (9.00): tile / region data, TA +0x038, +0x050.., 3D +0x068, +0x070 */
 /*
- * 9.60: the +0x038 area held 0x8000 bytes, 8 per tile for 64 x 64 tiles (2048 x 2048, the captures' largest);
- * sized for 4096 x 4096 (128 x 128) as headroom [M: its per-tile size is a guess; 1500 x 2668 rendered either way].
+ * 2026-12-22: the +0x038 area holds 8 bytes per tile, indexed by the tile's Morton (Z-order) number: x in the even
+ * bits, y in the odd ones. A render spans 8 x (morton(tiles x - 1, tiles y - 1) + 1) bytes, which TA +0x454 names
+ * (iOS: 0x800 / 0x2000 / 0x8000 at <= 256^2 / 1024^2 / 2048^2, the square spans). A 128 x 8192 render (4 x 256
+ * tiles) spans 0x55580 bytes and 8192 x 128 0x2ab00, not the 8 x tiles a row-major layout would take: the TA read
+ * up to 0x55580 past +0x038 while +0x454 said 0x8000, so the area past it was never initialised, and past the old
+ * 0x20000 area it ran into whatever buffer followed the scratch. With a draw_indirect test's leftovers there, the
+ * TE followed their words into the parameter manager's address space (BIF fault in catalogue 9, TE write VA
+ * 0x3_8000_0060) and the render hung: GLES3.1 fbo.no_attachments.maximums.height after any draw_indirect case.
+ * 8192 x 8192 (256 x 256 tiles) spans 0x80000: the area holds the largest framebuffer.
  */
 #define SCR_TB 0x000000
 #define SCR_38 0x200000
-#define SCR_50 0x220000
-#define SCR_68 0x230000
-#define SCR_70 0x240000
-#define SCR_SIZE 0x250000
+#define SCR_38_SIZE 0x80000
+#define SCR_50 (SCR_38 + SCR_38_SIZE)
+#define SCR_68 (SCR_50 + 0x10000)
+#define SCR_70 (SCR_68 + 0x10000)
+#define SCR_SIZE (SCR_70 + 0x10000)
+
+/* the tile's Morton number: x bits in the even positions, y bits in the odd ones */
+static uint32_t g4p_tile_morton(uint32_t x, uint32_t y)
+{
+   uint32_t r = 0;
+   for (unsigned b = 0; b < 16; b++)
+      r |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1);
+   return r;
+}
 
 struct g4p_rt_dataset {
    struct pvr_winsys_rt_dataset base;
@@ -1583,7 +1600,15 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(ta, 0x3c4, mx * my / 16);
    w32(ta, 0x3c8, 0x22000);
    w64(ta, 0x44c, scr + SCR_38);
-   w32(ta, 0x454, 0x8000);
+   /*
+    * the +0x038 area's span (above); never below the 0x8000 every render had before (G4P_SPAN8000=1: always
+    * 0x8000, the old value)
+    */
+   {
+      const uint32_t span = 8 * (g4p_tile_morton(tx - 1, ty - 1) + 1);
+      assert(span <= SCR_38_SIZE);
+      w32(ta, 0x454, g4p_opt(SPAN8000) ? 0x8000 : MAX2(0x8000u, ALIGN_POT(span, 0x1000)));
+   }
    w32(ta, 0x460, 0xc0);
    w64(ta, 0x470, scr + SCR_50);
    w64(ta, 0x490, scr + SCR_50 + 0x3200);
