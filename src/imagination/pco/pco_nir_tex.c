@@ -1829,11 +1829,15 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * loop of a compute program: on the phone the three robustness2 no_fmt_qual dontunroll .comp cases (1D / 3D,
     * the stores in a loop) lost the device ("compute job did not finish") while the unrolled ones and the vertex
     * dontunroll one passed; the formatted path's dontunroll storage_image .comp cases hang as well (fan-robust2
-    * Crash), so the encoder's stores in a compute loop are the suspect, not the packing. Those stay refused as
-    * before. G4P_FMTLESSCSLOOP=1: in compute loops too.
+    * Crash). Not the stores: the loop body's time (below).
+    */
+   /*
+    * 2026-12-22: formatless images in compute loops take the memory paths too (G4P_NOFMTLESSCSLOOP=1: not). The
+    * hangs of 12-02 (robustness2 dontunroll 1D / 3D) were 2101 iterations of a 12.9 KB body past the kernel's 1 s,
+    * gone with the compute if skips (pco_apple_cf.c enc_if)
     */
    const bool apple_cs_loop = b->shader->info.stage == MESA_SHADER_COMPUTE && apple_instr_in_loop(&intr->instr) &&
-                              !g4p_opt(FMTLESSCSLOOP);
+                              g4p_opt(NOFMTLESSCSLOOP);
    const bool apple_fmtless_mem =
       ctx->apple_usc && !msaa && write_data &&
       !apple_cs_loop &&

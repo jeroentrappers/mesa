@@ -955,6 +955,11 @@ static bool try_legalize_mutex_fence(pco_instr *instr)
    if (pco_instr_get_mutex_op(instr) == PCO_MUTEX_OP_LOCK)
       return false;
 
+   /* apple-g4p (2026-12-22): the A8's atomic mutex (`040e`) needs no Rogue fence (the encoder has no form for it) */
+   if (instr->parent_func->parent_shader->ctx->apple_usc && pco_ref_is_imm(instr->src[0]) &&
+       pco_ref_get_imm(instr->src[0]) == PCO_MUTEX_ID_ATOMIC_EMU)
+      return false;
+
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
 

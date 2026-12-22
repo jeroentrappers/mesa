@@ -377,11 +377,27 @@ enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
         (uint16_t)(z << 2 | (0x01 | c << 2) << 8),
         0x61b6,
         0x0008);
+   /*
+    * 2026-12-22: each side skipped when no lane takes it (as the fragment if and Apple's compute): masked, the
+    * body was fetched and issued anyway, and a loop body past the ~8 KB instruction cache refetched it every
+    * iteration (robustness2 1D dontunroll null_descriptor: 2101 iterations of 12.9 KB, mostly the formatless
+    * image paths a null descriptor skips, past the kernel's 1 s; glperf probe bigloop200L). G4P_NOCSSKIP=1: not.
+    */
+   const bool skips = !g4p_opt(NOCSSKIP);
+   unsigned skip = 0;
    EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0x46d1);
+   if (skips)
+      skip = enc_skip(e);
    apple_enc_cf_list(e, &pif->then_body, scratch, depth + 1);
+   if (skips)
+      enc_skip_patch(e, skip);
    if (!list_is_empty(&pif->else_body)) {
       EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0x46d4);
+      if (skips)
+         skip = enc_skip(e);
       apple_enc_cf_list(e, &pif->else_body, scratch, depth + 1);
+      if (skips)
+         enc_skip_patch(e, skip);
    }
    EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0x46d2);
 }

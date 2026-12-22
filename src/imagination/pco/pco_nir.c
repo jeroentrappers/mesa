@@ -4966,6 +4966,58 @@ static bool apple_lower_unpack(nir_builder *b, nir_intrinsic_instr *intr, UNUSED
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-22): `x + constant` recomputed next to each use in another block (not into a deeper loop).
+ * CSE merges the addresses of a program's first and last accesses (GLES3.1 inter_invocation *_alias_overwrite:
+ * 8 element addresses kept across two barriers, 24 registers); a workgroup with Apple's barrier has 32 registers per
+ * instance at 4 tasks, so such programs lost the barrier. One add per use instead of a register each.
+ */
+static nir_loop *apple_block_loop(nir_block *block)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent)
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   return NULL;
+}
+
+static bool apple_remat_iadd_src(nir_builder *b, nir_instr *use, nir_src *src)
+{
+   nir_instr *def = nir_def_instr(src->ssa);
+   if (def->type != nir_instr_type_alu || def->block == use->block ||
+       apple_block_loop(def->block) != apple_block_loop(use->block))
+      return false;
+   nir_alu_instr *add = nir_instr_as_alu(def);
+   if (add->op != nir_op_iadd || add->def.num_components != 1 ||
+       (!nir_src_is_const(add->src[0].src) && !nir_src_is_const(add->src[1].src)))
+      return false;
+   b->cursor = nir_before_instr(use);
+   nir_def *n = nir_iadd(b, nir_ssa_for_alu_src(b, add, 0), nir_ssa_for_alu_src(b, add, 1));
+   nir_src_rewrite(src, n);
+   return true;
+}
+
+struct apple_remat_state {
+   nir_builder *b;
+   nir_instr *use;
+   bool progress;
+};
+
+static bool apple_remat_iadd_src_cb(nir_src *src, void *data)
+{
+   struct apple_remat_state *st = data;
+   st->progress |= apple_remat_iadd_src(st->b, st->use, src);
+   return true;
+}
+
+static bool apple_remat_iadd_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type == nir_instr_type_phi)
+      return false;
+   struct apple_remat_state st = { b, instr, false };
+   nir_foreach_src(instr, apple_remat_iadd_src_cb, &st);
+   return st.progress;
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -5048,6 +5100,14 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             }
          }
       }
+   }
+
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE && data->cs.apple_tgbar_kick &&
+       !g4p_opt(NOREMATADDR)) {
+      bool remat = false;
+      NIR_PASS(remat, nir, nir_shader_instructions_pass, apple_remat_iadd_instr, nir_metadata_control_flow, NULL);
+      if (remat)
+         NIR_PASS(_, nir, nir_opt_dce);
    }
 
    /* Temporary: lower phi undefs to zero because at this stage we don't want to

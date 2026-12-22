@@ -281,6 +281,53 @@ struct apple_atomic_ctx {
    bool apple;
 };
 
+/*
+ * apple-g4p (2026-12-22): the A8 device compare-and-swap as Apple's (iOS mem.atomic_cas): inside the device mutex
+ * `000e` .. `040e` (pco_apple.c, the ATOMIC_EMU mutex), a loop over the task's 32 lanes, each in turn loading the
+ * word and storing only on a match (a failed compare writing the old value back would undo another task's store).
+ * Built here rather than from usclib so it stays a loop: unrolled, the 32 bodies (~10 KB with image addressing) ran
+ * under the mutex past the ~8 KB instruction cache and 20480 one-lane tasks (image comp_swap) timed out.
+ * glperf probe cas_once / cas_inc64: 16 winners of 4096 / 32 of 64 increments without the mutex, 1 / 64 with it.
+ */
+static nir_def *apple_cas_lane_loop(nir_builder *b, nir_def *buffer, nir_def *offset, nir_def *addr, nir_def *cmp,
+                                   nir_def *data)
+{
+   const bool lock = !g4p_opt(NOCASLOCK);
+   nir_variable *old = nir_local_variable_create(b->impl, glsl_uint_type(), "apple_cas_old");
+   nir_variable *it = nir_local_variable_create(b->impl, glsl_uint_type(), "apple_cas_lane");
+   nir_store_var(b, old, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, it, nir_imm_int(b, 0), 0x1);
+   nir_def *lane = nir_load_instance_num_pco(b);
+   if (lock)
+      nir_mutex_pco(b, .mutex_id_pco = PCO_MUTEX_ID_ATOMIC_EMU, .mutex_op_pco = PCO_MUTEX_OP_LOCK);
+   nir_loop *loop = nir_push_loop(b);
+   loop->control = nir_loop_control_dont_unroll;
+   {
+      nir_def *i = nir_load_var(b, it);
+      nir_break_if(b, nir_uge_imm(b, i, ROGUE_MAX_INSTANCES_PER_TASK));
+      nir_push_if(b, nir_ieq(b, i, lane));
+      {
+         nir_def *pre = buffer ? nir_load_ssbo(b, 1, 32, buffer, offset, .access = ACCESS_COHERENT, .align_mul = 4)
+                               : nir_dma_ld_pco(b, 1, addr);
+         nir_store_var(b, old, pre, 0x1);
+         nir_push_if(b, nir_ieq(b, pre, cmp));
+         {
+            if (buffer)
+               nir_store_ssbo(b, data, buffer, offset, .write_mask = 0x1, .access = ACCESS_COHERENT, .align_mul = 4);
+            else
+               nir_dma_st_pco(b, nir_vec3(b, nir_channel(b, addr, 0), nir_channel(b, addr, 1), data), .flags = 0);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+      nir_store_var(b, it, nir_iadd_imm(b, i, 1), 0x1);
+   }
+   nir_pop_loop(b, loop);
+   if (lock)
+      nir_mutex_pco(b, .mutex_id_pco = PCO_MUTEX_ID_ATOMIC_EMU, .mutex_op_pco = PCO_MUTEX_OP_RELEASE);
+   return nir_load_var(b, old);
+}
+
 static bool
 lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -290,7 +337,12 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    const struct apple_atomic_ctx *actx = cb_data;
    bool *uses_usclib = actx->uses_usclib;
-   /* apple-g4p (2026-12-19): the A8's lock-free lane loop (usclib sync.cl); G4P_CASMUTEX=1: pco's mutex form (old) */
+   /*
+    * apple-g4p (2026-12-19): the A8's lane loop (usclib sync.cl); G4P_CASMUTEX=1: pco's mutex form (old). 2026-12-22:
+    * inside Apple's device mutex `000e` .. `040e` (pco_apple.c: the ATOMIC_EMU mutex), as its own CAS: without it the
+    * tasks raced (glperf probe cas_once: 16 winners of 4096, cas_inc64: 32 of 64 increments; with it 1 and 64).
+    * G4P_NOCASLOCK=1: without.
+    */
    const bool nolock = actx->apple && !g4p_opt(CASMUTEX);
 
    b->cursor = nir_before_instr(&intr->instr);
@@ -307,10 +359,13 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       assert(access & ACCESS_COHERENT);
       assert(num_components == 1 && bit_size == 32);
 
-      *uses_usclib = true;
-      nir_def *emulated =
-         nolock ? usclib_emu_ssbo_atomic_comp_swap_nolock(b, buffer, offset, value, value_swap)
-                : usclib_emu_ssbo_atomic_comp_swap(b, buffer, offset, value, value_swap);
+      nir_def *emulated;
+      if (nolock) {
+         emulated = apple_cas_lane_loop(b, buffer, offset, NULL, value, value_swap);
+      } else {
+         *uses_usclib = true;
+         emulated = usclib_emu_ssbo_atomic_comp_swap(b, buffer, offset, value, value_swap);
+      }
       nir_def_rewrite_uses(&intr->def, emulated);
       nir_instr_remove(&intr->instr);
       return true;
@@ -325,11 +380,13 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    ASSERTED unsigned bit_size = intr->def.bit_size;
    assert(num_components == 1 && bit_size == 32);
 
-   *uses_usclib = true;
-
-   nir_def *emulated =
-      nolock ? usclib_emu_global_atomic_comp_swap_nolock(b, addr, value, value_swap)
-             : usclib_emu_global_atomic_comp_swap(b, addr, value, value_swap);
+   nir_def *emulated;
+   if (nolock) {
+      emulated = apple_cas_lane_loop(b, NULL, NULL, addr, value, value_swap);
+   } else {
+      *uses_usclib = true;
+      emulated = usclib_emu_global_atomic_comp_swap(b, addr, value, value_swap);
+   }
    nir_def_rewrite_uses(&intr->def, emulated);
    nir_instr_remove(&intr->instr);
    return true;
@@ -399,10 +456,10 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data, bool apple)
                                           lower_global_atomic_intrinsic,
                                           nir_metadata_control_flow,
                                           NULL);
-   progress |= nir_shader_intrinsics_pass(shader,
-                                          lower_usclib_atomic,
-                                          nir_metadata_none,
-                                          &actx);
+   bool cas = nir_shader_intrinsics_pass(shader, lower_usclib_atomic, nir_metadata_none, &actx);
+   if (cas && apple) /* apple_cas_lane_loop's variables */
+      NIR_PASS(_, shader, nir_lower_vars_to_ssa);
+   progress |= cas;
 
    return progress;
 }

@@ -62,7 +62,7 @@
    /* --- compiler: NIR passes (pco_nir*.c) --- */                                                                    \
    X(DYNDESCFS, EXP, "dynamically indexed descriptors: the select ladder in fragment programs only")                 \
    X(FLATFLOATALL, EXP, "split every flat float varying")                                                            \
-   X(FMTLESSCSLOOP, EXP, "formatless image stores in compute loops take the memory path too")                        \
+   X(NOFMTLESSCSLOOP, OFF, "formatless images in compute loops keep pck.prog / the sample (refused)")                \
    X(FMTLESSLDMEM, EXP, "every formatless image load takes the memory path")                                         \
    X(GATHERBORDERALL, EXP, "the border-aware gather in every shader")                                                \
    X(GPUXFER_NULLGUARD, DEBUG, "null-descriptor guards in the transfer programs too")                                \
@@ -188,6 +188,9 @@
    X(RABANK, OFF, "compute: registers of nearby scalars in different banks (r mod 4)")  \
    X(FSFMALIT, OFF, "0: fragment programs keep FMA constants in moves (default: literals, compute's form)")  \
    X(LOWCLASSN, TUNE, "bank-1 compute low register class: n temporaries from the first (default 20: r10..r29)")  \
+   X(NOCSSKIP, OFF, "compute if / else bodies without the skip when no lane takes them")                             \
+   X(NOCASLOCK, OFF, "device compare-and-swap: the lane loop without the 000e / 040e mutex (tasks race)")  \
+   X(NOREMATADDR, OFF, "compute with a workgroup barrier: addresses x + k kept in registers across blocks (old)")  \
    X(NOIVPROP, OFF, "loop variables: no copy folding into integer adds / compares (old)")                          \
    X(NOBLITFAST, OFF, "CPU transfers: 8-bit filtered blits address every tap (old)")                                         \
    X(NOBLITHALF, OFF, "exact 2x 8-bit linear blits through the float filter (not the integer (a+b+c+d+2)>>2)")               \

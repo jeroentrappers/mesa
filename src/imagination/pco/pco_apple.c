@@ -1142,6 +1142,22 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          break;
       }
       case PCO_OP_MUTEX:
+         /*
+          * 2026-12-22: the atomic-emulation mutex (pco_nir_sync.c apple_cas_lane_loop) as Apple's device
+          * compare-and-swap brackets its loop (iOS mem.atomic_cas; brkosebay g5p_device_cas): lock `000e` + wait,
+          * release `040e`
+          */
+         if (pco_ref_is_imm(instr->src[0]) && pco_ref_get_imm(instr->src[0]) == PCO_MUTEX_ID_ATOMIC_EMU &&
+             !igrp->hdr.end) {
+            const unsigned mop = pco_instr_get_mod(instr, PCO_OP_MOD_MUTEX_OP);
+            if (mop == PCO_MUTEX_OP_LOCK) {
+               EMIT(e, 0x000e);
+               EMIT(e, A8_WAIT(0));
+            } else {
+               EMIT(e, 0x040e);
+            }
+            break;
+         }
          /* 2026-12-02: Apple's workgroup barrier (pco_nir_sync.c's marker,
           * G4P_TGBARRIER=1) */
          if (!pco_ref_is_imm(instr->src[0]) ||
