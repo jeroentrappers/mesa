@@ -621,6 +621,9 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
  */
 bool apple_enc_tex(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
 {
+   /* G4P_CSBANK1: the compute sample / image forms are not known in bank 1 (refused: the bank-3 encoding instead) */
+   if (e->cs && e->b1 && instr->op != PCO_OP_UNPCK && instr->op != PCO_OP_PCK)
+      return false;
    switch (instr->op) {
    case PCO_OP_FITR:
    case PCO_OP_FITRP:

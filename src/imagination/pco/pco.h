@@ -56,6 +56,9 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader);
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 /* apple-g4p: temporaries taken off the register-allocation limits (thread-local), for the encoder's retry */
 extern __thread unsigned pco_apple_temp_cut;
+/* apple-g4p (2026-12-21): compute compiled for bank 3 only (bank 1 refused it: the bank-3 register budget) */
+extern __thread bool pco_apple_no_b1;
+extern __thread bool pco_apple_no_wg3d;
 /* apple-g4p (2026-12-20): the control-flow compare pair borrowed (pco_apple_cf.c), the pipeline's last retry */
 extern __thread bool pco_apple_cf_borrow;
 /*

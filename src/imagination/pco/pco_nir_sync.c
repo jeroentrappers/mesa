@@ -268,6 +268,8 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
     * the reserved words (cs-v4): kick form 1 zeroes dwords 0..1 (the barrier word is dword 0), form 2 writes the
     * workgroup ID into dword 0 and zeroes dwords 2..3 (the barrier word is dword 2). G4P_TGBARNORESV=1: none (cs-v3)
     */
+   if (data->cs.apple_wg3d && data->cs.apple_tgbar_kick) /* apple_wg3d_ok missed a barrier: the kicks would clash */
+      mesa_loge("pco/apple: a barrier kick with the 3-D group ID (common dwords 0..3 both)");
    if (ctx.apple_hw && data->cs.apple_tgbar_kick && !g4p_opt(TGBARNORESV))
       shader->info.shared_size += data->cs.apple_tgbar_kick == 2 ? 16 : 8;
 

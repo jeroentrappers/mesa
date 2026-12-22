@@ -14,6 +14,7 @@
 #include "nir/nir_builtin_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_xfb_info.h"
+#include "nir/nir_schedule.h"
 #include "pco.h"
 #include "pco_internal.h"
 #include "pvr_iface.h"
@@ -808,11 +809,39 @@ static bool apple_lower_num_wgs(nir_builder *b, nir_intrinsic_instr *intr, void 
 }
 
 /*
- * apple-g4p (9.69): the hardware's group ID load gives x only (r3 / r4 are not y / z): the dispatch is linear (X * Y
- * * Z groups in x, pvr_compute_update_kernel_apple) and y / z come from the count. Built once at the entry, the
- * divisions behind a uniform branch: a 1-D dispatch (Y * Z == 1) takes the index as is.
+ * apple-g4p (9.69): with a linear dispatch (X * Y * Z groups in x, pvr_compute_update_kernel_apple: programs with a
+ * workgroup barrier, G4P_NOWG3D) y / z come from the count. Built once at the entry, the divisions behind a uniform
+ * branch: a 1-D dispatch (Y * Z == 1) takes the index as is. Else the kick forwards all three (apple_wg3d).
  */
-static nir_def *apple_build_wg_ids(nir_shader *nir, nir_def **hw_load)
+__thread bool pco_apple_no_wg3d;
+
+/*
+ * apple-g4p (2026-12-22): may the program take y / z from the kick? Not with a workgroup barrier past one task (or
+ * the shared-memory clearing that adds one): the barrier kicks (pco_nir_lower_barriers) keep their word in common
+ * dwords 0..3, where the grid kick puts x / y / z. Decided before the barrier lowering, so any barrier counts.
+ */
+static bool apple_wg3d_ok(nir_shader *nir)
+{
+   if (pco_apple_no_wg3d || g4p_opt(NOWG3D))
+      return false;
+   const unsigned wg = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
+   if (wg <= ROGUE_MAX_INSTANCES_PER_TASK && !nir->info.workgroup_size_variable)
+      return true;
+   if (nir->info.zero_initialize_shared_memory)
+      return false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier)
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static nir_def *apple_build_wg_ids(nir_shader *nir, pco_data *data, nir_def **hw_load)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
@@ -821,9 +850,26 @@ static nir_def *apple_build_wg_ids(nir_shader *nir, nir_def **hw_load)
    *hw_load = nir_load_workgroup_id(&b);
    nir_def *l = nir_channel(&b, *hw_load, 0);
    nir_def *nx = nir_channel(&b, n, 0), *ny = nir_channel(&b, n, 1), *nz = nir_channel(&b, n, 2);
-   nir_push_if(&b, nir_ieq_imm(&b, nir_imul(&b, ny, nz), 1));
+   /*
+    * 2026-12-22: iOS's grid kick forwards x, y, z (pvr_compute_update_kernel_apple), the program loads all three
+    * (pco_apple.c): no division. 1024 groups of 64 as 32 x 32: 0.498 ms vs 0.569, as 1024 x 1: 0.499 vs 0.526
+    * (the branch); groups of 1: 3.85 ms vs 12.0 / 14.1 (glperf wgid). G4P_NOWG3D: the linear grid below.
+    */
+   data->cs.apple_wg3d = apple_wg3d_ok(nir);
+   if (data->cs.apple_wg3d)
+      return *hw_load;
+   if (g4p_opt(WG1DHACK))	/* experiment only: a 1-D grid assumed */
+      return nir_vec3(&b, l, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+   nir_if *nif = nir_push_if(&b, nir_ieq_imm(&b, nir_imul(&b, ny, nz), 1));
+   /* kept a branch: a 1-D dispatch must not run the divisions (peephole select would flatten them) */
+   nif->control = nir_selection_control_dont_flatten;
    nir_def *v1 = nir_vec3(&b, l, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
    nir_push_else(&b, NULL);
+   /*
+    * 2026-12-22: the exact division. A float-reciprocal estimate with a +-1 correction (two 16-bit-quotient steps,
+    * 102 instructions instead of 145) was right on every grid tried (glperf wgid) but slower: 32 x 32 groups of 64
+    * 0.616 ms vs 0.569 (1-D 0.53, no prologue 0.49): the converts and the reciprocal are a long dependent chain.
+    */
    nir_def *q = nir_udiv(&b, l, nx);
    nir_def *v2 = nir_vec3(&b, nir_isub(&b, l, nir_imul(&b, q, nx)), nir_umod(&b, q, ny), nir_udiv(&b, q, ny));
    nir_pop_if(&b, NULL);
@@ -1302,7 +1348,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          nir_shader_intrinsics_pass(nir, apple_uses_wg_id, nir_metadata_all, &uses_wg);
          nir_def *wg_ids[2] = { NULL, NULL };
          if (uses_wg) {
-            wg_ids[0] = apple_build_wg_ids(nir, &wg_ids[1]);
+            wg_ids[0] = apple_build_wg_ids(nir, data, &wg_ids[1]);
             data->common.apple_wg_ids = (void *)wg_ids;
          }
          /* the loads the entry block made are not rewritten: they sit before the ones the pass visits */
@@ -2550,6 +2596,115 @@ static bool apple_lower_usub_sat(nir_builder *b, nir_alu_instr *alu, UNUSED void
    nir_def_replace(&alu->def, nir_bcsel(b, nir_ult(b, a, s), nir_imm_zero(b, a->num_components, 32),
                                         nir_iadd(b, a, nir_ineg(b, s))));
    return true;
+}
+
+/*
+ * apple-g4p (2026-12-21): a counted loop's exit `if (i >= K) break;` as `if (i == K) break;` where the counter
+ * provably reaches K exactly: Apple's compiler does the same (iOS probes var/gpu-cap/probe-20261221-114310: every
+ * loop with a known trip count exits on `1181 .. a1bd`, an equality against the count) and pco_apple_cf.c encodes
+ * an equality with a constant as that one instruction. Conditions: the counter is a header phi of exactly two
+ * sources (no continue: every iteration reaches the exit), a constant start and phi + 1 computed at the loop's top
+ * level; the exit is a top-level if whose then-list is only a break and whose else-list is empty; the compare is
+ * ige / uge (counter or counter + 1, constant K) and the first value compared is <= K.
+ */
+static nir_if *apple_eqbrk_exit(nir_loop *loop, nir_cf_node *node)
+{
+   if (node->type != nir_cf_node_if)
+      return NULL;
+   nir_if *nif = nir_cf_node_as_if(node);
+   if (!nir_cf_list_is_empty_block(&nif->else_list) || !exec_list_is_singular(&nif->then_list))
+      return NULL;
+   nir_block *tb = nir_if_first_then_block(nif);
+   nir_instr *last = nir_block_last_instr(tb);
+   if (!last || last->type != nir_instr_type_jump || nir_instr_as_jump(last)->type != nir_jump_break ||
+       exec_list_length(&tb->instr_list) != 1)
+      return NULL;
+   return nif;
+}
+
+static bool apple_eqbrk_loop(nir_builder *b, nir_loop *loop)
+{
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *pre = nir_block_cf_tree_prev(header);
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, &loop->body) {
+      nir_if *nif = apple_eqbrk_exit(loop, node);
+      if (!nif || !nir_def_is_alu(nif->condition.ssa))
+         continue;
+      nir_alu_instr *cmp = nir_def_as_alu(nif->condition.ssa);
+      if ((cmp->op != nir_op_ige && cmp->op != nir_op_uge) || cmp->def.num_components != 1 ||
+          !nir_src_is_const(cmp->src[1].src) || cmp->src[0].src.ssa->bit_size != 32)
+         continue;
+      const bool sgn = cmp->op == nir_op_ige;
+      const uint32_t k = nir_src_comp_as_uint(cmp->src[1].src, cmp->src[1].swizzle[0]);
+      nir_def *v = cmp->src[0].src.ssa;
+      if (cmp->src[0].swizzle[0] != 0 || v->num_components != 1)
+         continue;
+
+      /* v = phi, or v = phi + 1 */
+      nir_phi_instr *phi = NULL;
+      bool plus1 = false;
+      if (nir_def_is_phi(v)) {
+         phi = nir_def_as_phi(v);
+      } else if (nir_def_is_alu(v)) {
+         nir_alu_instr *a = nir_def_as_alu(v);
+         for (unsigned i = 0; i < 2 && a->op == nir_op_iadd && !phi; i++) {
+            if (nir_src_is_const(a->src[!i].src) && nir_src_comp_as_uint(a->src[!i].src, a->src[!i].swizzle[0]) == 1 &&
+                nir_def_is_phi(a->src[i].src.ssa))
+               phi = nir_def_as_phi(a->src[i].src.ssa), plus1 = true;
+         }
+      }
+      if (!phi || phi->instr.block != header || exec_list_length(&phi->srcs) != 2)
+         continue;
+
+      /* the phi: a constant from before the loop, phi + 1 (at the loop's top level) from the back edge */
+      bool init_ok = false, step_ok = false;
+      uint32_t init = 0;
+      nir_foreach_phi_src (ps, phi) {
+         if (ps->pred == pre && nir_src_is_const(ps->src)) {
+            init = nir_src_as_uint(ps->src);
+            init_ok = true;
+         } else if (ps->pred != pre && nir_def_is_alu(ps->src.ssa)) {
+            nir_alu_instr *u = nir_def_as_alu(ps->src.ssa);
+            if (u->op != nir_op_iadd || u->instr.block->cf_node.parent != &loop->cf_node)
+               continue;
+            for (unsigned i = 0; i < 2; i++)
+               if (u->src[i].src.ssa == &phi->def && nir_src_is_const(u->src[!i].src) &&
+                   nir_src_comp_as_uint(u->src[!i].src, u->src[!i].swizzle[0]) == 1)
+                  step_ok = true;
+         }
+      }
+      if (!init_ok || !step_ok)
+         continue;
+      const uint32_t first = init + (plus1 ? 1 : 0);
+      if (plus1 && first == (sgn ? 0x80000000u : 0))	/* init + 1 wrapped */
+         continue;
+      if (sgn ? (int32_t)first > (int32_t)k : first > k)
+         continue;
+
+      b->cursor = nir_before_instr(&cmp->instr);
+      nir_def *eq = nir_ieq_imm(b, v, k);
+      nir_src_rewrite(&nif->condition, eq);
+      progress = true;
+   }
+   return progress;
+}
+
+static bool apple_eqbrk(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool p = false;
+      nir_foreach_block (block, impl) {
+         nir_cf_node *parent = block->cf_node.parent;
+         if (parent->type == nir_cf_node_loop && nir_loop_first_block(nir_cf_node_as_loop(parent)) == block)
+            p |= apple_eqbrk_loop(&b, nir_cf_node_as_loop(parent));
+      }
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+   return progress;
 }
 
 static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
@@ -4832,6 +4987,13 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
       NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+   /* apple-g4p (2026-12-21): counted compute loops exit on an equality (Apple's `1181 .. a1bd`) */
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE && !g4p_opt(NOEQBRK)) {
+      bool eqb = false;
+      NIR_PASS(eqb, nir, apple_eqbrk);
+      if (eqb)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
@@ -4903,6 +5065,19 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, false);
    NIR_PASS(_, nir, nir_opt_dce);
+
+   /*
+    * apple-g4p (2026-12-21): latency scheduling (v3d's nir_schedule): nir_opt_move leaves independent chains one after
+    * the other (a fragment program's 4 vec4 FMA chains: each scalar's 32 FMAs back to back in one register, every one
+    * waiting for the last). G4P_NIRSCHED=n: the register pressure it schedules up to (experiment, off by default).
+    */
+   if (ctx->apple_usc && g4p_opt(NIRSCHED) && atoi(g4p_opt(NIRSCHED)) > 0) {
+      const nir_schedule_options so = {
+         .threshold = atoi(g4p_opt(NIRSCHED)),
+         .stages_with_shared_io_memory = 0,
+      };
+      NIR_PASS(_, nir, nir_schedule, &so);
+   }
 
    progress = false;
    NIR_PASS(progress, nir, nir_opt_rematerialize_compares);

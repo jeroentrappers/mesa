@@ -13,7 +13,7 @@ static unsigned ref_home(pco_ref ref);
 void apple_enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
 {
    EMIT(e,
-        A8_ALU2_W0(e->fs),
+        A8_ALU2_W0(e->b1),
         dst,
         (uint16_t)(0x0101 | (r & 31) << 2 | (r & 31) << 10),
         (uint16_t)(0x0100 | (r >> 5) << 1 | (r >> 5) << 9),
@@ -52,7 +52,7 @@ bool apple_enc_mem_home(struct apple_enc *e,
    bool ok = (ms == ~0U) != (md == ~0U) && igrp->hdr.rpt <= 1 &&
              !igrp->hdr.end && !apple_ref_has_mods(sr) &&
              !apple_ref_has_mods(dr) && v != ~0U && v >= 3 &&
-             v <= APPLE_MAX_REG && e->mem_base + 1 < 128;
+             v <= APPLE_MAX_REG && e->mem_base + 1 < 128 && !e->b1 /* bank-3 words (G4P_CSBANK1) */;
    /* an index register's copy in r0..r2 would be overwritten */
    for (unsigned k = 0; k < 2; k++)
       ok &= !(e->idx_val[k] && e->idx_val[k] - 1 < 3);

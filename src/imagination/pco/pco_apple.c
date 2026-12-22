@@ -30,8 +30,10 @@ void apple_unsupported(struct apple_enc *e, const char *what, unsigned arg)
                what,
                arg);
    /* Mesa's internal shaders (clears, copies, ...) are not all encodable yet:
-    * only the application's are errors */
-   if (!e->failed && !e->shader->is_internal) {
+    * only the application's are errors. G4P_CSBANK1's bank-1 attempt: quiet (encoded again in bank 3) */
+   if (e->b1 && e->cs) {
+      /* nothing logged */
+   } else if (!e->failed && !e->shader->is_internal) {
       mesa_loge(
          "pco/apple: %s (%u) not encodable yet: %s shader '%s' left in Rogue encoding (does not run on the A8)",
          what,
@@ -69,14 +71,211 @@ void apple_unsupported(struct apple_enc *e, const char *what, unsigned arg)
    e->failed = true;
 }
 
+/* the group's instructions read hardware register @r */
+static bool apple_igrp_reads(struct apple_enc *e, pco_igrp *igrp, unsigned r)
+{
+   for (unsigned p = 0; p < ARRAY_SIZE(igrp->instrs); p++) {
+      const pco_instr *in = igrp->instrs[p];
+      if (!in)
+         continue;
+      for (unsigned i = 0; i < in->num_srcs; i++) {
+         /* a vector source covers registers base .. base + chans - 1 (stores read 4 at once: the 12-21 kvirt bug,
+          * 14 Vulkan ssbo.layout cases) */
+         const pco_ref src = apple_group_src(igrp, in->src[i]);
+         const unsigned b = apple_hw_reg(e, src);
+         if (b != ~0U && r >= b && r < b + MAX2(pco_ref_get_chans(src), 1))
+            return true;
+      }
+      for (unsigned i = 0; i < in->num_dests; i++) {	/* and a read-modify-write destination's other channels */
+         const unsigned b = apple_hw_reg(e, in->dest[i]);
+         if (b != ~0U && r >= b && r < b + MAX2(pco_ref_get_chans(in->dest[i]), 1) && r != b &&
+             pco_ref_get_chans(in->dest[i]) > 1)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool apple_igrp_writes(struct apple_enc *e, pco_igrp *igrp, unsigned r)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
+      const unsigned b = apple_hw_reg(e, igrp->dests.w[i]);
+      if (b != ~0U && r >= b && r < b + MAX2(pco_ref_get_chans(igrp->dests.w[i]), 1))
+         return true;
+   }
+   return false;
+}
+
+/* a lone FMAD group (vertex / compute): its constant sources become literals (enc FMAD path) */
+static bool apple_igrp_fmad(struct apple_enc *e, pco_igrp *igrp)
+{
+   unsigned n = 0;
+   const pco_instr *f = NULL;
+   for (unsigned p = 0; p < ARRAY_SIZE(igrp->instrs); p++)
+      if (igrp->instrs[p]) {
+         n++;
+         f = igrp->instrs[p];
+      }
+   return !e->fs && n == 1 && f->op == PCO_OP_FMAD;
+}
+
+/*
+ * 2026-12-21: a constant move whose register is read only by FMADs (as literals) until it is written again, all in
+ * this block: left out (iOS writes `v * 0.9999 + 1e-4` as one instruction; we wrote two moves before each FMA)
+ */
+static bool apple_movk_only_literals(struct apple_enc *e, pco_igrp *igrp, unsigned r)
+{
+   bool any = false;
+   for (pco_igrp *g = list_entry(igrp->link.next, pco_igrp, link); &g->link != &igrp->parent_block->instrs;
+        g = list_entry(g->link.next, pco_igrp, link)) {
+      const bool rd = apple_igrp_reads(e, g, r);
+      if (rd) {
+         if (!apple_igrp_fmad(e, g))
+            return false;
+         any = true;
+      }
+      if (apple_igrp_writes(e, g, r))
+         return any || !rd;
+   }
+   return false; /* may be live past the block */
+}
+
+/* the left-out constant moves this group reads, written now (@all: also for an FMAD, whose literal form failed) */
+void apple_kvirt_flush(struct apple_enc *e, pco_igrp *igrp, bool all)
+{
+   if (!e->kvirt || (!all && apple_igrp_fmad(e, igrp)))
+      return;
+   for (unsigned r = 0; r < 64; r++)
+      if ((e->kvirt >> r) & 1 && apple_igrp_reads(e, igrp, r)) {
+         e->kvirt &= ~(1ull << r);
+         apple_enc_mov_imm(e, apple_reg_word(e, r), e->kval[r]);
+      }
+}
+
+static bool apple_uncond(const pco_instr *in)
+{
+   return !pco_instr_has_mod(in, PCO_OP_MOD_EXEC_CND) || pco_instr_get_exec_cnd(in) == PCO_EXEC_CND_E1_ZX;
+}
+
+/* the group's only instruction (phase 0), unconditional, not repeated, not the end; NULL otherwise */
+static const pco_instr *apple_lone_instr(pco_igrp *g, enum pco_op op)
+{
+   if (!g || g->hdr.rpt > 1 || g->hdr.end)
+      return NULL;
+   for (unsigned p = 1; p < ARRAY_SIZE(g->instrs); p++)
+      if (g->instrs[p])
+         return NULL;
+   const pco_instr *in = g->instrs[PCO_OP_PHASE_0];
+   return in && in->op == op && apple_uncond(in) ? in : NULL;
+}
+
+static bool apple_plain_reg(pco_ref r)
+{
+   return pco_ref_is_reg(r) && !apple_ref_has_mods(r) && (!r.elem || r.elem == 0xf);
+}
+
+/*
+ * 2026-12-21 (G4P_CSBANK1): pco_ra's spill of an FMA's value, `mbyp T = H; fmad D = T * k1 + k2; mbyp H = D` with T
+ * and D reload registers (pco temps r0..r2, live only around the one instruction) and H a home register r32..r63,
+ * as the one literal FMA H = H * k1 + k2: bank 1 addresses B and the destination up to r63 directly (iOS fma:16:
+ * r56 = r56 * k + k). The 8-chain FMA loop had a home read and a home write around 20 of its 32 FMAs.
+ */
+static bool apple_spill_fma_triple(struct apple_enc *e, pco_igrp *g1)
+{
+   if (!e->b1 || !e->cs || g4p_opt(NOFMALIT) || g4p_opt(NOSPILLFUSE))
+      return false;
+   const pco_instr *m1 = apple_lone_instr(g1, PCO_OP_MBYP);
+   if (!m1)
+      return false;
+   pco_igrp *g2 = list_entry(g1->link.next, pco_igrp, link);
+   if (&g2->link == &g1->parent_block->instrs)
+      return false;
+   pco_igrp *g3 = list_entry(g2->link.next, pco_igrp, link);
+   if (&g3->link == &g1->parent_block->instrs)
+      return false;
+   const pco_instr *f = apple_lone_instr(g2, PCO_OP_FMAD), *m3 = apple_lone_instr(g3, PCO_OP_MBYP);
+   if (!f || !m3 || !apple_igrp_fmad(e, g2))
+      return false;
+   const pco_ref hs = apple_group_src(g1, m1->src[0]), t = g1->dests.w[0];
+   const unsigned h3 = apple_b3_home(e, hs); /* G4P_CSB3HOMES: the home in bank 3 */
+   const unsigned h = h3 != ~0U ? h3 : apple_hw_reg(e, hs);
+   if (!apple_plain_reg(hs) || (h3 == ~0U && (h < 32 || h >= 64)) || !apple_plain_reg(t) ||
+       pco_ref_get_reg_class(t) != PCO_REG_CLASS_TEMP || pco_ref_get_reg_index(t) >= APPLE_RELOAD_REGS)
+      return false;
+   /* the FMA: T and two constants (C one of them, as the literal form needs) */
+   uint32_t kk;
+   unsigned nt = 0;
+   int ti = -1;
+   for (unsigned i = 0; i < 3; i++) {
+      const pco_ref s = apple_group_src(g2, f->src[i]);
+      if (apple_ref_const(s, &kk) && !s.neg)
+         continue;
+      if (!apple_plain_reg(s) || s.neg || apple_hw_reg(e, s) != apple_hw_reg(e, t))
+         return false;
+      nt++;
+      ti = i;
+   }
+   if (nt != 1 || ti == 2)
+      return false;
+   if (pco_instr_has_mod(f, PCO_OP_MOD_SAT) && pco_instr_get_mod(f, PCO_OP_MOD_SAT))
+      return false;
+   const pco_ref d = g2->dests.w[0];
+   if (!apple_plain_reg(d) || pco_ref_get_reg_class(d) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_reg_index(d) >= APPLE_RELOAD_REGS)
+      return false;
+   const pco_ref ds = apple_group_src(g3, m3->src[0]), hd = g3->dests.w[0];
+   if (!apple_plain_reg(ds) || apple_hw_reg(e, ds) != apple_hw_reg(e, d) || !apple_plain_reg(hd) ||
+       (h3 != ~0U ? apple_b3_home(e, hd) : apple_hw_reg(e, hd)) != h)
+      return false;
+   e->fuse_home = h;
+   e->fuse_b3 = h3 != ~0U;
+   e->fuse_state = 1;
+   if (!e->fuse_b3)
+      e->max_temp = MAX2(e->max_temp, h + 1);
+   return true;
+}
+
 /* encode a group, then update the known-constant registers from its
  * destinations */
 void apple_enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
 {
    uint32_t k;
 
+   if (e->fuse_state == 2) { /* the fused triple's home store: done by the FMA */
+      e->fuse_state = 0;
+      if (e->fuse_home < 64 && !e->fuse_b3) {
+         e->kmask &= ~(1ull << e->fuse_home);
+         e->kvirt &= ~(1ull << e->fuse_home);
+      }
+      e->fuse_home = 0;
+      e->fuse_b3 = false;
+      return;
+   }
+   if (!e->fuse_state && apple_spill_fma_triple(e, igrp))
+      return; /* the home read: the FMA reads the home itself */
+
+   {
+      const pco_instr *q0 = igrp->instrs[PCO_OP_PHASE_0];
+      const unsigned qr = apple_hw_reg(e, igrp->dests.w[0]);
+      if (!e->fs && !g4p_opt(NOFMALIT) && !g4p_opt(NOKVIRT) && q0 && q0->op == PCO_OP_BBYP0BM_IMM32 &&
+          !igrp->instrs[PCO_OP_PHASE_2] && !igrp->instrs[PCO_OP_PHASE_1] && qr < 32 &&
+          apple_ref_const(q0->src[1], &k) && apple_movk_only_literals(e, igrp, qr)) {
+         e->kmask |= 1ull << qr;
+         e->kval[qr] = k;
+         e->kvirt |= 1ull << qr;
+         return;
+      }
+   }
+   apple_kvirt_flush(e, igrp, false);
    e->borrow_n = 0;
    apple_enc_igrp_ops(e, igrp, scratch);
+   if (e->fuse_state == 3) {
+      e->fuse_state = 2; /* the fused FMA written: its home store next */
+   } else if (e->fuse_state == 1) {
+      /* the FMA took another form: the home read was left out, so refused (bank 3 instead) */
+      e->fuse_state = 0;
+      apple_unsupported(e, "spill fusion", 0);
+   }
    /* the registers borrowed as scratch (apple_borrow_scratch) back */
    for (unsigned b = 0; b < e->borrow_n; b++)
       apple_enc_home_read(e,
@@ -84,9 +283,13 @@ void apple_enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                           e->borrow_home[b]);
    e->borrow_n = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
-      const unsigned r = apple_hw_reg(e, igrp->dests.w[i]);
-      if (r < 64)
+      /* every register a vector destination covers (not only its first) */
+      const unsigned r0 = apple_hw_reg(e, igrp->dests.w[i]);
+      const unsigned n = MAX2(pco_ref_get_chans(igrp->dests.w[i]), 1);
+      for (unsigned r = r0; r0 != ~0U && r < r0 + n && r < 64; r++) {
          e->kmask &= ~(1ull << r);
+         e->kvirt &= ~(1ull << r);
+      }
    }
    const pco_instr *p0 = igrp->instrs[PCO_OP_PHASE_0];
    const unsigned r = apple_hw_reg(e, igrp->dests.w[0]);
@@ -113,6 +316,36 @@ static bool enc_move_group(struct apple_enc *e,
                            unsigned p)
 {
    /* the group's single main-phase move: s0 -> w0 */
+   /*
+    * G4P_CSB3HOMES: a reload from / spill to a bank-3 home of a bank-1 program, one move across the banks: the
+    * source banks in W0 (bits 12 / 13: 0x3199 reads bank 3), the destination's in its word (0x0300 | 2h)
+    */
+   if (e->b3homes) {
+      const pco_ref bsr = apple_group_src(igrp, instr->src[0]), bdr = igrp->dests.w[0];
+      const unsigned hs = apple_b3_home(e, bsr), hd = apple_b3_home(e, bdr);
+      if (hs != ~0U || hd != ~0U) {
+         if ((hs != ~0U && hd != ~0U) || igrp->hdr.rpt > 1 || igrp->hdr.end || p != PCO_OP_PHASE_0) {
+            apple_unsupported(e, "bank-3 home move form", instr->op);
+            return true;
+         }
+         if (hs != ~0U) {
+            const uint16_t dst = apple_dst_word(e, bdr);
+            if (!dst) {
+               apple_unsupported(e, "bank-3 home reload destination", instr->op);
+               return true;
+            }
+            EMIT(e, 0x3199, dst, (uint16_t)(hs << 2 | (0x01 | hs << 2) << 8), ALU_OR);
+         } else {
+            const unsigned s = apple_hw_reg(e, bsr);
+            if (s == ~0U || s > 63 || apple_ref_has_mods(bsr)) {
+               apple_unsupported(e, "bank-3 home spill source", instr->op);
+               return true;
+            }
+            apple_enc_alu2(e, (uint16_t)(0x0300 | 2 * hd), s, s, ALU_OR);
+         }
+         return false;
+      }
+   }
    /* 2026-12-01: a spill to / reload from a home in memory */
    if (e->cs && e->mem_slots) {
       const pco_ref msr = apple_group_src(igrp, instr->src[0]),
@@ -172,6 +405,11 @@ static bool enc_move_group(struct apple_enc *e,
          (pco_ref_is_idx_reg(sr) ||
           (pco_ref_is_reg(sr) && pco_ref_get_reg_index(sr) >= sh0 &&
            pco_ref_get_reg_index(sr) < sh0 + shn));
+      if ((st || ld) && shn && e->b1) {
+         /* G4P_CSBANK1: the threadgroup memory words are bank 3 (0x0500 | 2 d); no bank-1 form known */
+         apple_unsupported(e, "bank-1 threadgroup memory", instr->op);
+         return true;
+      }
       if ((st || ld) && shn) {
          const pco_ref m = st ? dr : sr;
          const bool ix = pco_ref_is_idx_reg(m);
@@ -236,7 +474,7 @@ static bool enc_move_group(struct apple_enc *e,
          const unsigned r = apple_src_to_reg(e, base, e->nscratch);
          if (r <= APPLE_MAX_REG) {
             EMIT(e,
-                 e->fs ? 0x0199 : 0x1199,
+                 e->b1 ? 0x0199 : 0x1199,
                  dst,
                  (uint16_t)(0x01 | (0x01 | r << 2) << 8),
                  0x01a0,
@@ -433,6 +671,122 @@ static bool enc_float_alu(struct apple_enc *e,
          }
       }
    }
+   if (instr->op == PCO_OP_FMAD && (!e->fs || g4p_fsfmalit()) && !g4p_opt(NOFMALIT)) {
+      /*
+       * 2026-12-21: constant sources as literals, Apple's compute FMA form
+       * (iOS capture var/gpu-cap/fma-1221, Metal `v = v * 0.9999 + 1e-4`):
+       * (hdr << 8 | 9a) dst, source A (literal: the split-immediate layout of
+       * apple_enc_alu_lit, B's (01 | b << 2) in the high byte), source C
+       * (literal: the same layout, high byte 01; register: c << 2 | 0100),
+       * (4c | sat | 01 << 8 | negate) 0070. Header: 01 | A's bank bit or
+       * immediate bit 9 << 5 | B's bank 1 << 4 | C's bank bit or immediate
+       * bit 9 << 3. Was: a move of each constant into a scratch register
+       * before every FMA (two moves per FMA in an FMA loop, a serial
+       * dependency on the scratch).
+       */
+      const pco_ref ls[3] = { apple_group_src(igrp, instr->src[0]),
+                              apple_group_src(igrp, instr->src[1]),
+                              apple_group_src(igrp, instr->src[2]) };
+      uint32_t ka = 0, kc = 0;
+      bool la = false, lc = false;
+      int ai = -1, bi = -1;
+      pco_ref cst[3];
+      bool isk[3];
+      uint32_t kv[3];
+      for (unsigned i = 0; i < 3; i++) {
+         cst[i] = ls[i];
+         const bool n = cst[i].neg;
+         cst[i].neg = false;
+         isk[i] = apple_ref_known(e, cst[i], &kv[i]);
+         if (isk[i] && n)
+            kv[i] ^= 0x80000000u;
+      }
+      if (g4p_opt(WSIDBG))
+         for (unsigned i = 0; i < 3; i++)
+            mesa_logi("pco/apple: fmad src %u type %u class %u const %d mods %u%u%u%u%u elem %x", i, ls[i].type,
+                      pco_ref_is_reg(ls[i]) ? pco_ref_get_reg_class(ls[i]) : 99, isk[i], ls[i].neg, ls[i].abs,
+                      ls[i].flr, ls[i].oneminus, ls[i].clamp, ls[i].elem);
+      if (isk[0] && !isk[1])
+         ai = 0, bi = 1;
+      else if (isk[1] && !isk[0])
+         ai = 1, bi = 0;
+      if (ai >= 0) {
+         la = true;
+         ka = kv[ai];
+      }
+      if (isk[2]) {
+         lc = true;
+         kc = kv[2];
+      }
+      const pco_ref b = bi >= 0 ? ls[bi] : ls[1];
+      const pco_ref c = ls[2];
+      if (la && !b.abs && !b.flr && !b.oneminus && !b.clamp && (!b.elem || b.elem == 0xf) &&
+          (lc || (!c.abs && !c.flr && !c.oneminus && !c.clamp && (!c.elem || c.elem == 0xf)))) {
+         pco_ref bb = b, cc = c;
+         bb.neg = false;
+         cc.neg = false;
+         unsigned lsc = sc;
+         /*
+          * 2026-12-21: B above r31 directly: iOS fma:16 (bank 1) `099a 0170 6165 f3eb ..` = r56 = r56 * k + k,
+          * the source byte r & 31 and word 3 bit 9 = r >> 5 (f1eb for r24). Bank 1 (G4P_CSBANK1) as iOS; bank 3
+          * only with G4P_FMAHI=1 (not seen from Apple). Was: the home read into a scratch register.
+          */
+         const unsigned hb = e->fuse_state == 1 ? e->fuse_home : apple_hw_reg(e, bb);
+         const bool bhi = hb >= 32 && hb < 64 && (e->b1 || g4p_opt(FMAHI));
+         /* G4P_CSB3HOMES: the fused home in bank 3 (iOS fma:4 `199a 030e 1d65 ..`: B's bank bit and the bank-3 dest) */
+         const bool b3f = e->fuse_state == 1 && e->fuse_b3;
+         const unsigned rb = bhi || b3f ? hb : apple_src_to_reg(e, bb, lsc);
+         if (rb == lsc)
+            lsc++;
+         const unsigned rc = lc ? 0 : apple_src_to_reg(e, cc, lsc);
+         if (!lc && rc == lsc)
+            lsc++;
+         if ((rb <= APPLE_MAX_REG || bhi) && (lc || rc <= APPLE_MAX_REG)) {
+            uint16_t w[12];
+            unsigned n = 0;
+            e->max_temp = MAX2(e->max_temp, lsc);
+            /* bank 1 (G4P_CSBANK1): B's and a register C's bank bits clear (iOS fma:8 `099a 010a`) */
+            const unsigned bk = e->b1 ? 0 : 1;
+            const unsigned hdr = 0x01 | ((ka >> 9) & 1) << 5 | (b3f ? 1 : bk) << 4 | (lc ? ((kc >> 9) & 1) : bk) << 3;
+            w[n++] = (uint16_t)(hdr << 8 | 0x9a);
+            w[n++] = b3f                    ? (uint16_t)(0x0300 | 2 * e->fuse_home)
+                     : e->fuse_state == 1 ? apple_reg_word(e, e->fuse_home)
+                                          : dst;
+            if (e->fuse_state == 1)
+               e->fuse_state = 3; /* the fused FMA written */
+            w[n++] = (uint16_t)(0x0001 | (ka & 0x3f) << 1 | (0x01 | (rb & 31) << 2) << 8);
+            w[n++] = 0x0120 | ((ka >> 6) & 7) << 1 | ((ka >> 10) & 1) << 4 | ((ka >> 14) & 3) << 6 |
+                     ((ka >> 11) & 7) << 12 | (rb >> 5) << 9;
+            if (ka >= 0x10000) {
+               w[n - 1] |= 1 | ((ka >> 24) & 1) << 15;
+               w[n++] = 0x0100 | ((ka >> 16) & 0xff) | ((ka >> 25) & 0x7f) << 9;
+            }
+            if (lc) {
+               w[n++] = (uint16_t)(0x0101 | (kc & 0x3f) << 1);
+               w[n++] = 0x0120 | ((kc >> 6) & 7) << 1 | ((kc >> 10) & 1) << 4 | ((kc >> 14) & 3) << 6 |
+                        ((kc >> 11) & 7) << 12;
+               if (kc >= 0x10000) {
+                  w[n - 1] |= 1 | ((kc >> 24) & 1) << 15;
+                  w[n++] = 0x0100 | ((kc >> 16) & 0xff) | ((kc >> 25) & 0x7f) << 9;
+               }
+            } else {
+               w[n++] = (uint16_t)(rc << 2 | 0x0100);
+            }
+            const unsigned neg = (b.neg ? 0x40 : 0) | (!lc && c.neg ? 0x20 : 0);
+            w[n++] = (uint16_t)((0x4c | sat) | (0x01 | neg) << 8);
+            w[n++] = 0x0070;
+            if (lc && w[1] == (b3f ? (uint16_t)(0x0300 | 2 * rb) : apple_reg_word(e, rb)) &&
+                e->fma_n < ARRAY_SIZE(e->fma_at)) {
+               e->fma_at[e->fma_n] = apple_enc_halfwords(e);
+               e->fma_len[e->fma_n++] = n;
+            }
+            apple_emit(e, w, n);
+            return false;
+         }
+      }
+   }
+   if (e->kvirt)	/* the literal form did not apply: the left-out constants into their registers */
+      apple_kvirt_flush(e, igrp, true);
    if (instr->op == PCO_OP_FMAD) {
       /*
        * the fused form (Apple's ffma as brkosebay's A8 / A9 encoder
@@ -469,7 +823,7 @@ static bool enc_float_alu(struct apple_enc *e,
       if (ok) {
          e->max_temp = MAX2(e->max_temp, fsc);
          EMIT(e,
-              (uint16_t)((e->fs ? 0x01 : 0x39) << 8 | 0x9a),
+              (uint16_t)((e->b1 ? 0x01 : 0x39) << 8 | 0x9a),
               dst,
               (uint16_t)(q[0] << 2 | (0x01 | q[1] << 2) << 8),
               (uint16_t)(q[2] << 2 | 0x0100),
@@ -546,7 +900,7 @@ static bool enc_float_alu(struct apple_enc *e,
          return true;
       }
       EMIT(e,
-           A8_ALU2_W0(e->fs),
+           A8_ALU2_W0(e->b1),
            dst,
            (uint16_t)(r[0] << 2 | (0x01 | r[1] << 2) << 8),
            opw,
@@ -675,7 +1029,7 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                              : instr->op == PCO_OP_FLOG ? 0x0084
                                                         : 0x0085;
          EMIT(e,
-              e->fs ? 0x019c : 0x219c,
+              e->b1 ? 0x019c : 0x219c,
               dst,
               (uint16_t)(0x0100 | r << 2),
               op); /* fragment: 019c (g4pvar 9.59) */
@@ -1123,6 +1477,39 @@ static bool apple_fs_reads_pixout(pco_shader *shader)
 }
 
 /*
+ * 2026-12-22: the banks (r mod 4) of the loop counters: the destination of each loop body's last integer add (iadd32,
+ * imadd32 by 1) at its top level (the encoder ends an iteration with the counter's add, its compare and the frame
+ * mask's pop; the FMA reorder moves the rest before them), for apple_compute_layout
+ */
+static void apple_loop_counter_banks(struct apple_enc *e, struct list_head *list, unsigned banks[4])
+{
+   list_for_each_entry (pco_cf_node, node, list, link) {
+      if (node->type == PCO_CF_NODE_TYPE_IF) {
+         pco_if *pif = pco_cf_node_as_if(node);
+         apple_loop_counter_banks(e, &pif->then_body, banks);
+         apple_loop_counter_banks(e, &pif->else_body, banks);
+      } else if (node->type == PCO_CF_NODE_TYPE_LOOP) {
+         pco_loop *loop = pco_cf_node_as_loop(node);
+         pco_ref cnt = pco_ref_null();
+         list_for_each_entry (pco_cf_node, n2, &loop->body, link) {
+            if (n2->type != PCO_CF_NODE_TYPE_BLOCK)
+               continue;
+            pco_foreach_igrp_in_block (igrp, pco_cf_node_as_block(n2)) {
+               for (unsigned p = 0; p < _PCO_OP_PHASE_COUNT; p++) {
+                  if (igrp->instrs[p] && (igrp->instrs[p]->op == PCO_OP_IADD32 || igrp->instrs[p]->op == PCO_OP_IMADD32))
+                     cnt = igrp->dests.w[0];
+               }
+            }
+         }
+         if (pco_ref_is_reg(cnt) && pco_ref_get_reg_class(cnt) == PCO_REG_CLASS_TEMP &&
+             pco_ref_get_reg_index(cnt) < PCO_APPLE_HOME_BASE)
+            banks[(e->nvtx + pco_ref_get_reg_index(cnt)) % 4]++;
+         apple_loop_counter_banks(e, &loop->body, banks);
+      }
+   }
+}
+
+/*
  * The compute register layout: the temporaries from CS_TEMPS, the frame (its
  * mask register below r32) when the program has ifs, padding, shared atomics or
  * barriers, and the per-group scratch start.
@@ -1172,15 +1559,72 @@ static void apple_compute_layout(struct apple_enc *e, pco_shader *shader)
     * usubborrow.uvec4 compute). Refused here, so the pipeline compiles it
     * again with fewer temporaries (pvr_arch_pipeline.c).
     */
-   if (e->cs_frame && e->cs_scratch - 1 > APPLE_MAX_REG) {
+   e->cs_mask = e->cs_scratch - 1;
+   /*
+    * 2026-12-21: bank 1 (G4P_CSBANK1) addresses r32..r63 directly, but the mask register stays in the 5-bit push /
+    * pop field: when it would land above r31, it takes r9 and the temporaries move up by one (Apple's bank-1
+    * compute programs: temporaries up to r56)
+    */
+   if (e->cs_frame && e->b1 && (e->cs_mask > APPLE_MAX_REG || g4p_opt(LOWMASKALL)) && !g4p_opt(NOLOWMASK)) {
+      e->cs_mask = CS_TEMPS;
+      e->nvtx++;
+      e->nscratch++;
+      e->cs_scratch++;
+      e->max_temp = MAX2(e->max_temp, e->nscratch);
+      /* 2026-12-22: a loop counter in r9's bank: the temporaries one further up (below) */
+      unsigned banks[4] = { 0 };
+      if (!g4p_opt(NOMASKBANK)) {
+         pco_foreach_func_in_shader (f, shader) {
+            apple_loop_counter_banks(e, &f->body, banks);
+         }
+      }
+      if (banks[CS_TEMPS % 4] && !banks[(CS_TEMPS + 3) % 4]) {
+         e->nvtx++;
+         e->nscratch++;
+         e->cs_scratch++;
+         e->max_temp = MAX2(e->max_temp, e->nscratch);
+      }
+      if (g4p_opt(REGDBG))
+         mesa_loge("pco/apple: compute: mask r9, loop counter banks %u %u %u %u", banks[0], banks[1], banks[2], banks[3]);
+   }
+   /*
+    * 2026-12-21, measured and dropped (re/HANDOFF-GPU.md, bank-1 section): the mask register at a chosen rN, the
+    * temporaries shifted by k (also down into r0..r8, the input copies moved up: flat), the mask in its register's
+    * high half, r9 and r10 kept for the mask, loop bodies aligned, the dying bit on counter adds. The bank rule
+    * (r mod 4) was the difference.
+    */
+   /*
+    * 2026-12-22: the mask register (the frame's pop ends every loop iteration, right after the counter's add and
+    * compare) out of the loop counter's bank: a register of the same bank one or two instructions back costs ~2% each
+    * (A8-GPU-MODEL). One register of hole, below r31, not past 32 registers. fma 1 chain: the counter r10 and the mask
+    * r22 (both bank 2) 56.5 GFLOPS, c39h's r11 / r22 60.3. G4P_NOMASKBANK: off.
+    */
+   if (e->cs_frame && e->cs_mask == e->cs_scratch - 1 && !g4p_opt(NOMASKBANK)) {
+      unsigned banks[4] = { 0 };
+      pco_foreach_func_in_shader (f, shader) {
+         apple_loop_counter_banks(e, &f->body, banks);
+      }
+      const bool move = banks[e->cs_mask % 4] && !banks[(e->cs_mask + 1) % 4] && e->cs_mask + 1 <= APPLE_MAX_REG &&
+                        e->max_temp + 1 <= 32;
+      if (g4p_opt(REGDBG))
+         mesa_loge("pco/apple: compute: loop counter banks %u %u %u %u, mask r%u%s", banks[0], banks[1], banks[2],
+                   banks[3], e->cs_mask, move ? " + 1" : "");
+      if (move) {
+         e->nscratch++;
+         e->cs_scratch++;
+         e->cs_mask++;
+         e->max_temp = MAX2(e->max_temp, e->nscratch);
+      }
+   }
+   if (e->cs_frame && e->cs_mask > APPLE_MAX_REG) {
       apple_unsupported(e,
                         "compute frame mask register above r31",
-                        e->cs_scratch - 1);
+                        e->cs_mask);
    }
    if (g4p_opt(REGDBG))
       mesa_loge("pco/apple: compute: frame %d, mask register r%u",
                 e->cs_frame,
-                e->cs_scratch - 1);
+                e->cs_mask);
 }
 
 /*
@@ -1249,12 +1693,56 @@ static void apple_fragment_layout(struct apple_enc *e, pco_shader *shader)
    }
 }
 
+static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1);
+
+/*
+ * the shader's immediates (apple_imm_stash) readable as constant registers while it is encoded.
+ * 2026-12-21 (G4P_CSBANK1=1): compute programs first with their temporaries in bank 1 (as iOS's compute kernels:
+ * fma:8 keeps 25 of its 32 accumulators there, addressed directly up to r56); a program a bank-1 form refuses
+ * (threadgroup memory, atomics, barriers, samples, memory homes) is encoded again as before.
+ */
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
+{
+   const pco_shader *prev = pco_apple_imm_shader;
+   pco_apple_imm_shader = shader;
+   bool done = false;
+   if (shader->stage == MESA_SHADER_COMPUTE && g4p_csbank1() && !pco_apple_no_b1 && !shader->data.common.apple_stub) {
+      const pco_data saved = shader->data;
+      char refusal[sizeof(pco_apple_refusal)];
+      memcpy(refusal, pco_apple_refusal, sizeof(refusal));
+      pco_apple_refusal[0] = 0;
+      if (!encode_ir_apple(ctx, shader, true)) {
+         done = true;
+         memcpy(pco_apple_refusal, refusal, sizeof(refusal));
+      } else {
+         if (g4p_opt(REGDBG))
+            mesa_loge("pco/apple: compute in bank 1 refused (%s): bank 3", pco_apple_refusal);
+         memcpy(pco_apple_refusal, refusal, sizeof(refusal));
+         shader->data = saved;
+         shader->data.common.apple_b1_refused = true;
+         util_dynarray_clear(&shader->binary);
+      }
+   }
+   /*
+    * 2026-12-21: register allocation for bank 1 gave up (its budget, the low class: robustness2 sampled_image
+    * samples_4 comp): the pipeline compiles it again for bank 3 (pco_apple_no_b1), as for a bank-1 refusal
+    */
+   if (shader->stage == MESA_SHADER_COMPUTE && g4p_csbank1() && !pco_apple_no_b1 && shader->data.common.apple_stub)
+      shader->data.common.apple_b1_refused = true;
+   if (!done)
+      encode_ir_apple(ctx, shader, false);
+   pco_apple_imm_shader = prev;
+}
+
+/* false: encoded; true: refused (the stand-in written) */
+static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
 {
    struct apple_enc e = { .buf = &shader->binary,
                           .shader = shader,
                           .cs = shader->stage == MESA_SHADER_COMPUTE,
-                          .disc_src = ~0U };
+                          .b1 = shader->stage == MESA_SHADER_FRAGMENT || (b1 && shader->stage == MESA_SHADER_COMPUTE),
+                          .disc_src = ~0U,
+                          .cs_lid = CS_LID };
    unsigned mask_at = 0;
    shader->data.common.apple_spill_group_bytes = 0;
    if (shader->data.common.apple_stub) {
@@ -1298,6 +1786,15 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
                PCO_APPLE_MAX_HOMES);
       }
    }
+   /* G4P_CSB3HOMES (experiment): a bank-1 compute program's register homes in bank 3 (apple_b3_home) */
+   e.b3homes = e.cs && e.b1 && g4p_csb3homes() && shader->data.common.spilled_temps && e.home_mapped &&
+               !mem_homes && e.nhomes <= CS_B3HOMES_MAX;
+   /* allocated with bank 1's spill budget (48) but too many homes for bank 3: bank 3 instead (pco_apple_no_b1) */
+   if (e.cs && e.b1 && g4p_csb3homes() && shader->data.common.spilled_temps && !e.b3homes) {
+      apple_unsupported(&e, "bank-1 homes past bank 3", e.nhomes);
+      e.failed = true;
+      goto stand_in;
+   }
    if (e.cs)
       apple_compute_layout(&e, shader);
    e.fs = shader->stage == MESA_SHADER_FRAGMENT;
@@ -1337,7 +1834,12 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
     * + 1) runs into the homes, which start at r32: they then start above the
     * scratch (6 for a group, up to 4 more in the sample / unpck paths)
     */
-   if (shader->data.common.spilled_temps && e.grp_scratch + 10 > 32)
+   /*
+    * 2026-12-21: bank-1 compute temporaries and scratch reach past r31 without any home, and the registers borrowed
+    * for a group are saved above the homes (apple_high_scratch: r32 + homes): those moved up too (GLES3.1 bitfield*
+    * geometry: r31 saved in the live temporary r33, the emulation's compute job hung)
+    */
+   if ((shader->data.common.spilled_temps || (e.cs && e.b1)) && e.grp_scratch + 10 > 32)
       e.home_skip = MAX2(e.home_skip, e.grp_scratch + 10 - 32);
    if (mem_homes) {
       /*
@@ -1531,13 +2033,40 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
                ALU_OR);
       }
       if (e.cs) {
-         /* r5 = r0 | r0: the local index */
-         EMIT(&e, 0x3199, REG3(CS_LID), 0x0100, ALU_OR);
+         /*
+          * r5 = r0 | r0: the local index. G4P_CSBANK1: the inputs stay in bank 3 (the kick's DOUTW, the group ID
+          * load), the copies go to the bank-1 temporaries (sources' bank bits set, the destination word bank 1)
+          */
+         EMIT(&e, 0x3199, e.b1 ? apple_reg_word(&e, e.cs_lid) : REG3(e.cs_lid), 0x0100, ALU_OR);
          /* r2..r4 = workgroup ID (8.74), wait */
-         EMIT(&e, 0x1516, 0x0004, A8_WAIT(0));
-         for (unsigned i = 0; i < 3; i++)
-            apple_enc_alu2(&e, REG3(CS_WGID + i), 2 + i, 2 + i, ALU_OR);
-         if (e.mem_slots) {
+         if (shader->data.cs.apple_wg3d) {
+            /*
+             * 2026-12-22: the grid kick's y / z (common dwords 1 / 2) as iOS loads them (B-compute-store1234
+             * +0x1c79a4: `1516 0004`, `1516 010a 0002`, `1517 0106 0004`, `024d`): word 1 = 0x0100 (a third word
+             * follows) | 2 x the register, word 2 = 2 x the dword; the last load 1517; wait group 1. (0x0300 | 2r
+             * there, a bank-3 ALU destination word, loaded nothing.)
+             */
+            EMIT(&e, 0x1516, 0x0004);
+            EMIT(&e, 0x1516, (uint16_t)(0x0100 | 2 * 3), 0x0002);
+            EMIT(&e, 0x1517, (uint16_t)(0x0100 | 2 * 4), 0x0004);
+            EMIT(&e, 0x024d);
+            EMIT(&e, A8_WAIT(0));
+         } else
+            EMIT(&e, 0x1516, 0x0004, A8_WAIT(0));
+         for (unsigned i = 0; i < 3; i++) {
+            if (e.b1)
+               EMIT(&e, 0x3199, apple_reg_word(&e, e.cs_lid + 1 + i), (uint16_t)((2 + i) << 2 | (0x01 | (2 + i) << 2) << 8), ALU_OR);
+            else
+               apple_enc_alu2(&e, REG3(e.cs_lid + 1 + i), 2 + i, 2 + i, ALU_OR);
+         }
+         if (e.mem_slots && e.b1)
+            apple_unsupported(&e, "bank-1 spill frame", 0); /* REG3 words below */
+         if (e.mem_slots && !e.b1 && shader->data.cs.apple_wg3d) {
+            /* the frame is indexed by a linear group index: compiled again with a linear grid (pco_apple_no_wg3d) */
+            shader->data.common.apple_wg3d_refused = true;
+            apple_unsupported(&e, "spill frame with the 3-D group ID", 0);
+         }
+         if (e.mem_slots && !e.b1 && !e.failed) {
             /*
              * 2026-12-01: the invocation's spill words: base + group * group
              * bytes + local index * 4 slots (the dispatch is linear: the group
@@ -1548,9 +2077,9 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
                            gb = ALIGN_POT(apple_cs_size(shader), 32) * sb;
             const unsigned si = shader->data.common.spill_info.start;
             apple_enc_mov_imm(&e, REG3(0), gb);
-            apple_enc_alu2(&e, REG3(0), CS_WGID, 0, ALU_IMUL);
+            apple_enc_alu2(&e, REG3(0), e.cs_lid + 1, 0, ALU_IMUL);
             apple_enc_mov_imm(&e, REG3(1), sb);
-            apple_enc_alu2(&e, REG3(1), CS_LID, 1, ALU_IMUL);
+            apple_enc_alu2(&e, REG3(1), e.cs_lid, 1, ALU_IMUL);
             apple_enc_alu2(&e, REG3(0), 0, 1, ALU_IADD);
             apple_enc_shared_move(&e, REG3(1), si);
             apple_enc_alu2(&e, REG3(0), 0, 1, ALU_IADD);
@@ -1569,9 +2098,14 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
          func->enc_offset = 0;
          if (e.cs || e.fs || shader->stage == MESA_SHADER_VERTEX) {
             apple_enc_cf_list(&e, &func->body, scratch, 0);
+            /* straight-line FMA runs (outside loops): interleaved for latency, banks apart (G4P_FMAORD=0: off) */
+            if (!e.failed && (!g4p_opt(FMAORD) || strcmp(g4p_opt(FMAORD), "0")))
+               apple_fma_reorder(&e, "bank", ~0u, 0);
+            e.fma_n = 0;
          } else {
             pco_foreach_block_in_func (block, func) {
                e.kmask = 0; /* known constants hold within a block only */
+               e.kvirt = 0;
                pco_foreach_igrp_in_block (igrp, block) {
                   apple_enc_igrp(&e, igrp, scratch);
                   if (e.failed)
@@ -1583,9 +2117,12 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
    }
    if (e.cs && !e.failed && mask_at) {
       /* reserved before the groups' scratch registers */
-      const unsigned m = e.cs_scratch - 1;
-      ((uint16_t *)shader->binary.data)[mask_at] = REG3(m);
-      EMIT(&e, 0x21c8, REG3(m), 0x0180 | 4 * m, 0x46d2); /* pop the mask */
+      const unsigned m = e.cs_mask;
+      ((uint16_t *)shader->binary.data)[mask_at] = e.b1 ? CSMW1(&e, m) : REG3(m);
+      if (e.b1)
+         EMIT(&e, 0x01c8, CSMW1(&e, m), (uint16_t)(0x0180 | 4 * m), 0x46d2); /* pop the mask (bank 1: W0 bit 13 clear) */
+      else
+         EMIT(&e, 0x21c8, REG3(m), 0x0180 | 4 * m, 0x46d2); /* pop the mask */
    }
    if (e.cs && !e.failed) {
       /* the end word at a 64-byte boundary (8.62; no frame needed: g4pframe) */
@@ -1595,7 +2132,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
 stand_in:
    if (e.failed) {
       apple_emit_stand_in(shader, &e);
-      return;
+      return true;
    }
    /*
     * 2026-12-02: a program with memory homes that still ended above its
@@ -1630,6 +2167,8 @@ stand_in:
    }
    /* the registers the program uses, for the USC allocation */
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);
+   shader->data.common.apple_b1_regs = e.cs && e.b1 ? MAX2(e.max_temp, 8u) : 0;
+   shader->data.common.apple_b3_regs = e.b3homes ? CS_B3HOME + e.nhomes : 0;
    if (g4p_opt(MINTEMPS) && shader->stage == MESA_SHADER_FRAGMENT &&
        !shader->is_internal) /* experiment: pad the allocation */
       shader->data.common.temps =
@@ -1651,4 +2190,5 @@ stand_in:
 
    if (pco_should_print_binary(shader))
       pco_print_binary(shader, stdout, "after Apple encoding");
+   return false;
 }

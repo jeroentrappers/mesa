@@ -7,6 +7,7 @@
 #define PVR_APPLE_OPTIONS_H
 
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 
 /**
@@ -163,6 +164,37 @@
    X(TWTILESUP, OFF, "twiddle tiles also when the twiddled side is written (uploads; 512 x 512 was slower)")                 \
    X(NOTWQUADS, OFF, "CPU twiddle reorder per texel (not 2 x 2 quads, NEON zip / unzip of two rows)")                        \
    X(NOTWSEQ, OFF, "upload 8x8 twiddle blocks through a stack buffer instead of straight in memory order")                   \
+   X(ASYNCRENDER, OFF, "renders return after the kick (kernel fence; the next GPU or CPU job waits for it)")                 \
+   X(NOIADDLIT, OFF, "integer adds of a constant: through a scratch register (old), not the literal form")                     \
+   X(NOKVIRT, OFF, "constant moves read only by literal FMAs: always emitted")                                              \
+   X(NOFMAIMM, OFF, "no FMA / compare immediates in the IR (pco_opt apple_opt_fmad_imm)")                                    \
+   X(NOFMALIT, OFF, "vertex / compute FMAs: constants moved into a scratch register first (old)")                            \
+   X(NOCMPFUSE, OFF, "compute loop breaks: the compare into a register, then a test of it (old)")                    \
+   X(NOEQBRK, OFF, "counted compute loops keep their >= exit (not == K with Apple's literal compare)")               \
+   X(SHLADD, OFF, "constant left shifts as k doublings (default: a multiply by 2^k from 3 up)") \
+   X(NOMASKBANK, OFF, "the compute frame mask at the top register whatever its bank (default: out of the loop tail's bank)") \
+   X(NOWG3D, OFF, "the group ID's y / z divided out of a linear grid (default: from the kick, iOS's grid kick)") \
+   X(WG1DHACK, OFF, "experiment: workgroup IDs as a 1-D grid (wrong for 2-D / 3-D dispatches)")              \
+   X(NOPIPEROBUST, OFF, "VkPipelineRobustnessCreateInfo ignored: bounds checks whenever robustBufferAccess is on")  \
+   X(NULLDESCALL, OFF, "the null-descriptor test reads every descriptor dword (buffers: only the size)")          \
+   X(CSBANK1, OFF, "0: compute temporaries in bank 3 (default bank 1, as iOS; falls back where a form refuses)")      \
+   X(FMAHI, OFF, "the FMA literal form reads B above r31 directly in bank 3 too (seen from Apple in bank 1 only)")  \
+   X(CSB1SPLIT, EXP, "bank-1 compute kick: 1 (default) DOUTU temps for bank 1, unified store 8; 0 both; 2 reverse")      \
+   X(NOSPILLFUSE, OFF, "bank-1 compute: a spilled FMA keeps its home read / store (not one FMA on the home)")      \
+   X(NOLOWMASK, OFF, "bank-1 compute: the frame mask register after the temporaries (refused above r31)")       \
+   X(CSB1TEMPS, OFF, "bank-1 compute: the register allocator's budget (default 52)")                             \
+   X(VSDOUTU, OFF, "experiment: the vertex kick's DOUTU temporaries (bank 1) set to n")                          \
+   X(LOWMASKALL, OFF, "bank-1 compute: the frame mask register always r9 (temporaries from r10)")            \
+   X(CSB1SPILL, TUNE, "bank-1 compute that spills keeps n temporaries (default 48; homes in bank 3)")              \
+   X(CSB3HOMES, OFF, "0: bank-1 compute homes not in bank 3 (default: r8.., Apple's fma:16, FMAs in place)")  \
+   X(NOLOWCLASS, OFF, "bank-1 compute: no r0..r31 register class for values non-FMA instructions use")        \
+   X(FMAORD, EXP, "experiment: issue order of in-place FMA runs in loops (asc / desc / par / rev, +cnt)")  \
+   X(RABANK, OFF, "compute: registers of nearby scalars in different banks (r mod 4)")  \
+   X(FSFMALIT, OFF, "0: fragment programs keep FMA constants in moves (default: literals, compute's form)")  \
+   X(NIRSCHED, TUNE, "NIR latency scheduling up to n registers of pressure (nir_schedule; off)")  \
+   X(LOWCLASSN, TUNE, "bank-1 compute low register class: n temporaries from the first (default 20: r10..r29)")  \
+   X(CMPLIT, OFF, "fused break compare: Apple's literal form 1181..a1bd (an equality test? hung loops stepping past the bound, 12-21)") \
+   X(NOIVPROP, OFF, "loop variables: no copy folding into integer adds / compares (old)")                          \
    X(NOBLITFAST, OFF, "CPU transfers: 8-bit filtered blits address every tap (old)")                                         \
    X(NOBLITHALF, OFF, "exact 2x 8-bit linear blits through the float filter (not the integer (a+b+c+d+2)>>2)")               \
    X(NODIRECTXFER, OFF, "CPU transfers: stage 1:1 twiddle-block copies in cached memory (old)")                              \
@@ -381,6 +413,32 @@ static inline bool g4p_tgbarrier_off(void)
 {
    const char *t = g4p_opt(TGBARRIER);
    return pvr_apple_tgbar_fallback || (t && (!strcmp(t, "0") || !strcmp(t, "off")));
+}
+
+/**
+ * 2026-12-21: compute temporaries in register bank 1 (iOS's layout; G4P_CSBANK1=0 for bank 3). FMA loops 1..12
+ * chains 49 / 70.6 / 82.8 / 78.5 / 78.2 / 90.9 / 86.9 / 86.5 / 86.0 GFLOPS vs bank 3 41.3 / 65.3 / 81.0 / 70.9 / - /
+ * 70.6 / - / 49.3 / 53.7.
+ */
+static inline bool g4p_csbank1(void)
+{
+   const char *t = g4p_opt(CSBANK1);
+   return !t || strcmp(t, "0");
+}
+
+/** 2026-12-21: a bank-1 compute program's homes in bank 3 (G4P_CSB3HOMES=0: off) */
+static inline bool g4p_fsfmalit(void){ const char *t=g4p_opt(FSFMALIT); return !t || strcmp(t,"0"); }
+static inline bool g4p_csb3homes(void)
+{
+   const char *t = g4p_opt(CSB3HOMES);
+   return !t || strcmp(t, "0");
+}
+
+/** The bank-1 compute kick's register sizing (G4P_CSB1SPLIT, default 1: DOUTU temps for bank 1, unified store 8). */
+static inline unsigned g4p_csb1split(void)
+{
+   const char *t = g4p_opt(CSB1SPLIT);
+   return t ? (unsigned)atoi(t) : 1u;
 }
 
 #endif /* PVR_APPLE_OPTIONS_H */

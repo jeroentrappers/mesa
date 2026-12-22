@@ -2901,8 +2901,17 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
       pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
    }
 
+   /*
+    * apple-g4p (2026-12-21): a buffer descriptor (struct pvr_buffer_descriptor: address, size, offset) is null when
+    * its size is 0: a written one has a range > 0 (32 bits: no buffer here reaches 4 GiB), a null one is all zeros.
+    * One test instead of four (Zink enables nullDescriptor: every SSBO access of every GL shader is guarded).
+    * G4P_NULLDESCALL=1: every dword, as before.
+    */
+   unsigned u_first = 0, u_end = num_dwords;
+   if (!is_img_smp && num_dwords == 4 && !g4p_opt(NULLDESCALL))
+      u_first = 2, u_end = 3;
    pco_ref all_dwords_zero;
-   for (unsigned u = 0; u < num_dwords; ++u) {
+   for (unsigned u = u_first; u < u_end; ++u) {
       pco_ref dword_is_zero =
          pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
 
@@ -2926,7 +2935,7 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
                dword_reg,
                .tst_type_main = PCO_TST_TYPE_MAIN_U32);
 
-      if (!u) {
+      if (u == u_first) {
          all_dwords_zero = dword_is_zero;
          continue;
       }
@@ -4470,6 +4479,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_ibitfield_extract: {
+      /* apple-g4p (2026-12-22): a constant nonzero width needs no width == 0 select (7 instructions on the A8) */
+      if (nir_src_is_const(alu->src[2].src) &&
+          nir_src_comp_as_uint(alu->src[2].src, alu->src[2].swizzle[0]) != 0) {
+         instr = pco_ibfe(&tctx->b, dest, src[0], src[1], src[2]);
+         break;
+      }
       pco_ref bfe = pco_ref_new_ssa32(tctx->func);
       pco_ibfe(&tctx->b, bfe, src[0], src[1], src[2]);
       instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
@@ -4477,6 +4492,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    }
 
    case nir_op_ubitfield_extract: {
+      /* apple-g4p (2026-12-22): a constant nonzero width needs no width == 0 select (7 instructions on the A8) */
+      if (nir_src_is_const(alu->src[2].src) &&
+          nir_src_comp_as_uint(alu->src[2].src, alu->src[2].swizzle[0]) != 0) {
+         instr = pco_ubfe(&tctx->b, dest, src[0], src[1], src[2]);
+         break;
+      }
       pco_ref bfe = pco_ref_new_ssa32(tctx->func);
       pco_ubfe(&tctx->b, bfe, src[0], src[1], src[2]);
       instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);

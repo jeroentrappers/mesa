@@ -56,6 +56,8 @@ typedef struct _pco_ctx {
 
 void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader);
 bool pco_const_reg_value(unsigned idx, uint32_t *val);
+#define PCO_APPLE_IMM_BASE 192u
+extern __thread const struct _pco_shader *pco_apple_imm_shader;
 
 void pco_setup_spirv_options(
    const struct pvr_device_info *dev_info,
@@ -395,6 +397,11 @@ typedef struct _pco_shader {
 
    struct list_head funcs; /** List of functions. */
    unsigned next_func; /** Next function index. */
+
+   /* apple-g4p (2026-12-21): immediates kept through register allocation (apple_opt_imm_srcs), read before grouping
+    * as constant registers PCO_APPLE_IMM_BASE + i (pco_const_reg_value, while pco_apple_imm_shader is set) */
+   uint32_t apple_imm[64];
+   unsigned apple_nimm;
 
    pco_data data; /** Shader data. */
    struct util_dynarray binary; /** Shader binary. */
@@ -1852,6 +1859,7 @@ bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);
 bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
+bool apple_imm_stash(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);

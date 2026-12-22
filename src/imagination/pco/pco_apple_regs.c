@@ -13,10 +13,21 @@ static bool cs_group_owns_low(const pco_igrp *g);
 /* a register's destination word in the stage's register bank */
 uint16_t apple_reg_word(struct apple_enc *e, unsigned r)
 {
-   return (e->fs ? 0x0100 : 0x0300) | 2 * r;
+   return (e->b1 ? 0x0100 : 0x0300) | 2 * r;
 }
 
 /* the A8 register of a pco vertex input / temporary, ~0 for anything else */
+/* a home of a bank-1 compute program with G4P_CSB3HOMES: its bank-3 register, else ~0 */
+unsigned apple_b3_home(struct apple_enc *e, pco_ref ref)
+{
+   if (!e->b3homes || !pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_reg_index(ref) < PCO_APPLE_HOME_BASE || apple_ref_has_mods(ref) || (ref.elem && ref.elem != 0xf))
+      return ~0U;
+   const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
+   const unsigned m = e->home_mapped && h < ARRAY_SIZE(e->home_map) ? e->home_map[h] : h;
+   return m < CS_B3HOMES_MAX ? CS_B3HOME + m : ~0U;
+}
+
 unsigned apple_hw_reg(struct apple_enc *e, pco_ref ref)
 {
    if (!pco_ref_is_reg(ref))
@@ -24,7 +35,7 @@ unsigned apple_hw_reg(struct apple_enc *e, pco_ref ref)
    switch (pco_ref_get_reg_class(ref)) {
    case PCO_REG_CLASS_VTXIN:
       if (e->cs) /* vi0: the local invocation index */
-         return pco_ref_get_reg_index(ref) == 0 ? CS_LID : ~0U;
+         return pco_ref_get_reg_index(ref) == 0 ? e->cs_lid : ~0U;
       /* relocated above r31 at program start */
       if (e->vin_home && pco_ref_get_reg_index(ref) >= PCO_APPLE_VIN_KEEP)
          return e->vin_home + pco_ref_get_reg_index(ref) - PCO_APPLE_VIN_KEEP;
@@ -33,6 +44,8 @@ unsigned apple_hw_reg(struct apple_enc *e, pco_ref ref)
       /* a home above r31 (pco_ra's spills) */
       if (pco_ref_get_reg_index(ref) >= PCO_APPLE_HOME_BASE) {
          const unsigned h = pco_ref_get_reg_index(ref) - PCO_APPLE_HOME_BASE;
+         if (e->b3homes) /* in bank 3: only the moves and the fused FMA know them (apple_b3_home) */
+            return ~0U;
          if (e->home_mapped && h < ARRAY_SIZE(e->home_map))
             return e->home_mem[h] ? ~0U
                                   /* in memory: only the mbyp form */
@@ -59,7 +72,7 @@ unsigned apple_hw_reg(struct apple_enc *e, pco_ref ref)
          if (m->count && i >= m->start && i < m->start + m->count)
             return ~0U;
          if (i >= w0 && i < w0 + wn)
-            return CS_WGID + i - w0;
+            return e->cs_lid + 1 + i - w0;
       }
       return ~0U;
    default:
@@ -121,7 +134,7 @@ src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
    /* floor (iOS float.floor; g4psel FLOATIN: exact on -1.48 .. 1.11, 9.55) */
    if (ref.flr) {
       EMIT(e,
-           e->fs ? 0x019c : 0x219c,
+           e->b1 ? 0x019c : 0x219c,
            apple_reg_word(e, scratch),
            (uint16_t)(0x0100 | r << 2),
            0x0040);
@@ -129,7 +142,7 @@ src_mods_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
    }
    if (ref.abs || ref.neg) {
       EMIT(e,
-           e->fs ? 0x0199 : 0x1199,
+           e->b1 ? 0x0199 : 0x1199,
            apple_reg_word(e, scratch),
            (uint16_t)(0x01 | (0x01 | r << 2) << 8),
            0x01a0,
@@ -146,7 +159,7 @@ unsigned apple_high_scratch(struct apple_enc *e)
 {
    const unsigned h =
       32 + e->home_skip +
-      (e->home_mapped
+      (e->b3homes ? 0 : e->home_mapped
           ? e->nhomes
           : MIN2(e->shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES));
    e->max_temp = MAX2(e->max_temp, h + 1);
@@ -578,7 +591,11 @@ bool apple_ref_known(struct apple_enc *e, pco_ref ref, uint32_t *val)
 
    if (apple_ref_const(ref, val))
       return true;
-   if (r < 64 && !apple_ref_has_mods(ref) && (e->kmask >> r) & 1) {
+   /*
+    * 2026-12-21: not in fragment programs: some writers there leave the tracking stale (GLES31 texture.gather
+    * 2d_array rgba8i: a register read as the FMA's C was taken for the constant 1.5 a group had left in it)
+    */
+   if (r < 64 && !e->fs && !apple_ref_has_mods(ref) && (e->kmask >> r) & 1) {
       *val = e->kval[r];
       return true;
    }
@@ -678,7 +695,7 @@ unsigned apple_int_src(struct apple_enc *e, pco_ref ref)
       apple_enc_mov_imm(e, apple_reg_word(e, one), 1);
       apple_enc_alu2(e, apple_reg_word(e, n), n, one, ALU_IADD);
       EMIT(e,
-           A8_ALU2_W0(e->fs),
+           A8_ALU2_W0(e->b1),
            apple_reg_word(e, t),
            (uint16_t)(r << 2 | (0x01 | n << 2) << 8),
            0x21bb,

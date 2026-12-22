@@ -7211,11 +7211,22 @@ static void pvr_compute_update_kernel_apple(
     */
    const unsigned temps = MAX2(MAX2(cs_data->common.temps, 8),
                                g4p_opt(CSTEMPSMIN) ? (unsigned)atoi(g4p_opt(CSTEMPSMIN)) : 0u);
+   /*
+    * 2026-12-21: a program with its temporaries in bank 1 (G4P_CSBANK1, pco apple_b1_regs) reads bank 3 only for its
+    * inputs (the local index the kick DOUTWs into the unified store r0, the group ID load into r2..r4). Which kick
+    * field sizes which bank: the DOUTU temporaries size bank 1, the unified store bank 3 (the DOUTW writes it), so
+    * by default (G4P_CSB1SPLIT=1) DOUTU covers the program's registers and the unified store is 8; =0 sizes both
+    * for the program (4 chains 70.9 GFLOPS vs 78.5, 8 chains 49 vs 86.5), =2 the other way round (hangs).
+    */
+   const unsigned b1split = cs_data->common.apple_b1_regs ? g4p_csb1split() : 0;
+   const unsigned doutu_temps = b1split == 2 ? 8u : temps;
+   /* G4P_CSB3HOMES: bank 3 holds the program's homes from r8 too */
+   const unsigned unified_regs = b1split == 1 ? MAX2(8u, cs_data->common.apple_b3_regs) : temps;
    struct pvr_pds_usc_task_control doutu;
    struct pvr_pds_upload upload;
    uint32_t prog[12] = { 0xc2c00003, 0xf0024001, 0xd3000000, 0xf0034001, 0xfc000002, 0xd3000000, 0, 0 };
 
-   pvr_pds_setup_doutu(&doutu, shader_addr.addr, temps, 0, false);
+   pvr_pds_setup_doutu(&doutu, shader_addr.addr, doutu_temps, 0, false);
    prog[8] = (uint32_t)doutu.src0;
    prog[9] = (uint32_t)(doutu.src0 >> 32);
    prog[10] = 0x90000000;
@@ -7259,6 +7270,25 @@ static void pvr_compute_update_kernel_apple(
       kick_data_size = 2;
    }
 
+   /*
+    * 2026-12-22: iOS's grid kick (every compute kick in B-compute-store1234; gid3's code heap +0x6188): DOUTW
+    * temp[0].64 (the group's x, y) into common dwords 0..1 (0x10000002), temp[2] (z) into dword 2 (0x90004001, last),
+    * then the DOUTU; the CDM walks the 3-D grid (KERNEL3..5) and the program loads all three (pco apple_wg3d)
+    */
+   const bool wg3d = cs_data->cs.apple_wg3d && !cs_data->cs.apple_tgbar_kick;
+   if (wg3d) {
+      const uint32_t code[7] = { 0xc2c00004, 0xf0024001, 0xf0034101, 0xd3000000, 0xf0044001, 0xfc000002, 0xd3000000 };
+      memcpy(prog_bar, code, sizeof(code));
+      prog_bar[8] = prog[8];
+      prog_bar[9] = prog[9];
+      prog_bar[10] = 0x10000002;
+      prog_bar[11] = 0x90004001;
+      prog_bar[12] = 0x80000000;
+      kick = prog_bar;
+      kick_words = 13;
+      kick_data_size = 2;
+   }
+
    VkResult result =
       pvr_cmd_buffer_upload_pds_data(cmd_buffer, kick, kick_words, 16, &upload);
    if (result != VK_SUCCESS) {
@@ -7287,14 +7317,16 @@ static void pvr_compute_update_kernel_apple(
                        !g4p_opt(CSSDNONE)	/* 2026-12-06 probe: does SD USC serialize the clusters? */
                     ? ROGUE_CDMCTRL_SD_TYPE_USC
                     : ROGUE_CDMCTRL_SD_TYPE_NONE,
-      .usc_unified_size = DIV_ROUND_UP(temps << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
+      .usc_unified_size = DIV_ROUND_UP(unified_regs << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
       .usc_common_size =
          MAX2(1, DIV_ROUND_UP(PVR_DW_TO_BYTES(coeff_regs), ROGUE_CDMCTRL_KERNEL0_USC_COMMON_SIZE_UNIT_SIZE)),
       /*
-       * linear (9.69): the A8's group ID load gives x only; user shaders rebuild y / z from the group count
-       * (pco_nir.c apple_lower_num_wgs)
+       * the grid kick: X, Y, Z; else linear (9.69: one DOUTW of x; the program rebuilds y / z from the group count,
+       * pco_nir.c apple_build_wg_ids)
        */
-      .global_size = { global_workgroup_size[0] * global_workgroup_size[1] * global_workgroup_size[2], 1, 1 },
+      .global_size = { wg3d ? global_workgroup_size[0]
+                            : global_workgroup_size[0] * global_workgroup_size[1] * global_workgroup_size[2],
+                       wg3d ? global_workgroup_size[1] : 1, wg3d ? global_workgroup_size[2] : 1 },
       /*
        * up to one task: the exact size; more: whole tasks, padded (a partial last task hangs the CDM, 9.30), the
        * shader's frame masks the extra instances (pco_encode_ir_apple)
@@ -7996,8 +8028,13 @@ static void pvr_apple_dispatch_indirect_patched(struct pvr_cmd_buffer *cmd_buffe
 
    uint32_t *k3 = sub->apple_last_kernel3;
    struct pvr_csb *csb = &sub->control_stream;
-   /* the A8's grid is one-dimensional (KERNEL3 = groups - 1; the program forms its group ID from the count) */
-   if (!k3 || k3[0] != 5 || k3[1] != 0 || k3[2] != 0 || (k3[-3] >> 30) != 0 || !csb->pvr_bo ||
+   /*
+    * the placeholder grid's words: linear KERNEL3 = groups - 1 = 5 (the program forms its group ID from the count),
+    * or with the grid kick (apple_wg3d) KERNEL3..5 = 0, 1, 2
+    */
+   const bool wg3d = state->compute_pipeline->cs_data.cs.apple_wg3d && !state->compute_pipeline->cs_data.cs.apple_tgbar_kick;
+   if (!k3 || (wg3d ? k3[0] != 0 || k3[1] != 1 || k3[2] != 2 : k3[0] != 5 || k3[1] != 0 || k3[2] != 0) ||
+       (k3[-3] >> 30) != 0 || !csb->pvr_bo ||
        (uint8_t *)(k3 - 3) < (uint8_t *)csb->start || (uint8_t *)(k3 + 4) > (uint8_t *)csb->next) {
       mesa_logw_once("apple-g4p: an indirect dispatch's kernel words were not found: dispatched once");
       return;
@@ -8014,6 +8051,7 @@ static void pvr_apple_dispatch_indirect_patched(struct pvr_cmd_buffer *cmd_buffe
       .next_va = k0_va + 7 * 4,
       .num_wgs = m && avail >= PVR_APPLE_NUM_WGS_OFFSET + 12 ? m + PVR_APPLE_NUM_WGS_OFFSET / 4 : NULL,
       .src = src,
+      .wg3d = wg3d,
    };
    if (state->compute_pipeline->cs_data.common.apple_num_wgs && !ip.num_wgs)
       mesa_logw_once("apple-g4p: an indirect dispatch's workgroup count push constants were not found");

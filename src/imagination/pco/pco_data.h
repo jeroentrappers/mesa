@@ -177,6 +177,7 @@ typedef struct _pco_cs_data {
     */
    unsigned apple_tgbar_kick;
    unsigned apple_tgbar_tasks; /** tasks of 32 invocations per workgroup */
+   bool apple_wg3d; /** apple-g4p: the group ID's y / z from the kick (a 3-D grid), not divided out of a linear index */
 } pco_cs_data;
 
 /** PCO image descriptor metadata. */
@@ -273,6 +274,11 @@ typedef struct _pco_common_data {
     * bytes per workgroup of the spill buffer the dispatch provides at spill_info (0: none)
     */
    unsigned apple_spill_group_bytes;
+   /* compute (G4P_CSBANK1): registers of bank 1 the program uses, its temporaries; 0: everything in bank 3 */
+   unsigned apple_b1_regs;
+   unsigned apple_b3_regs; /* apple-g4p: bank 3 of a bank-1 compute program with its homes there (0: the inputs only) */
+   bool apple_wg3d_refused; /* apple-g4p: a spill frame with the 3-D group ID (compiled again with a linear grid) */
+   bool apple_b1_refused; /* apple-g4p: a compute program bank 1 refused (compiled again for bank 3's budget) */
    bool apple_form_refusal; /* apple-g4p: refused for an instruction form fewer temporaries cannot fix (no retry) */
    bool apple_tgbar_budget_refusal; /* apple-g4p: a barrier workgroup over the register budget (pco_apple.c) */
    bool apple_cf_scratch_refusal; /* apple-g4p: refused for want of the fragment control-flow compare pair (retried) */

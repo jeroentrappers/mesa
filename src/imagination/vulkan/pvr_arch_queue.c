@@ -444,6 +444,10 @@ static VkResult pvr_apple_process_layers(struct pvr_device *device,
       memcpy(job->view_state.view[0].pds_bgnd_reg_values, l->pds_bgnd_reg_values, sizeof(l->pds_bgnd_reg_values));
       memcpy(job->view_state.view[0].pr_pds_bgnd_reg_values, l->pr_pds_bgnd_reg_values,
              sizeof(l->pr_pds_bgnd_reg_values));
+      /* 2026-12-21: the words are the GPU's: an asynchronous render of the previous layer (or an earlier submit of
+       * this command buffer) may still read them (GLES3 texsubimage3d_pbo *_2d_array lost layers) */
+      if (device->ws->ops->apple_drain)
+         device->ws->ops->apple_drain(device->ws);
       util_dynarray_foreach (&sub_cmd->apple_layer_words, uint32_t *, w)
          **w = layer;
       __sync_synchronize();
@@ -461,6 +465,8 @@ static VkResult pvr_apple_process_layers(struct pvr_device *device,
       job->ds.addr = ds_addr;
    }
 
+   if (device->ws->ops->apple_drain)
+      device->ws->ops->apple_drain(device->ws);
    util_dynarray_foreach (&sub_cmd->apple_layer_words, uint32_t *, w)
       **w = 0;
    memcpy(job->pbe_cs_words0, saved.pbe_cs_words[0], sizeof(job->pbe_cs_words0));
@@ -581,8 +587,14 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
       } else {
          ip->kernel[0] = ip->k01[0];
          ip->kernel[1] = ip->k01[1];
-         /* as a direct dispatch (pvr_compute_update_kernel_apple): the groups in one dimension */
-         ip->kernel[3] = (uint32_t)MIN2((uint64_t)x * y * z, (uint64_t)UINT32_MAX) - 1u;
+         /* as a direct dispatch (pvr_compute_update_kernel_apple): the grid kick's X, Y, Z, or linear */
+         if (ip->wg3d) {
+            ip->kernel[3] = x - 1u;
+            ip->kernel[4] = y - 1u;
+            ip->kernel[5] = z - 1u;
+         } else {
+            ip->kernel[3] = (uint32_t)MIN2((uint64_t)x * y * z, (uint64_t)UINT32_MAX) - 1u;
+         }
          if (ip->num_wgs) {
             ip->num_wgs[0] = x;
             ip->num_wgs[1] = y;
@@ -1094,6 +1106,9 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
       }
 
       case PVR_SUB_CMD_TYPE_QUERY:
+         /* apple-g4p: the CPU query reads what the render in flight writes */
+         if (sub_cmd->compute.apple_cpu_query && device->ws->ops->apple_drain)
+            device->ws->ops->apple_drain(device->ws);
          result = pvr_process_query_cmd(device, queue, &sub_cmd->compute);
          break;
 

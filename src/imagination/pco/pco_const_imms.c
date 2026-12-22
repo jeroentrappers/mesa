@@ -135,8 +135,16 @@ static const struct const_reg_def const_reg_defs[] = {
  * \return 0 if (lhs == rhs), -1 if (lhs < rhs), 1 if (lhs > rhs).
  */
 /** Value of constant register @idx (plain entries only). */
+__thread const struct _pco_shader *pco_apple_imm_shader;
+
 bool pco_const_reg_value(unsigned idx, uint32_t *val)
 {
+   /* apple-g4p: an immediate apple_imm_stash moved aside (the encoder sets pco_apple_imm_shader) */
+   if (idx >= PCO_APPLE_IMM_BASE && pco_apple_imm_shader &&
+       idx - PCO_APPLE_IMM_BASE < pco_apple_imm_shader->apple_nimm) {
+      *val = pco_apple_imm_shader->apple_imm[idx - PCO_APPLE_IMM_BASE];
+      return true;
+   }
    for (unsigned u = 0; u < ARRAY_SIZE(const_reg_defs); ++u) {
       if (const_reg_defs[u].idx == idx && !const_reg_defs[u].flr && !const_reg_defs[u].neg) {
          *val = const_reg_defs[u].val;

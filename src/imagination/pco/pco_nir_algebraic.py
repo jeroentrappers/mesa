@@ -40,6 +40,14 @@ lower_ftrunc = [
 lower_algebraic.extend(lower_ftrunc)
 
 lower_insert_extract = [
+   # apple-g4p (2026-12-22): the whole top half / low half as a shift / mask (no bitfield extract)
+   (('extract_u16', 'a@32', 1), ('ushr', a, 16)),
+   (('extract_i16', 'a@32', 1), ('ishr', a, 16)),
+   (('extract_u16', 'a@32', 0), ('iand', a, 0xffff)),
+   (('extract_u8', 'a@32', 3), ('ushr', a, 24)),
+   (('extract_i8', 'a@32', 3), ('ishr', a, 24)),
+   (('extract_u8', 'a@32', 0), ('iand', a, 0xff)),
+
    (('insert_u8', 'a@32', b), ('bitfield_insert', 0, a, ('imul', b, 8), 8)),
    (('insert_u16', 'a@32', b), ('bitfield_insert', 0, a, ('imul', b, 16), 16)),
 

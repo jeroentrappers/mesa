@@ -30,7 +30,7 @@ void apple_enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
        * imm | d */
       const unsigned r = (dst & 0xff) / 2;
       EMIT(e,
-           A8_ALU2_W0(e->fs),
+           A8_ALU2_W0(e->b1),
            dst,
            (uint16_t)(r << 2 | (0x01 | r << 2) << 8),
            0x00c6);
@@ -72,7 +72,7 @@ void apple_enc_alu_lit(struct apple_enc *e,
    uint16_t w[8];
    unsigned n = 0;
 
-   w[n++] = (e->fs ? 0x0199 : 0x1199) | ((imm >> 9) & 1) << 13;
+   w[n++] = (e->b1 ? 0x0199 : 0x1199) | ((imm >> 9) & 1) << 13;
    w[n++] = dst;
    w[n++] = (uint16_t)(0x0001 | (imm & 0x3f) << 1 | (0x01 | rb << 2) << 8);
    w[n++] = 0x0120 | ((imm >> 6) & 7) << 1 | ((imm >> 10) & 1) << 4 |
@@ -101,7 +101,7 @@ void apple_enc_alu2(struct apple_enc *e,
     */
    if ((ra > APPLE_MAX_REG || rb > APPLE_MAX_REG) && ra < 256 && rb < 256) {
       EMIT(e,
-           A8_ALU2_W0(e->fs),
+           A8_ALU2_W0(e->b1),
            dst,
            (uint16_t)(0x0101 | (ra & 31) << 2 | (rb & 31) << 10),
            (uint16_t)(0x0100 | (ra >> 5) << 1 | (rb >> 5) << 9),
@@ -109,7 +109,7 @@ void apple_enc_alu2(struct apple_enc *e,
       return;
    }
    EMIT(e,
-        A8_ALU2_W0(e->fs),
+        A8_ALU2_W0(e->b1),
         dst,
         (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8),
         op);
@@ -157,7 +157,7 @@ void apple_enc_alu2_wide(struct apple_enc *e,
       return;
    }
    EMIT(e,
-        A8_ALU2_W0(e->fs),
+        A8_ALU2_W0(e->b1),
         dst,
         (uint16_t)(0x0101 | (ra & 31) << 2 | (rb & 31) << 10),
         (uint16_t)(0x0100 | (ra >> 5) << 1 | (rb >> 5) << 9),
@@ -290,6 +290,16 @@ static void enc_shl(struct apple_enc *e, unsigned d, unsigned s, unsigned k)
       apple_enc_alu2(e, REG(d), s, s, ALU_OR);
       return;
    }
+   /*
+    * 2026-12-22: from 3 up, a multiply by 2^k (the constant move and the 32 x 32 multiply's low word, 00a2) instead
+    * of k doublings (a shift by 16 was 16 instructions)
+    */
+   if (k >= 3 && !g4p_opt(SHLADD)) {
+      const unsigned t = d != s ? d : apple_new_scratch(e);
+      apple_enc_mov_imm(e, REG(t), 1u << k);
+      apple_enc_alu2(e, REG(d), t, s, ALU_IMUL);
+      return;
+   }
    apple_enc_alu2(e, REG(d), s, s, ALU_IADD);
    for (unsigned i = 1; i < k; i++)
       apple_enc_alu2(e, REG(d), d, d, ALU_IADD);
@@ -302,6 +312,34 @@ static void enc_shl(struct apple_enc *e, unsigned d, unsigned s, unsigned k)
  * without a carry into the high word (the user GPU range
  * 0x3_2000_0000..0x3_3c00_0000 never carries for buffer-sized offsets).
  */
+
+/*
+ * 2026-12-21: d = r + k as Apple's integer add with a literal (fma-1221 loop counter `1199 030a 9503 0120 01a1 0070`,
+ * alu2i.a1 r5 = r5, #1; every iOS alu2i.a1 sets 0x80 in the register byte): apple_enc_alu_lit's layout. Only for
+ * literals below 0x10000 (the longer form is unverified for the add). Was: the constant moved into scratch first.
+ */
+static bool apple_iadd_lit_ok(struct apple_enc *e, uint32_t k)
+{
+   return !e->fs && k < 0x10000 && !g4p_opt(NOFMALIT) && !g4p_opt(NOIADDLIT);
+}
+
+static bool apple_enc_iadd_lit(struct apple_enc *e, uint16_t dst, unsigned r, uint32_t k)
+{
+   if (r > APPLE_MAX_REG)
+      return false;
+   EMIT(e,
+        (uint16_t)((e->b1 ? 0x0199 : 0x1199) | ((k >> 9) & 1) << 13), /* bank 1: iOS fma:8 `0199 0130 e103` */
+        dst,
+        /* register byte 0x01 | r << 2: Apple sets 0x80 on top only where the register dies there (its loop counter;
+         * 'mem.while' reads one again later and has 0x01): 0x80 on a live register hung GLES3.1 geometry (12-21) */
+        /* (Apple sets 0x80, "dies here", on its counter's r: no difference measured) */
+        (uint16_t)(0x0001 | (k & 0x3f) << 1 | (0x01 | r << 2) << 8),
+        (uint16_t)(0x0120 | ((k >> 6) & 7) << 1 | ((k >> 10) & 1) << 4 | ((k >> 14) & 3) << 6 | ((k >> 11) & 7) << 12),
+        (uint16_t)(ALU_IADD | 0x0100),
+        0x0070);
+   return true;
+}
+
 bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
 {
    uint32_t k;
@@ -324,9 +362,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             return false;
          if (sop == PCO_SHIFTOP_SHR)
             EMIT(e,
-                 e->cs   ? 0x199a
-                 : e->fs ? 0x019a
-                         : 0x199a,
+                 e->b1 ? 0x019a : 0x199a,
                  dst,
                  (uint16_t)(0x01 | (0x01 | v << 2) << 8),
                  0x0120,
@@ -347,6 +383,17 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    }
    case PCO_OP_IADD32: {
       const uint16_t dst = apple_dst_word(e, igrp->dests.w[0]);
+      for (unsigned i = 0; dst && i < 2; i++) {
+         /* one side a constant: the literal add */
+         const pco_ref kr = apple_group_src(igrp, instr->src[i]), vr = apple_group_src(igrp, instr->src[!i]);
+         uint32_t kv;
+         if (apple_ref_known(e, vr, &kv) || !apple_ref_known(e, kr, &k) || !apple_iadd_lit_ok(e, k))
+            continue;
+         const unsigned r = apple_int_src(e, vr);
+         if (r == ~0U)
+            return false;
+         return apple_enc_iadd_lit(e, dst, r, k);
+      }
       const unsigned a = apple_int_src(e, apple_group_src(igrp, instr->src[0]));
       const unsigned b = apple_int_src(e, apple_group_src(igrp, instr->src[1]));
       if (!dst || a == ~0U || b == ~0U)
@@ -376,6 +423,15 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
             return !e->failed;
          }
          a = b;
+      }
+      {
+         uint32_t kc;
+         if (m == 1 && apple_ref_known(e, apple_group_src(igrp, instr->src[2]), &kc) && apple_iadd_lit_ok(e, kc)) {
+            const unsigned ra = apple_int_src(e, a);
+            if (ra == ~0U)
+               return false;
+            return apple_enc_iadd_lit(e, dst, ra, kc);
+         }
       }
       const unsigned c = apple_int_src(e, apple_group_src(igrp, instr->src[2]));
       if (c == ~0U)
@@ -678,7 +734,7 @@ bool apple_enc_minmax_group(struct apple_enc *e, pco_igrp *igrp)
    if (!e->ring_blocks)
       e->nscratch = MAX2(e->nscratch, sc + 2);
    EMIT(e,
-        A8_ALU2_W0(e->fs),
+        A8_ALU2_W0(e->b1),
         dst,
         (uint16_t)(ra << 2 | (0x01 | rb << 2) << 8),
         opw,
@@ -1155,7 +1211,7 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       else
          apple_enc_alu2(e, apple_reg_word(e, tt), second, second, ALU_OR);
       EMIT(e,
-           A8_ALU2_W0(e->fs),
+           A8_ALU2_W0(e->b1),
            apple_reg_word(e, cmpd),
            (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8),
            op,
@@ -1187,13 +1243,13 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
     * was false; d = t */
    apple_enc_alu2(e, apple_reg_word(e, tt), first, first, ALU_OR);
    EMIT(e,
-        0x3199,
+        A8_ALU2_W0(e->b1),
         apple_reg_word(e, cmpd),
         (uint16_t)(ca << 2 | (0x01 | cb << 2) << 8),
         op,
         0x0008);
    EMIT(e,
-        0x21f8,
+        e->b1 ? 0x01f8 : 0x21f8, /* bank 1 (G4P_CSBANK1): the source's bank bit (13) clear */
         apple_reg_word(e, tt),
         (uint16_t)(0x0100 | second << 2),
         A8_MOV_TAIL);
@@ -1299,7 +1355,7 @@ bool apple_enc_unpack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       for (unsigned h = 0; h < igrp->hdr.rpt && d != ~0U; h++) {
          e->max_temp = MAX2(e->max_temp, d + h + 1);
          EMIT(e,
-              e->fs ? 0x0199 : 0x1199,
+              e->b1 ? 0x0199 : 0x1199,
               apple_reg_word(e, d + h),
               (uint16_t)(0x01 | (0x01 | rs << 2 | h << 1) << 8),
               0x01a0,
@@ -1312,7 +1368,7 @@ bool apple_enc_unpack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        (fmt != PCO_PCK_FMT_U32 && fmt != PCO_PCK_FMT_S32) || igrp->hdr.rpt > 1)
       SMP_FAIL();
    EMIT(e,
-        e->fs ? 0x0199 : 0x1199,
+        e->b1 ? 0x0199 : 0x1199,
         dst,
         (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x15 : 0x17) | (0x01 | rs << 2)
                                                                << 8),
@@ -1371,12 +1427,12 @@ bool apple_enc_pack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       apple_enc_mov_imm(e, REG(h), 0x3f000000u);
       apple_enc_alu2(e, REG(t), rs, h, ALU_FADD);
       EMIT(e,
-           e->fs ? 0x019c : 0x219c,
+           e->b1 ? 0x019c : 0x219c,
            REG(h),
            (uint16_t)(0x0100 | t << 2),
            0x0040);
       EMIT(e,
-           e->fs ? 0x0199 : 0x1199,
+           e->b1 ? 0x0199 : 0x1199,
            dst,
            (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | h << 2)
                                                                   << 8),
@@ -1400,12 +1456,12 @@ bool apple_enc_pack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          apple_enc_mov_imm(e, REG(t), 0x3f000000u);
          apple_enc_alu2(e, REG(t), rs, t, ALU_FADD);
          EMIT(e,
-              e->fs ? 0x019c : 0x219c,
+              e->b1 ? 0x019c : 0x219c,
               REG(t),
               (uint16_t)(0x0100 | t << 2),
               0x0040);
          EMIT(e,
-              e->fs ? 0x0199 : 0x1199,
+              e->b1 ? 0x0199 : 0x1199,
               dst,
               (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) |
                          (0x01 | t << 2) << 8),
@@ -1435,7 +1491,7 @@ bool apple_enc_pack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       /* f32 -> u32 / s32, truncating (conv.f2u / f2i): `1199 d (0x11 / 0x13
        * | (0x01 | s << 2) << 8) 0120 0460` */
       EMIT(e,
-           e->fs ? 0x0199 : 0x1199,
+           e->b1 ? 0x0199 : 0x1199,
            dst,
            (uint16_t)((fmt == PCO_PCK_FMT_U32 ? 0x11 : 0x13) | (0x01 | rs << 2)
                                                                   << 8),
@@ -1466,7 +1522,7 @@ bool apple_enc_pack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    }
    for (unsigned h = 0; h < nh; h++)
       EMIT(e,
-           e->fs ? 0x0189 : 0x1189,
+           e->b1 ? 0x0189 : 0x1189,
            (uint16_t)(dst + h),
            (uint16_t)(0x01 | (0x01 | (rs + h) << 2) << 8),
            0x01a0,

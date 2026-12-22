@@ -1,3 +1,5 @@
+#include <stdlib.h>
+#include <string.h>
 /*
  * Copyright © 2026 Jeroen Trappers
  * SPDX-License-Identifier: MIT
@@ -323,7 +325,7 @@ enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
       return;
    apple_enc_mov_imm(e, apple_reg_word(e, sc), 0);
    EMIT(e,
-        A8_ALU2_W0(e->fs),
+        A8_ALU2_W0(e->b1),
         apple_reg_word(e, sc + 1),
         (uint16_t)(sc << 2 | (0x01 | c << 2) << 8),
         0x61b6,
@@ -347,7 +349,7 @@ enc_if_fs(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
 static void
 enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
 {
-   const unsigned m = e->cs_scratch - 1;
+   const unsigned m = e->cs_mask;
    unsigned c;
 
    /* fragment and vertex programs: the mask on a half register (9.47, 9.50) */
@@ -370,18 +372,18 @@ enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
       return;
    apple_enc_mov_imm(e, REG(z), 0);
    EMIT(e,
-        0x3199,
+        A8_ALU2_W0(e->b1),
         REG(t),
         (uint16_t)(z << 2 | (0x01 | c << 2) << 8),
         0x61b6,
         0x0008);
-   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x46d1);
+   EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0x46d1);
    apple_enc_cf_list(e, &pif->then_body, scratch, depth + 1);
    if (!list_is_empty(&pif->else_body)) {
-      EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x46d4);
+      EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0x46d4);
       apple_enc_cf_list(e, &pif->else_body, scratch, depth + 1);
    }
-   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x46d2);
+   EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0x46d2);
 }
 
 /* a loop break (9.44): the lanes with cond != 0 leave the loop: p = 0 < cond,
@@ -466,9 +468,174 @@ static void fs_cmp_restore(struct apple_enc *e)
    e->cf_borrow = 0;
 }
 
+
+static bool enc_break_fused_x(struct apple_enc *e, unsigned c, bool dry);
+
+/*
+ * 2026-12-21: the block's last group is the compare of the loop break that follows (apple_opt_fmad_imm kept its
+ * constant an immediate: the result's only use is the if): not encoded here; enc_break writes the compare into the
+ * predicate (Apple's loop: `cmp #0x400, r5; mask; jmp`; was: a 0 / ~0 select into a register, then 0 < it)
+ */
+static bool apple_brk_take(struct apple_enc *e, pco_block *block, pco_igrp *igrp, struct list_head *list,
+                           pco_cf_node *node)
+{
+   e->brk_ok = false;
+   if (!e->cs || !e->in_loop || igrp->link.next != &block->instrs || node->link.next == list)
+      return false;
+   pco_cf_node *nx = list_entry(node->link.next, pco_cf_node, link);
+   if (nx->type != PCO_CF_NODE_TYPE_IF || !if_is_break(pco_cf_node_as_if(nx)))
+      return false;
+   const pco_instr *t = igrp->instrs[PCO_OP_PHASE_2_TST], *m = igrp->instrs[PCO_OP_PHASE_2_MOV];
+   if (!t || !m || t->op != PCO_OP_TST || m->op != PCO_OP_MOVC || igrp->instrs[PCO_OP_PHASE_BACKEND] ||
+       igrp->hdr.end)
+      return false;
+   const unsigned ty = pco_instr_get_mod(t, PCO_OP_MOD_TST_TYPE_MAIN);
+   if (ty != PCO_TST_TYPE_MAIN_S32 && ty != PCO_TST_TYPE_MAIN_U32)
+      return false;
+   pco_ref a, b;
+   bool za, zb;
+   if (pco_ref_is_null(t->src[1]) || !apple_movc_operand(igrp, t->src[0], &a, &za, 0) ||
+       !apple_movc_operand(igrp, t->src[1], &b, &zb, 0) || za || zb || apple_ref_has_mods(a) ||
+       apple_ref_has_mods(b))
+      return false;
+   /* only apple_opt_fmad_imm's compares (an operand from the shader's immediate table) */
+   bool stashed = false;
+   for (unsigned i = 0; i < 2; i++) {
+      const pco_ref r = i ? b : a;
+      stashed |= pco_ref_is_reg(r) && pco_ref_get_reg_class(r) == PCO_REG_CLASS_CONST &&
+                 pco_ref_get_reg_index(r) >= PCO_APPLE_IMM_BASE;
+   }
+   const unsigned c = apple_hw_reg(e, igrp->dests.w[0]);
+   if (!stashed || c == ~0U || c != if_cond_reg(e, pco_cf_node_as_if(nx)))
+      return false;
+   e->brk_c = c;
+   e->brk_type = ty;
+   e->brk_cond = pco_instr_get_mod(t, PCO_OP_MOD_TST_OP_MAIN);
+   e->brk_a = a;
+   e->brk_b = b;
+   /* 2026-12-21: only what enc_break_fused writes (`i != 1000` stays a select: iOS probe loop_ne) */
+   e->brk_ok = enc_break_fused_x(e, c, true);
+   return e->brk_ok;
+}
+
+/* the taken compare into the predicate (the lanes that break); false: not writable here (the group is lost: the
+ * caller refuses the program) */
+static bool enc_break_fused(struct apple_enc *e, unsigned c)
+{
+   return enc_break_fused_x(e, c, false);
+}
+
+/* @dry: only whether the compare is writable (apple_brk_take: a compare it cannot write stays a select) */
+static bool enc_break_fused_x(struct apple_enc *e, unsigned c, bool dry)
+{
+   const bool sgn = e->brk_type == PCO_TST_TYPE_MAIN_S32;
+   pco_ref x, y;
+   bool le;
+   /*
+    * 2026-12-21: an equality with a constant (the counted-loop exits apple_eqbrk makes) as Apple's `1181 .. a1bd`:
+    * the iOS probes use it only where the counter lands on the bound, and as an `i >= k` exit it hung loops that
+    * stepped past (loop_step3), so it is an equality test
+    */
+   if (e->brk_cond == PCO_TST_OP_MAIN_EQUAL) {
+      uint32_t k, other;
+      pco_ref r;
+      if (apple_ref_const(e->brk_a, &k) && !apple_ref_const(e->brk_b, &other))
+         r = e->brk_b;
+      else if (apple_ref_const(e->brk_b, &k) && !apple_ref_const(e->brk_a, &other))
+         r = e->brk_a;
+      else
+         return false;
+      if (k >= 0x10000 || g4p_opt(NOEQBRK))
+         return false;
+      if (dry)
+         return true;
+      const unsigned rr = apple_int_src(e, r);
+      if (rr > APPLE_MAX_REG)
+         return false;
+      EMIT(e, (uint16_t)((e->b1 ? 0x0181 : 0x1181) | ((k >> 9) & 1) << 13), (uint16_t)(0x0001 | (k & 0x3f) << 1 | (0x01 | rr << 2) << 8),
+           (uint16_t)(0x0120 | ((k >> 6) & 7) << 1 | ((k >> 10) & 1) << 4 | ((k >> 14) & 3) << 6 | ((k >> 11) & 7) << 12),
+           0xa1bd, 0x0070);
+      return true;
+   }
+   switch (e->brk_cond) {
+   case PCO_TST_OP_MAIN_LESS:
+      x = e->brk_a, y = e->brk_b, le = false;
+      break;
+   case PCO_TST_OP_MAIN_GREATER:
+      x = e->brk_b, y = e->brk_a, le = false;
+      break;
+   case PCO_TST_OP_MAIN_GEQUAL:
+      x = e->brk_b, y = e->brk_a, le = true;
+      break;
+   case PCO_TST_OP_MAIN_LEQUAL:
+      x = e->brk_a, y = e->brk_b, le = true;
+      break;
+   default:
+      return false;
+   }
+   uint32_t kx, ky;
+   const bool cx = apple_ref_const(x, &kx), cy = apple_ref_const(y, &ky);
+   if (cx == cy)
+      return false;
+   const bool lit = cx && le && sgn && g4p_opt(CMPLIT);
+   if (!lit && le) {
+      const uint32_t lo = sgn ? 0x80000000u : 0, hi = sgn ? 0x7fffffffu : 0xffffffffu;
+      if ((cx && kx == lo) || (cy && ky == hi))
+         return false;
+   }
+   if (dry)
+      return true;
+   unsigned one, t;
+   cf_scratch2(e, c, &one, &t);
+   if (e->failed)
+      return false;
+   if (lit) {
+      /* Apple's (fma-1221: `1181 1501 0130 a1bd 0070`, cmp.bd #0x400, r5: k <= r, signed): the literal in the
+       * split-immediate layout, the register in the high byte */
+      const unsigned ry = apple_int_src(e, y);
+      if (ry > APPLE_MAX_REG)
+         return false;
+      uint16_t w[6];
+      unsigned n = 0;
+      w[n++] = (uint16_t)((e->b1 ? 0x0181 : 0x1181) | ((kx >> 9) & 1) << 13);
+      w[n++] = (uint16_t)(0x0001 | (kx & 0x3f) << 1 | (0x01 | ry << 2) << 8);
+      w[n++] = 0x0120 | ((kx >> 6) & 7) << 1 | ((kx >> 10) & 1) << 4 | ((kx >> 14) & 3) << 6 | ((kx >> 11) & 7) << 12;
+      if (kx >= 0x10000) {
+         w[n - 1] |= 1 | ((kx >> 24) & 1) << 15;
+         w[n++] = 0x0100 | ((kx >> 16) & 0xff) | ((kx >> 25) & 0x7f) << 9;
+      }
+      w[n++] = 0xa1bd;
+      w[n++] = 0x0070;
+      apple_emit(e, w, n);
+      return true;
+   }
+   /* x < y (61be signed / 61b6 unsigned, the select's compare); x <= y with a constant side as x - 1 < y or
+    * x < y + 1 */
+   if (le) {
+      if (cx)
+         kx--;
+      else
+         ky++;
+   }
+   unsigned rx, ry;
+   if (cx) {
+      apple_enc_mov_imm(e, REG(one), kx);
+      rx = one;
+      ry = apple_int_src(e, y);
+   } else {
+      apple_enc_mov_imm(e, REG(one), ky);
+      ry = one;
+      rx = apple_int_src(e, x);
+   }
+   if (rx > APPLE_MAX_REG || ry > APPLE_MAX_REG)
+      return false;
+   EMIT(e, A8_ALU2_W0(e->b1), REG(t), (uint16_t)(rx << 2 | (0x01 | ry << 2) << 8), sgn ? 0x61be : 0x61b6, 0x0008);
+   return true;
+}
+
 static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
 {
-   const unsigned m = e->cs_scratch - 1,
+   const unsigned m = e->cs_mask,
                   c = enc_if_prologue(e, pif, scratch, if_cond_reg(e, pif));
 
    if (e->failed)
@@ -482,7 +649,7 @@ static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
       }
       apple_enc_mov_imm(e, apple_reg_word(e, sc), 0);
       EMIT(e,
-           A8_ALU2_W0(e->fs),
+           A8_ALU2_W0(e->b1),
            apple_reg_word(e, sc + 1),
            (uint16_t)(sc << 2 | (0x01 | c << 2) << 8),
            0x61b6,
@@ -492,6 +659,16 @@ static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
       return;
    }
 
+   if (e->brk_ok) {
+      const bool mine = e->brk_c == c;
+      e->brk_ok = false;
+      if (!mine || !enc_break_fused(e, c)) {
+         apple_unsupported(e, "fused break compare", c);
+         return;
+      }
+      EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0xa6d7);
+      return;
+   }
    if (c > APPLE_MAX_REG) {
       apple_unsupported(e, "break condition", c);
       return;
@@ -504,12 +681,12 @@ static void enc_break(struct apple_enc *e, pco_if *pif, unsigned scratch)
     * the loop (measured: 9.44) */
    apple_enc_mov_imm(e, REG(one), 0);
    EMIT(e,
-        0x3199,
+        A8_ALU2_W0(e->b1),
         REG(t),
         (uint16_t)(one << 2 | (0x01 | c << 2) << 8),
         0x61b6,
         0x0008);
-   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0xa6d7);
+   EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0xa6d7);
 }
 
 /* every active lane leaves the loop: the break with a true predicate (p = 0 <
@@ -525,7 +702,7 @@ static void enc_break_all(struct apple_enc *e)
       apple_enc_mov_imm(e, apple_reg_word(e, sc), 0);
       apple_enc_mov_imm(e, apple_reg_word(e, sc + 1), 1);
       EMIT(e,
-           A8_ALU2_W0(e->fs),
+           A8_ALU2_W0(e->b1),
            apple_reg_word(e, sc + 1),
            (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8),
            0x61b6,
@@ -534,7 +711,7 @@ static void enc_break_all(struct apple_enc *e)
       apple_fs_mask_op(e, 0xa6d7, false, false);
       return;
    }
-   const unsigned m = e->cs_scratch - 1;
+   const unsigned m = e->cs_mask;
    unsigned zero, t;
    cf_scratch2(e, ~0U, &zero, &t);
    if (e->failed)
@@ -542,12 +719,12 @@ static void enc_break_all(struct apple_enc *e)
    apple_enc_mov_imm(e, REG(zero), 0);
    apple_enc_mov_imm(e, REG(t), 1);
    EMIT(e,
-        0x3199,
+        A8_ALU2_W0(e->b1),
         REG(t),
         (uint16_t)(zero << 2 | (0x01 | t << 2) << 8),
         0x61b6,
         0x0008);
-   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0xa6d7);
+   EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0xa6d7);
 }
 
 /*
@@ -594,7 +771,7 @@ enc_loop_fs(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth)
       apple_enc_mov_imm(e, apple_reg_word(e, sc), 0);
       apple_enc_mov_imm(e, apple_reg_word(e, sc + 1), 1);
       EMIT(e,
-           A8_ALU2_W0(e->fs),
+           A8_ALU2_W0(e->b1),
            apple_reg_word(e, sc + 1),
            (uint16_t)(sc << 2 | (0x01 | (sc + 1) << 2) << 8),
            0x61b6,
@@ -618,10 +795,297 @@ enc_loop_fs(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth)
       apple_fs_mask_op(e, 0x46d2, false, true);
 }
 
+/*
+ * Experiment (G4P_FMAORD): the issue order of a run of in-place literal FMAs (each reads and writes only its own
+ * register, so any order computes the same). asc / desc: by register (bank 3 after bank 1); par: even registers
+ * first; rev: reversed; cnt (with any of them, "asc,cnt"): the counter add after a run that it splits (Apple's
+ * order: the add right before the compare).
+ */
+static unsigned fma_key(const uint16_t *w)
+{
+   return (w[1] >> 8 == 3 ? 64u : 0u) + ((w[1] & 0xff) >> 1);
+}
+
+/*
+ * The exact search over bank sequences (4 symbols): seq[0..k) the FMAs' banks, then the tail (the counter add,
+ * compare, mask: banks tail[0..nt)), cyclic. Cost 4 per repeat 1 / 2 slots back, 1 per repeat 3 / 4 back.
+ */
+struct fma_dfs {
+   unsigned k, nt, tail[3], cnt[4], seq[136], best[136], best_cost, nodes;
+};
+
+static unsigned fma_pair_cost(unsigned a, unsigned b, unsigned d)
+{
+   return a == b && a != ~0u ? (d <= 2 ? 4 : 1) : 0;
+}
+
+static unsigned fma_tail_cost(const struct fma_dfs *s)
+{
+   /* pairs that reach into the tail or wrap from it to the start */
+   unsigned c = 0;
+   const unsigned n = s->k + s->nt;
+   for (unsigned q = 0; q < n; q++)
+      for (unsigned d = 1; d <= 4; d++) {
+         const unsigned r = (q + d) % n;
+         if (q < s->k && r < s->k && q < r)
+            continue; /* counted during the search */
+         if (q >= s->k && r >= s->k)
+            continue; /* the tail's own: constant */
+         const unsigned a = q < s->k ? s->seq[q] : s->tail[q - s->k], b = r < s->k ? s->seq[r] : s->tail[r - s->k];
+         c += fma_pair_cost(a, b, d);
+      }
+   return c;
+}
+
+static void fma_dfs_run(struct fma_dfs *s, unsigned pos, unsigned cost)
+{
+   if (cost >= s->best_cost || ++s->nodes > 200000)
+      return;
+   if (pos == s->k) {
+      const unsigned c = cost + fma_tail_cost(s);
+      if (c < s->best_cost) {
+         s->best_cost = c;
+         memcpy(s->best, s->seq, sizeof(unsigned) * s->k);
+      }
+      return;
+   }
+   for (unsigned b = 0; b < 4; b++) {
+      if (!s->cnt[b])
+         continue;
+      unsigned c = cost;
+      for (unsigned d = 1; d <= 4 && d <= pos; d++)
+         c += fma_pair_cost(s->seq[pos - d], b, d);
+      s->seq[pos] = b;
+      s->cnt[b]--;
+      fma_dfs_run(s, pos + 1, c);
+      s->cnt[b]++;
+   }
+}
+
+void apple_fma_reorder(struct apple_enc *e, const char *how, unsigned start, unsigned from)
+{
+   uint16_t *buf = (uint16_t *)e->buf->data;
+   const bool cnt = strstr(how, "cnt") != NULL;
+   unsigned i = from;
+   while (i < e->fma_n) {
+      /* a run: consecutive FMAs (with cnt, at most one 6-halfword alu2i `0199 .. 01a1 0070` in between) */
+      unsigned j = i + 1, gap_at = 0;
+      while (j < e->fma_n && j - i < 128) {
+         const unsigned end = e->fma_at[j - 1] + e->fma_len[j - 1];
+         if (end == e->fma_at[j]) {
+            j++;
+            continue;
+         }
+         if (cnt && !gap_at && end + 6 == e->fma_at[j] && buf[end] == 0x0199 && buf[end + 4] == 0x01a1 &&
+             buf[end + 5] == 0x0070) {
+            gap_at = end;
+            j++;
+            continue;
+         }
+         break;
+      }
+      const unsigned first = e->fma_at[i], last_end = e->fma_at[j - 1] + e->fma_len[j - 1];
+      uint16_t cntw[6];
+      if (cnt && !gap_at) { /* the add right after the run */
+         if (buf[last_end] == 0x0199 && last_end + 6 <= apple_enc_halfwords(e) && buf[last_end + 4] == 0x01a1 &&
+             buf[last_end + 5] == 0x0070)
+            gap_at = ~0u;
+      }
+      unsigned ord[128];
+      const unsigned k = j - i;
+      for (unsigned a = 0; a < k; a++)
+         ord[a] = i + a;
+      for (unsigned a = 0; a < k; a++)
+         for (unsigned b = a + 1; b < k; b++) {
+            const unsigned ka = fma_key(buf + e->fma_at[ord[a]]), kb = fma_key(buf + e->fma_at[ord[b]]);
+            bool sw = false;
+            if (strstr(how, "asc"))
+               sw = kb < ka;
+            else if (strstr(how, "desc"))
+               sw = kb > ka;
+            else if (strstr(how, "par"))
+               sw = (kb & 1) < (ka & 1) || ((kb & 1) == (ka & 1) && kb < ka);
+            else if (strstr(how, "m3") || strstr(how, "m4") || strstr(how, "m8")) { /* by register mod m */
+               const unsigned m = strstr(how, "m3") ? 3 : strstr(how, "m4") ? 4 : 8;
+               sw = kb % m < ka % m || (kb % m == ka % m && kb < ka);
+            }
+            if (sw) {
+               const unsigned t = ord[a];
+               ord[a] = ord[b];
+               ord[b] = t;
+            }
+         }
+      bool dup = false; /* a register more than once: straight-line chains (each register's FMAs keep their order) */
+      for (unsigned a = 0; a < k && !dup; a++)
+         for (unsigned b = a + 1; b < k && !dup; b++)
+            dup = fma_key(buf + e->fma_at[ord[a]]) == fma_key(buf + e->fma_at[ord[b]]);
+      if (dup && strstr(how, "bank")) {
+         /*
+          * 2026-12-21: interleave the chains: each step the register whose last FMA is furthest back (up to 8: the
+          * dependent result's latency, hidden otherwise only by other instances), then no bank repeat 1 / 2 back.
+          * Fragment fragfma 4 chains: one register's 32 FMAs back to back.
+          */
+         unsigned nord[128], done[128] = { 0 }, h0 = ~0u, h1 = ~0u;
+         int last[256];
+         for (unsigned a = 0; a < 256; a++)
+            last[a] = -100;
+         for (unsigned pos = 0; pos < k; pos++) {
+            unsigned best = ~0u;
+            int best_cost = 1 << 30;
+            for (unsigned a = 0; a < k; a++) {
+               if (done[a])
+                  continue;
+               const unsigned key = fma_key(buf + e->fma_at[ord[a]]);
+               bool head = true; /* the first not yet issued of its register */
+               for (unsigned b = 0; b < a && head; b++)
+                  head = done[b] || fma_key(buf + e->fma_at[ord[b]]) != key;
+               if (!head)
+                  continue;
+               const int dist = MIN2((int)pos - last[key], 8);
+               const int c = -10 * dist + 4 * (key % 4 == h0) + 4 * (key % 4 == h1);
+               if (c < best_cost)
+                  best_cost = c, best = a;
+            }
+            const unsigned key = fma_key(buf + e->fma_at[ord[best]]);
+            done[best] = 1;
+            nord[pos] = ord[best];
+            last[key] = (int)pos;
+            h1 = h0;
+            h0 = key % 4;
+         }
+         memcpy(ord, nord, sizeof(unsigned) * k);
+      } else if (strstr(how, "bank")) { /* greedy: no register of the same bank (r mod 4) one or two instructions back */
+         unsigned left[128], nl = k, placed = 0, hist[4] = { ~0u, ~0u, ~0u, ~0u };
+         /*
+          * the loop's tail around the run: the counter add and compare after it (on the counter's bank), and when the
+          * run starts the body, the jump, mask (the frame mask register) and compare / add before it
+          */
+         const unsigned cnt_at = gap_at == ~0u ? last_end : gap_at;
+         const unsigned cnt_bank = gap_at ? ((buf[cnt_at + 1] & 0xff) >> 1) % 4 : ~0u;
+         if (first == start && cnt_bank != ~0u) {
+            hist[0] = e->cs_mask % 4;
+            hist[1] = hist[2] = cnt_bank;
+         }
+         memcpy(left, ord, sizeof(unsigned) * k);
+         while (nl) {
+            unsigned best = 0, best_cost = ~0u;
+            for (unsigned a = 0; a < nl; a++) {
+               const unsigned bk = fma_key(buf + e->fma_at[left[a]]) % 4;
+               const unsigned c = 4 * (bk == hist[0]) + 4 * (bk == hist[1]) + (bk == hist[2]) + (bk == hist[3]);
+               if (c < best_cost)
+                  best_cost = c, best = a;
+            }
+            const unsigned bk = fma_key(buf + e->fma_at[left[best]]) % 4;
+            ord[placed++] = left[best];
+            memmove(left + best, left + best + 1, sizeof(unsigned) * (nl - best - 1));
+            nl--;
+            memmove(hist + 1, hist, sizeof(unsigned) * 3);
+            hist[0] = bk;
+         }
+         /* a whole body: the exact search over bank sequences first (the swaps below then only confirm it) */
+         if (first == start && cnt_bank != ~0u && k <= 128) {
+            struct fma_dfs *ds = calloc(1, sizeof(*ds));
+            ds->k = k;
+            ds->nt = 3;
+            ds->tail[0] = ds->tail[1] = cnt_bank;
+            ds->tail[2] = e->cs_mask % 4;
+            for (unsigned a = 0; a < k; a++)
+               ds->cnt[fma_key(buf + e->fma_at[ord[a]]) % 4]++;
+            /* the current order's cost bounds the search */
+            for (unsigned a = 0; a < k; a++)
+               ds->seq[a] = fma_key(buf + e->fma_at[ord[a]]) % 4;
+            unsigned c0 = 0;
+            for (unsigned a = 0; a < k; a++)
+               for (unsigned d = 1; d <= 4 && d <= a; d++)
+                  c0 += fma_pair_cost(ds->seq[a - d], ds->seq[a], d);
+            ds->best_cost = c0 + fma_tail_cost(ds);
+            memcpy(ds->best, ds->seq, sizeof(unsigned) * k);
+            const unsigned before = ds->best_cost;
+            fma_dfs_run(ds, 0, 0);
+            if (ds->best_cost < before) { /* the instructions in the found bank order (each bank's in their order) */
+               unsigned nord[128], used[128] = { 0 };
+               for (unsigned a = 0; a < k; a++)
+                  for (unsigned b = 0; b < k; b++)
+                     if (!used[b] && fma_key(buf + e->fma_at[ord[b]]) % 4 == ds->best[a]) {
+                        used[b] = 1;
+                        nord[a] = ord[b];
+                        break;
+                     }
+               memcpy(ord, nord, sizeof(unsigned) * k);
+            }
+            free(ds);
+         }
+         /* then pairwise swaps while the whole sequence's cost (with the tail, cyclic for a whole body) drops */
+         const bool whole = first == start && cnt_bank != ~0u;
+         unsigned seq[136], ns = 0;
+         for (bool better = true; better;) {
+            better = false;
+            for (unsigned a = 0; a < k; a++)
+               for (unsigned b = a + 1; b < k; b++) {
+                  unsigned cost[2];
+                  for (unsigned t = 0; t < 2; t++) {
+                     if (t) {
+                        const unsigned x = ord[a];
+                        ord[a] = ord[b];
+                        ord[b] = x;
+                     }
+                     ns = 0;
+                     for (unsigned q = 0; q < k; q++)
+                        seq[ns++] = fma_key(buf + e->fma_at[ord[q]]) % 4;
+                     if (cnt_bank != ~0u) {
+                        seq[ns++] = cnt_bank; /* add */
+                        seq[ns++] = cnt_bank; /* compare */
+                        seq[ns++] = e->cs_mask % 4; /* the jump takes no slot (1 chain: 60.7 vs 54.2 GFLOPS) */
+                     }
+                     unsigned c = 0;
+                     for (unsigned q = 0; q < ns; q++)
+                        for (unsigned d = 1; d <= 4; d++) {
+                           if (q + d >= ns && !whole)
+                              break;
+                           const unsigned r = (q + d) % ns;
+                           if (seq[q] != ~0u && seq[q] == seq[r]) /* (the tail's own pairs: a constant) */
+                              c += d <= 2 ? 4 : 1;
+                        }
+                     cost[t] = c;
+                  }
+                  if (cost[1] < cost[0])
+                     better = true;
+                  else {
+                     const unsigned x = ord[a];
+                     ord[a] = ord[b];
+                     ord[b] = x;
+                  }
+               }
+         }
+      }
+      if (strstr(how, "rev"))
+         for (unsigned a = 0; a < k / 2; a++) {
+            const unsigned t = ord[a];
+            ord[a] = ord[k - 1 - a];
+            ord[k - 1 - a] = t;
+         }
+      uint16_t tmp[128 * 12];
+      unsigned n = 0;
+      for (unsigned a = 0; a < k; a++) {
+         memcpy(tmp + n, buf + e->fma_at[ord[a]], e->fma_len[ord[a]] * 2);
+         n += e->fma_len[ord[a]];
+      }
+      if (gap_at == ~0u) /* the add after the run already */
+         gap_at = 0;
+      if (gap_at) {
+         memcpy(cntw, buf + gap_at, sizeof(cntw));
+         memcpy(tmp + n, cntw, sizeof(cntw));
+         n += 6;
+      }
+      memcpy(buf + first, tmp, n * 2);
+      i = j;
+   }
+}
+
 static void
 enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth)
 {
-   const unsigned m = e->cs_scratch - 1;
+   const unsigned m = e->cs_mask;
 
    /* fragment and vertex programs: the mask on a half register (9.47, 9.50) */
    if (!e->cs) {
@@ -633,15 +1097,20 @@ enc_loop(struct apple_enc *e, pco_loop *lp, unsigned scratch, unsigned depth)
       return;
    }
    const bool outer_loop = e->in_loop;
-   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d0);
+   EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0x86d0);
    const unsigned start = apple_enc_halfwords(e);
    e->in_loop = true;
+   const unsigned outer_fma_n = e->fma_n; /* the FMAs before the loop: the program's straight-line pass */
    apple_enc_cf_list(e, &lp->body, scratch, depth + 1);
    e->in_loop = outer_loop;
    if (e->failed)
       return;
+   /* 2026-12-21: registers in four banks (r mod 4): FMA runs issued without bank repeats (G4P_FMAORD=0: off) */
+   if (!g4p_opt(FMAORD) || strcmp(g4p_opt(FMAORD), "0"))
+      apple_fma_reorder(e, g4p_opt(FMAORD) ? g4p_opt(FMAORD) : "bank,cnt", start, outer_fma_n);
+   e->fma_n = outer_fma_n;
    apple_enc_jump_back(e, start);
-   EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
+   EMIT(e, e->b1 ? 0x01c8 : 0x21c8, CSMW1(e, m), CSMW2(e, m), 0x86d2);
 }
 
 void apple_enc_cf_list(struct apple_enc *e,
@@ -656,6 +1125,7 @@ void apple_enc_cf_list(struct apple_enc *e,
       case PCO_CF_NODE_TYPE_BLOCK: {
          pco_block *block = pco_cf_node_as_block(node);
          e->kmask = 0; /* known constants hold within a block only */
+         e->kvirt = 0;
          /*
           * G4P_SH512 (limit probe only: shareds past 255 hold nothing,
           * apple_enc_shared_move()): pco reaches them through an index register
@@ -734,6 +1204,8 @@ void apple_enc_cf_list(struct apple_enc *e,
                   return;
                continue;
             }
+            if (apple_brk_take(e, block, igrp, list, node))
+               continue;
             apple_enc_igrp(e, igrp, scratch);
             if (e->failed)
                return;

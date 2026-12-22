@@ -114,6 +114,8 @@ static bool is_shm_ref(struct apple_enc *e, pco_ref r)
  */
 bool apple_enc_shared_atomic_group(struct apple_enc *e, pco_igrp *igrp)
 {
+   if (e->b1) /* G4P_CSBANK1: threadgroup memory forms are bank 3 only */
+      return false;
    const pco_instr *p0 = igrp->instrs[PCO_OP_PHASE_0],
                    *p1 = igrp->instrs[PCO_OP_PHASE_1];
    const pco_instr *tst = igrp->instrs[PCO_OP_PHASE_2_TST];
@@ -192,7 +194,7 @@ bool apple_enc_shared_atomic_group(struct apple_enc *e, pco_igrp *igrp)
       return false;
    }
 
-   const unsigned m = e->cs_scratch - 1;
+   const unsigned m = e->cs_mask;
    apple_shm_keep_idx(e, shm);
    const unsigned v = apple_int_src(e, vref);
    const unsigned sw = kind == A_CMPXCHG ? apple_int_src(e, sref) : 0;
@@ -341,10 +343,10 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
 {
    const unsigned tasks = e->shader->data.cs.apple_tgbar_tasks,
                   form = e->shader->data.cs.apple_tgbar_kick;
-   const unsigned m = e->cs_scratch - 1;
+   const unsigned m = e->cs_mask;
 
    if (!e->cs || !e->cs_frame || !tasks || tasks > 32 ||
-       (form != 1 && form != 2))
+       (form != 1 && form != 2) || e->b1 /* bank-3 words only (G4P_CSBANK1) */)
       return false;
    /* not reached (pco removes barriers of one task), but harmless: lanes of a
     * task run together */
@@ -383,7 +385,7 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
       EMIT(e, A8_WAIT(0));
       EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
       EMIT(e, A8_WAIT(0));
-      apple_enc_alu2(e, REG(px), CS_LID, CS_LID, ALU_OR);
+      apple_enc_alu2(e, REG(px), e->cs_lid, e->cs_lid, ALU_OR);
       /* cs-v4: the shader's t[] starts after the reserved words
        * (pco_nir_sync.c) */
       if (!g4p_opt(TGBARNORESV)) {
@@ -560,7 +562,7 @@ bool apple_enc_load(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * 2 d) ...`); with the vertex / compute bank-3 bits the fragment load
        * returned nothing (BRINGUP 9.60).
        */
-      const bool fsld = e->fs;
+      const bool fsld = e->b1;
       EMIT(e,
            fsld ? 0x2110 : 0x2510,
            (uint16_t)((fsld ? 0x0100 : 0x0500) | 2 * (d + i)),
@@ -686,7 +688,7 @@ bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          e->kmask &= ~(1ull << d);
       return true;
    }
-   if (!e->cs || g4p_opt(NOATOMIC) || aop == PCO_ATOM_OP_CMPXCHG ||
+   if (!e->cs || e->b1 /* bank-3 words (G4P_CSBANK1) */ || g4p_opt(NOATOMIC) || aop == PCO_ATOM_OP_CMPXCHG ||
        aop > PCO_ATOM_OP_XOR || d == ~0U || d > APPLE_MAX_REG || lo == ~0U ||
        lo + 2 > APPLE_MAX_REG || apple_ref_has_mods(ad))
       return false;
@@ -789,8 +791,8 @@ bool apple_enc_store(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          const bool guard = apple_fsst_guard_begin(e);
          if (!apple_fsst_apple_form(e, data, p))
             EMIT(e,
-                 e->fs ? 0x2110 : 0x2510,
-                 (uint16_t)((e->fs ? 0x0100 : 0x0500) | 2 * data),
+                 e->b1 ? 0x2110 : 0x2510,
+                 (uint16_t)((e->b1 ? 0x0100 : 0x0500) | 2 * data),
                  (uint16_t)(0x8100 | 2 * p),
                  0x4020);
          if (e->fs && !g4p_opt(FSSTNOWAIT))
@@ -863,8 +865,8 @@ bool apple_enc_store(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          const bool guard = apple_fsst_guard_begin(e);
          if (!apple_fsst_apple_form(e, data, a))
             EMIT(e,
-                 e->fs ? 0x2110 : 0x2510,
-                 (uint16_t)((e->fs ? 0x0100 : 0x0500) | 2 * data),
+                 e->b1 ? 0x2110 : 0x2510,
+                 (uint16_t)((e->b1 ? 0x0100 : 0x0500) | 2 * data),
                  (uint16_t)(0x8100 | 2 * a),
                  0x4020);
          if (e->fs && !g4p_opt(FSSTNOWAIT))
@@ -899,7 +901,9 @@ bool apple_enc_store(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       }
       apple_enc_alu2(e, REG(1), lo + 1, lo + 1, ALU_OR);
       apple_enc_alu2(e, REG(2), data, data, ALU_OR);
-      EMIT(e, 0x2510, 0x0504, 0x8100, 0x4020);
+      /* bank 1 (G4P_CSBANK1): W0 and the data word without bit 10, as Apple's bank-1 compute store
+       * `8110 0108 8114 4020`; the address registers follow the same bank */
+      EMIT(e, e->b1 ? 0x2110 : 0x2510, e->b1 ? 0x0104 : 0x0504, 0x8100, 0x4020);
    }
    return !e->failed;
 }

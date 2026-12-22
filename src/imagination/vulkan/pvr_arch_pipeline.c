@@ -422,6 +422,12 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
       .dma_count = dma_count,
    };
    uint32_t usc_temp_count = shader_data->common.temps;
+   /*
+    * apple-g4p (2026-12-21) experiment: the vertex program computes in bank 3 (the unified store, VDM state 5, sized
+    * max(inputs, temps)); DOUTU's temporaries are bank 1, which it barely uses. G4P_VSDOUTU=n allocates n there.
+    */
+   if (g4p_opt(VSDOUTU))
+      usc_temp_count = (uint32_t)atoi(g4p_opt(VSDOUTU));
    struct pvr_pds_attrib_program *const programs_out = *programs_out_ptr;
    VkResult result;
 
@@ -1020,6 +1026,29 @@ static VkResult pvr_compute_pipeline_compile(
 
    pco_process_ir(pco_ctx, cs);
    pco_encode_ir(pco_ctx, cs);
+   /*
+    * apple-g4p (2026-12-21): a program bank 1 refused (samples, threadgroup memory, atomics, barriers) was allocated
+    * for bank 1's budget (52), which bank 3 (24) refuses (its frame mask past r31 too, a form refusal) and the cuts
+    * below never reach: compiled again for bank 3, the retries below with it (Vulkan robustness2
+    * *null_descriptor.sampled_image*samples_4*comp; GLES3.1 bitfield* geometry: the stand-in hung the compute job)
+    */
+   /* 2026-12-22: a spill frame with the 3-D group ID (pco_apple.c): compiled again with the linear grid */
+   if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
+       pco_shader_data(cs)->common.apple_wg3d_refused && !pco_apple_no_wg3d) {
+      ralloc_free(shader_mem_ctx);
+      pco_apple_no_wg3d = true;
+      result = pvr_compute_pipeline_compile(device, cache, pCreateInfo, allocator, compute_pipeline);
+      pco_apple_no_wg3d = false;
+      return result;
+   }
+   if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
+       pco_shader_data(cs)->common.apple_b1_refused && !pco_apple_no_b1) {
+      ralloc_free(shader_mem_ctx);
+      pco_apple_no_b1 = true;
+      result = pvr_compute_pipeline_compile(device, cache, pCreateInfo, allocator, compute_pipeline);
+      pco_apple_no_b1 = false;
+      return result;
+   }
    /* apple-g4p: compiled again with fewer temporaries when the A8 encoder refused it (as for graphics stages) */
    for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
                           !pco_shader_data(cs)->common.apple_form_refusal &&
@@ -3257,6 +3286,34 @@ static void pvr_early_init_shader_data(pco_data *data,
 
    data->common.robust_buffer_access =
       device->vk.enabled_features.robustBufferAccess;
+   /*
+    * apple-g4p (2026-12-21): VK_EXT_pipeline_robustness. Zink asks for none in GL contexts that are not robust; the
+    * bounds checks cost the glperf compute kernel 5 registers and ~40 instructions per store. The pipeline's
+    * structure, then the compute stage's (a per-stage one overrides).
+    */
+   if (pCreateInfo) {
+      const VkBaseInStructure *ci = pCreateInfo;
+      const VkPipelineRobustnessCreateInfoEXT *rs =
+         vk_find_struct_const(ci->pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
+      if (ci->sType == VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO) {
+         const VkPipelineRobustnessCreateInfoEXT *srs = vk_find_struct_const(
+            ((const VkComputePipelineCreateInfo *)pCreateInfo)->stage.pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
+         if (srs)
+            rs = srs;
+      }
+      if (rs) {
+         const bool dflt = device->vk.enabled_features.robustBufferAccess;
+         const VkPipelineRobustnessBufferBehaviorEXT b[2] = { rs->storageBuffers, rs->uniformBuffers };
+         bool robust = false;
+         for (unsigned i = 0; i < 2; i++)
+            robust |= b[i] == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT
+                         ? dflt
+                         : b[i] != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+         data->common.robust_buffer_access = robust && !g4p_opt(NOPIPEROBUST);
+         if (g4p_opt(NOPIPEROBUST))	/* the old behaviour: the device feature decides */
+            data->common.robust_buffer_access = dflt;
+      }
+   }
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
    /*
@@ -3596,6 +3653,22 @@ static void pvr_poly_compile_report(struct pvr_device *device,
    pco_encode_ir(pco_ctx, s);
    char first[sizeof(pco_apple_refusal)];
    memcpy(first, pco_apple_refusal, sizeof(first));
+   if (device->ws->features.apple_usc && pco_shader_data(s)->common.apple_stub &&
+       pco_shader_data(s)->common.apple_b1_refused) {
+      pco_apple_no_b1 = true; /* as the emulation's compile (bank 3's budget) */
+      ralloc_free(s);
+      s = pco_trans_nir(pco_ctx, nir, &data, mem_ctx);
+      if (s) {
+         pco_process_ir(pco_ctx, s);
+         pco_encode_ir(pco_ctx, s);
+      }
+      if (!s) {
+         pco_apple_no_b1 = false;
+         mesa_loge("g4p polycheck: %s %s: not translated (bank 3)", kind, name);
+         ralloc_free(mem_ctx);
+         return;
+      }
+   }
    for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(s)->common.apple_stub &&
                           !pco_shader_data(s)->common.apple_form_refusal &&
                           pco_shader_data(s)->common.apple_spill_rounds <= pvr_apple_retry_rounds() && cut <= 8 &&
@@ -3612,12 +3685,14 @@ static void pvr_poly_compile_report(struct pvr_device *device,
       pco_apple_temp_cut = 0;
       retries++;
       if (!s) {
+         pco_apple_no_b1 = false;
          mesa_loge("g4p polycheck: %s %s: not translated (retry)", kind, name);
          ralloc_free(mem_ctx);
          return;
       }
    }
 
+   pco_apple_no_b1 = false;
    const pco_data *d = pco_shader_data(s);
    if (d->common.apple_stub)
       mesa_loge("g4p polycheck: %s %s: refused (%s) last (%s), temps %u, spilled %u, spill rounds %u, retries %u", kind,
@@ -3938,7 +4013,10 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
 
    ralloc_steal(mem_ctx, nir);
    pvr_early_init_shader_data(&data, nir, ci, device);
+   /* the emulation's grids are patched in linear (pvr_apple_grid_patch: KERNEL3 only) */
+   pco_apple_no_wg3d = true;
    pco_preprocess_nir(pco_ctx, nir, &data);
+   pco_apple_no_wg3d = false;
    pvr_preprocess_shader_data(&data, nir, ci, layout, NULL, NULL);
    if (layout->set_count) {
       const struct lower_ycbcr_state ycbcr_state = {
@@ -3966,6 +4044,17 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
       pco_process_ir(pco_ctx, cs);
       pco_encode_ir(pco_ctx, cs);
    }
+   /* 2026-12-21: bank 1 refused it: compiled again for bank 3's budget, the cuts below with it (as compute pipelines) */
+   if (cs && device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
+       pco_shader_data(cs)->common.apple_b1_refused) {
+      pco_apple_no_b1 = true;
+      ralloc_free(cs);
+      cs = pco_trans_nir(pco_ctx, nir, &data, mem_ctx);
+      if (cs) {
+         pco_process_ir(pco_ctx, cs);
+         pco_encode_ir(pco_ctx, cs);
+      }
+   }
    for (unsigned cut = 4; cs && device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
                           !pco_shader_data(cs)->common.apple_form_refusal &&
                           pco_shader_data(cs)->common.apple_spill_rounds <= pvr_apple_retry_rounds() && cut <= 8 &&
@@ -3980,6 +4069,7 @@ static VkResult pvr_poly_compile_compute(struct pvr_device *device,
       }
       pco_apple_temp_cut = 0;
    }
+   pco_apple_no_b1 = false;
    pco_apple_vecspill_cs = false;
    if (!cs) {
       ralloc_free(mem_ctx);

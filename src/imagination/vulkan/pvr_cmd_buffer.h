@@ -215,6 +215,7 @@ struct pvr_apple_indirect_patch {
    uint64_t next_va;
    uint32_t *num_wgs; /* NULL: the program does not read it */
    const uint32_t *src;
+   bool wg3d; /* the grid kick (KERNEL3..5 = X, Y, Z - 1), else linear */
 };
 
 /*

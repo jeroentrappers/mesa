@@ -393,6 +393,7 @@ static void setup_spill_base(pco_shader *shader,
  * threads); a shader the A8 encoder refused is compiled again with fewer (pvr_arch_pipeline.c)
  */
 __thread unsigned pco_apple_temp_cut;
+__thread bool pco_apple_no_b1;
 __thread bool pco_apple_cf_borrow;
 __thread bool pco_apple_tgbar_budget;
 
@@ -1076,7 +1077,7 @@ static unsigned apple_compact_homes(pco_func *func, unsigned nidx)
 }
 
 static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_graph *ra_graph, unsigned num_ssas,
-                                 unsigned num_vregs, bool failed)
+                                 unsigned num_vregs, bool failed, const bool *needs_low)
 {
    /*
     * 2026-12-08: vertex / fragment programs as well, once allocation failed (nothing else left to spill): their
@@ -1112,8 +1113,11 @@ static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_grap
    }
    for (unsigned u = 0; u < num_ssas; ++u)
       ra_set_node_spill_cost(ra_graph, u, 0.0f);
+   /* 2026-12-21: the low class's (a loop counter's phi register) last, as in the SSA spill costs */
    for (unsigned u = 0; u < num_vregs; ++u)
-      ra_set_node_spill_cost(ra_graph, num_ssas + u, (float)vuses[u]);
+      ra_set_node_spill_cost(ra_graph,
+                             num_ssas + u,
+                             (float)vuses[u] * (needs_low && needs_low[num_ssas + u] ? 1000.0f : 1.0f));
    ralloc_free(vuses);
    for (unsigned tries = 0; tries < 64; tries++) {
       const unsigned node = ra_get_best_spill_node(ra_graph);
@@ -1532,6 +1536,67 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
  * \param[in,out] ctx Register allocation context.
  * \return True if registers were allocated.
  */
+/* apple-g4p: the instruction is inside a loop (pco_ra_func's low register class) */
+static bool g4p_ra_in_loop(const pco_instr *instr)
+{
+   for (const pco_cf_node *n = instr->parent_block->cf_node.parent; n; n = n->parent)
+      if (n->type == PCO_CF_NODE_TYPE_LOOP)
+         return true;
+   return false;
+}
+
+/*
+ * apple-g4p (2026-12-21): the A8's registers sit in four banks (r mod 4; an instruction whose register shares the bank
+ * of one 1 or 2 instructions earlier stalls, ~2 % of a loop each: re/A8-GPU-MODEL.md). Scalars used by nearby
+ * instructions take registers of different banks where one of the lowest free four allows: neighbours within 2
+ * (weight 4) or 4 (1) instructions of the same block, x8 in loops. The banks of temporaries relative to each other do
+ * not depend on where the encoder places them (one offset for all). G4P_RABANK=0: lowest free register.
+ */
+struct g4p_bank_nb {
+   unsigned node, w;
+};
+
+struct g4p_bank_data {
+   struct ra_graph *g;
+   struct util_dynarray *nb; /* per node: struct g4p_bank_nb */
+   const bool *scalar;
+   unsigned ntemps, nregs;
+   const unsigned *loop_blk; /* per node: the loop block it is used in (~0: none / several) */
+   unsigned (*hist)[4];      /* per loop block: registers chosen per bank so far */
+};
+
+static unsigned g4p_bank_select(unsigned n, BITSET_WORD *regs, void *data, bool optimistic)
+{
+   const struct g4p_bank_data *d = data;
+   unsigned cand[4], nc = 0, r;
+   BITSET_FOREACH_SET (r, regs, d->ntemps) {
+      cand[nc++] = r;
+      if (nc == 4 || !d->scalar[n] || !util_dynarray_num_elements(&d->nb[n], struct g4p_bank_nb))
+         break;
+   }
+   if (!nc) { /* only vertex-input registers left */
+      BITSET_FOREACH_SET (r, regs, d->nregs)
+         return r;
+   }
+   unsigned best = cand[0], best_cost = ~0u;
+   for (unsigned c = 0; c < nc; c++) {
+      unsigned cost = 0;
+      util_dynarray_foreach (&d->nb[n], struct g4p_bank_nb, e) {
+         const unsigned q = ra_get_node_reg(d->g, e->node);
+         if (q != NO_REG && q < d->ntemps && d->scalar[e->node] && q % 4 == cand[c] % 4)
+            cost += e->w;
+      }
+      /* a loop block's scalars spread over the four banks (the encoder's FMA order needs them balanced) */
+      if (d->loop_blk[n] != ~0u)
+         cost += 4 * d->hist[d->loop_blk[n]][cand[c] % 4];
+      if (cost < best_cost)
+         best_cost = cost, best = cand[c];
+   }
+   if (d->loop_blk[n] != ~0u && best < d->ntemps)
+      d->hist[d->loop_blk[n]][best % 4]++;
+   return best;
+}
+
 static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 {
    /* TODO: support multiple functions and calls. */
@@ -1689,6 +1754,64 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
+   /*
+    * apple-g4p (2026-12-21): bank-1 compute addresses r32..r63 only in FMAs; integer ops, compares, selects,
+    * addresses read r0..r31. Scalars any such instruction reads or writes (and what moves connect to them: a loop
+    * counter's phi register) take a register the encoder places at r10..r29 (CS_TEMPS + low mask + offset); the
+    * FMA-only chains get the rest. 16-chain FMA loop: the counter had r55 (copied down and a generic exit compare
+    * every iteration). G4P_NOLOWCLASS=1: off.
+    */
+   bool *needs_low = NULL;
+   struct ra_class *low_class = NULL;
+   {
+      const pco_shader *sh = func->parent_shader;
+      const unsigned off = ctx->temp_alloc_offset;
+      const unsigned lowmax_hw = g4p_opt(LOWCLASSN) ? (unsigned)atoi(g4p_opt(LOWCLASSN)) : 20u;
+      const unsigned lowmax = lowmax_hw > off ? lowmax_hw - off : 0u;
+      if (sh->ctx->apple_usc && sh->stage == MESA_SHADER_COMPUTE && g4p_csbank1() && !pco_apple_no_b1 &&
+          !sh->data.cs.apple_tgbar_kick && !pco_apple_tgbar_budget && ctx->allocable_temps > lowmax + 4 &&
+          lowmax >= 4 && !g4p_opt(NOLOWCLASS) && func->type != PCO_FUNC_TYPE_PREAMBLE) {
+         needs_low = rzalloc_array_size(ra_regs, sizeof(*needs_low), num_vars);
+#define G4P_RA_IDX(r)                                                                                               \
+   (pco_ref_is_ssa(r) ? (_mesa_hash_table_u64_search(overrides, (r).val) ? ~0U : (r).val)                          \
+    : pco_ref_is_vreg(r) ? num_ssas + (r).val                                                                        \
+                         : ~0U)
+         /* only inside loops (the copies there cost every iteration; an accumulator's setup and sum outside one do not
+          * pull it low: all 64 of the 16-chain loop's did, and it spilled) */
+         pco_foreach_instr_in_func (instr, func) {
+            if (instr->op == PCO_OP_FMAD || instr->op == PCO_OP_MBYP || instr->op == PCO_OP_MOV ||
+                !g4p_ra_in_loop(instr))
+               continue;
+            pco_foreach_instr_dest (pd, instr) {
+               const unsigned i = G4P_RA_IDX(*pd);
+               if (i != ~0U)
+                  needs_low[i] = true;
+            }
+            pco_foreach_instr_src (ps, instr) {
+               const unsigned i = G4P_RA_IDX(*ps);
+               if (i != ~0U)
+                  needs_low[i] = true;
+            }
+         }
+         for (bool chg = true; chg;) {
+            chg = false;
+            pco_foreach_instr_in_func (instr, func) {
+               if ((instr->op != PCO_OP_MBYP && instr->op != PCO_OP_MOV) || !g4p_ra_in_loop(instr))
+                  continue;
+               const unsigned a = G4P_RA_IDX(instr->dest[0]), b = G4P_RA_IDX(instr->src[0]);
+               if (a == ~0U || b == ~0U || needs_low[a] == needs_low[b])
+                  continue;
+               needs_low[a] = needs_low[b] = true;
+               chg = true;
+            }
+         }
+#undef G4P_RA_IDX
+         low_class = ra_alloc_contig_reg_class(ra_regs, 1);
+         for (unsigned t = 0; t < lowmax; ++t)
+            ra_class_add_reg(low_class, t);
+      }
+   }
+
    /* Assign registers to classes. */
    hash_table_u64_foreach (ra_classes, entry) {
       const unsigned stride = entry.key;
@@ -1740,6 +1863,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          struct ra_class *ra_class =
             _mesa_hash_table_u64_search(ra_classes, chans);
          assert(ra_class);
+         if (low_class && chans == 1 && needs_low[dest.val])
+            ra_class = low_class;
 
          ra_set_node_class(ra_graph, dest.val, ra_class);
       }
@@ -1770,6 +1895,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          struct ra_class *ra_class =
             _mesa_hash_table_u64_search(ra_classes, chans);
          assert(ra_class);
+         if (low_class && chans == 1 && needs_low[dest.val])
+            ra_class = low_class;
 
          ra_set_node_class(ra_graph, dest.val, ra_class);
       }
@@ -1983,6 +2110,66 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
+   struct g4p_bank_data bank_data = { 0 };
+   if (func->parent_shader->ctx->apple_usc && func->parent_shader->stage == MESA_SHADER_COMPUTE &&
+       (!g4p_opt(RABANK) || strcmp(g4p_opt(RABANK), "0"))) {
+      bool *scalar = rzalloc_array_size(ra_regs, sizeof(bool), num_vars);
+      struct util_dynarray *nb = rzalloc_array_size(ra_regs, sizeof(struct util_dynarray), num_vars);
+      for (unsigned u = 0; u < num_vars; ++u)
+         util_dynarray_init(&nb[u], ra_regs);
+      unsigned win[4][8], wn[4] = { 0 }, wl = 0; /* the last 4 instructions' scalar nodes */
+      unsigned *loop_blk = ralloc_array(ra_regs, unsigned, num_vars);
+      memset(loop_blk, 0xff, sizeof(unsigned) * num_vars);
+      unsigned (*hist)[4] = rzalloc_array_size(ra_regs, sizeof(unsigned[4]), func->next_block + 1);
+      const pco_block *blk = NULL;
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->parent_block != blk) {
+            blk = instr->parent_block;
+            memset(wn, 0, sizeof(wn));
+         }
+         if (instr->op == PCO_OP_VEC || instr->op == PCO_OP_COMP)
+            continue;
+         unsigned cur[8], nn = 0;
+         pco_foreach_instr_dest (pd, instr) {
+            const unsigned i = pco_ref_is_ssa(*pd) ? pd->val : pco_ref_is_vreg(*pd) ? num_ssas + pd->val : ~0U;
+            if (i == ~0U || i >= num_vars || pco_ref_get_chans(*pd) != 1 || nn == 8)
+               continue;
+            scalar[i] = true;
+            cur[nn++] = i;
+         }
+         pco_foreach_instr_src (ps, instr) {
+            const unsigned i = pco_ref_is_ssa(*ps) ? ps->val : pco_ref_is_vreg(*ps) ? num_ssas + ps->val : ~0U;
+            if (i == ~0U || i >= num_vars || pco_ref_get_chans(*ps) != 1 || nn == 8)
+               continue;
+            cur[nn++] = i;
+         }
+         const unsigned lw = g4p_ra_in_loop(instr) ? 8 : 1;
+         if (lw > 1)
+            for (unsigned a = 0; a < nn; a++) /* one loop block per node, else none */
+               loop_blk[cur[a]] = loop_blk[cur[a]] == ~0u || loop_blk[cur[a]] == blk->index ? blk->index : ~0u - 1;
+         for (unsigned dist = 1; dist <= 4; dist++) {
+            const unsigned slot = (wl + 4 - dist) % 4;
+            for (unsigned a = 0; a < nn; a++)
+               for (unsigned b = 0; b < wn[slot]; b++) {
+                  if (cur[a] == win[slot][b])
+                     continue;
+                  const struct g4p_bank_nb x = { win[slot][b], (dist <= 2 ? 4 : 1) * lw },
+                                           y = { cur[a], (dist <= 2 ? 4 : 1) * lw };
+                  util_dynarray_append_typed(&nb[cur[a]], struct g4p_bank_nb, x);
+                  util_dynarray_append_typed(&nb[win[slot][b]], struct g4p_bank_nb, y);
+               }
+         }
+         memcpy(win[wl], cur, sizeof(cur));
+         wn[wl] = nn;
+         wl = (wl + 1) % 4;
+      }
+      for (unsigned u = 0; u < num_vars; ++u)
+         if (loop_blk[u] == ~0u - 1)
+            loop_blk[u] = ~0u;
+      bank_data = (struct g4p_bank_data){ ra_graph, nb, scalar, ctx->allocable_temps,
+                                          ctx->allocable_temps + ctx->allocable_vtxins, loop_blk, hist };
+      ra_set_select_reg_callback(ra_graph, g4p_bank_select, &bank_data);
+   }
    bool allocated = ra_allocate(ra_graph);
    bool force_spill = PCO_DEBUG(RA_FORCE_SPILL);
    if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated && !force_spill) {
@@ -2030,7 +2217,15 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             ctx->allocable_temps =
                MIN2(ctx->allocable_temps, g4p_opt(CSTEMPS) ? (unsigned)atoi(g4p_opt(CSTEMPS)) :
                                           pco_apple_tgbar_budget ? apple_tgbar_budget_temps() :
-                                          16u - MIN2(pco_apple_temp_cut, 8u));
+                                          /*
+                                           * 2026-12-21: a bank-1 program keeps 48 (G4P_CSB1SPILL), its homes in bank 3
+                                           * (pco_apple.c b3homes; 16-chain FMA loop 138 -> 87 instructions, 43 -> 69
+                                           * GFLOPS); one with more homes than bank 3 takes is encoded in bank 3
+                                           */
+                                          g4p_csbank1() && g4p_csb3homes() && !pco_apple_no_b1 &&
+                                                !func->parent_shader->data.cs.apple_tgbar_kick
+                                             ? (g4p_opt(CSB1SPILL) ? (unsigned)atoi(g4p_opt(CSB1SPILL)) : 48u)
+                                             : 16u - MIN2(pco_apple_temp_cut, 8u));
          ctx->spill_data = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->allocable_temps -= APPLE_RELOAD_REGS;
          ctx->temp_alloc_offset = APPLE_RELOAD_REGS;
@@ -2062,7 +2257,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * tess_isoline's encoding). G4P_VREGLAST=1: vregs only when nothing else is left.
        */
       if (!g4p_opt(VREGLAST) && ctx->spilled_temps >= PCO_APPLE_MAX_HOMES &&
-          apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs, false)) {
+          apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs, false, needs_low)) {
          ralloc_free(ra_regs);
          return false;
       }
@@ -2113,8 +2308,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                ctx->remat_done && _mesa_set_search(ctx->remat_done, instr) ? 0.0f : 0.25f;
          }
       }
+      /*
+       * apple-g4p (2026-12-21): a value of the low class (needs_low: a non-FMA instruction in a loop uses it, e.g. the
+       * counter, the exit test's bool) costs a copy and a slower exit test there when spilled; FMA chains fuse into
+       * bank-3 FMAs for free. SSA values: not spilled at all (x8 and x1000 still spilled the 16-chain exit bool);
+       * phi registers (apple_try_spill_vreg): x1000
+       */
       for (unsigned u = 0; u < num_ssas; ++u)
-         ra_set_node_spill_cost(ra_graph, u, (float)uses[u] * (apple_cost_scale ? apple_cost_scale[u] : 1.0f));
+         ra_set_node_spill_cost(ra_graph,
+                                u,
+                                needs_low && needs_low[u]
+                                   ? 0.0f /* never: the vreg pass spills an FMA chain instead (bank-3 FMA, free) */
+                                   : (float)uses[u] * (apple_cost_scale ? apple_cost_scale[u] : 1.0f));
 
       unsigned spill_index = ra_get_best_spill_node(ra_graph);
       /* G4P_FSGROW24: fragment programs at most 24 (glmark2 terrain then fails to allocate, 9.63) */
@@ -2173,7 +2378,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ralloc_free(ra_regs);
          return true;
       }
-      if (spill_index == ~0 && apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs, true)) {
+      if (spill_index == ~0 && apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs, true, needs_low)) {
          ralloc_free(ra_regs);
          return false;
       }
@@ -2679,6 +2884,10 @@ bool pco_ra(pco_shader *shader)
                            shader->stage == MESA_SHADER_VERTEX
                               ? MAX2(10, MIN2(24, 25 - MIN2(MIN2(nvi, PCO_APPLE_VIN_KEEP), 15)))
                               : pco_apple_tgbar_budget ? apple_tgbar_budget_temps()
+                              /* 2026-12-21: bank 1 (G4P_CSBANK1) addresses r32..r63 directly (pco_apple.c falls back
+                               * to bank 3 when a form refuses; over 24 that refuses too and the retry cuts) */
+                              : g4p_csbank1() && !pco_apple_no_b1 && !shader->data.cs.apple_tgbar_kick
+                                 ? (g4p_opt(CSB1TEMPS) ? atoi(g4p_opt(CSB1TEMPS)) : 52)
                               : 24; /* selects need 6 scratch (compute: r0..r4 borrowed); the rest goes to homes */
       /* the encoder's retry (pco_apple_temp_cut, pvr_arch_pipeline.c): fewer temporaries, more scratch */
       const unsigned lim2 = pco_apple_temp_cut ? MAX2(8u, lim > pco_apple_temp_cut ? lim - pco_apple_temp_cut : 0u) : lim;

@@ -12,6 +12,7 @@
 
 #include "pco.h"
 #include "pco_builder.h"
+#include "common/pvr_apple_options.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
 #include "util/macros.h"
@@ -561,6 +562,11 @@ static bool apple_vreg_prop_op_ok(const pco_instr *instr)
    case PCO_OP_FMAD:
    case PCO_OP_MBYP:
       return true;
+   /* 2026-12-21: a loop counter (`i++; if (i >= n) break`: three copies per iteration; G4P_NOIVPROP: as before) */
+   case PCO_OP_IADD32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_BCMP:
+      return !g4p_opt(NOIVPROP);
    default:
       return false;
    }
@@ -752,6 +758,155 @@ static bool apple_opt_cse_movi32(pco_shader *shader)
    return progress;
 }
 
+/*
+ * apple-g4p (2026-12-21): a constant source of a vertex / compute FMAD as an immediate. The A8 FMA takes two 10-bit
+ * float literals (iOS: `v * 0.9999 + 1e-4` is one instruction; pco_apple.c's literal form); as registers the
+ * constants cost two moves per FMA and two registers, which pushed compute loops of FMA chains past r31 into homes.
+ * The immediates stay in the IR through register allocation; apple_fmad_imm_stash moves them aside before grouping.
+ * Only the form the encoder writes: A (src0 or src1) a literal, C a literal or a register.
+ */
+/* the distinct immediates apple_imm_stash will keep (its table: pco_shader::apple_imm) */
+struct apple_imms {
+   uint32_t v[64];
+   unsigned n;
+};
+
+static bool apple_imm_room(struct apple_imms *t, uint32_t v)
+{
+   for (unsigned i = 0; i < t->n; i++)
+      if (t->v[i] == v)
+         return true;
+   if (t->n == ARRAY_SIZE(t->v))
+      return false;
+   t->v[t->n++] = v;
+   return true;
+}
+
+static bool apple_opt_fmad_imm(pco_shader *shader)
+{
+   bool progress = false;
+   struct apple_imms imms = { .n = 0 };
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op != PCO_OP_FMAD && instr->op != PCO_OP_BCMP)
+            continue;
+         for (unsigned i = 0; i < instr->num_srcs; i++)
+            if (pco_ref_is_imm(instr->src[i]))
+               apple_imm_room(&imms, pco_ref_get_imm(instr->src[i]));
+      }
+   }
+   if ((shader->stage == MESA_SHADER_FRAGMENT && !g4p_fsfmalit()) || g4p_opt(NOFMALIT) || g4p_opt(NOFMAIMM))
+      return false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_instr **def = rzalloc_array_size(NULL, sizeof(*def), func->next_ssa);
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_MOVI32 && instr->num_dests == 1 && pco_ref_is_ssa(instr->dest[0]) &&
+             pco_ref_get_chans(instr->dest[0]) == 1 && pco_ref_is_imm(instr->src[0]))
+            def[instr->dest[0].val] = instr;
+      }
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op != PCO_OP_FMAD)
+            continue;
+         /* which sources are movi32 constants, and their values with the source's neg / abs folded in */
+         bool k[3] = { false, false, false };
+         uint32_t kv[3];
+         bool plain = true;
+         for (unsigned i = 0; i < 3; i++) {
+            const pco_ref r = instr->src[i];
+            if (r.flr || r.oneminus || r.clamp)
+               plain = false;
+            if (!pco_ref_is_ssa(r) || pco_ref_get_chans(r) != 1 || !def[r.val] || !apple_same_exec(def[r.val], instr))
+               continue;
+            k[i] = true;
+            kv[i] = pco_ref_get_imm(def[r.val]->src[0]);
+            if (r.abs)
+               kv[i] &= 0x7fffffffu;
+            if (r.neg)
+               kv[i] ^= 0x80000000u;
+         }
+         /* the literal form (pco_apple.c): A a literal (src0 or src1), B a register, C a literal or a register;
+          * B and a register C with at most a negate */
+         const int a = k[0] && !k[1] ? 0 : k[1] && !k[0] ? 1 : -1;
+         if (!plain || a < 0 || instr->src[!a].abs || (!k[2] && instr->src[2].abs))
+            continue;
+         if (!apple_imm_room(&imms, kv[a]) || (k[2] && !apple_imm_room(&imms, kv[2])))
+            continue;
+         instr->src[a] = pco_ref_imm32(kv[a]);
+         if (k[2])
+            instr->src[2] = pco_ref_imm32(kv[2]);
+         progress = true;
+      }
+
+      /*
+       * an integer compare whose result is only an if's condition (a loop's `i >= n; break`): its constant as an
+       * immediate, so the encoder writes the compare straight into the predicate (Apple: `cmp #0x400, r5` before the
+       * loop's mask op; pco: a 0 / ~0 select into a register, then a test of that register, the bound held in a
+       * register over the whole loop)
+       */
+      unsigned *nuse = rzalloc_array_size(NULL, sizeof(*nuse), func->next_ssa);
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr)
+            nuse[psrc->val]++;
+      }
+      pco_foreach_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond))
+            nuse[pif->cond.val] += 0x10000;
+      }
+      pco_foreach_instr_in_func (instr, func) {
+         if (shader->stage != MESA_SHADER_COMPUTE || g4p_opt(NOCMPFUSE) || instr->op != PCO_OP_BCMP ||
+             !pco_ref_is_ssa(instr->dest[0]) || nuse[instr->dest[0].val] != 0x10000)
+            continue;
+         const unsigned ty = pco_instr_get_mod(instr, PCO_OP_MOD_TST_TYPE_MAIN);
+         if (ty != PCO_TST_TYPE_MAIN_S32 && ty != PCO_TST_TYPE_MAIN_U32)
+            continue;
+         for (unsigned i = 0; i < 2; i++) {
+            const pco_ref r = instr->src[i];
+            if (!pco_ref_is_ssa(r) || pco_ref_has_mods_set(r) || pco_ref_get_chans(r) != 1 || !def[r.val] ||
+                !apple_same_exec(def[r.val], instr) || pco_ref_is_imm(instr->src[!i]))
+               continue;
+            if (!apple_imm_room(&imms, pco_ref_get_imm(def[r.val]->src[0])))
+               continue;
+            instr->src[i] = pco_ref_imm32(pco_ref_get_imm(def[r.val]->src[0]));
+            progress = true;
+            break;
+         }
+      }
+      ralloc_free(nuse);
+      ralloc_free(def);
+   }
+   return progress;
+}
+
+/*
+ * before grouping (pco_map takes registers only): the immediates into the shader's table, constant registers
+ * PCO_APPLE_IMM_BASE + i in their place (pco_const_reg_value gives the value back to the encoder)
+ */
+bool apple_imm_stash(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op != PCO_OP_FMAD && instr->op != PCO_OP_BCMP)
+            continue;
+         for (unsigned i = 0; i < instr->num_srcs; i++) {
+            if (!pco_ref_is_imm(instr->src[i]))
+               continue;
+            const uint32_t v = pco_ref_get_imm(instr->src[i]);
+            unsigned k = 0;
+            while (k < shader->apple_nimm && shader->apple_imm[k] != v)
+               k++;
+            if (k == ARRAY_SIZE(shader->apple_imm))
+               UNREACHABLE("apple_opt_fmad_imm keeps to the table size");
+            if (k == shader->apple_nimm)
+               shader->apple_imm[shader->apple_nimm++] = v;
+            instr->src[i] = pco_ref_hwreg(PCO_APPLE_IMM_BASE + k, PCO_REG_CLASS_CONST);
+            progress = true;
+         }
+      }
+   }
+   return progress;
+}
+
 bool pco_opt(pco_shader *shader)
 {
    bool progress = false;
@@ -770,6 +925,8 @@ bool pco_opt(pco_shader *shader)
       PCO_PASS(progress, shader, apple_opt_vreg_prop);
    if (shader->ctx->apple_usc)
       PCO_PASS(progress, shader, apple_opt_cse_movi32);
+   if (shader->ctx->apple_usc)
+      PCO_PASS(progress, shader, apple_opt_fmad_imm);
 
    PCO_PASS(progress, shader, pco_opt_lower_mods, &ctx);
    ralloc_free(ctx.mem_ctx);

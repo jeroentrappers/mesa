@@ -222,6 +222,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
       .EXT_primitive_topology_list_restart = true,
+      .EXT_pipeline_robustness = true, /* apple-g4p (2026-12-21): Zink's GL contexts then ask for no bounds checks */
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -426,6 +427,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_shader_subgroup_uniform_control_flow */
       .shaderSubgroupUniformControlFlow = true,
+
+      /* VK_EXT_pipeline_robustness */
+      .pipelineRobustness = true,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = false,
@@ -950,6 +954,12 @@ static bool pvr_physical_device_get_properties(
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
+
+      /* VK_EXT_pipeline_robustness: without robustBufferAccess / robustImageAccess, no bounds checks */
+      .defaultRobustnessStorageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED,
+      .defaultRobustnessUniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED,
+      .defaultRobustnessVertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED,
+      .defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustStorageBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,

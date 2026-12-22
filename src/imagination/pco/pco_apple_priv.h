@@ -65,10 +65,14 @@ struct apple_enc {
    /* compute: scratch registers are live within one group only; reset to this
     * per group */
    unsigned cs_scratch;
+   unsigned cs_mask; /* the compute frame's mask register (below r32) */
+   unsigned cs_lid; /* the local index's copy (CS_LID; the workgroup ID's x / y / z follow) */
    /* compute: the program starts with iOS's frame (mask register cs_scratch -
     * 1) */
    bool cs_frame;
    bool in_loop; /* encoding a loop body (ifs that only break are breaks) */
+   /* experiment G4P_FMAORD: the in-place literal FMAs of the innermost loop body (halfword offset, length) */
+   unsigned fma_at[1024], fma_len[1024], fma_n;
    /* encoding the body of an if that also breaks (apple_enc_cf_list): its cndsm
     * is the break after */
    bool skip_cndsm;
@@ -153,6 +157,7 @@ struct apple_enc {
                                                                            */
    bool cs; /* compute: fixed register layout (CS_*) */
    bool fs; /* fragment: every register in bank 1 (FS_TEMPS) */
+   bool b1; /* temporaries in bank 1: fragment programs, and compute with G4P_CSBANK1 (2026-12-21) */
    bool failed;
    /* compute: Apple barriers still to encode (their N counts down,
     * apple_enc_tgbarrier) */
@@ -160,6 +165,22 @@ struct apple_enc {
    /* pco registers (A8 numbering) whose value is a known constant, set by an
     * immediate move in this block */
    uint64_t kmask;
+   /* 2026-12-21: known constants whose move was left out (only literal FMAs read them before the register is
+    * written again); written on demand by apple_kvirt_flush */
+   uint64_t kvirt;
+   /* G4P_CSBANK1: a spilled FMA's home register (pco_apple.c apple_spill_fma_triple); fuse_state 1: the FMA next,
+    * 2: the home store next (left out) */
+   unsigned fuse_home, fuse_state;
+   /*
+    * G4P_CSB3HOMES (2026-12-21): a bank-1 compute program's homes in bank 3 from CS_B3HOME (Apple's fma:16 keeps 8
+    * of its accumulators there, `199a 030e ..`); fuse_b3: the fused FMA's home is one of them
+    */
+   bool b3homes, fuse_b3;
+   /* 2026-12-21: a loop break's compare left out of its block (apple_brk_take), written by enc_break straight into
+    * the predicate: its condition register, test type / relation and operands */
+   bool brk_ok;
+   unsigned brk_c, brk_type, brk_cond;
+   pco_ref brk_a, brk_b;
    uint32_t kval[64];
 };
 
@@ -173,6 +194,9 @@ struct apple_enc {
 #define CS_LID 5
 #define CS_WGID 6
 #define CS_TEMPS 9
+/* bank-3 homes of a bank-1 compute program: r8.. (r0..r4 the dispatch's inputs), at most CS_B3HOMES_MAX */
+#define CS_B3HOME 8
+#define CS_B3HOMES_MAX 24
 
 /*
  * Fragment register layout (9.33): iOS's fragment programs keep everything in
@@ -194,6 +218,9 @@ struct apple_enc {
  * compute's bank 3 */
 #define REG(r) apple_reg_word(e, r)
 #define REG3(r) (uint16_t)(0x0300 | 2 * (r))
+/* the compute frame mask's two words (Apple's high-half form `01c8 0115 012a` ran the same) */
+#define CSMW1(e, m) apple_reg_word((e), (m))
+#define CSMW2(e, m) ((uint16_t)(0x0100 | (m) << 2))
 
 /* G4P_SMPDBG=1 names the sample encoder's refusing line */
 #define SMP_FAIL()                                                         \
@@ -210,7 +237,9 @@ struct apple_enc {
 /* pco_apple.c */
 unsigned apple_enc_halfwords(struct apple_enc *e);
 void apple_emit(struct apple_enc *e, const uint16_t *w, unsigned n);
+void apple_fma_reorder(struct apple_enc *e, const char *how, unsigned start, unsigned from);
 void apple_unsupported(struct apple_enc *e, const char *what, unsigned arg);
+unsigned apple_b3_home(struct apple_enc *e, pco_ref ref);
 void apple_enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch);
 bool apple_is_io(pco_ref ref, enum pco_io io);
 void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch);
@@ -220,6 +249,7 @@ uint16_t apple_reg_word(struct apple_enc *e, unsigned r);
 unsigned apple_hw_reg(struct apple_enc *e, pco_ref ref);
 bool apple_ref_has_mods(pco_ref ref);
 pco_ref apple_group_src(pco_igrp *igrp, pco_ref ref);
+void apple_kvirt_flush(struct apple_enc *e, pco_igrp *igrp, bool all);
 unsigned apple_high_scratch(struct apple_enc *e);
 unsigned apple_borrow_scratch(struct apple_enc *e);
 unsigned apple_scratch_pair(struct apple_enc *e);

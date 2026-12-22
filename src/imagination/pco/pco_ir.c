@@ -60,6 +60,8 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       return;
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_end);
+   if (shader->ctx->apple_usc)
+      PCO_PASS(_, shader, apple_imm_stash);
    PCO_PASS(_, shader, pco_group_instrs);
 
    pco_validate_shader(shader, "after passes");
