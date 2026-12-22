@@ -3401,8 +3401,17 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       }
    }
    nir_def *layer = face;
-   if (tex->is_array) /* cube arrays: the fourth channel is the cube */
-      layer = nir_iadd(b, nir_imul_imm(b, nir_f2i32(b, nir_fround_even(b, nir_channel(b, coord, 3))), 6), face);
+   /*
+    * cube arrays: the fourth channel is the cube, clamp(RNE(r), 0, cubes - 1) before it picks the face layer
+    * (2026-12-22: clamped only as the face layer, by the 2D array path, an out-of-range cube read another cube's or
+    * the last layer's faces: GLES31 texture.filtering.cube_array.*, whose r runs past the cubes). The lower bound
+    * here, the upper one where the layer count is loaded (pco_nir_tex.c, APPLE_CUBEFACE), which
+    * saves a size query a lookup
+    */
+   if (tex->is_array) {
+      nir_def *cube = nir_imax(b, nir_f2i32(b, nir_fround_even(b, nir_channel(b, coord, 3))), nir_imm_int(b, 0));
+      layer = nir_iadd(b, nir_imul_imm(b, cube, 6), face);
+   }
    nir_src_rewrite(&tex->src[ci].src, nir_vec3(b, s, t, nir_i2fN(b, layer, x->bit_size)));
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    tex->is_array = true;

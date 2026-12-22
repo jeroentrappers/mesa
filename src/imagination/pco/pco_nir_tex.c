@@ -960,6 +960,10 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                                                          .binding = smp_binding,
                                                                          .component = PCO_SAMPLER_META_RSVD0), 2, 2);
       nir_def *layer = apple_wrap_slice(b, li, array_max, tex3d_wrap);
+      /* a cube face layer (cube x 6 + face, pco_nir.c): the cube clamped to the last one, the face kept */
+      if (tex->backend_flags & APPLE_CUBEFACE)
+         layer = nir_umin(b, nir_imax(b, li, nir_imm_int(b, 0)),
+                          nir_iadd(b, nir_iadd_imm(b, array_max, -5), nir_umod_imm(b, nir_imax(b, li, nir_imm_int(b, 0)), 6)));
       if (is_cube_array)
          layer = nir_imul_imm(b, layer, 6);
       tex3d_max = array_max;
@@ -1451,6 +1455,111 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          }
       } else
          result = lower_tex_shadow(b, result, comparator, compare_op);
+   }
+
+   /*
+    * apple-g4p (2026-12-22): seamless colour filtering on cube faces (APPLE_CUBEFACE: cube arrays, and cubes the native
+    * form does not take). The hardware filters each face layer on its own (clamp to edge), so a footprint crossing a
+    * face edge read the edge texels twice instead of the neighbour face (GLES31 texture.filtering.cube_array linear /
+    * mipmap). As the shadow PCF above: the level(s) of lambda (the explicit level pco_nir.c apple_lower_tex_cube made,
+    * clamped to the sampler's [minLod, maxLod]), the mag / min filter of lambda, four texel-centre samples per level,
+    * moved to the neighbour face off the edges (apple_cube_seam_texel), blended by the bilinear weights (0 / 1:
+    * nearest), two levels blended for a linear mip filter. G4P_NOCUBESEAMCOLOR=1: the hardware's sample (old).
+    */
+   /*
+    * fragment shaders only (the level of the derivatives; vertex samples at a level take the hardware's): a vertex
+    * shader indexing an array of cube-array samplers spilled 450 temporaries and was refused (GLES31
+    * opaque_type_indexing ... vertex.samplercubearray: Timeout)
+    */
+   if ((tex->backend_flags & APPLE_CUBEFACE) && !tex->is_shadow && apple_layer && params.addr_lo &&
+       b->shader->info.stage == MESA_SHADER_FRAGMENT && !use_int_coords && params.coords->bit_size == 32 && smp_desc_set != ~0u &&
+       (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
+       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float && !g4p_opt(NOCUBESEAMCOLOR) &&
+       !pco_apple_no_border) {
+      /* counted with the clamp-to-border emulations: a stage refused with them is compiled again without
+       * (pvr_arch_pipeline.c, pco_apple_no_border; the hardware's per-face sample there) */
+      pco_apple_border_emitted++;
+      nir_def *fmeta = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+                                             .component = PCO_SAMPLER_META_RSVD0);
+      nir_def *minl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+                                            .component = PCO_SAMPLER_META_RSVD1);
+      nir_def *maxl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
+                                            .component = PCO_SAMPLER_META_RSVD2);
+      nir_def *lam = params.lod_replace ? params.lod_replace : nir_imm_float(b, 0.0f);
+      lam = nir_fmin(b, nir_fmax(b, lam, minl), maxl);
+      nir_def *linear = nir_ine_imm(b, nir_iand(b, fmeta, nir_bcsel(b, nir_fle_imm(b, lam, 0.0f), nir_imm_int(b, 1),
+                                                                    nir_imm_int(b, 2))), 0);
+      nir_def *nlev = usclib_tex_state_levels_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      data->common.uses.usclib = true;
+      nir_def *qi = nir_usub_sat(b, nlev, nir_imm_int(b, 1));
+      nir_def *q = nir_u2f32(b, qi);
+      nir_def *l0 = nir_fmax(b, lam, nir_imm_float(b, 0.0f));
+      nir_def *mlin = nir_ine_imm(b, nir_iand_imm(b, fmeta, 1u << 9), 0);
+      nir_def *dn = nir_fmax(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lam, 0.5f)), -1.0f), nir_imm_float(b, 0.0f));
+      nir_def *d1 = nir_fmin(b, nir_ffloor(b, l0), q);
+      nir_def *lvl[2];
+      lvl[0] = nir_umin(b, nir_f2u32(b, nir_bcsel(b, mlin, d1, nir_fmin(b, dn, q))), qi);
+      lvl[1] = nir_umin(b, nir_f2u32(b, nir_fmin(b, nir_fadd_imm(b, d1, 1.0f), q)), qi);
+      nir_def *lvl_w = nir_bcsel(b, nir_iand(b, mlin, nir_flt(b, d1, q)), nir_ffract(b, l0), nir_imm_float(b, 0.0f));
+      /*
+       * the taps of both levels first (ALU only): the samples only where one leaves its face, the hardware's sample
+       * (at the same explicit level) otherwise. Unconditional, a fragment shader indexing four cube-array samplers
+       * spilled 450 temporaries (GLES31 opaque_type_indexing ... fragment.samplercubearray: refused, Timeout).
+       */
+      nir_def *w[2], *h[2], *i0[2], *j0[2], *fu[2], *fv[2];
+      nir_def *off = nir_imm_false(b);
+      for (unsigned li = 0; li < 2; li++) {
+         nir_def *size = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                                                 nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
+                                                 nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
+                                                 nir_imm_bool(b, false), nir_imm_bool(b, false), lvl[li]);
+         w[li] = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 0), nir_imm_int(b, 1)));
+         h[li] = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 1), nir_imm_int(b, 1)));
+         nir_def *tu = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, params.coords, 0), w[li]), -0.5f);
+         nir_def *tv = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, params.coords, 1), h[li]), -0.5f);
+         i0[li] = nir_ffloor(b, tu);
+         j0[li] = nir_ffloor(b, tv);
+         fu[li] = nir_fsub(b, tu, i0[li]);
+         fv[li] = nir_fsub(b, tv, j0[li]);
+         /* a tap off the face: i0 < 0 or i0 + 1 > w - 1 (either axis); NaN coordinates count as off (the seam
+          * helper keeps them on their face) */
+         nir_def *in = nir_iand(b, nir_iand(b, nir_fge_imm(b, i0[li], 0.0f), nir_fge(b, w[li], nir_fadd_imm(b, i0[li], 2.0f))),
+                                nir_iand(b, nir_fge_imm(b, j0[li], 0.0f), nir_fge(b, h[li], nir_fadd_imm(b, j0[li], 2.0f))));
+         off = nir_ior(b, off, nir_inot(b, in));
+      }
+      nir_def *hw = result;
+      nir_push_if(b, off);
+      nir_def *fl[2];
+      for (unsigned li = 0; li < 2; li++) {
+         nir_def *level = lvl[li];
+         nir_def *t[4];
+         for (unsigned k = 0; k < 4; k++) {
+            pco_smp_params p = params;
+            nir_def *u = nir_fdiv(b, nir_fadd_imm(b, i0[li], (k & 1) + 0.5f), w[li]);
+            nir_def *v = nir_fdiv(b, nir_fadd_imm(b, j0[li], (k >> 1) + 0.5f), h[li]);
+            p.coords = nir_vector_insert_imm(b, nir_vector_insert_imm(b, params.coords, u, 0), v, 1);
+            nir_def *dface;
+            p.coords = apple_cube_seam_texel(b, p.coords, apple_layer, w[li], h[li], &dface);
+            nir_def *a64 = nir_iadd(b, nir_pack_64_2x32_split(b, params.addr_lo, params.addr_hi),
+                                    nir_i2i64(b, nir_imul(b, dface, apple_layer_stride)));
+            p.addr_lo = nir_unpack_64_2x32_split_x(b, a64);
+            p.addr_hi = nir_unpack_64_2x32_split_y(b, a64);
+            p.lod_bias = NULL;
+            p.lod_ddx = p.lod_ddy = NULL;
+            p.lod_replace = nir_u2f32(b, level);
+            p.sample_components = tex->def.num_components;
+            nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
+            nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags &
+                                                                    ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE)));
+            t[k] = &s4->def;
+         }
+         nir_def *nu = nir_b2f32(b, nir_fge_imm(b, fu[li], 0.5f)), *nv = nir_b2f32(b, nir_fge_imm(b, fv[li], 0.5f));
+         nir_def *wu = nir_bcsel(b, linear, fu[li], nu), *wv = nir_bcsel(b, linear, fv[li], nv);
+         fl[li] = apple_lerp(b, apple_lerp(b, t[0], t[1], wu), apple_lerp(b, t[2], t[3], wu), wv);
+      }
+      nir_def *seam = apple_lerp(b, fl[0], fl[1], lvl_w);
+      nir_pop_if(b, NULL);
+      result = nir_if_phi(b, seam, hw);
    }
 
    /*
