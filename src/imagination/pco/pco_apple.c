@@ -106,6 +106,25 @@ static bool apple_igrp_writes(struct apple_enc *e, pco_igrp *igrp, unsigned r)
    return false;
 }
 
+static bool apple_uncond(const pco_instr *in);
+
+/* every instruction of @igrp unconditional, and its destination covering @r written whole (no channel mask) */
+static bool apple_igrp_full_write(struct apple_enc *e, pco_igrp *igrp, unsigned r)
+{
+   if (igrp->hdr.cc != PCO_CC_E1_ZX)
+      return false;
+   for (unsigned p = 0; p < ARRAY_SIZE(igrp->instrs); p++)
+      if (igrp->instrs[p] && !apple_uncond(igrp->instrs[p]))
+         return false;
+   for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
+      const pco_ref d = igrp->dests.w[i];
+      const unsigned b = apple_hw_reg(e, d);
+      if (b != ~0U && r >= b && r < b + MAX2(pco_ref_get_chans(d), 1) && d.elem && d.elem != 0xf)
+         return false;
+   }
+   return true;
+}
+
 /* a lone FMAD group (vertex / compute): its constant sources become literals (enc FMAD path) */
 static bool apple_igrp_fmad(struct apple_enc *e, pco_igrp *igrp)
 {
@@ -135,7 +154,8 @@ static bool apple_movk_only_literals(struct apple_enc *e, pco_igrp *igrp, unsign
          any = true;
       }
       if (apple_igrp_writes(e, g, r))
-         return any || !rd;
+         /* a conditional or partial write leaves the constant in the lanes / channels it skips */
+         return apple_igrp_full_write(e, g, r) && (any || !rd);
    }
    return false; /* may be live past the block */
 }
@@ -728,11 +748,11 @@ static bool enc_float_alu(struct apple_enc *e,
          unsigned lsc = sc;
          /*
           * 2026-12-21: B above r31 directly: iOS fma:16 (bank 1) `099a 0170 6165 f3eb ..` = r56 = r56 * k + k,
-          * the source byte r & 31 and word 3 bit 9 = r >> 5 (f1eb for r24). Bank 1 (G4P_CSBANK1) as iOS; bank 3
-          * only with G4P_FMAHI=1 (not seen from Apple). Was: the home read into a scratch register.
+          * the source byte r & 31 and word 3 bit 9 = r >> 5 (f1eb for r24). Bank 1 only (as iOS; not
+          * seen from Apple in bank 3). Was: the home read into a scratch register.
           */
          const unsigned hb = e->fuse_state == 1 ? e->fuse_home : apple_hw_reg(e, bb);
-         const bool bhi = hb >= 32 && hb < 64 && (e->b1 || g4p_opt(FMAHI));
+         const bool bhi = hb >= 32 && hb < 64 && e->b1;
          /* G4P_CSB3HOMES: the fused home in bank 3 (iOS fma:4 `199a 030e 1d65 ..`: B's bank bit and the bank-3 dest) */
          const bool b3f = e->fuse_state == 1 && e->fuse_b3;
          const unsigned rb = bhi || b3f ? hb : apple_src_to_reg(e, bb, lsc);
@@ -1385,7 +1405,7 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
    unsigned mrt_reg = 0;
    /* 2026-11-28: RGBA8 / BGRA8 targets packed into one register each when
     * the f16 pairs do not fit (pco_nir_pvfio.c) */
-   enum pipe_format mrt_fl[4];
+   enum pipe_format mrt_fl[4] = { PIPE_FORMAT_NONE };
    for (unsigned i = 0; i < ntargets && i < 4; i++)
       mrt_fl[i] = shader->data.fs.output_formats[FRAG_RESULT_DATA0 + i];
    const bool mrt_pack8 = ntargets <= 4 &&
@@ -2100,7 +2120,7 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
             apple_enc_cf_list(&e, &func->body, scratch, 0);
             /* straight-line FMA runs (outside loops): interleaved for latency, banks apart (G4P_FMAORD=0: off) */
             if (!e.failed && (!g4p_opt(FMAORD) || strcmp(g4p_opt(FMAORD), "0")))
-               apple_fma_reorder(&e, "bank", ~0u, 0);
+               apple_fma_reorder(&e, false, ~0u, 0);
             e.fma_n = 0;
          } else {
             pco_foreach_block_in_func (block, func) {

@@ -421,13 +421,8 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
       .dma_list = dma_descriptions,
       .dma_count = dma_count,
    };
+   /* apple-g4p (2026-12-21): DOUTU's bank-1 temporaries at 4 / 8 / 16 made no difference (glperf verts) */
    uint32_t usc_temp_count = shader_data->common.temps;
-   /*
-    * apple-g4p (2026-12-21) experiment: the vertex program computes in bank 3 (the unified store, VDM state 5, sized
-    * max(inputs, temps)); DOUTU's temporaries are bank 1, which it barely uses. G4P_VSDOUTU=n allocates n there.
-    */
-   if (g4p_opt(VSDOUTU))
-      usc_temp_count = (uint32_t)atoi(g4p_opt(VSDOUTU));
    struct pvr_pds_attrib_program *const programs_out = *programs_out_ptr;
    VkResult result;
 
@@ -3289,7 +3284,7 @@ static void pvr_early_init_shader_data(pco_data *data,
    /*
     * apple-g4p (2026-12-21): VK_EXT_pipeline_robustness. Zink asks for none in GL contexts that are not robust; the
     * bounds checks cost the glperf compute kernel 5 registers and ~40 instructions per store. The pipeline's
-    * structure, then the compute stage's (a per-stage one overrides).
+    * structure, then the stage's (a per-stage one overrides).
     */
    if (pCreateInfo) {
       const VkBaseInStructure *ci = pCreateInfo;
@@ -3300,6 +3295,17 @@ static void pvr_early_init_shader_data(pco_data *data,
             ((const VkComputePipelineCreateInfo *)pCreateInfo)->stage.pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
          if (srs)
             rs = srs;
+      } else if (ci->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) {
+         const VkShaderStageFlagBits stage = mesa_to_vk_shader_stage(nir->info.stage);
+         for (uint32_t i = 0; i < pGraphicsCreateInfo->stageCount; i++) {
+            if (pGraphicsCreateInfo->pStages[i].stage != stage)
+               continue;
+            const VkPipelineRobustnessCreateInfoEXT *srs =
+               vk_find_struct_const(pGraphicsCreateInfo->pStages[i].pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
+            if (srs)
+               rs = srs;
+            break;
+         }
       }
       if (rs) {
          const bool dflt = device->vk.enabled_features.robustBufferAccess;

@@ -6634,6 +6634,8 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
             seq8 = false;
       }
    }
+#else
+   (void)seq8;
 #endif
    for (int32_t by = ty0 & ~7; by < ty1; by += 8) {
       for (int32_t bx = tx0 & ~7; bx < tx1; bx += 8) {

@@ -174,26 +174,20 @@
    X(SHLADD, OFF, "constant left shifts as k doublings (default: a multiply by 2^k from 3 up)") \
    X(NOMASKBANK, OFF, "the compute frame mask at the top register whatever its bank (default: out of the loop tail's bank)") \
    X(NOWG3D, OFF, "the group ID's y / z divided out of a linear grid (default: from the kick, iOS's grid kick)") \
-   X(WG1DHACK, OFF, "experiment: workgroup IDs as a 1-D grid (wrong for 2-D / 3-D dispatches)")              \
    X(NOPIPEROBUST, OFF, "VkPipelineRobustnessCreateInfo ignored: bounds checks whenever robustBufferAccess is on")  \
    X(NULLDESCALL, OFF, "the null-descriptor test reads every descriptor dword (buffers: only the size)")          \
    X(CSBANK1, OFF, "0: compute temporaries in bank 3 (default bank 1, as iOS; falls back where a form refuses)")      \
-   X(FMAHI, OFF, "the FMA literal form reads B above r31 directly in bank 3 too (seen from Apple in bank 1 only)")  \
-   X(CSB1SPLIT, EXP, "bank-1 compute kick: 1 (default) DOUTU temps for bank 1, unified store 8; 0 both; 2 reverse")      \
    X(NOSPILLFUSE, OFF, "bank-1 compute: a spilled FMA keeps its home read / store (not one FMA on the home)")      \
    X(NOLOWMASK, OFF, "bank-1 compute: the frame mask register after the temporaries (refused above r31)")       \
    X(CSB1TEMPS, OFF, "bank-1 compute: the register allocator's budget (default 52)")                             \
-   X(VSDOUTU, OFF, "experiment: the vertex kick's DOUTU temporaries (bank 1) set to n")                          \
    X(LOWMASKALL, OFF, "bank-1 compute: the frame mask register always r9 (temporaries from r10)")            \
    X(CSB1SPILL, TUNE, "bank-1 compute that spills keeps n temporaries (default 48; homes in bank 3)")              \
    X(CSB3HOMES, OFF, "0: bank-1 compute homes not in bank 3 (default: r8.., Apple's fma:16, FMAs in place)")  \
    X(NOLOWCLASS, OFF, "bank-1 compute: no r0..r31 register class for values non-FMA instructions use")        \
-   X(FMAORD, EXP, "experiment: issue order of in-place FMA runs in loops (asc / desc / par / rev, +cnt)")  \
+   X(FMAORD, OFF, "0: in-place FMA runs in their allocated order (default: interleaved, register banks apart)")  \
    X(RABANK, OFF, "compute: registers of nearby scalars in different banks (r mod 4)")  \
    X(FSFMALIT, OFF, "0: fragment programs keep FMA constants in moves (default: literals, compute's form)")  \
-   X(NIRSCHED, TUNE, "NIR latency scheduling up to n registers of pressure (nir_schedule; off)")  \
    X(LOWCLASSN, TUNE, "bank-1 compute low register class: n temporaries from the first (default 20: r10..r29)")  \
-   X(CMPLIT, OFF, "fused break compare: Apple's literal form 1181..a1bd (an equality test? hung loops stepping past the bound, 12-21)") \
    X(NOIVPROP, OFF, "loop variables: no copy folding into integer adds / compares (old)")                          \
    X(NOBLITFAST, OFF, "CPU transfers: 8-bit filtered blits address every tap (old)")                                         \
    X(NOBLITHALF, OFF, "exact 2x 8-bit linear blits through the float filter (not the integer (a+b+c+d+2)>>2)")               \
@@ -290,7 +284,6 @@
    X(CPUXFER, DEBUG, "every copy / blit / clear on the CPU path (meaningful results on the drm-shim)")               \
    X(CSSDNONE, EXP, "compute without SD USC")                                                                        \
    X(CSTEMPS, EXP, "compute: n registers per instance")                                                              \
-   X(CSTEMPSMIN, EXP, "compute: at least n registers per instance")                                                  \
    X(FSLAYERVAR, EXP, "the layer as a flat varying in layered replay")                                               \
    X(GEOMCLEAR, EXP, "draw clears with geometry anyway")                                                             \
    X(GPUXFER, EXP, "transfers on the GPU")                                                                           \
@@ -432,13 +425,6 @@ static inline bool g4p_csb3homes(void)
 {
    const char *t = g4p_opt(CSB3HOMES);
    return !t || strcmp(t, "0");
-}
-
-/** The bank-1 compute kick's register sizing (G4P_CSB1SPLIT, default 1: DOUTU temps for bank 1, unified store 8). */
-static inline unsigned g4p_csb1split(void)
-{
-   const char *t = g4p_opt(CSB1SPLIT);
-   return t ? (unsigned)atoi(t) : 1u;
 }
 
 #endif /* PVR_APPLE_OPTIONS_H */

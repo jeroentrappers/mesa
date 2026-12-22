@@ -489,6 +489,10 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
 {
    const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
 
+   /* the patches below read what earlier jobs wrote and rewrite words the GPU reads: no render in flight */
+   if ((sub_cmd->apple_count_patches.size || sub_cmd->apple_draw_patches.size) && device->ws->ops->apple_drain)
+      device->ws->ops->apple_drain(device->ws);
+
    /* apple-g4p (2026-12-04, M6): index counts the render's compute pre-pass wrote (tessellation) */
    util_dynarray_foreach (&sub_cmd->apple_count_patches, struct pvr_apple_count_patch, cp) {
       if (cp->mul) {
@@ -555,6 +559,12 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
 {
    struct vk_sync *sync;
    VkResult result;
+
+   /* the patches below read what earlier jobs wrote and rewrite words the GPU reads: no render in flight */
+   if ((sub_cmd->apple_tessgs_fixups.size || sub_cmd->apple_grid_patches.size ||
+        sub_cmd->apple_indirect_patches.size) &&
+       device->ws->ops->apple_drain)
+      device->ws->ops->apple_drain(device->ws);
 
    /*
     * apple-g4p (2026-12-04, M6): grids an earlier pre-pass wrote (tessellation + GS), into the dispatch words. A

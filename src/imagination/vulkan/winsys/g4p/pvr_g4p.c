@@ -52,6 +52,7 @@
 #include "vk_sync.h"
 #include "util/log.h"
 #include "util/os_file.h"
+#include "util/libsync.h"
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "pvr_formats.h" /* the accumulation formats of Mesa's clear words */
@@ -131,6 +132,7 @@ struct g4p_winsys {
    int async_render; /* 1 on, 0 off, -1 refused by the kernel */
    pthread_mutex_t rlock;
    bool render_pending;
+   bool render_lost; /* an asynchronous render failed: the device is lost */
    uint32_t covered[32];
    unsigned ncovered;
 };
@@ -816,22 +818,40 @@ static void g4p_signal_syncs(struct pvr_winsys *ws, struct vk_sync *const *syncs
       }
 }
 
-/* 2026-12-21: wait for the asynchronous render in flight, if any */
-static void g4p_render_drain(struct g4p_winsys *g)
+/*
+ * 2026-12-21: wait for the asynchronous render in flight, if any. The kernel signals the fence with an error after
+ * a fault or a timeout (the GPU was reset): that render is lost, as a synchronous submit's status would have said,
+ * and so is the device from then on (VK_ERROR_DEVICE_LOST from every later submit).
+ */
+static VkResult g4p_render_drain(struct g4p_winsys *g)
 {
    pthread_mutex_lock(&g->rlock);
    if (g->render_pending) {
-      if (drmSyncobjWait(g->base.render_fd, &g->rsync, 1, INT64_MAX, 0, NULL))
+      if (drmSyncobjWait(g->base.render_fd, &g->rsync, 1, INT64_MAX, 0, NULL)) {
          mesa_loge("apple-g4p: render wait failed: %s", strerror(errno));
+         g->render_lost = true;
+      } else {
+         int fd = -1;
+         struct sync_file_info info = { 0 };
+         if (drmSyncobjExportSyncFile(g->base.render_fd, g->rsync, &fd) == 0) {
+            if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 && info.status < 0) {
+               mesa_loge("apple-g4p: render failed: %s", strerror(-info.status));
+               g->render_lost = true;
+            }
+            close(fd);
+         }
+      }
       g->render_pending = false;
       g->ncovered = 0;
    }
+   const bool lost = g->render_lost;
    pthread_mutex_unlock(&g->rlock);
+   return lost ? vk_error(NULL, VK_ERROR_DEVICE_LOST) : VK_SUCCESS;
 }
 
 static void g4p_apple_drain(struct pvr_winsys *ws)
 {
-   g4p_render_drain(to_g4p_ws(ws));
+   (void)g4p_render_drain(to_g4p_ws(ws));
 }
 
 /* rlock held: @h now holds (a copy of) the fence of the render in flight */
@@ -1323,7 +1343,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    struct g4p_rt_dataset *rt = to_g4p_rt(info->rt_dataset);
    uint32_t ta[APPLE_G4P_TA_CMD_SIZE / 4] = { 0 }, td[APPLE_G4P_3D_CMD_SIZE / 4] = { 0 };
    /* 2026-12-21: the shared state (static_map, the scratch) is rewritten below: the render in flight first */
-   g4p_render_drain(to_g4p_ws(ws));
+   VkResult drained = g4p_render_drain(to_g4p_ws(ws));
+   if (drained != VK_SUCCESS)
+      return drained;
    /*
     * 9.69: the render's size clipped to the first target's (Mesa's PBE REG_WORD1 maxclip, read ahead from the
     * fragment stream): a render into a small level of a larger framebuffer stored tiles past the level (MMU fault,
@@ -2657,7 +2679,10 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
    struct g4p_winsys *g = to_g4p_ws(ws);
    const char *dbg = g4p_opt(DEBUG);
    const bool dump = dbg && strstr(dbg, "cdm");
-   g4p_render_drain(g); /* its stream is read (and split) on the CPU; the kernel waits for the render anyway */
+   /* its stream is read (and split) on the CPU; the kernel waits for the render anyway */
+   VkResult drained = g4p_render_drain(g);
+   if (drained != VK_SUCCESS)
+      return drained;
    /* job image (g4p_boot.c C8): header {magic, version 1, flags, timeout_ms}, one STREAM record {2, 0, len} */
    uint32_t img[4 + 3 + G4P_CDM_STREAM_MAX / 4] = { 0x4a503447, 1, 0, 1000, 2, 0, 0 };
    if (info->flags.apple_long_job) /* 2026-12-02: chunks of a long stream too (their submits come before the sizing below) */
@@ -2872,7 +2897,9 @@ static VkResult g4p_transfer_submit(const struct pvr_winsys_transfer_ctx *ctx,
    VkResult result = g4p_wait_syncs(ctx->ws, &info->wait, 1);
    if (result != VK_SUCCESS)
       return result;
-   g4p_render_drain(to_g4p_ws(ctx->ws)); /* the CPU transfer follows */
+   result = g4p_render_drain(to_g4p_ws(ctx->ws)); /* the CPU transfer follows */
+   if (result != VK_SUCCESS)
+      return result;
    g4p_signal_syncs(ctx->ws, &signal_sync, 1);
    return VK_SUCCESS;
 }
@@ -2981,7 +3008,9 @@ static VkResult g4p_null_job_submit(struct pvr_winsys *ws, struct vk_sync_wait *
       if (!ret)
          return VK_SUCCESS;
       mesa_loge("apple-g4p: fence transfer failed: %s", strerror(errno));
-      g4p_render_drain(g);
+      VkResult drained = g4p_render_drain(g);
+      if (drained != VK_SUCCESS)
+         return drained;
    }
    if (signal_sync && signal_sync->sync) {
       if (timeline) {
@@ -3005,7 +3034,7 @@ static void g4p_destroy(struct pvr_winsys *ws)
    if (ws->display_fd >= 0 && ws->display_fd == g4p_wsi_display_fd)
       g4p_wsi_display_fd = -1;
 
-   g4p_render_drain(g);
+   (void)g4p_render_drain(g);
    if (g->rsync)
       drmSyncobjDestroy(ws->render_fd, g->rsync);
    if (g->static_map)

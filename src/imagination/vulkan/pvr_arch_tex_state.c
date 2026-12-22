@@ -177,15 +177,12 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * which write fewer channels; writing the constants cost the 2 robustness2 1d.frag programs at the register
     * limit their registers: vkf-68). G4P_NORAWCONST=1: off.
     */
-   bool apple_raw_const = false;
    if (apple_int_kind >= 7 || (apple_int_kind >= 5 && g4p_opt(NORG16SWZ))) {
       const uint8_t *fsw = vk_format_description(info->format)->swizzle;
       bool keep = !g4p_opt(NORAWCONST) && info->swizzle[0] == fsw[0]; /* lane 0 carries the raw word */
       for (unsigned l = 0; l < 4 && keep; l++)
          keep = info->swizzle[l] == fsw[l] || info->swizzle[l] == PIPE_SWIZZLE_0 || info->swizzle[l] == PIPE_SWIZZLE_1;
-      if (keep && memcmp(fsw, info->swizzle, 4))
-         apple_raw_const = true;
-      else if (memcmp(fsw, info->swizzle, 4)) {
+      if (!keep && memcmp(fsw, info->swizzle, 4)) {
          apple_int_kind = 0;
          apple_tex_format = info->format;
       }

@@ -7209,19 +7209,18 @@ static void pvr_compute_update_kernel_apple(
     * residency test: the iOS barrier kernels use 8, ours 20+; if a workgroup's second task only starts once the first
     * has finished, the cross-task probe shows it, and more temporaries should make it more likely)
     */
-   const unsigned temps = MAX2(MAX2(cs_data->common.temps, 8),
-                               g4p_opt(CSTEMPSMIN) ? (unsigned)atoi(g4p_opt(CSTEMPSMIN)) : 0u);
+   const unsigned temps = MAX2(cs_data->common.temps, 8);
    /*
     * 2026-12-21: a program with its temporaries in bank 1 (G4P_CSBANK1, pco apple_b1_regs) reads bank 3 only for its
     * inputs (the local index the kick DOUTWs into the unified store r0, the group ID load into r2..r4). Which kick
     * field sizes which bank: the DOUTU temporaries size bank 1, the unified store bank 3 (the DOUTW writes it), so
-    * by default (G4P_CSB1SPLIT=1) DOUTU covers the program's registers and the unified store is 8; =0 sizes both
-    * for the program (4 chains 70.9 GFLOPS vs 78.5, 8 chains 49 vs 86.5), =2 the other way round (hangs).
+    * DOUTU covers the program's registers and the unified store is 8 (both sized for the program: 4 chains 70.9
+    * GFLOPS vs 78.5, 8 chains 49 vs 86.5; DOUTU 8 and the unified store for the program hangs).
     */
-   const unsigned b1split = cs_data->common.apple_b1_regs ? g4p_csb1split() : 0;
-   const unsigned doutu_temps = b1split == 2 ? 8u : temps;
+   const bool b1split = cs_data->common.apple_b1_regs;
+   const unsigned doutu_temps = temps;
    /* G4P_CSB3HOMES: bank 3 holds the program's homes from r8 too */
-   const unsigned unified_regs = b1split == 1 ? MAX2(8u, cs_data->common.apple_b3_regs) : temps;
+   const unsigned unified_regs = b1split ? MAX2(8u, cs_data->common.apple_b3_regs) : temps;
    struct pvr_pds_usc_task_control doutu;
    struct pvr_pds_upload upload;
    uint32_t prog[12] = { 0xc2c00003, 0xf0024001, 0xd3000000, 0xf0034001, 0xfc000002, 0xd3000000, 0, 0 };

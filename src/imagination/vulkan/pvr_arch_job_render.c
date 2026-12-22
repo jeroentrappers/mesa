@@ -1540,6 +1540,9 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
    }
 #endif
 
+   /* the tile buffers are shared: the render in flight may still use them (G4P_ASYNCRENDER) */
+   if (job->apple_tbcopy_count && device->ws->ops->apple_drain)
+      device->ws->ops->apple_drain(device->ws);
    if (job->apple_tbcopy_count)
       pvr_apple_tilebuf_copyin(device, job);
    result = device->ws->ops->render_submit(ctx->ws_ctx,
@@ -1549,7 +1552,9 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                            signal_sync_frag);
    if (result != VK_SUCCESS)
       return result;
-   /* apple-g4p: the winsys runs renders synchronously, so the tile buffers hold this render's outputs now */
+   /* apple-g4p: the tile buffers hold this render's outputs once it is done (asynchronous renders: drain) */
+   if (job->apple_tbcopy_count && device->ws->ops->apple_drain)
+      device->ws->ops->apple_drain(device->ws);
    if (job->apple_tbcopy_count)
       pvr_apple_tilebuf_copyout(device, job);
 

@@ -237,7 +237,7 @@ struct apple_enc {
 /* pco_apple.c */
 unsigned apple_enc_halfwords(struct apple_enc *e);
 void apple_emit(struct apple_enc *e, const uint16_t *w, unsigned n);
-void apple_fma_reorder(struct apple_enc *e, const char *how, unsigned start, unsigned from);
+void apple_fma_reorder(struct apple_enc *e, bool cnt, unsigned start, unsigned from);
 void apple_unsupported(struct apple_enc *e, const char *what, unsigned arg);
 unsigned apple_b3_home(struct apple_enc *e, pco_ref ref);
 void apple_enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch);

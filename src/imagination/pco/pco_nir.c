@@ -14,7 +14,6 @@
 #include "nir/nir_builtin_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_xfb_info.h"
-#include "nir/nir_schedule.h"
 #include "pco.h"
 #include "pco_internal.h"
 #include "pvr_iface.h"
@@ -858,8 +857,6 @@ static nir_def *apple_build_wg_ids(nir_shader *nir, pco_data *data, nir_def **hw
    data->cs.apple_wg3d = apple_wg3d_ok(nir);
    if (data->cs.apple_wg3d)
       return *hw_load;
-   if (g4p_opt(WG1DHACK))	/* experiment only: a 1-D grid assumed */
-      return nir_vec3(&b, l, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
    nir_if *nif = nir_push_if(&b, nir_ieq_imm(&b, nir_imul(&b, ny, nz), 1));
    /* kept a branch: a 1-D dispatch must not run the divisions (peephole select would flatten them) */
    nif->control = nir_selection_control_dont_flatten;
@@ -5067,17 +5064,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_dce);
 
    /*
-    * apple-g4p (2026-12-21): latency scheduling (v3d's nir_schedule): nir_opt_move leaves independent chains one after
-    * the other (a fragment program's 4 vec4 FMA chains: each scalar's 32 FMAs back to back in one register, every one
-    * waiting for the last). G4P_NIRSCHED=n: the register pressure it schedules up to (experiment, off by default).
+    * apple-g4p (2026-12-21): nir_schedule (latency) interleaving a fragment program's independent FMA chains gave
+    * nothing (fragfma is instruction-cache bound); the encoder's FMA reorder interleaves in-place runs instead.
     */
-   if (ctx->apple_usc && g4p_opt(NIRSCHED) && atoi(g4p_opt(NIRSCHED)) > 0) {
-      const nir_schedule_options so = {
-         .threshold = atoi(g4p_opt(NIRSCHED)),
-         .stages_with_shared_io_memory = 0,
-      };
-      NIR_PASS(_, nir, nir_schedule, &so);
-   }
 
    progress = false;
    NIR_PASS(progress, nir, nir_opt_rematerialize_compares);
