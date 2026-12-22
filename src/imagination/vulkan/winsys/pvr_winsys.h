@@ -447,6 +447,8 @@ struct pvr_winsys_ops {
     * when the address is not in a bound buffer. Optional.
     */
    void *(*apple_cpu_ptr)(struct pvr_winsys *ws, uint64_t dev_addr, uint64_t *avail); /* avail: bytes left in it */
+   /* apple-g4p (2026-12-21): wait for the render in flight (CPU work on GPU memory follows). Optional. */
+   void (*apple_drain)(struct pvr_winsys *ws);
 
    VkResult (*transfer_submit)(
       const struct pvr_winsys_transfer_ctx *ctx,

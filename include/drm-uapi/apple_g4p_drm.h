@@ -131,6 +131,12 @@ struct drm_apple_g4p_vm_bind {
 
 /* 9.69: SUBMIT_RENDER flags: APPLE_G4P_RENDER_TIMEOUT: timeout_ms is the wait (at most 10 s; else 2 s) */
 #define APPLE_G4P_RENDER_TIMEOUT	(1 << 0)
+/*
+ * 2026-12-21: APPLE_G4P_RENDER_ASYNC: return after the kick; the render's fence (an error on a timeout or a
+ * fault, then the GPU is reset) goes into the syncobj out_sync (if not 0). status / elapsed_us are 0. Later
+ * submits of any kind wait for it (one render in flight). Older kernels refuse the flag (EINVAL).
+ */
+#define APPLE_G4P_RENDER_ASYNC		(1 << 1)
 
 struct drm_apple_g4p_submit_render {
 	__u64 ta_cmd;		/* in: user pointer */
@@ -139,6 +145,8 @@ struct drm_apple_g4p_submit_render {
 	__u32 status;		/* out */
 	__u32 elapsed_us;	/* out */
 	__u32 timeout_ms;	/* in (APPLE_G4P_RENDER_TIMEOUT) */
+	__u32 out_sync;		/* in (APPLE_G4P_RENDER_ASYNC): syncobj handle, or 0 */
+	__u32 pad;		/* in: 0 */
 };
 
 #define DRM_IOCTL_APPLE_G4P_GET_PARAM	DRM_IOWR(DRM_COMMAND_BASE + DRM_APPLE_G4P_GET_PARAM, struct drm_apple_g4p_get_param)
