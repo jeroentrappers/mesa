@@ -1533,6 +1533,27 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          for (unsigned u = 0; u < k && o < (int)sizeof(line) - 10; u++)
             o += snprintf(line + o, sizeof(line) - o, " %08x", w[u]);
          mesa_loge("%s", line);
+         if (t == 1) { /* the two PDS segments' first words (code window offsets) */
+            for (unsigned g = 1; g < 3; g++) {
+               const uint32_t *pw = g4p_cpu_ptr(to_g4p_ws(ws), G4P_CODE_BASE + (w[g] & ~0xfu));
+               for (unsigned u = 0; pw && u < 32; u += 8) {
+                  int q = snprintf(line, sizeof(line), "g4p vdm:   pds%u+%02x", g, 4 * u);
+                  for (unsigned v = u; v < u + 8; v++)
+                     q += snprintf(line + q, sizeof(line) - q, " %08x", pw[v]);
+                  mesa_loge("%s", line);
+               }
+            }
+         }
+         if (t == 0) { /* the PPP state block's words (count w0 bits 8.., address msb w0 bits 0..7, lsb w1) */
+            const uint32_t *pw = g4p_cpu_ptr(to_g4p_ws(ws), (uint64_t)(w[0] & 0xff) << 32 | w[1]);
+            const unsigned n = MIN2((w[0] >> 8) & 0xfff, 64);
+            for (unsigned u = 0; pw && u < n; u += 8) {
+               int q = snprintf(line, sizeof(line), "g4p vdm:   ppp+%02x", 4 * u);
+               for (unsigned v = u; v < MIN2(u + 8, n); v++)
+                  q += snprintf(line + q, sizeof(line) - q, " %08x", pw[v]);
+               mesa_loge("%s", line);
+            }
+         }
          if (t == 6)
             break;
          if (t == 4) {
