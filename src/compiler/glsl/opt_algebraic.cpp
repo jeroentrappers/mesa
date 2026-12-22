@@ -179,6 +179,14 @@ ir_algebraic_visitor::reassociate_constant(ir_expression *ir1, int const_index,
    if (!ir2 || ir1->operation != ir2->operation)
       return false;
 
+   /* umulExtended() and imulExtended() are a 32 x 32 -> 64-bit multiply.
+    * Moving a constant through it changes the high word:
+    * umulExtended(a * c1, c2) is not umulExtended(a, c1 * c2).
+    */
+   if (glsl_base_type_bit_size(ir1->type->base_type) !=
+       glsl_base_type_bit_size(ir2->type->base_type))
+      return false;
+
    /* Don't want to even think about matrices. */
    if (glsl_type_is_matrix(ir1->operands[0]->type) ||
        glsl_type_is_matrix(ir1->operands[1]->type) ||
