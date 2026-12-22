@@ -1025,6 +1025,10 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->glsl_feature_level_compatibility =
    caps->glsl_feature_level = 460;
+   /* GLES 3.1-class extensions (cube map arrays, viewport arrays, primitive bounding box) are otherwise gated on
+    * desktop ARB_compute_shader, which needs 1024 invocations a work group: devices with GLES 3.1's 128 lost them
+    */
+   caps->essl_feature_level = 310;
    caps->fs_sample_variables = true;
 
    caps->compute = true;
