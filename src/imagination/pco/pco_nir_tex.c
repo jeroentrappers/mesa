@@ -498,6 +498,62 @@ static nir_def *apple_lerp(nir_builder *b, nir_def *x, nir_def *y, nir_def *f)
    return nir_ffma(b, nir_fsub(b, y, x), f, x);
 }
 
+/*
+ * apple-g4p (2026-12-22): seamless cube filtering for the shader-side shadow PCF on cube faces (APPLE_CUBEFACE, layer =
+ * cube * 6 + face): a texel centre (u, v) off its face is the neighbour face's texel in that direction, as GL's
+ * seamless cube maps filter. The direction of (u, v) on the face plane (major axis +-1), the face selection again
+ * (pco_nir.c apple_lower_tex_cube), snapped to that face's texel centre. Inside the face: unchanged.
+ */
+static nir_def *apple_cube_seam_texel(nir_builder *b, nir_def *coords, nir_def *layer, nir_def *w, nir_def *h,
+                                      nir_def **dface)
+{
+   nir_def *u = nir_channel(b, coords, 0), *v = nir_channel(b, coords, 1);
+   nir_def *f = nir_umod_imm(b, layer, 6);
+   nir_def *sc = nir_fadd_imm(b, nir_fmul_imm(b, u, 2.0f), -1.0f), *tc = nir_fadd_imm(b, nir_fmul_imm(b, v, 2.0f), -1.0f);
+   nir_def *one = nir_imm_float(b, 1.0f), *mone = nir_imm_float(b, -1.0f);
+   /* +x (1, -tc, -sc), -x (-1, -tc, sc), +y (sc, 1, tc), -y (sc, -1, -tc), +z (sc, -tc, 1), -z (-sc, -tc, -1) */
+   nir_def *fx[6] = { one, mone, sc, sc, sc, nir_fneg(b, sc) };
+   nir_def *fy[6] = { nir_fneg(b, tc), nir_fneg(b, tc), one, mone, nir_fneg(b, tc), nir_fneg(b, tc) };
+   nir_def *fz[6] = { nir_fneg(b, sc), sc, tc, nir_fneg(b, tc), one, mone };
+   nir_def *x = fx[5], *y = fy[5], *z = fz[5];
+   for (int k = 4; k >= 0; k--) {
+      nir_def *is = nir_ieq_imm(b, f, k);
+      x = nir_bcsel(b, is, fx[k], x);
+      y = nir_bcsel(b, is, fy[k], y);
+      z = nir_bcsel(b, is, fz[k], z);
+   }
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *is_x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *is_y = nir_iand(b, nir_inot(b, is_x), nir_fge(b, ay, az));
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *xp = nir_fge(b, x, zero), *yp = nir_fge(b, y, zero), *zp = nir_fge(b, z, zero);
+   nir_def *nsc = nir_bcsel(b, is_x, nir_bcsel(b, xp, nir_fneg(b, z), z),
+                            nir_bcsel(b, is_y, x, nir_bcsel(b, zp, x, nir_fneg(b, x))));
+   nir_def *ntc = nir_bcsel(b, is_y, nir_bcsel(b, yp, z, nir_fneg(b, z)), nir_fneg(b, y));
+   nir_def *ma = nir_bcsel(b, is_x, ax, nir_bcsel(b, is_y, ay, az));
+   nir_def *nf = nir_bcsel(b, is_x, nir_b2i32(b, nir_inot(b, xp)),
+                           nir_bcsel(b, is_y, nir_iadd_imm(b, nir_b2i32(b, nir_inot(b, yp)), 2),
+                                     nir_iadd_imm(b, nir_b2i32(b, nir_inot(b, zp)), 4)));
+   nir_def *rcp = nir_frcp(b, ma);
+   nir_def *ns = nir_fadd_imm(b, nir_fmul_imm(b, nir_fmul(b, nsc, rcp), 0.5f), 0.5f);
+   nir_def *nt = nir_fadd_imm(b, nir_fmul_imm(b, nir_fmul(b, ntc, rcp), 0.5f), 0.5f);
+   /* the texel centre on the new face */
+   nir_def *si = nir_fmin(b, nir_fmax(b, nir_ffloor(b, nir_fmul(b, ns, w)), zero), nir_fadd_imm(b, w, -1.0f));
+   nir_def *ti = nir_fmin(b, nir_fmax(b, nir_ffloor(b, nir_fmul(b, nt, h)), zero), nir_fadd_imm(b, h, -1.0f));
+   ns = nir_fdiv(b, nir_fadd_imm(b, si, 0.5f), w);
+   nt = nir_fdiv(b, nir_fadd_imm(b, ti, 0.5f), h);
+   /* only finite texel centres move (defensive: a non-finite direction, inf x 0 = NaN, keeps its own face) */
+   nir_def *finite = nir_iand(b, nir_iand(b, nir_feq(b, ns, ns), nir_feq(b, nt, nt)),
+                              nir_iand(b, nir_flt_imm(b, nir_fabs(b, u), 4.0f), nir_flt_imm(b, nir_fabs(b, v), 4.0f)));
+   nir_def *off = nir_iand(b, finite,
+                           nir_ior(b, nir_ior(b, nir_flt_imm(b, u, 0.0f), nir_fgt_imm(b, u, 1.0f)),
+                                   nir_ior(b, nir_flt_imm(b, v, 0.0f), nir_fgt_imm(b, v, 1.0f))));
+   nf = nir_umin(b, nf, nir_imm_int(b, 5));
+   *dface = nir_bcsel(b, off, nir_isub(b, nf, f), nir_imm_int(b, 0));
+   return nir_vector_insert_imm(b, nir_vector_insert_imm(b, coords, nir_bcsel(b, off, ns, u), 0),
+                                nir_bcsel(b, off, nt, v), 1);
+}
+
 static nir_def *apple_tex_shadow(nir_builder *b, nir_def *data, nir_def *ref, nir_def *op)
 {
    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
@@ -749,6 +805,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    bool is_cube_array = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
                         tex->is_array;
    bool is_2d_view_of_3d = false;
+   nir_def *apple_layer = NULL, *apple_layer_stride = NULL; /* 2D arrays: the layer address offset's parts */
 
    /* Special case, override buffers to be 2D. */
    if ((tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
@@ -906,6 +963,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       if (is_cube_array)
          layer = nir_imul_imm(b, layer, 6);
       tex3d_max = array_max;
+      apple_layer = layer;
+      apple_layer_stride = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
       nir_def *offset = nir_imul(b, layer, nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
       nir_def *base_addr = usclib_tex_state_address(b, tex_state);
       nir_def *addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0), nir_channel(b, base_addr, 1), offset);
@@ -1251,8 +1310,14 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
           * texel centres around the coordinate at the sample's level (a linear sample at a centre is that texel),
           * each compared, blended by the bilinear weights. 2D / 2D arrays (and the cube faces lowered to them).
           */
-         /* not for a gather's texel-centre samples (APPLE_GATHER): a gather does not filter */
-         if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !use_int_coords &&
+         /*
+          * not for a gather's texel-centre samples (APPLE_GATHER): a gather does not filter. 2026-12-22: also the 2D
+          * samples taken as 3D at the view's slice (image_2d_view_of_3d, which Zink enables): every GL 2D shadow
+          * sample, so the PCF never ran there (GLES3 texture.shadow.2d.* Warn, 0 / 1 results only). G4P_PCF2DONLY=1:
+          * not (old).
+          */
+         if ((tex->sampler_dim == GLSL_SAMPLER_DIM_2D || (is_2d_view_of_3d && !g4p_opt(PCF2DONLY))) &&
+             !use_int_coords &&
              !(tex->backend_flags & APPLE_GATHER) &&
              (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
              params.coords->bit_size == 32) {
@@ -1264,6 +1329,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
              * filter (bit 1), as the 3D slices below. Either linear filtered every pixel (GLES3 shadow.2d_array
              * nearest_mipmap_nearest.*: min nearest, mag linear). G4P_SHADOWPCFANY=1: either (old).
              */
+            nir_def *pcf_lam = NULL;
             if (!g4p_opt(SHADOWPCFANY)) {
                nir_def *lam = NULL;
                if (tex->op == nir_texop_txl && params.lod_replace) {
@@ -1287,41 +1353,97 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                   if (tex->op == nir_texop_txb && params.lod_bias)
                      lam = nir_fadd(b, lam, params.lod_bias);
                }
+               if (lam && !g4p_opt(PCFLEVEL0)) {
+                  /* 2026-12-22: lambda clamped to the sampler's [minLod, maxLod] (meta RSVD1 / RSVD2), as the filter
+                   * choice and the level use it */
+                  nir_def *minl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
+                                                        .binding = smp_binding, .component = PCO_SAMPLER_META_RSVD1);
+                  nir_def *maxl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
+                                                        .binding = smp_binding, .component = PCO_SAMPLER_META_RSVD2);
+                  lam = nir_fmin(b, nir_fmax(b, lam, minl), maxl);
+               }
                if (lam) {
                   nir_def *bit = nir_bcsel(b, nir_fle_imm(b, lam, 0.0f), nir_imm_int(b, 1), nir_imm_int(b, 2));
                   linear = nir_ine_imm(b, nir_iand(b, fmeta, bit), 0);
                }
+               pcf_lam = lam;
             }
-            nir_def *level = params.lod_replace
-                                ? nir_f2u32(b, nir_fmax(b, nir_fround_even(b, params.lod_replace), nir_imm_float(b, 0)))
-                                : nir_imm_int(b, 0);
-            nir_def *size = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                                    nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
-                                                    nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
-                                                    nir_imm_bool(b, false), nir_imm_bool(b, false), level);
-            data->common.uses.usclib = true;
-            nir_def *w = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 0), nir_imm_int(b, 1)));
-            nir_def *h = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 1), nir_imm_int(b, 1)));
-            nir_def *tu = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, params.coords, 0), w), -0.5f);
-            nir_def *tv = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, params.coords, 1), h), -0.5f);
-            nir_def *i0 = nir_ffloor(b, tu), *j0 = nir_ffloor(b, tv);
-            nir_def *fu = nir_fsub(b, tu, i0), *fv = nir_fsub(b, tv, j0);
-            nir_def *t[4];
-            for (unsigned k = 0; k < 4; k++) {
-               pco_smp_params p = params;
-               nir_def *u = nir_fdiv(b, nir_fadd_imm(b, i0, (k & 1) + 0.5f), w);
-               nir_def *v = nir_fdiv(b, nir_fadd_imm(b, j0, (k >> 1) + 0.5f), h);
-               p.coords = nir_vector_insert_imm(b, nir_vector_insert_imm(b, params.coords, u, 0), v, 1);
-               p.lod_bias = NULL;
-               p.lod_ddx = p.lod_ddy = NULL;
-               p.lod_replace = nir_u2f32(b, level);
-               p.sample_components = 1;
-               nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
-               nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE)));
-               t[k] = nir_channel(b, apple_tex_shadow(b, nir_channel(b, &s4->def, 0), comparator, compare_op), 0);
+            /*
+             * 2026-12-22: the level(s) of the clamped lambda (implicit-LOD fragment samples took level 0, txl the
+             * nearest level): MIPMAP_NEAREST level ceil(lambda + 1/2) - 1, MIPMAP_LINEAR (meta RSVD0 bit 9) the PCF at
+             * floor(lambda) and the next level blended by the fraction; both clamped to the view's last level.
+             * G4P_PCFLEVEL0=1: old (level 0 / txl rounded).
+             */
+            nir_def *lvl[2], *lvl_w = NULL;
+            if (pcf_lam && !g4p_opt(PCFLEVEL0)) {
+               nir_def *nlev = usclib_tex_state_levels_m(b, tex_state,
+                                                          nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+               data->common.uses.usclib = true;
+               nir_def *q = nir_u2f32(b, nir_usub_sat(b, nlev, nir_imm_int(b, 1)));
+               nir_def *l0 = nir_fmax(b, pcf_lam, nir_imm_float(b, 0.0f));
+               nir_def *mlin = nir_ine_imm(b, nir_iand_imm(b, fmeta, 1u << 9), 0);
+               nir_def *dn = nir_fmax(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, pcf_lam, 0.5f)), -1.0f),
+                                      nir_imm_float(b, 0.0f));
+               nir_def *d1 = nir_fmin(b, nir_ffloor(b, l0), q);
+               /* integer clamps too (defensive: a NaN lambda passes fmin / fmax) */
+               nir_def *qi = nir_usub_sat(b, nlev, nir_imm_int(b, 1));
+               lvl[0] = nir_umin(b, nir_f2u32(b, nir_bcsel(b, mlin, d1, nir_fmin(b, dn, q))), qi);
+               lvl[1] = nir_umin(b, nir_f2u32(b, nir_fmin(b, nir_fadd_imm(b, d1, 1.0f), q)), qi);
+               lvl_w = nir_bcsel(b, nir_iand(b, mlin, nir_flt(b, d1, q)), nir_ffract(b, l0), nir_imm_float(b, 0.0f));
+            } else {
+               lvl[0] = params.lod_replace
+                           ? nir_f2u32(b, nir_fmax(b, nir_fround_even(b, params.lod_replace), nir_imm_float(b, 0)))
+                           : nir_imm_int(b, 0);
+               lvl[1] = NULL;
             }
+            nir_def *pcfl[2] = { NULL, NULL };
+            for (unsigned li = 0; li < 2 && lvl[li]; li++) {
+               nir_def *level = lvl[li];
+               nir_def *size = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                                                       nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
+                                                       nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
+                                                       nir_imm_bool(b, false), nir_imm_bool(b, false), level);
+               data->common.uses.usclib = true;
+               nir_def *w = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 0), nir_imm_int(b, 1)));
+               nir_def *h = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 1), nir_imm_int(b, 1)));
+               nir_def *tu = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, params.coords, 0), w), -0.5f);
+               nir_def *tv = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, params.coords, 1), h), -0.5f);
+               nir_def *i0 = nir_ffloor(b, tu), *j0 = nir_ffloor(b, tv);
+               nir_def *fu = nir_fsub(b, tu, i0), *fv = nir_fsub(b, tv, j0);
+               nir_def *t[4];
+               for (unsigned k = 0; k < 4; k++) {
+                  pco_smp_params p = params;
+                  nir_def *u = nir_fdiv(b, nir_fadd_imm(b, i0, (k & 1) + 0.5f), w);
+                  nir_def *v = nir_fdiv(b, nir_fadd_imm(b, j0, (k >> 1) + 0.5f), h);
+                  p.coords = nir_vector_insert_imm(b, nir_vector_insert_imm(b, params.coords, u, 0), v, 1);
+                  if ((tex->backend_flags & APPLE_CUBEFACE) && apple_layer && params.addr_lo &&
+                      !g4p_opt(NOCUBESEAMPCF)) {
+                     nir_def *dface;
+                     p.coords = apple_cube_seam_texel(b, p.coords, apple_layer, w, h, &dface);
+                     nir_def *a64 = nir_iadd(b, nir_pack_64_2x32_split(b, params.addr_lo, params.addr_hi),
+                                             nir_i2i64(b, nir_imul(b, dface, apple_layer_stride)));
+                     p.addr_lo = nir_unpack_64_2x32_split_x(b, a64);
+                     p.addr_hi = nir_unpack_64_2x32_split_y(b, a64);
+                  }
+                  p.lod_bias = NULL;
+                  p.lod_ddx = p.lod_ddy = NULL;
+                  p.lod_replace = nir_u2f32(b, level);
+                  p.sample_components = 1;
+                  nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
+                  nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE)));
+                  t[k] = nir_channel(b, apple_tex_shadow(b, nir_channel(b, &s4->def, 0), comparator, compare_op), 0);
+               }
+               /* a nearest filter (blending only between levels): the texel the sample falls in, weights 0 / 1 */
+            nir_def *nu = nir_b2f32(b, nir_fge_imm(b, fu, 0.5f)), *nv = nir_b2f32(b, nir_fge_imm(b, fv, 0.5f));
+            fu = nir_bcsel(b, linear, fu, nu);
+            fv = nir_bcsel(b, linear, fv, nv);
             nir_def *top = apple_lerp(b, t[0], t[1], fu), *bot = apple_lerp(b, t[2], t[3], fu);
-            nir_def *pcf = apple_lerp(b, top, bot, fv);
+               pcfl[li] = apple_lerp(b, top, bot, fv);
+            }
+            nir_def *pcf = lvl_w ? apple_lerp(b, pcfl[0], pcfl[1], lvl_w) : pcfl[0];
+            /* MIPMAP_LINEAR between two levels: compare per level, also with a nearest filter */
+            if (lvl_w)
+               linear = nir_ior(b, linear, nir_fneu_imm(b, lvl_w, 0.0f));
             nir_def *comps[NIR_MAX_VEC_COMPONENTS];
             for (unsigned u = 0; u < result->num_components; u++)
                comps[u] = nir_bcsel(b, linear, pcf, nir_channel(b, result, u));

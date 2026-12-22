@@ -2704,6 +2704,13 @@ static bool apple_eqbrk(nir_shader *nir)
    return progress;
 }
 
+/* apple-g4p: a 32-bit float with a zero exponent (zero / denormal) as its signed zero; integer ops, no select */
+static nir_def *apple_flush_denorm(nir_builder *b, nir_def *a)
+{
+   nir_def *e = nir_iand_imm(b, a, 0x7f800000);
+   return nir_iand(b, a, nir_ior_imm(b, nir_ishr_imm(b, nir_ineg(b, e), 31), 0x80000000));
+}
+
 static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
    if (alu->def.bit_size != 32)
@@ -2801,12 +2808,26 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * Default since the compute r0 fix (pco_apple.c reload_scratch; the earlier Pass -> Fail of trunc.vec4 /
     * round.float_lowp compute was that): keeps -0 (pco's fceil gave +0 for ceil(-0.25)); g4pcsprobe 14 / 14.
     */
+   /*
+    * 2026-12-22: floor of a denormal as of a signed zero, as the A8's comparisons see it: trunc is lowered to
+    * x < 0 ? ceil : floor before this pass (pco_nir_algebraic.py), and the compare flushes -denorm to 0, so
+    * floor(-denorm) = -1 came out (GLES3 builtin_functions.precision trunc.highp_fragment.vec3 QualityWarning).
+    * Integer ops, no select. Once: a floor of a flush (an iand) is left alone. G4P_NOFLRDENORM=1: not (old).
+    */
+   case nir_op_ffloor: {
+      if (g4p_opt(NOFLRDENORM) || nir_def_is_alu(a) && nir_def_as_alu(a)->op == nir_op_iand)
+         return false;
+      r = nir_ffloor(b, apple_flush_denorm(b, a));
+      break;
+   }
    case nir_op_fceil:
    case nir_op_ftrunc: {
       /* trunc without a select (compute selects: GLES3.1 trunc.vec4_*_compute failed / lost the job with one): floor(|x|)
        * with x's sign bit */
       /* the negation / absolute value as integer bit operations: floor with pco's source modifiers folded in came
        * out wrong on the A8 (trunc.vec4 compute, emulator-identical) */
+      if (!g4p_opt(NOFLRDENORM))
+         a = apple_flush_denorm(b, a);
       r = alu->op == nir_op_fceil
              ? nir_ixor(b, nir_ffloor(b, nir_ixor(b, a, nir_imm_int(b, 0x80000000))), nir_imm_int(b, 0x80000000))
              : nir_ior(b, nir_ffloor(b, nir_iand_imm(b, a, 0x7fffffff)), nir_iand_imm(b, a, 0x80000000));
@@ -3224,12 +3245,13 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
  * per-lane 09d8 inferred) or gradients (default, 01f8 captured), and 2D gradients (G4P_SMPGRAD2D=1, 01b8 inferred) left
  * as they are for the A8's own forms (pco_apple.c); otherwise made a level below, as before. No offsets (the native
  * forms have no lookup word) and no compares, except shadow cubes (2026-12-18: the depth cube's native state is bound
- * with compare samplers too, the compare after the sample; G4P_NOCUBESHADOWNATIVE=1: old).
+ * with compare samplers too, the compare after the sample; G4P_CUBESHADOWNATIVE=1; since 2026-12-22
+ * the face-layer path is the default for shadow cubes: the shader-side PCF filters across the face edges there).
  */
 static bool apple_smp_native_lod(nir_builder *b, nir_tex_instr *tex)
 {
    if (b->shader->info.stage != MESA_SHADER_FRAGMENT ||
-       (tex->is_shadow && (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || g4p_opt(NOCUBESHADOWNATIVE))) || tex->is_array ||
+       (tex->is_shadow && (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || !g4p_opt(CUBESHADOWNATIVE))) || tex->is_array ||
        nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
@@ -3275,12 +3297,13 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
     * 05a8 + bit 6, the per-lane level 0de8 measured for 3D)
     */
    /*
-    * 2026-12-18: shadow cube samples native too (G4P_NOCUBESHADOWNATIVE=1: the old face-layer path), the compare
+    * 2026-12-18: shadow cube samples native too (G4P_CUBESHADOWNATIVE=1; the default since 2026-12-22 is the
+    * face-layer path again, whose shader-side PCF is seamless: GLES3 texture.shadow.cube.* 90 Warn -> Pass), the compare
     * after the (filtered) sample
     * (pco_nir_tex.c): iOS compares in the shader as well (cap1218 d18-a8-cmp-cube, a gather form, tail 8600, not
     * encoded yet); the depth cube's native state with compare samplers too (pvr_arch_descriptor_set.c)
     */
-   if ((!tex->is_shadow || !g4p_opt(NOCUBESHADOWNATIVE)) &&
+   if ((!tex->is_shadow || g4p_opt(CUBESHADOWNATIVE)) &&
        !tex->is_array &&
        ((b->shader->info.stage == MESA_SHADER_FRAGMENT &&
          (tex->op == nir_texop_tex || (tex->op == nir_texop_txl))) ||

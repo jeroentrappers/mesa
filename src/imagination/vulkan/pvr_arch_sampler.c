@@ -126,12 +126,17 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
    /*
     * apple-g4p (9.69): for the A8's shader-side shadow PCF and 3D slices (pco_nir_tex.c): bit 0 mag, bit 1 min linear;
-    * bits 2..3 the R address mode for 3D textures sampled as slice arrays: 0 clamp, 1 repeat, 2 mirrored repeat
+    * bits 2..3 the R address mode for 3D textures sampled as slice arrays: 0 clamp, 1 repeat, 2 mirrored repeat;
+    * bits 4..8 the clamp-to-border axes (pco_data.h); 2026-12-22: bit 9 mipmap mode linear, bit 10 compare enabled
     */
    const VkSamplerAddressMode wm = pCreateInfo->addressModeW;
    sampler->descriptor.meta[PCO_SAMPLER_META_RSVD0] =
       (pCreateInfo->magFilter == VK_FILTER_LINEAR) | (pCreateInfo->minFilter == VK_FILTER_LINEAR) << 1 |
-      (wm == VK_SAMPLER_ADDRESS_MODE_REPEAT ? 1u : wm == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT ? 2u : 0u) << 2;
+      (wm == VK_SAMPLER_ADDRESS_MODE_REPEAT ? 1u : wm == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT ? 2u : 0u) << 2 |
+      (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) << 9 | (uint32_t)!!pCreateInfo->compareEnable << 10;
+   /* 2026-12-22: the LOD clamp for the shader-side shadow PCF's level choice (pco_nir_tex.c) */
+   sampler->descriptor.meta[PCO_SAMPLER_META_RSVD1] = fui(pCreateInfo->minLod);
+   sampler->descriptor.meta[PCO_SAMPLER_META_RSVD2] = fui(pCreateInfo->maxLod);
 
    if (pCreateInfo->compareEnable) {
       sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] =

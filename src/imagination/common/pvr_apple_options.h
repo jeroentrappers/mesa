@@ -78,7 +78,7 @@
    X(MASK0OPAQUE, OFF, "a draw with a colour target masked off (write mask 0) keeps the opaque pass type")           \
    X(NODSLOADOPCLEAR, OFF, "a depth / stencil clear in a render without load ops is drawn as geometry")              \
    X(NOMSIAPS, OFF, "no per-sample shading for programs reading multisampled input attachments")                     \
-   X(NOCUBESHADOWNATIVE, OFF, "shadow cube samples on the face-layer path (old), not native")                        \
+   X(CUBESHADOWNATIVE, OFF, "shadow cube samples native, compared after the hardware filter (old, 12-18..12-22)")                        \
    X(NODCNATIVE, OFF, "depth cube views: no native cube state for samplers without compare (old)")                   \
    X(NORAWCONST, OFF, "raw-word integer kinds drop to the native state for a swizzle with 0 / 1 lanes (old)")        \
    X(NOTW3DSLICE, OFF, "a twiddled 3D slice's load reads offset whole volumes (old: past the image)")                \
@@ -188,6 +188,10 @@
    X(RABANK, OFF, "compute: registers of nearby scalars in different banks (r mod 4)")  \
    X(FSFMALIT, OFF, "0: fragment programs keep FMA constants in moves (default: literals, compute's form)")  \
    X(LOWCLASSN, TUNE, "bank-1 compute low register class: n temporaries from the first (default 20: r10..r29)")  \
+   X(PCF2DONLY, OFF, "shadow PCF only for 2D samples, not 2D views of 3D (every GL 2D shadow sample; old)")          \
+   X(PCFLEVEL0, OFF, "shadow PCF at level 0 (implicit LOD) / the rounded txl level, no sampler LOD clamp (old)")     \
+   X(NOCUBESEAMPCF, OFF, "shadow PCF on cube faces clamps at the face edges, no seamless neighbour texels (old)")      \
+   X(NOFLRDENORM, OFF, "trunc / ceil without flushing denormal inputs (old: trunc(-denorm) = -1)")                \
    X(NOCSSKIP, OFF, "compute if / else bodies without the skip when no lane takes them")                             \
    X(NOCASLOCK, OFF, "device compare-and-swap: the lane loop without the 000e / 040e mutex (tasks race)")  \
    X(NOREMATADDR, OFF, "compute with a workgroup barrier: addresses x + k kept in registers across blocks (old)")  \
