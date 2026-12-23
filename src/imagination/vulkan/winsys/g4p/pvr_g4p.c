@@ -2337,7 +2337,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             w64(td, slots[sl] + 0x10 * k + 8, (uint64_t)0x4000 << 32);
          }
       }
-      pixel_output_ctrl = rgba8 ? fmt_regs : 2;
+      /*
+       * 2026-12-23: a tile holds every output register of the render, stored or not (Mesa's width, code 1 = four): a
+       * render pass that keeps a copy of the depth beside one RG32 target emits four, and with the target's two each
+       * pixel's third and fourth ran into its neighbour's colour (Vulkan rasterization_order_attachment_access
+       * depth / stencil multi_draw_barriers). G4P_NOTILEREGS=1: the stored targets' only (old).
+       */
+      const unsigned tile_regs = (mesa_poc & 3) == 1 && fmt_regs <= 2 && !g4p_opt(NOTILEREGS) ? 4 : fmt_regs;
+      pixel_output_ctrl = rgba8 ? tile_regs : 2;
       /*
        * 2026-12-18: over four output registers as iOS (cap1218 d18-mrt-mix4-*, 6 / 7 registers): +0x6a0 = 8 (4 below),
        * +0x3cc = 0x3e (0x1fd), +0x3c8 = 0x1500f (0x1700f)
@@ -2354,7 +2361,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             w32(td, 0x3c8, 0x1500f);
       }
       /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */
-      if ((rgba8 && fmt_regs > 2 && fmt_regs <= 4 && !(mrtn && mesa_poc8)) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
+      if ((rgba8 && tile_regs > 2 && tile_regs <= 4 && !(mrtn && mesa_poc8)) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
          w32(td, 0x3cc, g4p_opt(3CC) ? (uint32_t)strtoul(g4p_opt(3CC), NULL, 16) : 0x1fd);
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
    } else {

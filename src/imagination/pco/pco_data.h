@@ -110,6 +110,7 @@ typedef struct _pco_fs_data {
 
    uint8_t ia_tile_buffers;
    uint8_t ia_has_stencil;
+   uint8_t ia_color_att[8]; /** dynamic rendering: the colour attachment input attachment index i reads. */
 
    unsigned num_tile_buffers;
 
@@ -189,6 +190,10 @@ enum pco_image_meta {
 
    PCO_IMAGE_META_COUNT,
 };
+
+/* apple-g4p: a texel-buffer view's PCO_IMAGE_META_Z_SLICE: 0 with alpha (or a null descriptor), 1 without, this for a
+ * 96-bit format (no alpha; the state is R32, three texels an element) */
+#define APPLE_TXS_RGB32 2u
 
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
@@ -351,6 +356,7 @@ typedef struct _pco_common_data {
    } uses;
 
    bool robust_buffer_access;
+   bool robust_image_access;
    bool null_descriptor;
    bool apple_null_tex_guard; /* apple-g4p: guard texture / image accesses too (not for Zink, pco_nir.c) */
    bool image_2d_view_of_3d;

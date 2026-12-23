@@ -576,14 +576,15 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
       const volatile uint32_t *src = gp->src;
       const uint32_t x = src[0], y = MAX2(src[1], 1u), z = MAX2(src[2], 1u);
       const uint64_t groups = MAX2((uint64_t)x * y * z, 1u);
-      *gp->kernel3 = (uint32_t)MIN2(groups, 65536u) - 1u;
+      *gp->kernel3 = (uint32_t)MIN2(groups, gp->max_groups) - 1u;
       if (gp->num_wgs) {
          gp->num_wgs[0] = MAX2(x, 1u);
          gp->num_wgs[1] = y;
          gp->num_wgs[2] = z;
       }
-      if (groups > 65536u)
-         mesa_logw_once("apple-g4p: a patched grid past 65536 groups was cut");
+      if (groups > gp->max_groups)
+         mesa_logw_once("apple-g4p: a patched grid of %" PRIu64 " groups was cut to its spill buffer's %u", groups,
+                        gp->max_groups);
       if (g4p_opt(POLYDBG))
          mesa_loge("g4p poly: grid %u x %u x %u patched in before the pre-pass", x, y, z);
    }

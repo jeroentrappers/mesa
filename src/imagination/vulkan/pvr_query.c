@@ -45,6 +45,7 @@
 #include "pvr_xfb.h"
 #include "pvr_buffer.h"
 #include "pvr_winsys.h"
+#include "util/u_atomic.h"
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "vk_log.h"
@@ -256,9 +257,13 @@ void pvr_DestroyQueryPool(VkDevice _device,
 static inline bool pvr_query_is_available(const struct pvr_query_pool *pool,
                                           uint32_t query_idx)
 {
-   volatile uint32_t *available =
+   uint32_t *available =
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
-   return !!available[query_idx];
+   /*
+    * 2026-12-23: acquire, so that the result is read after the flag: ARM64 may load it first, and a host polling while
+    * the submit thread wrote (pvr_apple_cpu_query) got "available" with the value 0
+    */
+   return !!p_atomic_read(&available[query_idx]);
 }
 
 #define NSEC_PER_SEC UINT64_C(1000000000)
@@ -479,7 +484,7 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
       uint32_t *avail = pvr_bo_suballoc_get_map_addr(info->availability_write.availability_bo);
       for (uint32_t i = 0; i < info->availability_write.num_query_indices; i++)
          if (idx[i] < info->availability_write.num_queries)
-            avail[idx[i]] = 1;
+            p_atomic_set(&avail[idx[i]], 1); /* release: after the results (pvr_query_is_available) */
       break;
    }
    case PVR_QUERY_TYPE_APPLE_XFB_RESULT: { /* the stream query's count (first report counter) and its availability */
@@ -488,10 +493,20 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
       uint32_t *avail = pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
       uint32_t q = info->apple_xfb_result.query;
       memset((uint8_t *)res + (size_t)q * pool->result_elem_stride, 0, pool->result_elem_stride);
-      res[(size_t)q * pool->result_elem_stride / 4] = info->apple_xfb_result.value;
+      uint64_t value = info->apple_xfb_result.value, value2 = info->apple_xfb_result.value2;
+      for (const struct pvr_apple_xfb_rec *r = info->apple_xfb_result.rec_end;
+           r && r != info->apple_xfb_result.rec_start; r = r->prev) {
+         if (info->apple_xfb_result.gen) {
+            value += r->gen_src ? *(const volatile uint32_t *)r->gen_src / r->gen_vpp : r->gen;
+         } else {
+            value += r->prims;
+            value2 += r->needed;
+         }
+      }
+      res[(size_t)q * pool->result_elem_stride / 4] = (uint32_t)value;
       if (pool->query_report_count > 1)
-         res[(size_t)q * pool->result_elem_stride / 4 + 1] = info->apple_xfb_result.value2;
-      avail[q] = 1;
+         res[(size_t)q * pool->result_elem_stride / 4 + 1] = (uint32_t)value2;
+      p_atomic_set(&avail[q], 1); /* release: after the count (pvr_query_is_available) */
       break;
    }
    case PVR_QUERY_TYPE_RESET_QUERY_POOL: {

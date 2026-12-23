@@ -196,7 +196,7 @@ struct apple_enc {
 #define CS_TEMPS 9
 /* bank-3 homes of a bank-1 compute program: r8.. (r0..r4 the dispatch's inputs), at most CS_B3HOMES_MAX */
 #define CS_B3HOME 8
-#define CS_B3HOMES_MAX 24
+#define CS_B3HOMES_MAX PCO_APPLE_B3HOMES_MAX
 
 /*
  * Fragment register layout (9.33): iOS's fragment programs keep everything in

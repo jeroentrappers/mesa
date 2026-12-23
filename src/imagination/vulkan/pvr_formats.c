@@ -338,13 +338,17 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
       return 0;
    /* apple-g4p: no 3-byte texel formats (the image state has none; GL falls back to RGBA8 with alpha 1, 9.59) */
    if (pdevice->ws->features.apple_usc && !vk_format_is_depth_or_stencil(vk_format) &&
-       vk_format_get_blocksize(vk_format) % 2 && vk_format_get_blocksize(vk_format) > 1)
+       !vk_format_get_ycbcr_info(vk_format) && vk_format_get_blocksize(vk_format) % 2 && vk_format_get_blocksize(vk_format) > 1)
       return 0;
 
    assert(pvr_format->bind != 0);
 
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(vk_format);
+   /* the planar formats without a Rogue texture format (pvr_arch_formats.c) */
+   if (ycbcr_info && !pdevice->ws->features.apple_usc && vk_format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
+       vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM)
+      return 0;
 
    if (pvr_format->bind & PVR_BIND_SAMPLER_VIEW) {
       const uint32_t first_component_size =
@@ -369,6 +373,10 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
 
          if (ycbcr_info) {
             flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT;
+            /* apple-g4p (2026-12-23): planes sampled as textures of their own (pvr_nir_lower_ycbcr.c) */
+            if (pdevice->ws->features.apple_usc)
+               flags |= VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
+                        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
          } else {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
@@ -385,6 +393,10 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
 
          if (ycbcr_info) {
             flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT;
+            /* apple-g4p (2026-12-23): planes sampled as textures of their own (pvr_nir_lower_ycbcr.c) */
+            if (pdevice->ws->features.apple_usc)
+               flags |= VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
+                        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
          } else {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
@@ -440,7 +452,7 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
          ok = d->channel[c].size == d->channel[c0].size && d->channel[c].type == d->channel[c0].type &&
               d->channel[c].normalized == d->channel[c0].normalized;
       ok = ok && (d->channel[c0].size == 8 || d->channel[c0].size == 16 || d->channel[c0].size == 32);
-      if (!ok && !(vk_tiling == VK_IMAGE_TILING_OPTIMAL && pvr_apple_wide_pipe(pf)))
+      if (!ok && !pvr_apple_narrow_pipe(pf) && !(vk_tiling == VK_IMAGE_TILING_OPTIMAL && pvr_apple_wide_pipe(pf)))
          flags &= ~(VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT);
    }
 
@@ -608,6 +620,18 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
       flags |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
                VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    }
+
+   /* apple-g4p (2026-12-22): 24 / 48-bit integer texels come back as fractions, with no conversion in the shader (kinds,
+    * pvr_arch_tex_state.c); optional formats: not offered */
+   if (pdevice->ws->features.apple_usc && vk_format_is_int(vk_format) &&
+       (vk_format_get_blocksize(vk_format) == 3 || vk_format_get_blocksize(vk_format) == 6))
+      flags &= ~VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+
+   /* apple-g4p (2026-12-22): 96-bit texel buffers as three R32 fetches (GL_OES_texture_buffer needs them) */
+   if (pdevice->ws->features.apple_usc && !g4p_opt(NORGB32BUF) &&
+       (vk_format == VK_FORMAT_R32G32B32_UINT || vk_format == VK_FORMAT_R32G32B32_SINT ||
+        vk_format == VK_FORMAT_R32G32B32_SFLOAT))
+      flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
 
    switch (vk_format) {
    case VK_FORMAT_R8G8B8A8_UNORM:
@@ -1083,7 +1107,9 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
          break;
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
          VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = ext;
-         ycbcr_props->combinedImageSamplerDescriptorCount = 1;
+         /* apple-g4p: a combined image sampler per plane (pvr_descriptor_set.c) */
+         ycbcr_props->combinedImageSamplerDescriptorCount =
+            pdevice->ws->features.apple_usc ? vk_format_get_plane_count(pImageFormatInfo->format) : 1;
          break;
       }
       case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY: {

@@ -96,11 +96,36 @@ static bool apple_igrp_reads(struct apple_enc *e, pco_igrp *igrp, unsigned r)
    return false;
 }
 
+#define APPLE_IGRP_MAX_DESTS 16
+
+/*
+ * Every register reference @igrp writes. 2026-12-23: not only dests.w: the backend instructions (smp, ld, atomic,
+ * fitr) have their destination in a source slot (s[4] / s[3], pco_map.py). A register that held a constant before a
+ * sample wrote it was still taken as that constant (GLES3.1 opaque_type_indexing tessellation_control.isamplercubearray:
+ * alpha 0).
+ */
+static unsigned apple_igrp_dests(pco_igrp *igrp, pco_ref out[static APPLE_IGRP_MAX_DESTS])
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++)
+      out[n++] = igrp->dests.w[i];
+   for (unsigned p = 0; p < ARRAY_SIZE(igrp->instrs); p++) {
+      const pco_instr *in = igrp->instrs[p];
+      for (unsigned i = 0; in && i < in->num_dests; i++) {
+         assert(n < APPLE_IGRP_MAX_DESTS);
+         out[n++] = apple_group_src(igrp, in->dest[i]);
+      }
+   }
+   return n;
+}
+
 static bool apple_igrp_writes(struct apple_enc *e, pco_igrp *igrp, unsigned r)
 {
-   for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
-      const unsigned b = apple_hw_reg(e, igrp->dests.w[i]);
-      if (b != ~0U && r >= b && r < b + MAX2(pco_ref_get_chans(igrp->dests.w[i]), 1))
+   pco_ref d[APPLE_IGRP_MAX_DESTS];
+   const unsigned n = apple_igrp_dests(igrp, d);
+   for (unsigned i = 0; i < n; i++) {
+      const unsigned b = apple_hw_reg(e, d[i]);
+      if (b != ~0U && r >= b && r < b + MAX2(pco_ref_get_chans(d[i]), 1))
          return true;
    }
    return false;
@@ -116,8 +141,10 @@ static bool apple_igrp_full_write(struct apple_enc *e, pco_igrp *igrp, unsigned 
    for (unsigned p = 0; p < ARRAY_SIZE(igrp->instrs); p++)
       if (igrp->instrs[p] && !apple_uncond(igrp->instrs[p]))
          return false;
-   for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
-      const pco_ref d = igrp->dests.w[i];
+   pco_ref dests[APPLE_IGRP_MAX_DESTS];
+   const unsigned n = apple_igrp_dests(igrp, dests);
+   for (unsigned i = 0; i < n; i++) {
+      const pco_ref d = dests[i];
       const unsigned b = apple_hw_reg(e, d);
       if (b != ~0U && r >= b && r < b + MAX2(pco_ref_get_chans(d), 1) && d.elem && d.elem != 0xf)
          return false;
@@ -302,10 +329,12 @@ void apple_enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
                           apple_reg_word(e, e->borrow_reg[b]),
                           e->borrow_home[b]);
    e->borrow_n = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(igrp->dests.w); i++) {
+   pco_ref dests[APPLE_IGRP_MAX_DESTS];
+   const unsigned ndests = apple_igrp_dests(igrp, dests);
+   for (unsigned i = 0; i < ndests; i++) {
       /* every register a vector destination covers (not only its first) */
-      const unsigned r0 = apple_hw_reg(e, igrp->dests.w[i]);
-      const unsigned n = MAX2(pco_ref_get_chans(igrp->dests.w[i]), 1);
+      const unsigned r0 = apple_hw_reg(e, dests[i]);
+      const unsigned n = MAX2(pco_ref_get_chans(dests[i]), 1);
       for (unsigned r = r0; r0 != ~0U && r < r0 + n && r < 64; r++) {
          e->kmask &= ~(1ull << r);
          e->kvirt &= ~(1ull << r);
@@ -1361,6 +1390,29 @@ static void apple_emit_stand_in(pco_shader *shader, struct apple_enc *e)
    shader->data.common.temps = MAX2(shader->data.common.temps, 8);
 }
 
+/* the output registers a fragment program reads: the highest one + 1, 0 if none */
+static unsigned apple_fs_pixout_read_regs(pco_shader *shader)
+{
+   unsigned n = 0;
+   pco_foreach_func_in_shader (f, shader) {
+      pco_foreach_block_in_func (blk, f) {
+         pco_foreach_igrp_in_block (g, blk) {
+            for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); i++)
+               if (pco_ref_is_reg(g->srcs.s[i]) && pco_ref_get_reg_class(g->srcs.s[i]) == PCO_REG_CLASS_PIXOUT)
+                  n = MAX2(n, pco_ref_get_reg_index(g->srcs.s[i]) + pco_ref_get_chans(g->srcs.s[i]));
+            for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++) {
+               if (!g->instrs[p])
+                  continue;
+               pco_foreach_instr_src (ps, g->instrs[p])
+                  if (pco_ref_is_reg(*ps) && pco_ref_get_reg_class(*ps) == PCO_REG_CLASS_PIXOUT)
+                     n = MAX2(n, pco_ref_get_reg_index(*ps) + pco_ref_get_chans(*ps));
+            }
+         }
+      }
+   }
+   return n;
+}
+
 /*
  * The pixel outputs of a fragment program: whether it writes any colour, the
  * emit word covering the output registers written (9.67: iOS emits 1 register
@@ -1393,6 +1445,26 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
       }
    }
    e->fs_noout = !npo;
+   /*
+    * 2026-12-23: the tile load takes the emit's register count: every output register the program reads, and for a
+    * program without colour writes (it stores the tile back) every register of the render's targets. Was two: the
+    * third and fourth R32 target read as input attachments gave wrong values (Vulkan dynamic_rendering local_read
+    * depth_mapping_stencil_not). G4P_NOLDCOUNT=1: two (old).
+    */
+   if (!g4p_opt(NOLDCOUNT)) {
+      unsigned need = apple_fs_pixout_read_regs(shader);
+      if (e->fs_noout && !shader->is_internal) {
+         const enum pipe_format *of = &shader->data.fs.output_formats[FRAG_RESULT_DATA0];
+         const bool pack8 = pvr_apple_mrt_pack8_slots(of);
+         unsigned regs = 0;
+         for (unsigned i = 0; i < 4; i++)
+            if (of[i] != PIPE_FORMAT_NONE && !(shader->data.fs.output_tile_buffers & BITFIELD_BIT(i)))
+               regs += pack8 && pvr_apple_mrt_pack8_fmt(of[i]) ? 1 : pvr_apple_mrt_regs_pipe(of[i]);
+         need = MAX2(need, regs);
+      }
+      if (need > 2 && need <= pvr_apple_out_regs_max())
+         npo = MAX2(npo, need);
+   }
    /* 2026-12-18: past four the emit covers every register written (iOS: out.6 / out.7, cap1218 d18-mrt-mix4-*) */
    npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : npo <= 4 ? 4 : npo;
    /*
@@ -1488,28 +1560,6 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
    if (g4p_opt(FSEMITN))
       npo = (unsigned)atoi(g4p_opt(FSEMITN)) & 0xf;
    e->emit_word = (uint16_t)(npo << 12 | 0x11c);
-}
-
-/* whether a fragment program reads its pixel outputs (blending, colour masks, framebuffer fetch) */
-static bool apple_fs_reads_pixout(pco_shader *shader)
-{
-   pco_foreach_func_in_shader (f, shader) {
-      pco_foreach_block_in_func (blk, f) {
-         pco_foreach_igrp_in_block (g, blk) {
-            for (unsigned i = 0; i < ARRAY_SIZE(g->srcs.s); i++)
-               if (pco_ref_is_reg(g->srcs.s[i]) && pco_ref_get_reg_class(g->srcs.s[i]) == PCO_REG_CLASS_PIXOUT)
-                  return true;
-            for (unsigned p = 0; p < ARRAY_SIZE(g->instrs); p++) {
-               if (!g->instrs[p])
-                  continue;
-               pco_foreach_instr_src (ps, g->instrs[p])
-                  if (pco_ref_is_reg(*ps) && pco_ref_get_reg_class(*ps) == PCO_REG_CLASS_PIXOUT)
-                     return true;
-            }
-         }
-      }
-   }
-   return false;
 }
 
 /*
@@ -1682,6 +1732,12 @@ static void apple_fragment_layout(struct apple_enc *e, pco_shader *shader)
                         BITFIELD_BIT(l - FRAG_RESULT_DATA0)))
          fs_base = MAX2(fs_base, o->start + o->count);
    }
+   /*
+    * 2026-12-23: and after those the tile load fills for a program that reads them (they are the same registers r0..:
+    * temporaries overwrote the third and fourth target's values, read as input attachments)
+    */
+   if (!g4p_opt(NOLDCOUNT) && apple_fs_pixout_read_regs(shader))
+      fs_base = MAX2(fs_base, (unsigned)e->emit_word >> 12);
    fs_base = MIN2(fs_base, FS_TEMPS);
    if (g4p_opt(FSBASE8))
       fs_base = FS_TEMPS;
@@ -1729,7 +1785,7 @@ static void apple_fragment_layout(struct apple_enc *e, pco_shader *shader)
    }
 }
 
-static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1);
+static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool force_mem, bool *past_regs);
 
 /*
  * the shader's immediates (apple_imm_stash) readable as constant registers while it is encoded.
@@ -1747,7 +1803,7 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
       char refusal[sizeof(pco_apple_refusal)];
       memcpy(refusal, pco_apple_refusal, sizeof(refusal));
       pco_apple_refusal[0] = 0;
-      if (!encode_ir_apple(ctx, shader, true)) {
+      if (!encode_ir_apple(ctx, shader, true, false, NULL)) {
          done = true;
          memcpy(pco_apple_refusal, refusal, sizeof(refusal));
       } else {
@@ -1765,13 +1821,32 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
     */
    if (shader->stage == MESA_SHADER_COMPUTE && g4p_csbank1() && !pco_apple_no_b1 && shader->data.common.apple_stub)
       shader->data.common.apple_b1_refused = true;
-   if (!done)
-      encode_ir_apple(ctx, shader, false);
+   if (!done) {
+      /*
+       * 2026-12-23: the homes fitted below r127, a register borrowed for a group and saved above them did not (86 homes
+       * from r42: r128; GLES3.1 opaque_type_indexing tessellation_control.sampler2darrayshadow). Known only once
+       * encoded: a compute program is then encoded again with the homes past the ceiling in memory.
+       * G4P_NOMEMRETRY=1: refused.
+       */
+      const pco_data saved = shader->data;
+      char refusal[sizeof(pco_apple_refusal)];
+      memcpy(refusal, pco_apple_refusal, sizeof(refusal));
+      bool past_regs = false;
+      if (encode_ir_apple(ctx, shader, false, false, g4p_opt(NOMEMRETRY) ? NULL : &past_regs) && past_regs) {
+         shader->data = saved;
+         memcpy(pco_apple_refusal, refusal, sizeof(refusal));
+         util_dynarray_clear(&shader->binary);
+         encode_ir_apple(ctx, shader, false, true, NULL);
+      }
+   }
    pco_apple_imm_shader = prev;
 }
 
-/* false: encoded; true: refused (the stand-in written) */
-static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
+/*
+ * false: encoded; true: refused (the stand-in written). @force_mem: compute homes past the register ceiling in memory
+ * even if they fit; @past_regs: set (and nothing logged) when the refusal was registers past r127 and memory homes may avoid it.
+ */
+static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool force_mem, bool *past_regs)
 {
    struct apple_enc e = { .buf = &shader->binary,
                           .shader = shader,
@@ -1788,12 +1863,12 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
       goto stand_in;
    }
    regs_count(shader, &e.nvtx, &e.nscratch);
-   /* vertex inputs past PCO_APPLE_VIN_KEEP move above r31 (the prologue below);
+   /* vertex inputs past pco_apple_vin_keep move above r31 (the prologue below);
     * the temporaries start after the kept */
-   if (shader->stage == MESA_SHADER_VERTEX && e.nvtx > PCO_APPLE_VIN_KEEP) {
+   if (shader->stage == MESA_SHADER_VERTEX && e.nvtx > pco_apple_vin_keep) {
       e.vin_total = e.nvtx;
-      e.nscratch = PCO_APPLE_VIN_KEEP + (e.nscratch - e.nvtx);
-      e.nvtx = PCO_APPLE_VIN_KEEP;
+      e.nscratch = pco_apple_vin_keep + (e.nscratch - e.nvtx);
+      e.nvtx = pco_apple_vin_keep;
    }
    apple_pixel_outputs(&e, shader);
    e.home_skip = g4p_opt(HOMESKIP) ? atoi(g4p_opt(HOMESKIP)) : 0;
@@ -1811,7 +1886,7 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
    bool mem_homes = false;
    const bool mem_ok = e.cs && !g4p_opt(NOMEMHOMES) && !g4p_opt(NOHOMEREUSE);
    if (shader->data.common.spilled_temps && !g4p_opt(NOHOMEREUSE)) {
-      if (mem_ok && (g4p_opt(MEMHOMECAP) || pco_apple_tgbar_budget))
+      if (mem_ok && (force_mem || g4p_opt(MEMHOMECAP) || pco_apple_tgbar_budget))
          mem_homes = true; /* 2026-12-18: the barrier's budget mode: every home in memory */
       else if (!apple_map_homes(&e, shader, PCO_APPLE_MAX_HOMES, false)) {
          if (mem_ok)
@@ -1875,8 +1950,15 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
     * for a group are saved above the homes (apple_high_scratch: r32 + homes): those moved up too (GLES3.1 bitfield*
     * geometry: r31 saved in the live temporary r33, the emulation's compute job hung)
     */
-   if ((shader->data.common.spilled_temps || (e.cs && e.b1)) && e.grp_scratch + 10 > 32)
+   /* 2026-12-22: relocated vertex inputs start there as well, with or without homes */
+   if ((shader->data.common.spilled_temps || (e.cs && e.b1) || e.vin_total) && e.grp_scratch + 10 > 32)
       e.home_skip = MAX2(e.home_skip, e.grp_scratch + 10 - 32);
+   /*
+    * 2026-12-23: the homes fitted 96 registers, but not above the scratch (home_skip): the last ones were past r127
+    * (GLES3.1 opaque_type_indexing sampler2darrayshadow in evaluation shaders: "mbyp form")
+    */
+   if (mem_ok && !mem_homes && !e.b3homes && e.home_mapped && 32 + e.home_skip + e.nhomes > APPLE_NUM_TEMPS)
+      mem_homes = true;
    if (mem_homes) {
       /*
        * 2026-12-01: the home registers left above the scratch, less the two for
@@ -1952,15 +2034,15 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
                    (e.home_mapped ? e.nhomes
                                   : MIN2(shader->data.common.spilled_temps,
                                          PCO_APPLE_MAX_HOMES));
-      if (e.vin_home + e.vin_total - PCO_APPLE_VIN_KEEP > 128) {
+      if (e.vin_home + e.vin_total - pco_apple_vin_keep > 128) {
          mesa_loge("pco/apple: relocated vertex inputs past r127");
          e.failed = true;
       }
       e.max_temp =
-         MAX2(e.max_temp, e.vin_home + e.vin_total - PCO_APPLE_VIN_KEEP);
+         MAX2(e.max_temp, e.vin_home + e.vin_total - pco_apple_vin_keep);
       if (g4p_opt(REGDBG))
          mesa_loge("pco/apple: vertex inputs %u..%u relocated to r%u..",
-                   PCO_APPLE_VIN_KEEP,
+                   pco_apple_vin_keep,
                    e.vin_total - 1,
                    e.vin_home);
    }
@@ -2002,7 +2084,7 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
     * self_dep_* cases (a write to r0 right after the load spoils output 0: keeping r0 in a spare register around a
     * late load did the same). G4P_TILELDLATE=1: at the first read (old).
     */
-   if (e.fs && !g4p_opt(TILELDLATE) && apple_fs_reads_pixout(shader)) {
+   if (e.fs && !g4p_opt(TILELDLATE) && apple_fs_pixout_read_regs(shader)) {
       EMIT(&e,
            e.emit_word && !g4p_opt(TILELD2) ? (uint16_t)((e.emit_word & 0xf000) | 0x11c) : 0x211c,
            0x2900,
@@ -2051,19 +2133,19 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1)
        * vi12 instead of vi32). G4P_VINUP=1: upwards.
        */
       if (g4p_opt(VINUP)) {
-         for (unsigned i = PCO_APPLE_VIN_KEEP; e.vin_home && i < e.vin_total;
+         for (unsigned i = pco_apple_vin_keep; e.vin_home && i < e.vin_total;
               i++)
             apple_enc_alu2_wide(
                &e,
-               apple_reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP),
+               apple_reg_word(&e, e.vin_home + i - pco_apple_vin_keep),
                i,
                i,
                ALU_OR);
       } else {
-         for (unsigned i = e.vin_total; e.vin_home && i-- > PCO_APPLE_VIN_KEEP;)
+         for (unsigned i = e.vin_total; e.vin_home && i-- > pco_apple_vin_keep;)
             apple_enc_alu2_wide(
                &e,
-               apple_reg_word(&e, e.vin_home + i - PCO_APPLE_VIN_KEEP),
+               apple_reg_word(&e, e.vin_home + i - pco_apple_vin_keep),
                i,
                i,
                ALU_OR);
@@ -2200,6 +2282,20 @@ stand_in:
          e.failed = true;
          goto stand_in;
       }
+   }
+   /*
+    * 2026-12-23: more registers than the hardware has (92 homes from r36 plus a sample's saved registers: 131) hung the
+    * GPU (GLES3.1 opaque_type_indexing dynamically_uniform.geometry.sampler2dshadow): refused, the retries have fewer
+    * temporaries
+    */
+   if (e.max_temp > APPLE_NUM_TEMPS) {
+      if (past_regs && mem_ok && shader->data.common.spilled_temps && !e.mem_slots) {
+         *past_regs = true; /* not logged: encoded again */
+         e.failed = true;
+      } else {
+         apple_unsupported(&e, "registers past r127", e.max_temp);
+      }
+      goto stand_in;
    }
    /* the registers the program uses, for the USC allocation */
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);

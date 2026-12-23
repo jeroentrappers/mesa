@@ -33,7 +33,7 @@
 /* clang-format off */
 #define PVR_APPLE_OPTIONS(X)                                                                                         \
    /* --- compiler: register allocation and spilling (pco_ra.c) --- */                                               \
-   X(BATCHFILL, EXP, "fill a spill round's batch from nodes the allocator did not reach")                            \
+   X(BATCHFILL, EXP, "fill spill rounds from nodes not reached, from round n on")                            \
    X(FSGROW24, TUNE, "fragment programs grow to 24 registers at most")                                               \
    X(FSTEMPS, TUNE, "fragment programs' register budget (default 22)")                                               \
    X(TEMPS, TUNE, "every stage's register budget")                                                                   \
@@ -42,6 +42,11 @@
    X(NOHOMECAP, OFF, "keep spilling past the home index table instead of refusing")                                  \
    X(NOHOMECOMPACT, OFF, "no home index compaction: refuse when the table is full")                                  \
    X(NOLIVEHOMECAP, OFF, "vertex / fragment: keep spilling past 96 live homes")                                      \
+   X(NODISCNAN, OFF, "a program that discards and writes depth: NaN as the discarded depth (off: refused)")          \
+   X(NOIMGROBUST, OFF, "robustImageAccess is not offered (old)")                                                     \
+   X(NOLOADKEEP, OFF, "a subpass load program does not keep the outputs it does not write (old)")                    \
+   X(NOPASSSPLIT, OFF, "a render pass is not split where its depth / stencil becomes an input attachment (old)")     \
+   X(NOTILEREGS, OFF, "the tile is sized for the stored targets only, not every output register (old)")              \
    X(NOREMAT, OFF, "spilled constants go to homes instead of being made again before each use")                      \
    X(NOVECSPILL, OFF, "no vector spilling")                                                                          \
    X(POLY_NOVECSPILL, OFF, "no vector spilling in the geometry / tessellation emulation's compute programs")         \
@@ -63,7 +68,8 @@
    X(DYNDESCFS, EXP, "dynamically indexed descriptors: the select ladder in fragment programs only")                 \
    X(FLATFLOATALL, EXP, "split every flat float varying")                                                            \
    X(NOFMTLESSCSLOOP, OFF, "formatless images in compute loops keep pck.prog / the sample (refused)")                \
-   X(FMTLESSLDMEM, EXP, "every formatless image load takes the memory path")                                         \
+   X(NONARROWIMG, OFF, "no R8 / RG8 / R16 storage images (atomic and + or stores)")                                   \
+   X(NOFMTLESSLDMEM, OFF, "vertex / compute formatless image loads keep the sample (wrong colours; 1D from memory)")  \
    X(GATHERBORDERALL, EXP, "the border-aware gather in every shader")                                                \
    X(GPUXFER_NULLGUARD, DEBUG, "null-descriptor guards in the transfer programs too")                                \
    X(MEMVEC16, TUNE, "memory accesses of up to 16 words instead of 4")                                               \
@@ -158,6 +164,14 @@
    X(NOCLEAROUT8, OFF, "attachment clears: precompiled programs for output registers 0..3 only (old)")               \
    X(NOPOC8, OFF, "end of tile: tile registers by the stored targets, not the render's outputs (old)")                       \
    X(SPAN8000, OFF, "TA +0x454: always 0x8000, not the render's tile span (old, before 12-22)")                             \
+   X(NORGB32BUF, OFF, "no 96-bit (RGB32) uniform texel buffers (three R32 fetches), so no GL_OES_texture_buffer")          \
+   X(NOCFPAD, OFF, "spare coefficient set for odd varying sizes only (old; z + two flat values: garbage)")            \
+   X(NOBATCHFILL, OFF, "compute: spill rounds past the 256th not filled from unreached nodes (old)")          \
+   X(NOTESSPRESPLIT, OFF, "tessellated draws in many instance chunks: one compute job for all (old; over 10 s)")             \
+   X(POLYSCRATCHOWN, OFF, "emulation kernels: scratch memory of its own per dispatch (old)")                              \
+   X(NOB1HOMECAP, OFF, "bank-1 compute: allocate to the end although its homes cannot fit (old: twice the compile)")   \
+   X(NOLDCOUNT, OFF, "tile load of two registers in programs without colour writes (old)")                            \
+   X(NOVINRETRY, OFF, "refused vertex programs: no last retry with every vertex input above r31")                            \
    X(NOCUBESEAMCOLOR, OFF, "cube-face colour samples: the hardware's, filtered per face (no seamless edges; old)") \
    X(KEEPBIAS0, OFF, "2D views of 3D: force a 0 bias (the half-rate per-pixel bias form; old)")                              \
    X(NOUSCCACHE, OFF, "internal USC programs: compile every time (no cache; old)")                                           \
@@ -224,6 +238,7 @@
    X(NODEPTHFCONST, OFF, "a constant gl_FragDepth is refused")                                                       \
    X(NOHOMEREUSE, OFF, "no home register reuse by lifetime")                                                         \
    X(NOMEMHOMES, OFF, "no memory homes: compute programs past the home registers are refused")                       \
+   X(NOMEMRETRY, OFF, "compute programs past r127 by a borrowed register: refused, not encoded again with memory homes")   \
    X(PCKDELAY, EXP, "delay the pack's conversion")                                                                   \
    X(POOFF, EXP, "pixel outputs n registers further up")                                                             \
    X(REGDBG, DEBUG, "register layout of each program")                                                               \
@@ -274,6 +289,7 @@
    X(SHDBG, DEBUG, "each stage's shared-register count")                                                             \
    X(UBOSHPAD, EXP, "pad the fragment UBO shared registers")                                                         \
    /* --- Vulkan: features and formats --- */                                                                         \
+   X(NOFBFETCH, OFF, "no KHR_dynamic_rendering_local_read / EXT_rasterization_order_attachment_access")               \
    X(1D, EXP, "1D images as native 1D")                                                                              \
    X(3DRT8, EXP, "3D render targets RGBA8 only")                                                                     \
    X(F16, EXP, "shaderFloat16 (16-bit floats in 32 bits)")                                                           \
@@ -285,12 +301,13 @@
    X(MSTWIDDLE, EXP, "multisampled images twiddled")                                                                 \
    X(NOMSAA, OFF, "one sample only")                                                                                 \
    X(NOPOLYGS, OFF, "no geometry shaders through the poly emulation")                                                \
+   X(NOPOLYTESS, OFF, "no tessellation through the poly emulation")                                                  \
    X(POLYPIPE, EXP, "advertise geometry and tessellation for the poly emulation")                                    \
-   X(POLYTESS, EXP, "tessellation through the poly emulation")                                                       \
    X(VIEWDBG, DEBUG, "image view creation logged")                                                                   \
    X(TEXDBG, DEBUG, "texture state words as the iOS captures print them")                                         \
    /* --- Vulkan: command buffers, renders and transfers --- */                                                       \
    X(CPUXFER, DEBUG, "every copy / blit / clear on the CPU path (meaningful results on the drm-shim)")               \
+   X(CSROGUEFLUSH, OFF, "compute barriers run Mesa's flush kernel (Rogue code: leaks, hangs after ~70)")              \
    X(CSSDNONE, EXP, "compute without SD USC")                                                                        \
    X(CSTEMPS, EXP, "compute: n registers per instance")                                                              \
    X(FSLAYERVAR, EXP, "the layer as a flat varying in layered replay")                                               \

@@ -1419,6 +1419,19 @@ bool apple_enc_pack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    }
    if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) &&
        !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && igrp->hdr.rpt <= 1 &&
+       dst && rs > 31 && rs < 128 &&
+       !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE)) {
+      /* 2026-12-22: the rounding forms below too: a source above r31 copied (an array layer from a relocated vertex
+       * input: GLES31 opaque_type_indexing.sampler.dynamically_uniform.vertex.*2darray) */
+      const unsigned lsc = e->nscratch <= APPLE_MAX_REG ? apple_new_scratch(e) : apple_reload_scratch(e);
+      if (lsc != ~0U && lsc <= APPLE_MAX_REG && !e->failed) {
+         apple_enc_home_read(e, apple_reg_word(e, lsc), rs);
+         e->max_temp = MAX2(e->max_temp, MAX2(lsc, rs) + 1);
+         rs = lsc;
+      }
+   }
+   if ((fmt == PCO_PCK_FMT_U32 || fmt == PCO_PCK_FMT_S32) &&
+       !pco_instr_get_mod(instr, PCO_OP_MOD_ROUNDZERO) && igrp->hdr.rpt <= 1 &&
        dst && rs <= 31 && !pco_instr_get_mod(instr, PCO_OP_MOD_SCALE) &&
        e->nscratch + 1 <= APPLE_MAX_REG) {
       /* 9.69: rounding to nearest (array layers): floor(x + 0.5), then the

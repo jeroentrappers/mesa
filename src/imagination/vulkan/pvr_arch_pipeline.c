@@ -2068,11 +2068,14 @@ static void pvr_alloc_fs_varyings(pco_data *data, nir_shader *nir)
                      ROGUE_USC_COEFFICIENT_SET_SIZE);
 
    /*
-    * apple-g4p (9.59): an odd component count is iterated as a pair, which reads the next coefficient set: one
-    * set of room past the last one
+    * apple-g4p (9.59): a single coefficient set is iterated as a pair, which reads the next set: one set of room
+    * past the last one. Not only for odd component counts: flat values are iterated one by one, and gl_FragCoord.z
+    * + W + two flat values fill the 16-dword allocation unit exactly (the last value came out as garbage; Vulkan
+    * rasterization_order_attachment_access.format_*: endless loops). G4P_NOCFPAD=1: odd counts only (old).
     */
    nir_foreach_variable_with_modes (v, nir, nir_var_shader_in) {
-      if (glsl_get_components(v->type) % 2) {
+      if (glsl_get_components(v->type) % 2 ||
+          (data->fs.apple && !g4p_opt(NOCFPAD) && v->data.location >= VARYING_SLOT_VAR0)) {
          data->common.coeffs += ROGUE_USC_COEFFICIENT_SET_SIZE;
          break;
       }
@@ -2305,9 +2308,15 @@ static void pvr_init_fs_input_attachments(
    }
 }
 
+/*
+ * Dynamic rendering (VK_KHR_dynamic_rendering_local_read): the input attachment tables are indexed by the shader's
+ * InputAttachmentIndex, which VkRenderingInputAttachmentIndexInfo maps to colour attachments. An index no colour
+ * attachment has stays out of the tables: read from memory through its descriptor.
+ */
 static void
 pvr_init_fs_input_attachments_mrt(pco_data *data,
                                   const struct vk_render_pass_state *rp,
+                                  const struct vk_input_attachment_location_state *ial,
                                   const struct usc_mrt_setup *setup)
 {
    pco_fs_data *fs = &data->fs;
@@ -2318,10 +2327,15 @@ pvr_init_fs_input_attachments_mrt(pco_data *data,
       if (vk_format == VK_FORMAT_UNDEFINED)
          continue;
 
-      fs->ia_formats[u] = vk_format_to_pipe_format(vk_format);
-      assert(fs->ia_formats[u] != PIPE_FORMAT_NONE);
+      const unsigned idx = ial && u < ARRAY_SIZE(ial->color_map) ? ial->color_map[u] : u;
+      if (idx >= ARRAY_SIZE(fs->ia_formats))
+         continue;
+
+      fs->ia_formats[idx] = vk_format_to_pipe_format(vk_format);
+      assert(fs->ia_formats[idx] != PIPE_FORMAT_NONE);
+      fs->ia_color_att[idx] = u;
       if (has_stencil)
-         fs->ia_has_stencil |= BITFIELD_BIT(u);
+         fs->ia_has_stencil |= BITFIELD_BIT(idx);
 
       const struct usc_mrt_resource *mrt_resource = &setup->mrt_resources[u];
       bool tile_buffer = mrt_resource->type != USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
@@ -2329,13 +2343,50 @@ pvr_init_fs_input_attachments_mrt(pco_data *data,
       if (tile_buffer) {
          fs->num_tile_buffers =
             MAX2(fs->num_tile_buffers, mrt_resource->mem.tile_buffer + 1);
-         fs->ia_tile_buffers |= BITFIELD_BIT(u);
+         fs->ia_tile_buffers |= BITFIELD_BIT(idx);
       }
    }
 }
 
+/*
+ * Dynamic rendering: VkRenderingAttachmentLocationInfo maps colour attachments to shader output locations. The rest
+ * of the driver has location = attachment (blending, masks, formats, tile registers), so the outputs are renamed to
+ * the attachment they go to; outputs of no attachment are discarded.
+ */
+static void
+pvr_remap_fs_outputs(nir_shader *nir, const struct vk_color_attachment_location_state *cal)
+{
+   if (!cal || vk_color_attachment_location_state_is_identity(cal))
+      return;
+
+   NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, true);
+
+   bool demoted = false;
+   nir_foreach_variable_with_modes_safe (var, nir, nir_var_shader_out) {
+      if (var->data.location < FRAG_RESULT_DATA0)
+         continue;
+
+      const unsigned loc = var->data.location - FRAG_RESULT_DATA0;
+      unsigned att;
+      for (att = 0; att < ARRAY_SIZE(cal->color_map) && cal->color_map[att] != loc; att++)
+         ;
+      if (att < ARRAY_SIZE(cal->color_map)) {
+         var->data.location = FRAG_RESULT_DATA0 + att;
+      } else {
+         var->data.mode = nir_var_shader_temp;
+         var->data.location = 0;
+         demoted = true;
+      }
+   }
+
+   if (demoted)
+      nir_fixup_deref_modes(nir);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
 static void pvr_init_fs_blend(pco_data *data,
-                              const struct vk_color_blend_state *cb)
+                              const struct vk_color_blend_state *cb,
+                              const struct vk_color_attachment_location_state *cal)
 {
    nir_lower_blend_options *blend_opts = &data->fs.blend_opts;
    if (!cb)
@@ -2377,6 +2428,9 @@ static void pvr_init_fs_blend(pco_data *data,
       }
 
       blend_opts->rt[u].colormask = rt->write_mask;
+      /* no output location maps to this attachment: it keeps its contents */
+      if (cal && u < ARRAY_SIZE(cal->color_map) && cal->color_map[u] == MESA_VK_ATTACHMENT_UNUSED)
+         blend_opts->rt[u].colormask = 0;
    }
 }
 
@@ -2420,8 +2474,11 @@ static void pvr_setup_fs_input_attachments_mrt(pco_data *data,
                                                struct usc_mrt_setup *setup)
 {
    pco_fs_data *fs = &data->fs;
-   for (unsigned u = 0; u < setup->num_render_targets; ++u) {
-      const struct usc_mrt_resource *mrt_resource = &setup->mrt_resources[u];
+   for (unsigned u = 0; u < ARRAY_SIZE(fs->ia_formats); ++u) {
+      if (fs->ia_formats[u] == PIPE_FORMAT_NONE)
+         continue;
+
+      const struct usc_mrt_resource *mrt_resource = &setup->mrt_resources[fs->ia_color_att[u]];
 
       bool tile_buffer = fs->ia_tile_buffers & BITFIELD_BIT(u);
 
@@ -2609,7 +2666,7 @@ static bool pvr_apple_set_texstate_low(const pco_data *data, const struct pvr_de
       const bool img = t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                        t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || t == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
                        t == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER || t == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-      for (unsigned e = 0; e < MAX2(sl->bindings[b].descriptor_count, 1) && (smp || img); e++) {
+      for (unsigned e = 0; e < MAX2(sl->bindings[b].descriptor_count * sl->bindings[b].planes, 1) && (smp || img); e++) {
          bool hs = !smp, hi = !img;
          for (unsigned u = 0; u < data->common.apple_smp_count && !hs; u++)
             hs = data->common.apple_smp[u].set == ds && data->common.apple_smp[u].binding == b &&
@@ -2760,7 +2817,7 @@ static void pvr_setup_descriptors(pco_data *data,
             .count =
                (layout_binding->stride * layout_binding->descriptor_count) /
                sizeof(uint32_t),
-            .stride = layout_binding->stride / sizeof(uint32_t),
+            .stride = layout_binding->stride / MAX2(layout_binding->planes, 1) / sizeof(uint32_t), /* no planes: an unused binding */
          };
       }
    }
@@ -2993,10 +3050,10 @@ pvr_preprocess_shader_data(pco_data *data,
          }
       } else {
          pvr_init_fs_outputs_mrt(data, state->rp, mrt_setup);
-         pvr_init_fs_input_attachments_mrt(data, state->rp, mrt_setup);
+         pvr_init_fs_input_attachments_mrt(data, state->rp, state->ial, mrt_setup);
       }
 
-      pvr_init_fs_blend(data, state->cb);
+      pvr_init_fs_blend(data, state->cb, pGraphicsCreateInfo->renderPass ? NULL : state->cal);
       pvr_init_fs_tile_buffers(data);
 
       data->fs.uses.alpha_to_coverage = false;
@@ -3106,7 +3163,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                   data->common.apple_img[u].set = set;
                   data->common.apple_img[u].binding = binding;
                   data->common.apple_img[u].elem = elem;
-                  data->common.apple_img[u].src_dw = (lb->offset + elem * lb->stride) / 4;
+                  data->common.apple_img[u].src_dw = (lb->offset + elem * (lb->stride / lb->planes)) / 4;
                   continue;
                }
                if (intr->intrinsic != nir_intrinsic_load_smp_state_pco)
@@ -3153,7 +3210,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                   continue;
                }
                const struct pvr_descriptor_set_layout_binding *lb = &sl->bindings[binding];
-               unsigned dw = (lb->offset + elem * lb->stride) / 4;
+               unsigned dw = (lb->offset + elem * (lb->stride / lb->planes)) / 4;
                if (lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                   dw += ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT;
                const unsigned u = data->common.apple_smp_count++;
@@ -3281,6 +3338,7 @@ static void pvr_early_init_shader_data(pco_data *data,
 
    data->common.robust_buffer_access =
       device->vk.enabled_features.robustBufferAccess;
+   data->common.robust_image_access = device->vk.enabled_features.robustImageAccess;
    /*
     * apple-g4p (2026-12-21): VK_EXT_pipeline_robustness. Zink asks for none in GL contexts that are not robust; the
     * bounds checks cost the glperf compute kernel 5 registers and ~40 instructions per store. The pipeline's
@@ -3318,6 +3376,8 @@ static void pvr_early_init_shader_data(pco_data *data,
          data->common.robust_buffer_access = robust && !g4p_opt(NOPIPEROBUST);
          if (g4p_opt(NOPIPEROBUST))	/* the old behaviour: the device feature decides */
             data->common.robust_buffer_access = dflt;
+         if (rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT)
+            data->common.robust_image_access = rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
       }
    }
 
@@ -4163,10 +4223,10 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
     * kernel's compile
     */
    static const char *const benign[] = {
-      "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
+      "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_NOPOLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB", "G4P_POLYSCRATCHOWN", "G4P_NOTESSPRESPLIT",
    };
    extern char **environ;
    const char *vars[256];
@@ -4702,6 +4762,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (result != VK_SUCCESS)
          goto err_free_build_context;
       pvr_lower_fp64(nir_shaders[stage]); /* apple-g4p (2026-12-06): shaderFloat64 in software */
+      if (stage == MESA_SHADER_FRAGMENT && !pCreateInfo->renderPass)
+         pvr_remap_fs_outputs(nir_shaders[stage], state->cal);
 
       if (apple_poly)
          continue;
@@ -4919,6 +4981,33 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
             goto err_free_build_context;
          }
          mesa_loge("g4p: stage %d compiled again with the control-flow pair borrowed: %s", stage,
+                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+      }
+      /*
+       * apple-g4p (2026-12-22): a vertex program short of low registers for its control flow: every vertex input moved
+       * above r31 at the start (else only those past the twelfth), first with the whole temporary budget. GLES31
+       * opaque_type_indexing.sampler.dynamically_uniform.vertex.* (9 inputs + 26 temporaries). G4P_NOVINRETRY=1: off.
+       */
+      for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+                             apple_cf_seen && stage == MESA_SHADER_VERTEX && cut <= 8u && !g4p_opt(NORETRY) &&
+                             !g4p_opt(NOVINRETRY);
+           cut += 4) {
+         pco_apple_temp_cut = cut;
+         const unsigned vin_keep = pco_apple_vin_keep;
+         pco_apple_vin_keep = 0;
+         ralloc_free(*pco);
+         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
+         if (*pco) {
+            pco_process_ir(pco_ctx, *pco);
+            pco_encode_ir(pco_ctx, *pco);
+         }
+         pco_apple_vin_keep = vin_keep;
+         pco_apple_temp_cut = 0;
+         if (!*pco) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto err_free_build_context;
+         }
+         mesa_loge("g4p: stage %d compiled again with the vertex inputs above r31, %u fewer temporaries: %s", stage, cut,
                    pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
       }
       /* apple-g4p (2026-12-11): refused with clamp-to-border emulations in the pipeline: the caller compiles it again

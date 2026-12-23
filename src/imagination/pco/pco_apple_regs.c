@@ -37,8 +37,8 @@ unsigned apple_hw_reg(struct apple_enc *e, pco_ref ref)
       if (e->cs) /* vi0: the local invocation index */
          return pco_ref_get_reg_index(ref) == 0 ? e->cs_lid : ~0U;
       /* relocated above r31 at program start */
-      if (e->vin_home && pco_ref_get_reg_index(ref) >= PCO_APPLE_VIN_KEEP)
-         return e->vin_home + pco_ref_get_reg_index(ref) - PCO_APPLE_VIN_KEEP;
+      if (e->vin_home && pco_ref_get_reg_index(ref) >= pco_apple_vin_keep)
+         return e->vin_home + pco_ref_get_reg_index(ref) - pco_apple_vin_keep;
       return pco_ref_get_reg_index(ref);
    case PCO_REG_CLASS_TEMP:
       /* a home above r31 (pco_ra's spills) */
@@ -161,7 +161,9 @@ unsigned apple_high_scratch(struct apple_enc *e)
       32 + e->home_skip +
       (e->b3homes ? 0 : e->home_mapped
           ? e->nhomes
-          : MIN2(e->shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES));
+          : MIN2(e->shader->data.common.spilled_temps, PCO_APPLE_MAX_HOMES)) +
+      /* 2026-12-22: above the relocated vertex inputs too (they follow the homes) */
+      (e->vin_home ? e->vin_total - pco_apple_vin_keep : 0);
    e->max_temp = MAX2(e->max_temp, h + 1);
    return h;
 }

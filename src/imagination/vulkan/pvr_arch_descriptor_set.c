@@ -173,6 +173,18 @@ write_image_sampler(const struct pvr_descriptor_set *set,
       }
    }
 
+   if (binding->planes > 1) {
+      /* apple-g4p: a multi-planar YCbCr sampler: one combined image sampler per plane (pvr_nir_lower_ycbcr.c) */
+      VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
+      struct pvr_combined_image_sampler_descriptor *plane_desc = desc_mapping;
+      for (unsigned p = 0; p < binding->planes; p++) {
+         if (image_view && image_view->apple_planes)
+            image_sampler_desc.image = image_view->apple_plane_state[MIN2(p, image_view->apple_planes - 1)];
+         memcpy(&plane_desc[p], &image_sampler_desc, sizeof(image_sampler_desc));
+      }
+      return;
+   }
+
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
 }
 
@@ -187,8 +199,9 @@ write_input_attachment(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
-   struct pvr_image_descriptor image_desc =
-      image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
+   struct pvr_image_descriptor image_desc = { 0 };
+   if (image_view)
+      image_desc = image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
 
    memcpy(desc_mapping, &image_desc, sizeof(image_desc));
 }

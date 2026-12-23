@@ -131,7 +131,8 @@ static bool lower_tex_deref_to_binding(nir_builder *b,
    }
 
    /* Pass along the access flags via the backend flags */
-   tex->backend_flags = var->data.access;
+   /* 2026-12-22: the view-kind query's flag kept (it was dropped: the query read the element count instead) */
+   tex->backend_flags = var->data.access | (tex->backend_flags & APPLE_TXSALPHA);
 
    nir_src_rewrite(&deref_src->src, elem);
    return true;
@@ -206,10 +207,14 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
              image_dim == GLSL_SAMPLER_DIM_SUBPASS_MS;
 
    if (ia) {
+      /* an array of input attachments: InputAttachmentIndex + element; undecorated (NIR_VARIABLE_NO_INDEX): in memory */
       unsigned ia_idx = var->data.index;
-      bool onchip = data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
+      if (ia_idx != NIR_VARIABLE_NO_INDEX && deref->deref_type == nir_deref_type_array && nir_src_is_const(deref->arr.index))
+         ia_idx += nir_src_as_uint(deref->arr.index);
+      const bool known = ia_idx < ARRAY_SIZE(data->fs.ia_formats);
+      bool onchip = known && data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
 
-      bool is_stencil = data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx);
+      bool is_stencil = known && (data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx));
       is_stencil &= glsl_get_sampler_result_type(glsl_without_array_or_matrix(
                        var->type)) != GLSL_TYPE_FLOAT;
       onchip &= !is_stencil;

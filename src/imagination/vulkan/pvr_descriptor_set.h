@@ -36,6 +36,8 @@ struct pvr_descriptor_set_layout_binding {
    unsigned offset; /** Offset within the descriptor set. */
    unsigned dynamic_buffer_idx;
    unsigned stride; /** Stride of each descriptor in this binding. */
+   /** apple-g4p: combined image samplers per descriptor: one per plane with a multi-planar YCbCr sampler, else 1. */
+   unsigned planes;
 };
 
 struct pvr_descriptor_set_layout {

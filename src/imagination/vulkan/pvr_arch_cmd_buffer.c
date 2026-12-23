@@ -1894,7 +1894,9 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
    struct pvr_apple_layer_job *lj = util_dynarray_begin(&sub_cmd->apple_layer_jobs);
 
    const unsigned pixel_output_width = pvr_get_pixel_output_width(hw_render, dev_info);
-   const struct pvr_load_op_state *load_op_state = hw_render->load_op_state;
+   const struct pvr_load_op_state *load_op_state = sub_cmd->apple_split_load && hw_render->apple_reload_state
+                                                       ? hw_render->apple_reload_state
+                                                       : hw_render->load_op_state;
 
    for (uint32_t layer = 0; layer < layers; layer++) {
       struct pvr_apple_layer_job *l = &lj[layer];
@@ -2150,7 +2152,9 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       assert(!job->view_state.view_index);
       job->view_state.force_pds_bgnd_reg_values_zero = true;
    } else if (hw_render->load_op_state) {
-      const struct pvr_load_op_state *load_op_state = hw_render->load_op_state;
+      const struct pvr_load_op_state *load_op_state = sub_cmd->apple_split_load && hw_render->apple_reload_state
+                                                          ? hw_render->apple_reload_state
+                                                          : hw_render->load_op_state;
 
       /* We always have at least 1 bit set in the view_mask */
       assert(load_op_state->load_op_count);
@@ -2172,8 +2176,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          job->apple_load_temps = load_op_state->load_ops[0].temps_count;
       }
 
-      job->enable_bg_tag = render_pass_info->enable_bg_tag;
-      job->process_empty_tiles = render_pass_info->process_empty_tiles;
+      job->enable_bg_tag = render_pass_info->enable_bg_tag || sub_cmd->apple_split_load;
+      job->process_empty_tiles = render_pass_info->process_empty_tiles || sub_cmd->apple_split_load;
    }
 
    if (!hw_render->requires_frag_pr) {
@@ -2290,7 +2294,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          job->ds.memlayout = ds_image->memlayout;
 
          if (job->has_depth_attachment) {
-            if (hw_render->depth_store || sub_cmd->barrier_store) {
+            if (hw_render->depth_store || sub_cmd->barrier_store || sub_cmd->apple_split_store) {
                const bool depth_init_is_clear = hw_render->depth_init ==
                                                 VK_ATTACHMENT_LOAD_OP_CLEAR;
 
@@ -2309,12 +2313,12 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                enum pvr_depth_stencil_usage depth_usage = sub_cmd->depth_usage;
                d_load = (depth_usage != PVR_DEPTH_STENCIL_USAGE_NEVER);
             } else {
-               d_load = sub_cmd->barrier_load;
+               d_load = sub_cmd->barrier_load || sub_cmd->apple_split_load;
             }
          }
 
          if (job->has_stencil_attachment) {
-            if (hw_render->stencil_store || sub_cmd->barrier_store) {
+            if (hw_render->stencil_store || sub_cmd->barrier_store || sub_cmd->apple_split_store) {
                const bool stencil_init_is_clear = hw_render->stencil_init ==
                                                   VK_ATTACHMENT_LOAD_OP_CLEAR;
 
@@ -2334,7 +2338,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                   sub_cmd->stencil_usage;
                s_load = (stencil_usage != PVR_DEPTH_STENCIL_USAGE_NEVER);
             } else {
-               s_load = sub_cmd->barrier_load;
+               s_load = sub_cmd->barrier_load || sub_cmd->apple_split_load;
             }
          }
 
@@ -2663,6 +2667,14 @@ pvr_compute_generate_idfwdf(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_physical_device *pdevice = cmd_buffer->device->pdevice;
    struct pvr_csb *csb = &sub_cmd->control_stream;
    const struct pvr_pds_upload *program;
+
+   /*
+    * apple-g4p (2026-12-23): not on the A8. Its USC program is precompiled Rogue code (usclib cs_idfwdf_common): the A8
+    * ran it as garbage at every compute barrier, and each run leaked something until a firmware reboot: the ~70th hung
+    * ("compute job did not finish", CTS image.load_store *_single_layer). The fence after it orders the dispatches.
+    */
+   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(CSROGUEFLUSH))
+      return;
 
    if (PVR_NEED_SW_COMPUTE_PDS_BARRIER(&pdevice->dev_info) &&
        *is_sw_barrier_required) {
@@ -5445,6 +5457,25 @@ static inline uint64_t pvr_render_pass_info_get_scratch_buffer_size(
       info->rstate->height);
 }
 
+/*
+ * apple-g4p (2026-12-23): whether the depth / stencil attachment of a dynamic rendering can be read as an input
+ * attachment in it (VK_KHR_dynamic_rendering_local_read): barriers may then split it (pvr_apple_split_rendering)
+ */
+static bool pvr_apple_ds_local_read(const struct pvr_device *device, const VkRenderingInfo *info)
+{
+   if (!device->ws->features.apple_usc || !device->vk.enabled_features.dynamicRenderingLocalRead)
+      return false;
+   const VkRenderingAttachmentInfo *const ds[2] = { info->pDepthAttachment, info->pStencilAttachment };
+   for (unsigned i = 0; i < ARRAY_SIZE(ds); i++) {
+      if (!ds[i] || ds[i]->imageView == VK_NULL_HANDLE)
+         continue;
+      VK_FROM_HANDLE(pvr_image_view, v, ds[i]->imageView);
+      if (v->vk.image->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)
+         return true;
+   }
+   return false;
+}
+
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                      const VkRenderingInfo *pRenderingInfo)
 {
@@ -5532,14 +5563,16 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
     */
    VkRenderingInfo apple_sr_info;
    VkRenderingAttachmentInfo apple_sr_color[PVR_MAX_COLOR_ATTACHMENTS], apple_sr_depth, apple_sr_stencil;
-   if (device->ws->features.apple_usc && (suspend || resume) && !g4p_opt(NORESUMELOAD) &&
+   /* a barrier may split it later: everything stored */
+   const bool may_split = pvr_apple_ds_local_read(device, pRenderingInfo);
+   if (device->ws->features.apple_usc && (suspend || resume || may_split) && !g4p_opt(NORESUMELOAD) &&
        pRenderingInfo->colorAttachmentCount <= PVR_MAX_COLOR_ATTACHMENTS) {
       apple_sr_info = *pRenderingInfo;
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
          apple_sr_color[i] = pRenderingInfo->pColorAttachments[i];
          if (resume)
             apple_sr_color[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-         if (suspend)
+         if (suspend || may_split)
             apple_sr_color[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
       }
       apple_sr_info.pColorAttachments = apple_sr_color;
@@ -5547,7 +5580,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          apple_sr_depth = *pRenderingInfo->pDepthAttachment;
          if (resume)
             apple_sr_depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-         if (suspend)
+         if (suspend || may_split)
             apple_sr_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
          apple_sr_info.pDepthAttachment = &apple_sr_depth;
       }
@@ -5555,7 +5588,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          apple_sr_stencil = *pRenderingInfo->pStencilAttachment;
          if (resume)
             apple_sr_stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-         if (suspend)
+         if (suspend || may_split)
             apple_sr_stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
          apple_sr_info.pStencilAttachment = &apple_sr_stencil;
       }
@@ -6785,18 +6818,31 @@ static VkResult pvr_setup_descriptor_mappings(
                   mesa_loge("apple-g4p: compute spill buffer %" PRIu64 " groups x %u bytes (%u registers a thread)", groups,
                             data->common.apple_spill_group_bytes, data->common.temps);
             }
-            struct pvr_suballoc_bo *spill_buffer_bo;
-            result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                        NULL,
-                                                        total_spill_mem_size,
-                                                        &spill_buffer_bo);
+            struct pvr_cmd_buffer_state *const cb_state = &cmd_buffer->state;
+            const bool poly_spill = stage == PVR_STAGE_ALLOCATION_COMPUTE && cb_state->apple_poly_dispatch;
+            uint64_t spill_addr;
+            if (poly_spill && cb_state->apple_poly_spill_B >= total_spill_mem_size) {
+               spill_addr = cb_state->apple_poly_spill;
+            } else {
+               struct pvr_suballoc_bo *spill_buffer_bo;
+               result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                           NULL,
+                                                           total_spill_mem_size,
+                                                           &spill_buffer_bo);
 
-            if (result != VK_SUCCESS)
-               return result;
+               if (result != VK_SUCCESS)
+                  return result;
+
+               spill_addr = spill_buffer_bo->dev_addr.addr;
+               if (poly_spill) {
+                  cb_state->apple_poly_spill = spill_addr;
+                  cb_state->apple_poly_spill_B = total_spill_mem_size;
+               }
+            }
 
             uint32_t spill_info[3] = {
-               [0] = spill_buffer_bo->dev_addr.addr & 0xffffffff,
-               [1] = spill_buffer_bo->dev_addr.addr >> 32,
+               [0] = spill_addr & 0xffffffff,
+               [1] = spill_addr >> 32,
                [2] = spill_block_size,
             };
 
@@ -7921,7 +7967,8 @@ static void pvr_cmd_dispatch_into(
    }
    if (cs_data->common.apple_spill_group_bytes) {
       sub_cmd->apple_long_job = true;
-      state->apple_cs_groups = (uint64_t)workgroup_size[0] * workgroup_size[1] * workgroup_size[2];
+      state->apple_cs_groups = MAX2((uint64_t)workgroup_size[0] * workgroup_size[1] * workgroup_size[2],
+                                    state->apple_cs_min_groups);
       state->dirty.compute_desc_dirty = true;
    }
    if (state->dirty.compute_desc_dirty ||
@@ -10936,6 +10983,7 @@ static void pvr_apple_poly_dispatch(struct pvr_cmd_buffer *cmd_buffer,
    pvr_apple_poly_dispatch_patched(cmd_buffer, pre, cp, pc, grid, NULL);
 }
 
+#define PVR_APPLE_POLY_PATCHED_SPILL_BYTES (16u << 20)
 /* @grid_src (CPU view, NULL: none): the grid the GPU writes, patched in at submission (struct pvr_apple_grid_patch) */
 static void pvr_apple_poly_dispatch_patched(struct pvr_cmd_buffer *cmd_buffer,
                                             struct pvr_sub_cmd *pre,
@@ -10970,7 +11018,19 @@ static void pvr_apple_poly_dispatch_patched(struct pvr_cmd_buffer *cmd_buffer,
     */
    pvr_arch_compute_generate_fence(cmd_buffer, &pre->compute, false);
    pre->compute.apple_last_kernel3 = NULL;
+   /*
+    * 2026-12-23: a program that spills addresses its spill buffer by workgroup, and @grid is a placeholder here: the
+    * buffer is sized for a fixed capacity, and the patched grid is held to it (it was sized for the placeholder's one
+    * workgroup: the others wrote past it)
+    */
+   const uint32_t spill_bytes = cp->cs_data.common.apple_spill_group_bytes;
+   const uint32_t max_groups =
+      grid_src && spill_bytes ? MAX2(PVR_APPLE_POLY_PATCHED_SPILL_BYTES / spill_bytes, 1u) : UINT32_MAX;
+   state->apple_cs_min_groups = grid_src && spill_bytes ? max_groups : 0;
+   state->apple_poly_dispatch = true;
    pvr_cmd_dispatch_into(cmd_buffer, &pre->compute, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, grid);
+   state->apple_poly_dispatch = false;
+   state->apple_cs_min_groups = 0;
    if (grid_src && pre->compute.apple_last_kernel3) {
       const struct pvr_push_constants *up = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
       struct pvr_winsys *ws = cmd_buffer->device->ws;
@@ -10982,6 +11042,7 @@ static void pvr_apple_poly_dispatch_patched(struct pvr_cmd_buffer *cmd_buffer,
          .kernel3 = pre->compute.apple_last_kernel3,
          .num_wgs = m && avail >= PVR_APPLE_NUM_WGS_OFFSET + 12 ? m + PVR_APPLE_NUM_WGS_OFFSET / 4 : NULL,
          .src = grid_src,
+         .max_groups = max_groups,
       };
       if (cp->cs_data.common.apple_num_wgs && !gp.num_wgs)
          mesa_logw_once("apple-g4p: a patched dispatch's workgroup count push constants were not found");
@@ -11249,9 +11310,21 @@ static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, st
    struct pvr_push_constants pc = { 0 };
    update_push_constants(&pc, 0, args_B, args);
    if (ki.scratch_B) {
-      const uint64_t scratch = pvr_apple_poly_alloc(cmd_buffer, (uint64_t)ki.scratch_B * groups);
-      if (!scratch)
-         return false;
+      /*
+       * 2026-12-23: one per command buffer, not per dispatch: tess_quad takes 160 + 400 bytes a patch, so 33 draws of
+       * 16383 patches ran out of GPU memory (tessellation.misc_draw.tess_factor_barrier_bug). G4P_POLYSCRATCHOWN=1:
+       * per dispatch (old).
+       */
+      struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+      const uint64_t need = (uint64_t)ki.scratch_B * groups;
+      uint64_t scratch = state->apple_poly_scratch;
+      if (!scratch || state->apple_poly_scratch_B < need || g4p_opt(POLYSCRATCHOWN)) {
+         scratch = pvr_apple_poly_alloc(cmd_buffer, need);
+         if (!scratch)
+            return false;
+         state->apple_poly_scratch = scratch;
+         state->apple_poly_scratch_B = need;
+      }
       update_push_constants(&pc, ki.scratch_pc, 8, &scratch);
    }
    /*
@@ -11259,8 +11332,13 @@ static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, st
     * Batches of 4 were the workaround for the quad tessellator storing near address 0 with 8+ workgroups; the cause
     * was the missing fence between the emulation's dispatches (pvr_apple_poly_dispatch_patched), so one dispatch
     * again. G4P_TESSBATCH=k: batches of k (test).
+    * 2026-12-23: a kernel that spills in batches its spill buffer holds (tess_quad: 17 KB a workgroup, past the spill
+    * cap from 3943 patches: the draw was lost).
     */
-   const uint32_t batch = g4p_opt(TESSBATCH) ? (uint32_t)atoi(g4p_opt(TESSBATCH)) : 0u;
+   const uint32_t spill_bytes = cp->cs_data.common.apple_spill_group_bytes;
+   const uint32_t batch = g4p_opt(TESSBATCH) ? (uint32_t)atoi(g4p_opt(TESSBATCH))
+                          : spill_bytes      ? MAX2(PVR_APPLE_POLY_PATCHED_SPILL_BYTES / spill_bytes, 1u)
+                                             : 0u;
    if (ki.group_base_pc && batch && groups > batch) {
       const uint32_t k = batch;
       for (uint32_t g = 0; g < groups; g += k) {
@@ -11314,12 +11392,133 @@ static void pvr_apple_tessgs_fixup_fn(const struct pvr_apple_tessgs_fixup *f)
    }
    poly_vertex_params_set_draw(vp, n, 1);
    gp->draw.first_index = 0;
+   if (f->rec) {
+      struct pvr_apple_xfb_rec *r = f->rec;
+      const uint64_t total = (uint64_t)gp->input_primitives * f->xfb_prims;
+      uint64_t fit = f->xfb ? total : 0;
+      for (unsigned b = 0; f->xfb && b < 4; b++) {
+         if (!f->xfb_stride[b])
+            continue;
+         const uint64_t before = r->prev_xfb ? r->prev_xfb->written[b] : 0;
+         const uint64_t room = f->xfb_room[b] > before ? f->xfb_room[b] - before : 0;
+         fit = MIN2(fit, room / ((uint64_t)f->xfb_vpp * f->xfb_stride[b]));
+      }
+      for (unsigned b = 0; f->xfb && b < 4; b++) {
+         const uint64_t before = r->prev_xfb ? r->prev_xfb->written[b] : 0;
+         gp->xfb_base[b] = f->xfb_stride[b] ? f->xfb_addr[b] + before : 0;
+         r->written[b] = before + fit * f->xfb_vpp * f->xfb_stride[b];
+      }
+      gp->xfb_verts[0] = (uint32_t)MIN2(fit * f->xfb_vpp, UINT32_MAX);
+      r->prims = fit;
+      r->needed = f->xfb ? total : 0;
+      r->gen = total;
+      if (fit < r->needed)
+         mesa_logw_once("apple-g4p: transform feedback overflow: primitives past the buffer end are not captured");
+   }
    /* no instances: no vertices either (the instance word's count - 1 clamps at one instance) */
    if (!gp->draw.instance_count)
       gp->draw.index_count = 0;
    if (g4p_opt(POLYDBG))
       mesa_loge("g4p poly tess+gs: %u indices -> %u input primitives, %u rast indices x %u", n, gp->input_primitives,
                 gp->draw.index_count, gp->draw.instance_count);
+}
+
+/*
+ * apple-g4p (2026-12-05): a GS writing gl_ViewportIndex with several viewports: the A8's TA takes no viewport target
+ * from the vertex (declaring one breaks its vertex layout), so the rast draw runs once per viewport, that viewport
+ * and its scissor as the only ones, and the rast VS culls the primitives of the others (PVR_POLY_PC_VIEWPORT)
+ */
+struct pvr_apple_poly_viewports {
+   uint32_t count; /* draws to make; 1: the application's viewports are left alone */
+   uint32_t vp_count, sc_count;
+   VkViewport vp[16];
+   VkRect2D sc[16];
+};
+
+static void pvr_apple_poly_viewports_save(const struct vk_dynamic_graphics_state *dyn,
+                                          const struct pvr_apple_poly_pipeline *p, struct pvr_apple_poly_viewports *s)
+{
+   s->count = p->rast_viewport ? CLAMP(MIN2(dyn->vp.viewport_count, dyn->vp.scissor_count), 1u, 16u) : 1u;
+   s->vp_count = dyn->vp.viewport_count;
+   s->sc_count = dyn->vp.scissor_count;
+   for (uint32_t v = 0; v < s->count; v++) {
+      s->vp[v] = dyn->vp.viewports[v];
+      s->sc[v] = dyn->vp.scissors[v];
+   }
+}
+
+static void pvr_apple_poly_viewports_dirty(struct vk_dynamic_graphics_state *dyn)
+{
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
+}
+
+/* viewport @v as the only one */
+static void pvr_apple_poly_viewports_select(struct vk_dynamic_graphics_state *dyn,
+                                            const struct pvr_apple_poly_viewports *s, uint32_t v)
+{
+   if (s->count <= 1)
+      return;
+   dyn->vp.viewports[0] = s->vp[v];
+   dyn->vp.scissors[0] = s->sc[v];
+   dyn->vp.viewport_count = 1;
+   dyn->vp.scissor_count = 1;
+   pvr_apple_poly_viewports_dirty(dyn);
+}
+
+static void pvr_apple_poly_viewports_restore(struct vk_dynamic_graphics_state *dyn,
+                                             const struct pvr_apple_poly_viewports *s)
+{
+   if (s->count <= 1)
+      return;
+   for (uint32_t v = 0; v < s->count; v++) {
+      dyn->vp.viewports[v] = s->vp[v];
+      dyn->vp.scissors[v] = s->sc[v];
+   }
+   dyn->vp.viewport_count = s->vp_count;
+   dyn->vp.scissor_count = s->sc_count;
+   pvr_apple_poly_viewports_dirty(dyn);
+}
+
+/*
+ * A validated rasterisation draw of a pipeline whose geometry shader writes gl_Layer: its push constants' layer words
+ * are set to each layer before that layer's render is submitted (pvr_apple_layer_jobs_init)
+ */
+static void pvr_apple_poly_mark_layered(struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_push_constants *vpc = &cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
+   struct pvr_sub_cmd_gfx *gsub = &cmd_buffer->state.current_sub_cmd->gfx;
+   if (vpc->apple_map && vpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
+      uint32_t *w = (uint32_t *)((uint8_t *)vpc->apple_map + PVR_POLY_PC_LAYER);
+      util_dynarray_append(&gsub->apple_layer_words, w);
+      gsub->apple_layered_draws++;
+   }
+   const struct pvr_push_constants *fpc = &cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_FRAGMENT];
+   if (!g4p_opt(FSLAYERVAR) && fpc->apple_map && fpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
+      uint32_t *w = (uint32_t *)((uint8_t *)fpc->apple_map + PVR_POLY_PC_LAYER);
+      util_dynarray_append(&gsub->apple_layer_words, w);
+   }
+}
+
+/*
+ * apple-g4p (2026-12-23): a tessellated draw's record (struct pvr_apple_xfb_rec), when it captures (@xfb) or a
+ * primitives generated query is active; else NULL
+ */
+static struct pvr_apple_xfb_rec *pvr_apple_xfb_rec_add(struct pvr_cmd_buffer *cmd_buffer, bool xfb)
+{
+   struct pvr_cmd_buffer_xfb_state *xs = &cmd_buffer->state.xfb_state;
+   struct pvr_apple_xfb_rec init = { .prev = xs->apple_rec, .prev_xfb = xfb ? xs->apple_rec_xfb : NULL };
+   struct pvr_suballoc_bo *bo;
+
+   if ((!xfb && !xs->apple_gen_pool) ||
+       pvr_arch_cmd_buffer_upload_general(cmd_buffer, &init, sizeof(init), &bo) != VK_SUCCESS)
+      return NULL;
+   xs->apple_rec = pvr_bo_suballoc_get_map_addr(bo);
+   if (xfb)
+      xs->apple_rec_xfb = xs->apple_rec;
+   return xs->apple_rec;
 }
 
 static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_apple_poly_pipeline *p,
@@ -11332,8 +11531,10 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
    struct pvr_sub_cmd *pre2 = NULL;
    VkResult result;
 
-   if (state->xfb_state.apple_active && p->xfb)
-      mesa_logw_once("apple-g4p: transform feedback of a GS after tessellation is not captured yet");
+   const bool xfb = state->xfb_state.apple_active && p->xfb && p->xfb_static_prims >= 0;
+   if (state->xfb_state.apple_active && p->xfb && !xfb)
+      mesa_logw_once("apple-g4p: transform feedback of a geometry shader whose output count is not known at compile "
+                     "time is not captured yet");
    if (pvr_apple_poly_pre2(cmd_buffer, &pre2) != VK_SUCCESS || !pre2)
       return;
 
@@ -11377,7 +11578,7 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
       return;
    struct poly_vertex_params *tvp_map = pvr_bo_suballoc_get_map_addr(tvp_bo);
    struct poly_geometry_params *gp_map = pvr_bo_suballoc_get_map_addr(gp_bo);
-   const struct pvr_apple_tessgs_fixup fx = {
+   struct pvr_apple_tessgs_fixup fx = {
       .fn = pvr_apple_tessgs_fixup_fn,
       .out_draws = out_draws,
       .tvp = tvp_map,
@@ -11388,7 +11589,23 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
       .gs_in = gs_in,
       .shape = shape,
       .max_indices = p->gs_max_indices,
+      .rec = pvr_apple_xfb_rec_add(cmd_buffer, xfb),
+      .xfb_vpp = p->xfb_vpp,
+      .xfb_prims = p->xfb && p->xfb_static_prims >= 0 ? p->xfb_static_prims : 1,
+      .xfb = xfb,
    };
+   for (unsigned b = 0; xfb && b < 4; b++) {
+      const struct pvr_xfb_binding *bd = &state->xfb_state.bindings[b];
+      if (!(p->xfb_buffers & (1u << b)))
+         continue;
+      const uint64_t cap = bd->buffer_addr.addr && bd->buffer_limit.addr > bd->buffer_addr.addr
+                              ? bd->buffer_limit.addr - bd->buffer_addr.addr
+                              : 0;
+      const uint64_t used = state->xfb_state.apple_written[b];
+      fx.xfb_stride[b] = p->xfb_stride[b];
+      fx.xfb_addr[b] = bd->buffer_addr.addr + used;
+      fx.xfb_room[b] = cap > used ? cap - used : 0;
+   }
    util_dynarray_append(&pre2->compute.apple_tessgs_fixups, fx);
 
    /* the block for the TES, the GS and the rast VS: their parameters, the tessellator's output topology */
@@ -11428,39 +11645,54 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
    const VkIndexType saved_itype = state->index_buffer_binding.type;
    const struct pvr_cmd_buffer_draw_state draw_state = { .draw_indexed = hw_indexed };
 
-   update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_POLY_PC_OFFSET, sizeof(blk),
-                         blk);
+   /* gl_Layer and gl_ViewportIndex as for a geometry pipeline (pvr_apple_poly_draw) */
+   const bool layered = p->rast_layered && state->render_pass_info.rstate && state->render_pass_info.rstate->layers > 1;
+   struct pvr_apple_poly_viewports vps;
+   pvr_apple_poly_viewports_save(dyn, p, &vps);
+
    dyn->ia.primitive_topology = rast_topo;
    dyn->ia.primitive_restart_enable = hw_indexed;
    state->index_buffer_binding.type = VK_INDEX_TYPE_UINT32;
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
-   state->dirty.isp_userpass = true;
-   pvr_update_draw_state(state, &draw_state);
-
-   result = pvr_validate_draw_state(cmd_buffer);
-   if (result == VK_SUCCESS) {
-      struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
-      gsub->apple_poly_draws++;
-      pvr_apple_poly_emit_index_list(cmd_buffer, gsub, rast_topo,
-                                     hw_indexed ? PVR_DEV_ADDR(gp.output_index_buffer) : PVR_DEV_ADDR_INVALID, 1,
-                                     rast_instances);
-      /* INDEX_LIST2 (the count) is the last word, or the one before INDEX_LIST3 (instances - 1) */
-      const struct pvr_apple_count_patch cp = {
-         .word = (uint32_t *)gsub->control_stream.next - (inst_per_prim ? 2 : 1),
-         .src = gp_count,
-      };
-      util_dynarray_append(&gsub->apple_count_patches, cp);
-      if (inst_per_prim) {
-         const struct pvr_apple_count_patch ip = {
-            .word = (uint32_t *)gsub->control_stream.next - 1,
-            .src = (const uint32_t *)((const uint8_t *)gp_map + offsetof(struct poly_geometry_params, draw.instance_count)),
-            .bias = -1,
+   for (uint32_t v = 0; v < vps.count; v++) {
+      blk[(PVR_POLY_PC_VIEWPORT - PVR_POLY_PC_OFFSET) / 4] = v;
+      update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_POLY_PC_OFFSET, sizeof(blk),
+                            blk);
+      pvr_apple_poly_viewports_select(dyn, &vps, v);
+      state->dirty.isp_userpass = true;
+      if (layered && !g4p_opt(FSLAYERVAR)) {
+         const uint32_t zero = 0;
+         update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT], PVR_POLY_PC_LAYER, 4, &zero);
+      }
+      pvr_update_draw_state(state, &draw_state);
+      result = pvr_validate_draw_state(cmd_buffer);
+      if (result == VK_SUCCESS) {
+         struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
+         if (layered)
+            pvr_apple_poly_mark_layered(cmd_buffer);
+         gsub->apple_poly_draws++;
+         pvr_apple_poly_emit_index_list(cmd_buffer, gsub, rast_topo,
+                                        hw_indexed ? PVR_DEV_ADDR(gp.output_index_buffer) : PVR_DEV_ADDR_INVALID, 1,
+                                        rast_instances);
+         /* INDEX_LIST2 (the count) is the last word, or the one before INDEX_LIST3 (instances - 1) */
+         const struct pvr_apple_count_patch cp = {
+            .word = (uint32_t *)gsub->control_stream.next - (inst_per_prim ? 2 : 1),
+            .src = gp_count,
          };
-         util_dynarray_append(&gsub->apple_count_patches, ip);
+         util_dynarray_append(&gsub->apple_count_patches, cp);
+         if (inst_per_prim) {
+            const struct pvr_apple_count_patch ip = {
+               .word = (uint32_t *)gsub->control_stream.next - 1,
+               .src = (const uint32_t *)((const uint8_t *)gp_map + offsetof(struct poly_geometry_params, draw.instance_count)),
+               .bias = -1,
+            };
+            util_dynarray_append(&gsub->apple_count_patches, ip);
+         }
       }
    }
+   pvr_apple_poly_viewports_restore(dyn, &vps);
 
    dyn->ia.primitive_topology = saved_topo;
    dyn->ia.primitive_restart_enable = saved_restart;
@@ -11500,12 +11732,29 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    if (instances > 1 && patches && ((uint64_t)count * instances > 65535 || unrolled > 65535) &&
        (uint64_t)count <= 65535 && patches <= 65535) {
       const uint32_t chunk = MIN2(65535 / count, 65535 / patches);
-      for (uint32_t i = 0; i < instances; i += chunk) {
-         if (!pvr_apple_poly_tess_draw(cmd_buffer, p, indexed, count, MIN2(chunk, instances - i), first, vertex_offset,
-                                       first_instance + i))
-            return false;
+      const uint64_t chunk_vb = (uint64_t)poly_tcs_in_size(count * chunk, p->vs_outputs);
+      bool ok = true;
+      /* only a chunk's TCS reads its vertex outputs, and it has run when the next chunk's vertex shader starts */
+      state->apple_tess_chunk_vb = chunk_vb ? pvr_apple_poly_alloc(cmd_buffer, chunk_vb) : 0;
+      /*
+       * 2026-12-23: a compute job has 10 s at most (the kernel's cap): a new pre-pass every four chunks (one job for
+       * all 33 of tess_factor_barrier_bug, 170 million atomics, ran past it: device lost). G4P_NOTESSPRESPLIT=1: one.
+       */
+      for (uint32_t i = 0, k = 0; ok && i < instances; i += chunk, k++) {
+         struct pvr_sub_cmd *cur = state->current_sub_cmd;
+         if (k && k % 4 == 0 && !g4p_opt(NOTESSPRESPLIT) && cur && cur->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+             cur->gfx.apple_poly_pre) {
+            result = pvr_apple_poly_pre_finish(cmd_buffer, &cur->gfx);
+            if (result != VK_SUCCESS) {
+               pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+               break;
+            }
+         }
+         ok = pvr_apple_poly_tess_draw(cmd_buffer, p, indexed, count, MIN2(chunk, instances - i), first, vertex_offset,
+                                       first_instance + i);
       }
-      return true;
+      state->apple_tess_chunk_vb = 0;
+      return ok;
    }
    if ((uint64_t)count * instances > 65535 || unrolled > 65535) {
       mesa_loge("apple-g4p: tessellation draw dropped: %u vertices x %u instances (%" PRIu64 " patches)", count,
@@ -11540,7 +11789,9 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    }
    poly_vertex_params_set_draw(&vp, count, instances);
    const uint64_t vb_size = (uint64_t)poly_tcs_in_size(count * instances, p->vs_outputs);
-   vp.output_buffer = vb_size ? pvr_apple_poly_alloc_dumped(cmd_buffer, vb_size) : ro_sink;
+   vp.output_buffer = !vb_size                      ? ro_sink
+                      : state->apple_tess_chunk_vb ? state->apple_tess_chunk_vb
+                                                   : pvr_apple_poly_alloc_dumped(cmd_buffer, vb_size);
 
    /* the tessellation parameters (hk_upload_tess_params) */
    struct poly_tess_params tp = { 0 };
@@ -11548,9 +11799,30 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    if (!state->apple_tess_heap) {
       const uint64_t mb = g4p_opt(TESSHEAPMB) ? strtoull(g4p_opt(TESSHEAPMB), NULL, 0)
                                                    : PVR_APPLE_TESS_HEAP_DEFAULT_MB;
-      const uint64_t bytes = CLAMP(mb, 1, 1024) << 20;
+      const uint64_t want = CLAMP(mb, 1, 1024) << 20;
+      uint64_t bytes = want;
       struct pvr_suballoc_bo *bo = NULL;
-      if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, bytes, &bo) == VK_SUCCESS) {
+      /*
+       * 2026-12-23: buffers are contiguous (the CMA area), so after an application's large buffers 32 MB may not be
+       * free in one piece: vkEndCommandBuffer failed and Zink gave the device up (GLES3.1 tessellation.invariance after
+       * draw_indirect.compute_interop.large). Halved down to 1 MB instead, without an error on the command buffer; the
+       * prefix sum culls a draw the smaller heap does not hold.
+       */
+      while (pvr_bo_suballoc(&cmd_buffer->device->suballoc_general, bytes,
+                             pvr_get_slc_cache_line_size(&cmd_buffer->device->pdevice->dev_info), false,
+                             &bo) != VK_SUCCESS) {
+         bo = NULL;
+         if (bytes <= (1ull << 20))
+            break;
+         bytes >>= 1;
+      }
+      if (!bo) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      } else {
+         list_add(&bo->link, &cmd_buffer->bo_list);
+         if (bytes != want)
+            mesa_logw("apple-g4p: tessellation heap of %u MB instead of %u (memory): draws needing more are dropped",
+                      (unsigned)(bytes >> 20), (unsigned)(want >> 20));
          /* the index list's address word is patched as a low word plus the first index: within one 4 GiB block */
          if ((bo->dev_addr.addr >> 32) != ((bo->dev_addr.addr + bytes - 1) >> 32)) {
             mesa_loge("apple-g4p: the tessellation heap crosses a 4 GiB boundary: tessellated draws dropped");
@@ -11692,6 +11964,12 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
                                                                     (tp.out_draws - blob)),
                              unrolled, ro_sink, blk, sizeof(blk));
       return true;
+   }
+
+   struct pvr_apple_xfb_rec *rec = pvr_apple_xfb_rec_add(cmd_buffer, false);
+   if (rec) {
+      rec->gen_src = (const uint32_t *)((const uint8_t *)pvr_bo_suballoc_get_map_addr(blob_bo) + (tp.out_draws - blob));
+      rec->gen_vpp = tp.points_mode ? 1 : tp.isolines ? 2 : 3;
    }
 
    /* the draw: the TES as the vertex shader, U32 indices at the heap base, the count patched before submit */
@@ -11955,39 +12233,19 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
    const VkIndexType saved_itype = state->index_buffer_binding.type;
    const struct pvr_cmd_buffer_draw_state draw_state = { .draw_indexed = hw_indexed };
 
-   /*
-    * apple-g4p (2026-12-05): a GS writing gl_ViewportIndex with several viewports: the A8's TA takes no viewport target
-    * from the vertex (declaring one breaks its vertex layout), so the rast draw runs once per viewport, that viewport
-    * and its scissor as the only ones, and the rast VS culls the primitives of the others (PVR_POLY_PC_VIEWPORT)
-    */
-   const uint32_t nvp = p->rast_viewport ? MIN2(MAX2(MIN2(dyn->vp.viewport_count, dyn->vp.scissor_count), 1u), 16u) : 1u;
-   const uint32_t saved_vp_count = dyn->vp.viewport_count, saved_sc_count = dyn->vp.scissor_count;
-   VkViewport vp_copy[16];
-   VkRect2D sc_copy[16];
-   for (uint32_t v = 0; v < nvp; v++) {
-      vp_copy[v] = dyn->vp.viewports[v];
-      sc_copy[v] = dyn->vp.scissors[v];
-   }
+   struct pvr_apple_poly_viewports vps;
+   pvr_apple_poly_viewports_save(dyn, p, &vps);
    dyn->ia.primitive_topology = rast_topo;
    dyn->ia.primitive_restart_enable = hw_indexed;
    state->index_buffer_binding.type = VK_INDEX_TYPE_UINT32;
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
-   for (uint32_t v = 0; v < nvp; v++) {
+   for (uint32_t v = 0; v < vps.count; v++) {
       blk[(PVR_POLY_PC_VIEWPORT - PVR_POLY_PC_OFFSET) / 4] = v;
       update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_POLY_PC_OFFSET, sizeof(blk),
                             blk);
-      if (nvp > 1) {
-         dyn->vp.viewports[0] = vp_copy[v];
-         dyn->vp.scissors[0] = sc_copy[v];
-         dyn->vp.viewport_count = 1;
-         dyn->vp.scissor_count = 1;
-         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
-         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
-         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
-         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
-      }
+      pvr_apple_poly_viewports_select(dyn, &vps, v);
       state->dirty.isp_userpass = true;
       /* the FS's gl_Layer word (pvr_poly_link_fs_layer), rewritten before each layer's render as the rast VS's */
       if (layered && !g4p_opt(FSLAYERVAR)) {
@@ -12002,38 +12260,15 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
        */
       if (result == VK_SUCCESS)
          state->current_sub_cmd->gfx.apple_poly_draws++;
-      if (result == VK_SUCCESS && layered) {
-         const struct pvr_push_constants *vpc = &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
-         struct pvr_sub_cmd_gfx *gsub = &state->current_sub_cmd->gfx;
-         if (vpc->apple_map && vpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
-            uint32_t *w = (uint32_t *)((uint8_t *)vpc->apple_map + PVR_POLY_PC_LAYER);
-            util_dynarray_append(&gsub->apple_layer_words, w);
-            gsub->apple_layered_draws++;
-         }
-         const struct pvr_push_constants *fpc = &state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT];
-         if (!g4p_opt(FSLAYERVAR) && fpc->apple_map && fpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
-            uint32_t *w = (uint32_t *)((uint8_t *)fpc->apple_map + PVR_POLY_PC_LAYER);
-            util_dynarray_append(&gsub->apple_layer_words, w);
-         }
-      }
+      if (result == VK_SUCCESS && layered)
+         pvr_apple_poly_mark_layered(cmd_buffer);
       if (result == VK_SUCCESS)
          pvr_apple_poly_emit_index_list(cmd_buffer, &state->current_sub_cmd->gfx, rast_topo,
                                         hw_indexed ? PVR_DEV_ADDR(gp.output_index_buffer + 4ull * gp.draw.first_index)
                                                    : PVR_DEV_ADDR_INVALID,
                                         gp.draw.index_count, gp.draw.instance_count);
    }
-   if (nvp > 1) {
-      for (uint32_t v = 0; v < nvp; v++) {
-         dyn->vp.viewports[v] = vp_copy[v];
-         dyn->vp.scissors[v] = sc_copy[v];
-      }
-      dyn->vp.viewport_count = saved_vp_count;
-      dyn->vp.scissor_count = saved_sc_count;
-      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
-      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
-      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
-      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
-   }
+   pvr_apple_poly_viewports_restore(dyn, &vps);
 
    /* the application's state back for the next draw */
    dyn->ia.primitive_topology = saved_topo;
@@ -13422,6 +13657,56 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+/*
+ * apple-g4p (2026-12-23): in a render pass, a barrier before the depth / stencil attachment is read as an input
+ * attachment: the render ends with its attachments stored and starts again with them loaded (pvr_hw_pass.h
+ * apple_can_split). Dynamic rendering: pvr_apple_split_rendering. false: the pass does not allow it.
+ */
+static bool pvr_apple_split_pass_render(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_sub_cmd *cur = state->current_sub_cmd;
+
+   if (!state->render_pass_info.pass || state->render_pass_info.dynamic_render || !cur ||
+       cur->type != PVR_SUB_CMD_TYPE_GRAPHICS || cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      return false;
+   const struct pvr_renderpass_hwsetup_render *hw_render =
+      pvr_arch_pass_info_get_hw_render(&state->render_pass_info, cur->gfx.hw_render_idx);
+   if (g4p_opt(WSIDBG))
+      mesa_loge("g4p: pass split at a barrier: can %d empty %d resumed %d", hw_render->apple_can_split,
+                cur->gfx.empty_cmd, cur->gfx.apple_split_load);
+   if (!hw_render->apple_can_split)
+      return false;
+   /* nothing drawn or cleared since the attachments were last in memory */
+   if (cur->gfx.empty_cmd && (cur->gfx.apple_split_load || (hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                                                            hw_render->stencil_init != VK_ATTACHMENT_LOAD_OP_CLEAR)))
+      return true;
+
+   cur->gfx.empty_cmd = false;
+   cur->gfx.apple_split_store = true;
+   if (pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS ||
+       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT) != VK_SUCCESS)
+      return true; /* the command buffer has the error */
+   state->current_sub_cmd->event = (struct pvr_sub_cmd_event){
+      .type = PVR_EVENT_TYPE_BARRIER,
+      .barrier = {
+         .wait_for_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT,
+         .wait_at_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT,
+      },
+   };
+   if (pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS ||
+       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS) != VK_SUCCESS)
+      return true;
+   state->current_sub_cmd->gfx.apple_split_load = true;
+   /* the depth's copy in the tile */
+   if (hw_render->subpasses[0].load_op)
+      pvr_cs_write_load_op(cmd_buffer,
+                           &state->current_sub_cmd->gfx,
+                           hw_render->subpasses[0].load_op,
+                           state->render_pass_info.isp_userpass);
+   return true;
+}
+
 /* This is just enough to handle vkCmdPipelineBarrier().
  * TODO: Complete?
  */
@@ -13442,6 +13727,23 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   const bool dyn_split = state->apple_ri.valid && pvr_apple_ds_local_read(cmd_buffer->device, &state->apple_ri.info);
+   if (dyn_split || (cmd_buffer->device->ws->features.apple_usc && render_pass)) {
+      const VkPipelineStageFlags2 ds_stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                                              VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      const VkAccessFlags2 reads = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+      bool ds_read = false;
+      for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++)
+         ds_read |= (pDependencyInfo->pMemoryBarriers[i].srcStageMask & ds_stages) &&
+                    (pDependencyInfo->pMemoryBarriers[i].dstAccessMask & reads);
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++)
+         ds_read |= (pDependencyInfo->pImageMemoryBarriers[i].srcStageMask & ds_stages) &&
+                    (pDependencyInfo->pImageMemoryBarriers[i].dstAccessMask & reads);
+      if (ds_read && (dyn_split ? pvr_apple_split_rendering(cmd_buffer) : pvr_apple_split_pass_render(cmd_buffer)))
+         return;
+   }
 
    for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
       vk_src_stage_mask |= pDependencyInfo->pMemoryBarriers[i].srcStageMask;

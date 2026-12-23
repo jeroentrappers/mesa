@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include "util/format/u_format.h"
+#include "common/pvr_apple_options.h"
 
 /*
  * apple-g4p (2026-11-29): "wide" storage images. The A8's image stores are memory stores of whole 32-bit words
@@ -46,6 +47,26 @@ static inline bool pvr_apple_wide_pipe(enum pipe_format f)
    return pvr_apple_wide_as(f) != PIPE_FORMAT_NONE;
 }
 
+/*
+ * apple-g4p (2026-12-23): 1- and 2-byte texels (R8, RG8, R16) as storage images in their packed layout: a load picks the
+ * texel out of its 32-bit word, a store clears its bits with an atomic and, then sets them with an atomic or (the
+ * neighbours' texels in the word stay whole). G4P_NONARROWIMG=1: not offered.
+ */
+static inline bool pvr_apple_narrow_pipe(enum pipe_format f)
+{
+   const struct util_format_description *d = f == PIPE_FORMAT_NONE ? NULL : util_format_description(f);
+   if (!d || g4p_opt(NONARROWIMG) || d->layout != UTIL_FORMAT_LAYOUT_PLAIN || d->is_mixed ||
+       d->colorspace != UTIL_FORMAT_COLORSPACE_RGB || (d->block.bits != 8 && d->block.bits != 16))
+      return false;
+   for (unsigned c = 0; c < d->nr_channels; c++)
+      if ((d->channel[c].size != 8 && d->channel[c].size != 16) || d->channel[c].size != d->channel[0].size ||
+          d->channel[c].type != d->channel[0].type || d->channel[c].normalized != d->channel[0].normalized ||
+          !(d->channel[c].normalized || d->channel[c].pure_integer || d->channel[c].type == UTIL_FORMAT_TYPE_FLOAT) ||
+          d->swizzle[c] != PIPE_SWIZZLE_X + c)
+         return false;
+   return true;
+}
+
 /* the bytes a texel of format f takes in an image (wide: a 32-bit slot) */
 static inline unsigned pvr_apple_texel_bytes(enum pipe_format f, bool wide)
 {
@@ -82,7 +103,7 @@ static inline uint32_t pvr_apple_fmtless_info(enum pipe_format f)
    }
    const unsigned size = d->channel[0].size;
    const bool wide = pvr_apple_wide_pipe(f);
-   if ((size != 8 && size != 16 && size != 32) || (!wide && (d->block.bits % 32 || d->block.bits > 128)))
+   if ((size != 8 && size != 16 && size != 32) || (!wide && !pvr_apple_narrow_pipe(f) && (d->block.bits % 32 || d->block.bits > 128)))
       return 0;
    unsigned cls;
    if (d->channel[0].type == UTIL_FORMAT_TYPE_FLOAT && size != 8)

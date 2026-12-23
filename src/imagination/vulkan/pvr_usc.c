@@ -1320,6 +1320,27 @@ static nir_def *apple_pack8_word(nir_builder *b, nir_def *c, enum pipe_format pf
 
 static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *load_op);
 
+/*
+ * apple-g4p (2026-12-23): the output registers of a subpass's targets its load program does not write. It is drawn
+ * over live pixels and the A8's emit sends every register, so these are kept (read and written back): the load of a
+ * render pass's depth copy left the fragment's position in the colour target. G4P_NOLOADKEEP=1: not kept (old).
+ */
+static uint32_t apple_loadop_keep(const struct pvr_load_op *load_op)
+{
+   const struct usc_mrt_setup *setup = load_op->clears_loads_state.mrt_setup;
+   const uint32_t written = load_op->clears_loads_state.rt_clear_mask | load_op->clears_loads_state.rt_load_mask;
+   uint32_t keep = 0;
+   if (!pvr_apple_f16_outputs || load_op->is_hw_object || !setup || g4p_opt(NOLOADKEEP))
+      return 0;
+   for (uint32_t i = 0; i < setup->num_render_targets && i < 32; i++) {
+      const struct usc_mrt_resource *r = &setup->mrt_resources[i];
+      if (r->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && !(written & BITFIELD_BIT(i)) &&
+          load_op->clears_loads_state.depth_clear_to_reg != (int32_t)i)
+         keep |= BITFIELD_RANGE(r->reg.output_reg, DIV_ROUND_UP(r->intermediate_size, sizeof(uint32_t)));
+   }
+   return keep;
+}
+
 pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
 {
    const struct usc_mrt_setup *mrt_setup = load_op->clears_loads_state.mrt_setup;
@@ -1333,12 +1354,13 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
       uint32_t format, type, intermediate_size, apple_packed, word[2];
    };
    struct {
-      uint32_t gen, clear_mask, load_mask, view_3d_mask, rta_load_clear, msaa_mask;
+      uint32_t gen, clear_mask, load_mask, view_3d_mask, rta_load_clear, msaa_mask, keep;
       int32_t depth_idx;
       struct usc_front_rt rt[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS], depth;
    } in;
    memset(&in, 0, sizeof(in));
-   in.gen = 2;
+   in.gen = 3;
+   in.keep = apple_loadop_keep(load_op);
    in.clear_mask = load_op->clears_loads_state.rt_clear_mask;
    in.load_mask = load_op->clears_loads_state.rt_load_mask;
    in.view_3d_mask = load_op->clears_loads_state.rt_2d_view_3d_mask;
@@ -1714,7 +1736,11 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
              * G4P_NORAWLOAD=1: as before.
              */
             const bool raw_rg16 = lf == VK_FORMAT_R16G16_UINT || lf == VK_FORMAT_R16G16_SINT;
-            if (pvr_apple_f16_outputs && !msaa && !g4p_opt(NORAWLOAD) &&
+            /*
+             * 2026-12-23: 4x targets too, since their loads run this program per sample (12-19 above): without the
+             * conversion a loaded integer 1 was stored as 0 (renderpasses *.self_dep_*_ms, 8 / 16-bit and 10-bit)
+             */
+            if (pvr_apple_f16_outputs && (!msaa || !g4p_opt(NOMSLOAD)) && !g4p_opt(NORAWLOAD) &&
                 (raw_rg16 || lf == VK_FORMAT_A2B10G10R10_UINT_PACK32)) {
                nir_def *w = nir_channel(&b, &smp->def, 0);
                static const unsigned rg16[2] = { 16, 16 }, rgb10a2[4] = { 10, 10, 10, 2 };
@@ -1730,7 +1756,7 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
                for (unsigned i = nf; i < 4; i++) /* the store writes chans components */
                   ch[i] = nir_imm_int(&b, 0);
                smp_data = nir_vec(&b, ch, chans);
-            } else if (pvr_apple_f16_outputs && bits && !msaa) {
+            } else if (pvr_apple_f16_outputs && bits && (!msaa || !g4p_opt(NOMSLOAD))) {
                const float scale = (float)((1u << bits) - 1);
                nir_def *u = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, smp_data, scale), 0.5f));
                if (sgn) {
@@ -1774,7 +1800,11 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
       load_op->num_tile_buffers = data.fs.num_tile_buffers;
    }
 
-   if (!has_non_tile_buffer_stores)
+   const uint32_t keep = apple_loadop_keep(load_op);
+   u_foreach_bit (reg, keep)
+      nir_dummy_load_store_pco(&b, .base = reg);
+
+   if (!has_non_tile_buffer_stores && !keep)
       nir_dummy_load_store_pco(&b);
 
    nir_jump(&b, nir_jump_return);

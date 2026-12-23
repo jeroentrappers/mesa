@@ -98,33 +98,67 @@ static bool vec_has_repeated_ssas(pco_instr *vec)
    return false;
 }
 
+/* One instruction reading an ssa value; the value's next user is uses[next] (~0u: none). */
+struct ssa_use {
+   pco_instr *instr;
+   unsigned next;
+};
+
+/* Collects the instructions reading each ssa value: *first[val] indexes the returned array. An instruction reading a
+ * value more than once is listed once.
+ */
+static struct ssa_use *
+pco_collect_ssa_uses(void *mem_ctx, pco_func *func, unsigned num_ssas, unsigned **first)
+{
+   unsigned num_uses = 0;
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (psrc, instr)
+         ++num_uses;
+   }
+
+   struct ssa_use *uses = ralloc_array(mem_ctx, struct ssa_use, MAX2(num_uses, 1u));
+   *first = ralloc_array(mem_ctx, unsigned, MAX2(num_ssas, 1u));
+   memset(*first, 0xff, sizeof(**first) * num_ssas);
+
+   unsigned n = 0;
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         const unsigned head = (*first)[psrc->val];
+         if (head != ~0u && uses[head].instr == instr)
+            continue;
+
+         uses[n] = (struct ssa_use){ .instr = instr, .next = head };
+         (*first)[psrc->val] = n++;
+      }
+   }
+
+   return uses;
+}
+
+/* Extends @origin to the last use of @current_ref, a component taken from it (ssa: every use follows its definition). */
 static void pco_extend_live_range(pco_ref origin,
                                   pco_ref current_ref,
-                                  pco_instr *current_instr,
+                                  const struct ssa_use *uses,
+                                  const unsigned *first_use,
                                   struct hash_table_u64 *overrides,
                                   struct live_range *live_ranges)
 {
-   pco_foreach_instr_in_func_from (instr, current_instr) {
-      pco_foreach_instr_src_ssa (psrc, instr) {
-         if (current_ref.val != psrc->val)
-            continue;
+   for (unsigned u = first_use[current_ref.val]; u != ~0u; u = uses[u].next) {
+      pco_instr *instr = uses[u].instr;
 
-         pco_foreach_instr_dest_ssa (pdest, instr) {
-            struct vec_override *override =
-               _mesa_hash_table_u64_search(overrides, pdest->val);
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         struct vec_override *override =
+            _mesa_hash_table_u64_search(overrides, pdest->val);
 
-            if (override) {
-               live_ranges[origin.val].end =
-                  MAX2(live_ranges[origin.val].end,
-                       live_ranges[override->ref.val].end);
-               break;
-            }
-
+         if (override) {
             live_ranges[origin.val].end =
-               MAX2(live_ranges[origin.val].end, instr->index);
+               MAX2(live_ranges[origin.val].end,
+                    live_ranges[override->ref.val].end);
+            break;
          }
 
-         break;
+         live_ranges[origin.val].end =
+            MAX2(live_ranges[origin.val].end, instr->index);
       }
    }
 }
@@ -395,6 +429,7 @@ static void setup_spill_base(pco_shader *shader,
 __thread unsigned pco_apple_temp_cut;
 __thread bool pco_apple_no_b1;
 __thread bool pco_apple_cf_borrow;
+__thread unsigned pco_apple_vin_keep = PCO_APPLE_VIN_KEEP;
 __thread bool pco_apple_tgbar_budget;
 
 /* the RA temporaries of a compute program in the barrier's budget mode (G4P_TGBARBUDGETTEMPS=n, default 12) */
@@ -1678,6 +1713,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 #if 1
             if (_mesa_hash_table_u64_search(overrides, psrc->val)) {
                BITSET_SET(comps, psrc->val);
+               /* its component is copied into place: the sources after it keep their own components (2026-12-23: they
+                * moved down by one, the last never written: YCbCr sampler_array's alpha) */
+               offset += pco_ref_get_chans(*psrc);
                continue;
             }
 #else
@@ -1935,6 +1973,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    /* Extend lifetimes of non-overriden vecs that have comp instructions. */
+   unsigned *first_use;
+   struct ssa_use *ssa_uses = pco_collect_ssa_uses(ra_regs, func, num_ssas, &first_use);
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_COMP)
          continue;
@@ -1955,7 +1995,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
       }
 
-      pco_extend_live_range(src_vec, dest, instr, overrides, live_ranges);
+      pco_extend_live_range(src_vec, dest, ssa_uses, first_use, overrides, live_ranges);
    }
 
    /* Extend lifetimes of vars in loops. */
@@ -2438,7 +2478,17 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                    func->parent_shader->stage != MESA_SHADER_COMPUTE &&
                                    ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !g4p_opt(NOLIVEHOMECAP) &&
                                    apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES;
-      if (apple_homes_full || apple_live_full ||
+      /*
+       * 2026-12-23: a bank-1 compute program with more homes live at once than bank 3 holds is refused by the encoder
+       * (b3homes) after the whole allocation, then compiled again for bank 3: stop here, further spills only add
+       * homes (GLES3.1 opaque_type_indexing tessellation samplercubeshadow: 572 rounds, then 612 for bank 3).
+       * Checked every 8 rounds. G4P_NOB1HOMECAP=1: allocate to the end.
+       */
+      const bool apple_b1_full = apple_homes(func, ctx) && func->parent_shader->stage == MESA_SHADER_COMPUTE &&
+                                 g4p_csbank1() && g4p_csb3homes() && !pco_apple_no_b1 &&
+                                 ctx->spilled_temps > PCO_APPLE_B3HOMES_MAX && !(ctx->spill_rounds % 8) &&
+                                 !g4p_opt(NOB1HOMECAP) && apple_live_homes_peak(func) > PCO_APPLE_B3HOMES_MAX;
+      if (apple_homes_full || apple_live_full || apple_b1_full ||
           (func->parent_shader->ctx->apple_usc && g4p_opt(SPILLROUNDS) &&
            ctx->spill_rounds >= (unsigned)atoi(g4p_opt(SPILLROUNDS)))) {
          mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
@@ -2447,6 +2497,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             snprintf(pco_apple_refusal, sizeof(pco_apple_refusal),
                      apple_homes_full ? "register allocation (home indices full)"
                      : apple_live_full ? "register allocation (more than 96 homes live)"
+                     : apple_b1_full   ? "register allocation (bank-1 homes past bank 3)"
                                        : "register allocation (spill rounds)");
          func->parent_shader->data.common.apple_stub = true;
          ctx->state = PCO_RA_CTX_STATE_DONE;
@@ -2517,7 +2568,15 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           * shaders that allocate without it (64bit_compare, ssbo.layout, fp64 precision: up to 614 rounds) their
           * allocation, so no round threshold separates the two.
           */
-         if (np < nbatch && g4p_opt(BATCHFILL)) {
+         /*
+          * 2026-12-23: a compute program past 256 rounds (its homes go to memory anyway) fills them: GLES3.1
+          * opaque_type_indexing tessellation samplercubeshadow, 612 rounds before. From 64 on, 80 programs of
+          * vk-ra-quick.txt grew 13 %. G4P_BATCHFILL=n: from round n on, every stage (0: always); G4P_NOBATCHFILL=1:
+          * never.
+          */
+         const unsigned fill_from = g4p_opt(BATCHFILL) ? (unsigned)atoi(g4p_opt(BATCHFILL)) : 256;
+         if (np < nbatch && !g4p_opt(NOBATCHFILL) && ctx->spill_rounds > fill_from &&
+             (g4p_opt(BATCHFILL) || func->parent_shader->stage == MESA_SHADER_COMPUTE)) {
             unsigned cand[32], ncand = 0;
             float score[32];
             for (unsigned u = 0; u < num_ssas; ++u) {

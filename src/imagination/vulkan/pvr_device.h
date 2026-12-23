@@ -338,10 +338,16 @@ static inline bool pvr_apple_polygs(void)
    return !g4p_opt(NOPOLYGS);
 }
 
-/* apple-g4p (2026-12-04, M6): tessellation through poly (VS + TCS + TES, no GS yet); G4P_POLYTESS=1 while in bring-up */
+/* apple-g4p (2026-12-23): robustImageAccess (pco_nir.c apple_robust_txf, nir_lower_robust_access), for GL_KHR_robustness */
+static inline bool pvr_apple_image_robustness(void)
+{
+   return !g4p_opt(NOIMGROBUST);
+}
+
+/* apple-g4p (2026-12-04, M6; on by default since 2026-12-23): tessellation through poly; G4P_NOPOLYTESS=1 turns it off */
 static inline bool pvr_apple_polytess(void)
 {
-   return g4p_opt(POLYTESS) != NULL;
+   return !g4p_opt(NOPOLYTESS);
 }
 
 #endif /* PVR_DEVICE_H */

@@ -232,6 +232,17 @@ static bool enc_iterate(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    return true;
 }
 
+/* a sample writes r..r + 3: r + @k .. r + 3 kept above the homes; the first register there */
+static unsigned apple_save_after(struct apple_enc *e, unsigned r, unsigned k)
+{
+   const unsigned save = apple_high_scratch(e);
+
+   e->max_temp = MAX2(e->max_temp, save + 4 - k);
+   for (unsigned c = k; c < 4; c++)
+      apple_enc_alu2(e, apple_reg_word(e, save + c - k), r + c, r + c, ALU_OR);
+   return save;
+}
+
 /* a texture sample (smp): the implicit-level, level, bias and gradient forms of
  * vertex, fragment and compute programs */
 static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
@@ -504,22 +515,33 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    }
    /* (a 2D view of a 3D slice, u, v, slice, bias: the bias moved next to u,
     * v as the level is) */
+   unsigned save = 0;
    if ((xlod || vlod || xbias) && dim == PCO_DIM_3D && !cube) {
-      const unsigned sc = e->nscratch;
-      if (sc + 3 > APPLE_MAX_REG + 1)
-         SMP_FAIL();
-      apple_enc_alu2(e, apple_reg_word(e, sc), coords, coords, ALU_OR);
-      apple_enc_alu2(e,
-                     apple_reg_word(e, sc + 1),
-                     coords + 1,
-                     coords + 1,
-                     ALU_OR);
-      apple_enc_alu2(e,
-                     apple_reg_word(e, sc + 2),
-                     coords + 3,
-                     coords + 3,
-                     ALU_OR);
-      e->max_temp = MAX2(e->max_temp, sc + 3);
+      unsigned sc = e->nscratch;
+      if (sc + 3 <= APPLE_MAX_REG + 1) {
+         e->max_temp = MAX2(e->max_temp, sc + 3);
+      } else if (coords + 2 >= r && coords + 2 < r + 4) {
+         /*
+          * 2026-12-23: no scratch registers (large compute programs: GLES3.1
+          * opaque_type_indexing in tessellation stages): the sample's own
+          * destination registers are free until it writes them. The slice's
+          * register is one of them: the level moves there
+          */
+         sc = coords;
+      } else {
+         sc = r; /* the vector built in the destination */
+      }
+      /* fewer than four channels: the registers after the destination may be live (below) */
+      if (e->nscratch + 3 > APPLE_MAX_REG + 1 && k < 4)
+         save = apple_save_after(e, r, k);
+      if (sc > coords) /* the level first: the destination may start on it */
+         apple_enc_alu2(e, apple_reg_word(e, sc + 2), coords + 3, coords + 3, ALU_OR);
+      if (sc != coords) {
+         apple_enc_alu2(e, apple_reg_word(e, sc), coords, coords, ALU_OR);
+         apple_enc_alu2(e, apple_reg_word(e, sc + 1), coords + 1, coords + 1, ALU_OR);
+      }
+      if (sc <= coords)
+         apple_enc_alu2(e, apple_reg_word(e, sc + 2), coords + 3, coords + 3, ALU_OR);
       cr = sc;
    }
    /*
@@ -527,8 +549,8 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     * scratch registers, then the channels wanted are moved (the registers
     * after the destination may be live)
     */
-   unsigned sd = r, save = 0;
-   if (k < 4) {
+   unsigned sd = r;
+   if (k < 4 && !save) {
       sd = cr == e->nscratch ? e->nscratch + crn : e->nscratch;
       if (sd + 4 > APPLE_MAX_REG + 1) {
          /*
@@ -539,14 +561,7 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
           */
          if (r + 4 > APPLE_MAX_REG + 1)
             SMP_FAIL();
-         save = apple_high_scratch(e);
-         e->max_temp = MAX2(e->max_temp, save + 4 - k);
-         for (unsigned c = k; c < 4; c++)
-            apple_enc_alu2(e,
-                           apple_reg_word(e, save + c - k),
-                           r + c,
-                           r + c,
-                           ALU_OR);
+         save = apple_save_after(e, r, k);
          sd = r;
       } else {
          e->max_temp = MAX2(e->max_temp, sd + 4);

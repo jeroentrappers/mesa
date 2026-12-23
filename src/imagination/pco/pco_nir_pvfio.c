@@ -675,9 +675,20 @@ static bool lower_pfo_load(nir_builder *b,
             if (sw <= PIPE_SWIZZLE_W)
                l[sw] = nir_channel(b, c, u);
          }
-         if (util_format_is_srgb(state->fs->output_formats[location]) && location >= FRAG_RESULT_DATA0)
+         if (!ia && util_format_is_srgb(state->fs->output_formats[location]))
             for (unsigned u = 0; u < 3; ++u) /* 9.67: stored sRGB-encoded by the shader */
                l[u] = nir_format_srgb_to_linear(b, l[u]);
+         /*
+          * 2026-12-23: input attachments too (GLES3.1 blend_equation_advanced.srgb.*: 15, the encoded value blended),
+          * rounded to the 8 bits the image holds and with 1.0 kept: the tile has the f16 of an approximate pow, so a
+          * stored 1.0 read back as slightly less (Vulkan renderpass*.formats.*_srgb.input.*.store.self_dep_*)
+          */
+         if (ia && util_format_is_srgb(state->fs->ia_formats[base]))
+            for (unsigned u = 0; u < 3; ++u) {
+               nir_def *q = nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, l[u]), 255.0f), 0.5f));
+               nir_def *lin = nir_format_srgb_to_linear(b, nir_fmul_imm(b, q, 1.0f / 255.0f));
+               l[u] = nir_bcsel(b, nir_fge_imm(b, q, 255.0f), nir_imm_float(b, 1.0f), lin);
+            }
          /*
           * 2026-12-16: the f16 registers hold what the previous draw's blend computed, unclamped (nir_lower_blend
           * clamps its inputs; the PBE clamps only the store to memory): a unorm / snorm target read back (blending's
@@ -873,6 +884,7 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    /* 2026-12-02: Apple A8 (G4P_DEPTHF): the discard feedback only in programs that discard */
    if (state->fs->apple && !shader_demotes(shader))
       discard_cond = NULL;
+   nir_def *killed = discard_cond;
    /*
     * apple-g4p (2026-12-15): the A8's discard feedback takes the samples to keep (pco_apple_frag.c: r0 = ~cond), so
     * its condition is a 32-bit drop mask here: all samples when discarded, plus those gl_SampleMask, alpha to
@@ -905,6 +917,19 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    } else if (state->depth_feedback_src) {
       /* Clamp depth to [0..1] */
       state->depth_feedback_src = nir_fsat(b, state->depth_feedback_src);
+   }
+
+   /*
+    * apple-g4p (2026-12-23): the A8 takes one feedback a program (discard first: the survivors are tested with the
+    * interpolated depth; depth first: the discard is lost). A discarded fragment feeds back NaN instead, which no
+    * compare mode passes, ALWAYS and a disabled depth test included (measured). Limit: it counts as a failed depth
+    * test, so a stencil depth-fail operation runs for it. Partial coverage drops (alpha to coverage, the pipeline
+    * sample mask) are not applied, as in any program that writes depth. G4P_NODISCNAN=1: off (refused).
+    */
+   if (state->fs->apple && killed && state->depth_feedback_src && !g4p_opt(NODISCNAN)) {
+      state->depth_feedback_src =
+         nir_bcsel(b, killed, nir_imm_int(b, 0x7fc00000), state->depth_feedback_src);
+      discard_cond = NULL;
    }
 
    if (discard_cond || state->depth_feedback_src) {

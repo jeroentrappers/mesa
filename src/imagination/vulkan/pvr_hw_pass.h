@@ -197,6 +197,14 @@ struct pvr_renderpass_hwsetup_render {
    uint32_t view_mask;
 
    struct pvr_load_op_state *load_op_state;
+
+   /*
+    * apple-g4p (2026-12-23): a barrier before the depth / stencil attachment is read as an input attachment may end
+    * this render (its attachments stored) and start it again with every attachment loaded (apple_reload_state; NULL:
+    * load_op_state does it)
+    */
+   bool apple_can_split;
+   struct pvr_load_op_state *apple_reload_state;
 };
 
 struct pvr_renderpass_hw_map {

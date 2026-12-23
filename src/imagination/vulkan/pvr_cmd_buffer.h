@@ -180,6 +180,7 @@ struct pvr_apple_grid_patch {
    uint32_t *kernel3;
    uint32_t *num_wgs; /* NULL: the program does not read it */
    const uint32_t *src;
+   uint32_t max_groups; /* the workgroups the program's spill buffer holds (UINT32_MAX: it does not spill) */
 };
 
 /*
@@ -230,6 +231,12 @@ struct pvr_apple_tessgs_fixup {
    void *tvp, *gp;
    uint64_t tes_outputs, vb_cap, ib_cap;
    uint32_t gs_in, shape, max_indices;
+   /* 2026-12-23: transform feedback: the draw's record (NULL: not counted), where the bound buffers continue */
+   struct pvr_apple_xfb_rec *rec;
+   uint64_t xfb_addr[4], xfb_room[4];
+   uint32_t xfb_stride[4]; /* 0: the buffer is not written */
+   uint32_t xfb_vpp, xfb_prims; /* vertices per primitive, primitives per input primitive */
+   bool xfb;
 };
 
 struct pvr_sub_cmd_gfx {
@@ -258,6 +265,11 @@ struct pvr_sub_cmd_gfx {
     * current render.
     */
    bool barrier_load;
+
+   /* apple-g4p (2026-12-23): the halves of a render split at a barrier, through the attachments themselves
+    * (pvr_apple_split_pass_render): depth / stencil stored in any case; everything loaded */
+   bool apple_split_store;
+   bool apple_split_load;
 
    const struct pvr_query_pool *query_pool;
    struct util_dynarray sec_query_indices;
@@ -611,6 +623,7 @@ struct pvr_cmd_buffer_xfb_state {
    uint64_t apple_written[PVR_XFB_MAX_BUFFERS];
    struct {
       uint64_t addr, value;
+      struct pvr_apple_xfb_rec *rec;
    } apple_counters[8];
    unsigned apple_ncounters;
    /* primitives captured since Begin of the command buffer, a stream query's start, results queued for End */
@@ -622,11 +635,16 @@ struct pvr_cmd_buffer_xfb_state {
     * on the CPU from the draw parameters), the active query and its start
     */
    uint64_t apple_gen, apple_gen_qstart;
+   /* tessellated draws' records: the last one, the capture session's last one, the last one at each query's begin */
+   struct pvr_apple_xfb_rec *apple_rec, *apple_rec_xfb;
+   const struct pvr_apple_xfb_rec *apple_rec_qstart, *apple_rec_gen_qstart;
    struct pvr_query_pool *apple_gen_pool;
    uint32_t apple_gen_query;
    struct {
       struct pvr_query_pool *pool;
       uint32_t query, value, value2;
+      const struct pvr_apple_xfb_rec *rec_start, *rec_end;
+      bool gen;
    } apple_results[16];
    unsigned apple_nresults;
 
@@ -762,6 +780,7 @@ struct pvr_cmd_buffer_state {
    uint32_t pds_compute_descriptor_data_offset;
    /* apple-g4p (2026-12-01): the dispatch's workgroup count, for the compute spill buffer (pco apple_spill_group_bytes) */
    uint64_t apple_cs_groups;
+   uint32_t apple_cs_min_groups; /* the least workgroups to size it for: a grid only known at submission (0: none) */
    /*
     * apple-g4p (2026-12-19): the next index list is patched at submission (pvr_apple_draw_patch): every word
     * present; @apple_patch_list: where it went
@@ -777,6 +796,20 @@ struct pvr_cmd_buffer_state {
    uint64_t apple_tess_heap_mem;
    uint32_t apple_tess_heap_B;
    struct pvr_suballoc_bo *apple_tess_heap_bo;
+   /*
+    * apple-g4p (2026-12-23): the emulation's dispatches run one at a time (a fence before each): they share a spill
+    * buffer (@apple_poly_spill_B bytes at @apple_poly_spill), and the instance chunks of one tessellated draw the
+    * vertex shader's outputs (@apple_tess_chunk_vb, 0: none)
+    */
+   bool apple_poly_dispatch;
+   uint64_t apple_poly_spill, apple_poly_spill_B;
+   uint64_t apple_tess_chunk_vb;
+   /*
+    * 2026-12-23: the emulation kernels' scratch memory, shared by every dispatch (they run one at a time and leave
+    * nothing in it): its address and size
+    */
+   uint64_t apple_poly_scratch;
+   uint64_t apple_poly_scratch_B;
 };
 
 /* Do not change this. This is the format used for the depth_bias_array
@@ -1112,5 +1145,8 @@ VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer);
 
 /* apple-g4p debug (G4P_POLYDUMP=1, pvr_arch_cmd_buffer.c) */
 void pvr_apple_poly_dump_after_submit(void);
+
+/* apple-g4p: rogue/pvr_blit.c */
+bool pvr_apple_split_rendering(struct pvr_cmd_buffer *cmd_buffer);
 
 #endif /* PVR_CMD_BUFFER_H */

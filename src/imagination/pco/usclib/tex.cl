@@ -171,7 +171,7 @@ usclib_tex_state_size_m(uint4 tex_state, uint meta, uint layer_meta, uint num_co
       size_comps.z = MAX2((last + 1) >> lod, 1);
    else if (is_array && dim == GLSL_SAMPLER_DIM_1D)
       size_comps.y = last + 1;
-   else if (is_array && dim == GLSL_SAMPLER_DIM_CUBE && !is_image) /* cube arrays: the last face; cubes = faces / 6 */
+   else if (is_array && dim == GLSL_SAMPLER_DIM_CUBE) /* cube arrays: the last face; cubes = faces / 6 */
       size_comps.z = (last + 1) / 6;
    else if (is_array)
       size_comps.z = last + 1;

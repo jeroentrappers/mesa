@@ -364,6 +364,12 @@ void apple_fs_mask_op(struct apple_enc *e, uint16_t op, bool imm_src, bool last)
 {
    const unsigned h = 2 * e->fs_mask + 1;
 
+   /* 2026-12-22: the source byte holds 2h in 7 bits, bit 7 is the last pop: a mask above r31 ran as another op */
+   if (e->fs_mask > APPLE_MAX_REG) {
+      apple_unsupported(e, "mask register", e->fs_mask);
+      e->shader->data.common.apple_cf_scratch_refusal = true;
+      return;
+   }
    if (imm_src)
       EMIT(e, 0x01c8, (uint16_t)(0x0100 | h), 0x0101, 0x0120, op);
    else

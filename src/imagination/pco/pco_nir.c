@@ -2447,9 +2447,58 @@ static bool apple_ubo_offset_const(nir_def *off)
    return (nir_scalar_is_const(a) && apple_is_desc_z(b)) || (nir_scalar_is_const(b) && apple_is_desc_z(a));
 }
 
+/*
+ * apple-g4p (2026-12-23): robustImageAccess for texelFetch (storage images: nir_lower_robust_access): a texel outside the
+ * level returns zero, and is fetched at 0, inside the image. Texel buffers have their own check (apple_bound_texel_buffer).
+ */
+static bool apple_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *cb_data)
+{
+   if ((tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms) || tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS || tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS || tex->is_sparse)
+      return false;
+
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   if (ci < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *size = nir_get_texture_size(b, tex);
+   nir_def *lod = li >= 0 ? nir_u2u32(b, tex->src[li].src.ssa) : NULL;
+   nir_def *in = NULL;
+   for (unsigned i = 0; i < tex->coord_components; i++) {
+      nir_def *n = nir_channel(b, size, i);
+      if (lod && !(tex->is_array && i == tex->coord_components - 1))
+         n = nir_umax_imm(b, nir_ushr(b, n, lod), 1);
+      nir_def *ok = nir_ult(b, nir_i2i32(b, nir_channel(b, coord, i)), n);
+      in = in ? nir_iand(b, in, ok) : ok;
+   }
+   nir_src_rewrite(&tex->src[ci].src, nir_bcsel(b, in, coord, nir_imm_zero(b, coord->num_components, coord->bit_size)));
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *res = nir_bcsel(b, in, &tex->def, nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
+   nir_def_rewrite_uses_after(&tex->def, res);
+   return true;
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    const pco_common_data *common = data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return common->robust_image_access && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS &&
+             nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS_MS;
+
+   default:
+      if (!common->robust_buffer_access)
+         return false;
+      break;
+   }
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ssbo:
@@ -3767,6 +3816,11 @@ static bool apple_lower_txf(nir_builder *b, nir_instr *instr, UNUSED void *data)
       b->cursor = nir_before_instr(instr);
       nir_def *x = nir_channel(b, tex->src[bi].src.ssa, 0);
       nir_def *elems = nir_build_texture_query(b, tex, nir_texop_txs, 1, nir_type_int32, false, false);
+      if (!g4p_opt(NORGB32BUF)) { /* a 96-bit view has three texels an element */
+         nir_def *kind = nir_build_texture_query(b, tex, nir_texop_txs, 1, nir_type_int32, false, false);
+         nir_def_as_tex(kind)->backend_flags |= APPLE_TXSALPHA;
+         elems = nir_bcsel(b, nir_ieq_imm(b, kind, APPLE_TXS_RGB32), nir_imul_imm(b, elems, 3), elems);
+      }
       nir_def *rows = nir_imax(b, nir_ushr_imm(b, nir_iadd_imm(b, elems, 8191), 13), nir_imm_int(b, 1));
       nir_def *u = nir_fmul_imm(b, nir_fadd_imm(b, nir_u2f32(b, nir_iand_imm(b, x, 8191)), 0.5f), 1.0f / 8192.0f);
       nir_def *v = nir_fdiv(b, nir_fadd_imm(b, nir_u2f32(b, nir_ushr_imm(b, x, 13)), 0.5f), nir_u2f32(b, rows));
@@ -4170,14 +4224,15 @@ static uint32_t apple_fs_stored_targets(nir_shader *nir)
  * render the pixel emit still covers its output registers, which then hold whatever the program left there, not
  * the tile's value (g4pglmrt MRT_MASK=0:0000 rg16ui r32ui rgba8: 0 0 for 5 5). Its value is read back and stored
  * again, as a partly masked target's masked channels are. Only while another target is still stored (otherwise
- * nothing is emitted). G4P_NOMASK0KEEP=1: off.
+ * nothing is emitted), and whether or not the program writes that target itself: also the attachments dynamic
+ * rendering maps to no output location (pvr_init_fs_blend). G4P_NOMASK0KEEP=1: off.
  */
-static bool apple_keep_masked_targets(nir_shader *nir, const nir_lower_blend_options *opts, uint32_t stored_before)
+static bool apple_keep_masked_targets(nir_shader *nir, const nir_lower_blend_options *opts)
 {
    const uint32_t stored = apple_fs_stored_targets(nir);
    uint32_t keep = 0;
    for (unsigned u = 0; u < ARRAY_SIZE(opts->rt); u++)
-      if ((stored_before & BITFIELD_BIT(u)) && !(stored & BITFIELD_BIT(u)) && !opts->rt[u].colormask &&
+      if (!(stored & BITFIELD_BIT(u)) && !opts->rt[u].colormask &&
           opts->rt[u].format != PIPE_FORMAT_NONE)
          keep |= BITFIELD_BIT(u);
    if (!keep || !stored)
@@ -4192,6 +4247,11 @@ static bool apple_keep_masked_targets(nir_shader *nir, const nir_lower_blend_opt
       const unsigned nc = util_format_get_nr_components(f);
       nir_io_semantics sem = { .location = FRAG_RESULT_DATA0 + u, .num_slots = 1, .fb_fetch_output = true };
       nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
+      nir->info.outputs_written |= BITFIELD64_BIT(sem.location);
+      if (!nir_find_variable_with_location(nir, nir_var_shader_out, sem.location)) {
+         nir_variable *var = nir_variable_create(nir, nir_var_shader_out, glsl_uvec_type(nc), "apple_keep");
+         var->data.location = sem.location;
+      }
       nir->info.fs.uses_fbfetch_output = true;
       nir_def *dst = nir_load_output(&b, 4, 32, nir_imm_int(&b, 0), .dest_type = t, .io_semantics = sem);
       sem.fb_fetch_output = false;
@@ -4253,6 +4313,16 @@ static bool apple_lower_sample_mask_in_persample(nir_builder *b, nir_intrinsic_i
    return true;
 }
 
+/* a copy of texel-buffer fetch @tex at index @at, inserted at the cursor (marked as done for the pass below) */
+static nir_def *apple_texbuf_fetch(nir_builder *b, nir_tex_instr *tex, int ci, nir_def *at)
+{
+   nir_tex_instr *t = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   t->instr.pass_flags |= 1;
+   nir_builder_instr_insert(b, &t->instr);
+   nir_src_rewrite(&t->src[ci].src, at);
+   return &t->def;
+}
+
 /*
  * apple-g4p (9.69): uniform texel-buffer fetches bounded in the shader. An out-of-range index faults on the A8 (the
  * texture unit reads index x 8 from an address we do not program: robustness.oob_access ..._read_off_256, BIF read
@@ -4261,6 +4331,8 @@ static bool apple_lower_sample_mask_in_persample(nir_builder *b, nir_intrinsic_i
  * 2026-12-20: (0, 0, 0, 0) for a format with alpha and for a null descriptor, as robustness2 requires: the view says
  * which (a second size query, APPLE_TXSALPHA): robustness2 ...rgba32f...uniform_texel_buffer...null_descriptor.
  * G4P_TEXBUFALPHA1=1: always alpha 1 (old).
+ * 2026-12-22: the view also says whether it is a 96-bit one (APPLE_TXS_RGB32): the A8 has no such texel, the state is
+ * R32 with three texels an element (pvr_arch_image.c CreateBufferView) and the fetch becomes three.
  */
 static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -4294,20 +4366,36 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
       }
    nir_def_init(&q->instr, &q->def, 1, 32);
    nir_builder_instr_insert(b, &q->instr);
-   nir_def *no_alpha = NULL;
-   if (tex->def.num_components == 4 && !g4p_opt(TEXBUFALPHA1)) {
+   nir_def *no_alpha = NULL, *rgb32 = NULL;
+   if ((tex->def.num_components == 4 && !g4p_opt(TEXBUFALPHA1)) || !g4p_opt(NORGB32BUF)) {
       nir_tex_instr *qa = nir_instr_as_tex(nir_instr_clone(b->shader, &q->instr));
       qa->backend_flags |= APPLE_TXSALPHA;
       nir_builder_instr_insert(b, &qa->instr);
-      no_alpha = nir_ine_imm(b, &qa->def, 0);
+      if (tex->def.num_components == 4 && !g4p_opt(TEXBUFALPHA1))
+         no_alpha = nir_ine_imm(b, &qa->def, 0);
+      if (!g4p_opt(NORGB32BUF))
+         rgb32 = nir_ieq_imm(b, &qa->def, APPLE_TXS_RGB32);
    }
 
    nir_def *idx = tex->src[ci].src.ssa;
    nir_def *inb = nir_ult(b, idx, &q->def);
-   nir_src_rewrite(&tex->src[ci].src, nir_bcsel(b, inb, idx, nir_imm_int(b, 0)));
-
-   b->cursor = nir_after_instr(instr);
+   nir_def *at = nir_bcsel(b, inb, idx, nir_imm_int(b, 0));
+   if (rgb32)
+      at = nir_bcsel(b, rgb32, nir_imul_imm(b, at, 3), at);
    const unsigned nc = tex->def.num_components, bs = tex->def.bit_size;
+   nir_def *val = apple_texbuf_fetch(b, tex, ci, at);
+   if (rgb32 && nc > 1) {
+      nir_def *ch[4] = { nir_channel(b, val, 0) };
+      nir_push_if(b, rgb32);
+      for (unsigned c = 1; c < MIN2(nc, 3); c++)
+         ch[c] = nir_channel(b, apple_texbuf_fetch(b, tex, ci, nir_iadd_imm(b, at, c)), 0);
+      if (nc == 4)
+         ch[3] = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float ? nir_imm_floatN_t(b, 1.0, bs)
+                                                                              : nir_imm_intN_t(b, 1, bs);
+      nir_def *wide = nir_vec(b, ch, nc);
+      nir_pop_if(b, NULL);
+      val = nir_if_phi(b, wide, val);
+   }
    nir_def *zero[4];
    for (unsigned c = 0; c < nc; c++)
       zero[c] = c == 3 ? (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float ? nir_imm_floatN_t(b, 1.0, bs)
@@ -4315,8 +4403,8 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
                        : nir_imm_intN_t(b, 0, bs);
    if (no_alpha)
       zero[3] = nir_bcsel(b, no_alpha, zero[3], nir_imm_intN_t(b, 0, bs));
-   nir_def *r = nir_bcsel(b, inb, &tex->def, nir_vec(b, zero, nc));
-   nir_def_rewrite_uses_after(&tex->def, r);
+   nir_def *r = nir_bcsel(b, inb, val, nir_vec(b, zero, nc));
+   nir_def_replace(&tex->def, r);
    return true;
 }
 
@@ -4418,7 +4506,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    if (ctx->apple_usc) {
       nir_shader_clear_pass_flags(nir);
-      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_bound_texel_buffer, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_bound_texel_buffer, nir_metadata_none, NULL);
    }
 
 
@@ -4557,7 +4645,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_copy_prop);
    }
-   if (data->common.robust_buffer_access) {
+   if (data->common.robust_image_access)
+      NIR_PASS(_, nir, nir_shader_tex_pass, apple_robust_txf, nir_metadata_control_flow, NULL);
+   if (data->common.robust_buffer_access || data->common.robust_image_access) {
       NIR_PASS(_,
                nir,
                nir_lower_robust_access,
@@ -4730,10 +4820,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (!internal && ctx->apple_usc && data->fs.uses.alpha_to_coverage && !g4p_opt(NOCOVMASK))
          NIR_PASS(_, nir, apple_lower_alpha_to_coverage);
 
-      const uint32_t stored_before = apple_fs_stored_targets(nir);
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
       if (ctx->apple_usc && !internal && !g4p_opt(NOMASK0KEEP))
-         NIR_PASS(_, nir, apple_keep_masked_targets, &data->fs.blend_opts, stored_before);
+         NIR_PASS(_, nir, apple_keep_masked_targets, &data->fs.blend_opts);
 
       nir_opt_peephole_select_options peep_opts = {
          .limit = 0,

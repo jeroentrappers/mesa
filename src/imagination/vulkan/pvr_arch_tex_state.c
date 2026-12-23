@@ -133,7 +133,9 @@ static VkFormat pvr_apple_int_as_unorm(VkFormat f, uint32_t *kind)
       return *kind ? VK_FORMAT_R8_UNORM : f;
    case VK_FORMAT_R8G8_UINT: *kind = 1; return VK_FORMAT_R8G8_UNORM;
    case VK_FORMAT_R8G8_SINT: *kind = 2; return VK_FORMAT_R8G8_UNORM;
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32: /* the same bytes (2026-12-22: sampled as fractions before) */
    case VK_FORMAT_R8G8B8A8_UINT: *kind = 1; return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32: /* the same bytes (2026-12-22: sampled as fractions before) */
    case VK_FORMAT_R8G8B8A8_SINT: *kind = 2; return VK_FORMAT_R8G8B8A8_UNORM;
    case VK_FORMAT_R16_UINT: *kind = 3; return VK_FORMAT_R16_UNORM;
    case VK_FORMAT_R16_SINT: *kind = 4; return VK_FORMAT_R16_UNORM;
@@ -453,9 +455,11 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    /*
     * apple-g4p (9.69): stride states have no depth / layer count (usclib tex.cl, *_m queries): bit 31, the level count
     * (16..30) and the last layer, cube or slice (0..15) in the meta word buffer views use for their size
+    * 2026-12-22: not for buffer views themselves (no PVR_TEXFLAGS_BUFFER on the A8: it means integer coordinates):
+    * their element count was overwritten: textureSize 0x80010000, no bound, only the first 8192 elements reached
     */
    if (device->ws->features.apple_usc && mem_layout == PVR_MEMLAYOUT_LINEAR && !ycbcr &&
-       !(info->flags & PVR_TEXFLAGS_BUFFER)) {
+       !(info->flags & PVR_TEXFLAGS_BUFFER) && !info->buffer_elems) {
       uint32_t last;
       if (info->type == VK_IMAGE_VIEW_TYPE_3D)
          last = MAX2(info->extent.depth, 1) - 1;

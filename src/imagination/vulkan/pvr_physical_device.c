@@ -212,6 +212,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
+      .EXT_image_robustness = pvr_apple_image_robustness(),
       .EXT_image_sliced_view_of_3d = true,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
@@ -431,6 +432,9 @@ static void pvr_physical_device_get_supported_features(
       /* VK_EXT_pipeline_robustness */
       .pipelineRobustness = true,
 
+      /* Vulkan 1.3 / VK_EXT_image_robustness */
+      .robustImageAccess = pvr_apple_image_robustness(),
+
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = false,
       .robustImageAccess2 = false,
@@ -630,7 +634,7 @@ static void pvr_physical_device_get_supported_features(
    /* apple-g4p (2026-12-02, M3): geometry shaders created for real (pvr_poly_pipeline_build); default since 12-03 */
    if (pvr_apple_polygs())
       features->geometryShader = true;
-   /* apple-g4p (2026-12-04, M6): G4P_POLYTESS=1: tessellation through poly (bring-up) */
+   /* apple-g4p (2026-12-04, M6): tessellation through poly */
    if (pvr_apple_polytess())
       features->tessellationShader = true;
 }
@@ -1423,6 +1427,16 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       /* 2026-12-20: VK_EXT_host_image_copy (pvr_arch_job_transfer.c); G4P_NOHIC=1: not advertised */
       supported_extensions.EXT_host_image_copy = !g4p_opt(NOHIC);
       supported_features.hostImageCopy = !g4p_opt(NOHIC);
+      /*
+       * apple-g4p (2026-12-22): a shader reads its own render target from the tile, in draw order (a translucent pass
+       * type): GL framebuffer fetch / advanced blending through Zink. G4P_NOFBFETCH=1: off.
+       */
+      if (!g4p_opt(NOFBFETCH)) {
+         supported_extensions.KHR_dynamic_rendering_local_read = true;
+         supported_features.dynamicRenderingLocalRead = true;
+         supported_extensions.EXT_rasterization_order_attachment_access = true;
+         supported_features.rasterizationOrderColorAttachmentAccess = true;
+      }
    }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,

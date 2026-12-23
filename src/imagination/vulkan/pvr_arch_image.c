@@ -123,7 +123,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.mem_layout = image->memlayout;
    info.flags = 0;
    info.sample_count = image->vk.samples;
-   info.addr = image->dev_addr;
+   /* a view of one plane of a multi-planar image starts at that plane (offset 0 for every other view) */
+   info.addr = PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->offset);
 
    info.format = pCreateInfo->format;
    info.layer_size = plane->layer_size;
@@ -219,6 +220,31 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                 info.extent.height, info.stride, info.base_level);
 
    pvr_adjust_non_compressed_view(image, plane, &info);
+
+   /* apple-g4p (2026-12-23): no multi-planar texture state on the A8: each plane as a texture of its own, sampled and
+    * converted by the shader (pvr_nir_lower_ycbcr.c); the view's own state is the first plane's */
+   if (ycbcr_iview && device->ws->features.apple_usc) {
+      for (unsigned p = 0; p < ycbcr_iview->n_planes; p++) {
+         const struct vk_format_ycbcr_plane *fp = &ycbcr_iview->planes[p];
+         const struct pvr_image_plane *ip = &image->planes[p];
+         struct pvr_texture_state_info pinfo = info;
+         pinfo.format = fp->format;
+         pinfo.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+         pinfo.extent.width = DIV_ROUND_UP(info.extent.width, fp->denominator_scales[0]);
+         pinfo.extent.height = DIV_ROUND_UP(info.extent.height, fp->denominator_scales[1]);
+         pinfo.stride = ip->physical_extent.width;
+         pinfo.layer_size = ip->layer_size;
+         pinfo.offset = ip->offset + iview->vk.base_array_layer * ip->layer_size;
+         memcpy(pinfo.swizzle, pvr_get_format_swizzle(fp->format), sizeof(pinfo.swizzle));
+         result = pvr_arch_pack_tex_state(device, &pinfo, &iview->apple_plane_state[p]);
+         if (result != VK_SUCCESS)
+            goto err_vk_image_view_destroy;
+      }
+      iview->apple_planes = ycbcr_iview->n_planes;
+      iview->image_state[PVR_TEXTURE_STATE_SAMPLE] = iview->apple_plane_state[0];
+      *pView = pvr_image_view_to_handle(iview);
+      return VK_SUCCESS;
+   }
 
    if (ycbcr_iview) {
       const VkSamplerYcbcrConversionInfo *pConversion =
@@ -435,6 +461,17 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, tpu_array_textures))
       info.array_size = 1U;
 
+   /* apple-g4p (2026-12-22): no 96-bit texel on the A8: R32, three texels an element (pco_nir.c
+    * apple_bound_texel_buffer fetches them) */
+   const bool rgb32 = device->ws->features.apple_usc && vk_format_get_blocksize(bview->vk.format) == 12;
+   if (rgb32) {
+      info.format = bview->vk.format == VK_FORMAT_R32G32B32_UINT   ? VK_FORMAT_R32_UINT
+                    : bview->vk.format == VK_FORMAT_R32G32B32_SINT ? VK_FORMAT_R32_SINT
+                                                                    : VK_FORMAT_R32_SFLOAT;
+      bview->num_rows = DIV_ROUND_UP(3 * bview->vk.elements, PVR_BUFFER_VIEW_WIDTH);
+      info.extent.height = bview->num_rows;
+   }
+
    format_swizzle = pvr_get_format_swizzle(info.format);
    memcpy(info.swizzle, format_swizzle, sizeof(info.swizzle));
 
@@ -446,7 +483,7 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
     * 1 for a format without alpha, else 0 (and 0 for a null descriptor, whose meta is zero) */
    if (device->ws->features.apple_usc)
       bview->image_state.meta[PCO_IMAGE_META_Z_SLICE] =
-         !util_format_has_alpha(vk_format_to_pipe_format(bview->vk.format));
+         rgb32 ? APPLE_TXS_RGB32 : !util_format_has_alpha(vk_format_to_pipe_format(bview->vk.format));
 
    *pView = pvr_buffer_view_to_handle(bview);
 

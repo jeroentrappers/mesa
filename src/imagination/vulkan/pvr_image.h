@@ -212,6 +212,10 @@ struct pvr_image_view {
    struct pvr_image_descriptor apple_cube_native;
    bool apple_has_cube_native;
 
+   /* apple-g4p (2026-12-23): a multi-planar view's planes, each an ordinary 2D texture (planes: 0 for other views) */
+   struct pvr_image_descriptor apple_plane_state[3];
+   unsigned apple_planes;
+
    /* Prepacked Sampler Words with YCbCr plane addresses */
    uint64_t sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
 };

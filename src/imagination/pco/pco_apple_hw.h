@@ -51,6 +51,8 @@
 
 /** Homes in registers: r32..r127. */
 #define PCO_APPLE_MAX_HOMES (APPLE_NUM_TEMPS - (APPLE_MAX_REG + 1))
+/* a bank-1 compute program's homes in bank 3 */
+#define PCO_APPLE_B3HOMES_MAX 24
 
 /**
  * Home indices pco can name: the base plus these stay within the 11-bit

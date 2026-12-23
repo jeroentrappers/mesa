@@ -178,6 +178,10 @@ pvr_subpass_load_op_init(struct pvr_device *device,
          assert(subpass->depth_stencil_attachment != VK_ATTACHMENT_UNUSED);
          load_op->clears_loads_state.dest_vk_format[z_replicate] =
             pass->attachments[subpass->depth_stencil_attachment].vk_format;
+         /* apple-g4p (2026-12-23): per sample, as the colours below (one sample's depth went into all four) */
+         if (device->ws->features.apple_usc &&
+             pass->attachments[subpass->depth_stencil_attachment].sample_count > 1)
+            load_op->clears_loads_state.unresolved_msaa_mask |= BITFIELD_BIT(z_replicate);
 
          break;
 
@@ -628,6 +632,82 @@ pvr_subpass_load_op_setup(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+/*
+ * apple-g4p (2026-12-23): whether a render can be split at a barrier (pvr_hw_pass.h apple_can_split): one subpass that
+ * reads its own depth / stencil attachment, and every colour in the tile stored to its attachment at the end. The
+ * fragment programs of the A8 read the tile's colours only, so such a read goes to memory.
+ */
+static VkResult
+pvr_apple_split_setup(struct pvr_device *device,
+                      const VkAllocationCallbacks *allocator,
+                      const struct pvr_render_pass *pass,
+                      struct pvr_renderpass_hwsetup_render *hw_render,
+                      uint32_t hw_render_idx,
+                      const struct pvr_per_view_attachment_first_use_info *first_use_info)
+{
+   if (!device->ws->features.apple_usc || g4p_opt(NOPASSSPLIT) || hw_render->subpass_count != 1 ||
+       pass->multiview_enabled || hw_render->tile_buffers_count ||
+       hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED || hw_render->depth_resolve_mode ||
+       hw_render->stencil_resolve_mode)
+      return VK_SUCCESS;
+
+   const struct pvr_render_subpass *subpass = &pass->subpasses[hw_render->subpasses[0].index];
+   /* the subpass's load program (the depth's copy in the tile) runs again after a split: a load, not a clear */
+   const struct pvr_load_op *load_op = hw_render->subpasses[0].load_op;
+   if (load_op && (load_op->clears_loads_state.rt_clear_mask ||
+                   load_op->clears_loads_state.depth_clear_to_reg != PVR_NO_DEPTH_CLEAR_TO_REG))
+      return VK_SUCCESS;
+
+   /* a depth without stencil is read from its copy in the tile, always current: no split */
+   bool ds_input = false;
+   for (uint32_t i = 0; i < subpass->input_count; i++)
+      ds_input |= subpass->input_attachments[i].attachment_idx == hw_render->ds_attach_idx &&
+                  (hw_render->subpasses[0].input_access[i].type !=
+                      PVR_RENDERPASS_HWSETUP_INPUT_ACCESS_ONCHIP_ZREPLICATE ||
+                   vk_format_has_stencil(pass->attachments[hw_render->ds_attach_idx].vk_format));
+   if (!ds_input)
+      return VK_SUCCESS;
+
+   uint32_t colors = 0;
+   for (uint32_t i = 0; i < subpass->color_count; i++)
+      colors += subpass->color_attachments[i] != VK_ATTACHMENT_UNUSED;
+   if (colors != hw_render->color_init_count)
+      return VK_SUCCESS;
+
+   bool all_load = true;
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      bool stored = false;
+      for (uint32_t s = 0; s < hw_render->eot_surface_count; s++)
+         stored |= hw_render->eot_surfaces[s].attachment_idx == hw_render->color_init[i].index &&
+                   !hw_render->eot_surfaces[s].need_resolve;
+      if (!stored)
+         return VK_SUCCESS;
+      all_load &= hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_LOAD;
+   }
+
+   if (!all_load) {
+      VkAttachmentLoadOp ops[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
+      for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+         ops[i] = hw_render->color_init[i].op;
+         hw_render->color_init[i].op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      }
+      const VkResult result = pvr_render_load_op_state_create(device,
+                                                              allocator,
+                                                              pass,
+                                                              hw_render,
+                                                              hw_render_idx,
+                                                              first_use_info,
+                                                              &hw_render->apple_reload_state);
+      for (uint32_t i = 0; i < hw_render->color_init_count; i++)
+         hw_render->color_init[i].op = ops[i];
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   hw_render->apple_can_split = true;
+   return VK_SUCCESS;
+}
+
 static inline VkResult pvr_hw_render_load_ops_setup(
    struct pvr_device *device,
    const VkAllocationCallbacks *allocator,
@@ -679,6 +759,13 @@ static inline VkResult pvr_hw_render_load_ops_setup(
       return result;
    }
 
+   result = pvr_apple_split_setup(device, allocator, pass, hw_render, hw_render_idx, first_use_info);
+   if (result != VK_SUCCESS) {
+      pvr_subpass_load_op_cleanup(device, allocator, hw_render, hw_render->subpass_count);
+      pvr_render_load_op_state_destroy(device, allocator, hw_render->load_op_state);
+      return result;
+   }
+
    return VK_SUCCESS;
 }
 
@@ -700,6 +787,9 @@ pvr_render_pass_load_ops_cleanup(struct pvr_device *device,
       pvr_render_load_op_state_destroy(device,
                                        allocator,
                                        hw_render->load_op_state);
+      pvr_render_load_op_state_destroy(device,
+                                       allocator,
+                                       hw_render->apple_reload_state);
    }
 }
 

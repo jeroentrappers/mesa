@@ -39,6 +39,20 @@ struct pvr_query_pool {
    struct pvr_suballoc_bo *availability_buffer;
 };
 
+/*
+ * apple-g4p (2026-12-23): what a tessellated draw captured / generated, counted when its fixup runs at submission (the
+ * tessellator's count is the GPU's). Linked in recording order: @prev all of the command buffer's (a query sums the
+ * records between its begin and end), @prev_xfb those of one transform feedback session (@written: bytes per buffer by
+ * this draw and the session's earlier records). Rewritten by every submission, nothing accumulates.
+ */
+struct pvr_apple_xfb_rec {
+   const struct pvr_apple_xfb_rec *prev, *prev_xfb;
+   uint64_t written[4];
+   uint64_t prims, needed, gen;
+   const uint32_t *gen_src; /* a draw without a fixup: the tessellator's index count (CPU view), / @gen_vpp */
+   uint32_t gen_vpp;
+};
+
 struct pvr_query_info {
    enum pvr_query_type type;
 
@@ -66,6 +80,9 @@ struct pvr_query_info {
          uint32_t query;
          uint32_t value;  /* the first report: primitives written (stream query) / generated */
          uint32_t value2; /* the second (stream queries): primitives needed */
+         /* plus the tessellated draws' records after @rec_start up to @rec_end, @gen: their primitives generated */
+         const struct pvr_apple_xfb_rec *rec_start, *rec_end;
+         bool gen;
       } apple_xfb_result;
 
       struct {

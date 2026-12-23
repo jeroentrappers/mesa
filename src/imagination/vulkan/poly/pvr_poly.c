@@ -1444,6 +1444,24 @@ static nir_variable *pvr_poly_rast_var(nir_shader *nir, struct pvr_poly_rast_var
    return rv->made[loc];
 }
 
+/* a slot whose variables leave component @comp out: nothing reads it (a pass-through GS copies whole slots) */
+static bool pvr_poly_rast_comp_unused(const struct pvr_poly_rast_vars *rv, gl_varying_slot loc, unsigned comp)
+{
+   bool declared = false;
+
+   if (loc == rv->prim_id_slot)
+      return false;
+   for (unsigned i = 0; i < rv->n; i++) {
+      const nir_variable *v = rv->gs_vars[i];
+      if (v->data.location != (int)loc || !glsl_type_is_vector_or_scalar(v->type) || v->data.compact)
+         continue;
+      if (comp >= v->data.location_frac && comp < v->data.location_frac + glsl_get_components(v->type))
+         return false;
+      declared = true;
+   }
+   return declared;
+}
+
 static bool pvr_poly_rast_store_to_var(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct pvr_poly_rast_vars *rv = data;
@@ -1453,18 +1471,38 @@ static bool pvr_poly_rast_store_to_var(nir_builder *b, nir_intrinsic_instr *intr
    const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    const unsigned comp = nir_intrinsic_component(intr);
    const gl_varying_slot loc = sem.location + nir_src_as_uint(intr->src[1]);
-   nir_variable *var = pvr_poly_rast_var(b->shader, rv, loc, comp, nir_intrinsic_src_type(intr));
-   const unsigned vcomps = glsl_get_components(var->type);
-   const unsigned shift = comp - var->data.location_frac;
-   const unsigned wm = (nir_intrinsic_write_mask(intr) << shift) & BITFIELD_MASK(vcomps);
    nir_def *val = intr->src[0].ssa;
-   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   unsigned todo = nir_intrinsic_write_mask(intr) & BITFIELD_MASK(val->num_components);
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *undef = nir_undef(b, 1, val->bit_size);
-   for (unsigned i = 0; i < vcomps; i++)
-      c[i] = i >= shift && i - shift < val->num_components ? nir_channel(b, val, i - shift) : undef;
-   if (wm) {
+   /*
+    * 2026-12-23: a slot can hold several variables (Zink splits a packed varying into scalars, .x .y .z): the store
+    * goes to each one it covers. Only the first component's was written (tessellation.user_defined_io: images black)
+    */
+   while (todo) {
+      const unsigned first = ffs(todo) - 1;
+      if (pvr_poly_rast_comp_unused(rv, loc, comp + first)) {
+         todo &= ~BITFIELD_BIT(first);
+         continue;
+      }
+      nir_variable *var = pvr_poly_rast_var(b->shader, rv, loc, comp + first, nir_intrinsic_src_type(intr));
+      const unsigned vcomps = glsl_get_components(var->type), frac = var->data.location_frac;
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      unsigned wm = 0;
+
+      for (unsigned i = 0; i < vcomps; i++) {
+         const int src = (int)(frac + i) - (int)comp;
+         const bool has = src >= 0 && src < val->num_components && (todo & BITFIELD_BIT(src));
+         c[i] = has ? nir_channel(b, val, src) : undef;
+         if (has) {
+            wm |= BITFIELD_BIT(i);
+            todo &= ~BITFIELD_BIT(src);
+         }
+      }
+      todo &= ~BITFIELD_BIT(first); /* a system output's scalar takes no more than its component */
+      if (!wm)
+         continue;
       nir_def *v = vcomps == 1 ? c[0] : nir_vec(b, c, vcomps);
       if (glsl_get_base_type(var->type) == GLSL_TYPE_BOOL)
          v = nir_ine_imm(b, v, 0);
@@ -1564,8 +1602,15 @@ static nir_shader *pvr_poly_passthrough_gs_for(nir_shader *tes, const nir_shader
    const struct shader_info *a = &tes->info, *c = tcs ? &tcs->info : &tes->info;
    const enum tess_primitive_mode mode =
       a->tess._primitive_mode != TESS_PRIMITIVE_UNSPECIFIED ? a->tess._primitive_mode : c->tess._primitive_mode;
-   const size_t key_size = poly_passthrough_gs_key_size(0);
+   /* 2026-12-23: the TES's transform feedback becomes the pass-through GS's (the TES as the rast VS captures nothing) */
+   const unsigned xfb_outputs = tes->xfb_info ? tes->xfb_info->output_count : 0;
+   const size_t key_size = MAX2(poly_passthrough_gs_key_size(xfb_outputs), sizeof(struct poly_passthrough_gs_key));
    struct poly_passthrough_gs_key *key = rzalloc_size(tes, key_size);
+   if (xfb_outputs) {
+      memcpy(&key->xfb_info, tes->xfb_info, nir_xfb_info_size(xfb_outputs));
+      static_assert(sizeof(key->xfb_stride) == sizeof(tes->info.xfb_stride), "strides");
+      memcpy(key->xfb_stride, tes->info.xfb_stride, sizeof(key->xfb_stride));
+   }
 
    key->prim = a->tess.point_mode || c->tess.point_mode ? MESA_PRIM_POINTS
                : mode == TESS_PRIMITIVE_ISOLINES        ? MESA_PRIM_LINES
@@ -1713,11 +1758,11 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
    if (tes && !gs) {
       nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
       /* G4P_TESPASSALL=1 (test): the passthrough GS behind every TES */
-      if (tes->info.writes_memory || pvr_poly_force_tes_passthrough || g4p_opt(TESPASSALL)) {
+      if (tes->info.writes_memory || tes->xfb_info || pvr_poly_force_tes_passthrough || g4p_opt(TESPASSALL)) {
          gs = pvr_poly_passthrough_gs_for(tes, tcs);
          gs_passthrough = true;
          if (g4p_opt(POLYDBG) || g4p_opt(WSIDBG))
-            mesa_loge("g4p poly: the TES writes memory: a passthrough GS behind it (TES as compute)");
+            mesa_loge("g4p poly: the TES writes memory or captures: a passthrough GS behind it (TES as compute)");
       }
    }
 

@@ -80,6 +80,25 @@ binding_has_combined_image_samplers(const VkDescriptorSetLayoutBinding *binding)
    return binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 }
 
+/*
+ * apple-g4p (2026-12-23): the A8 has no multi-planar texture state (Rogue's, with the plane addresses in the sampler
+ * words, hung the GPU: every YCbCr conversion). A YCbCr descriptor holds an ordinary combined image sampler per plane
+ * and the shader samples and converts them (pvr_nir_lower_ycbcr.c).
+ */
+static unsigned apple_binding_planes(const struct pvr_device *device, const VkDescriptorSetLayoutBinding *binding)
+{
+   unsigned planes = 1;
+   if (!device->ws->features.apple_usc || binding->descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+       !binding->pImmutableSamplers)
+      return planes;
+   for (unsigned s = 0; s < binding->descriptorCount; s++) {
+      VK_FROM_HANDLE(pvr_sampler, sampler, binding->pImmutableSamplers[s]);
+      if (sampler && sampler->vk.ycbcr_conversion)
+         planes = MAX2(planes, vk_format_get_plane_count(sampler->vk.ycbcr_conversion->state.format));
+   }
+   return planes;
+}
+
 static unsigned pvr_descriptor_size(VkDescriptorType type)
 {
    switch (type) {
@@ -183,7 +202,8 @@ VkResult pvr_CreateDescriptorSetLayout(
       struct pvr_descriptor_set_layout_binding *layout_binding =
          &layout_bindings[binding->binding];
 
-      layout_binding->stride = pvr_descriptor_size(binding->descriptorType);
+      layout_binding->planes = apple_binding_planes(device, binding);
+      layout_binding->stride = pvr_descriptor_size(binding->descriptorType) * layout_binding->planes;
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          layout_binding->offset = ~0;

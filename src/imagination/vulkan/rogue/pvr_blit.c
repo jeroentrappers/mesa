@@ -1701,6 +1701,7 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
    *result = VK_SUCCESS;
    const uint32_t levels = vk_image_subresource_level_count(&img->vk, range);
    const uint32_t layers = vk_image_subresource_layer_count(&img->vk, range);
+   const uint32_t ns = MAX2(img->vk.samples, 1);
    for (uint32_t l = 0; l < levels && *result == VK_SUCCESS; l++) {
       const struct pvr_image_plane *plane = &img->planes[0];
       const struct pvr_mip_level *mip = &plane->mip_levels[range->baseMipLevel + l];
@@ -1713,7 +1714,10 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
                                                                        range->baseArrayLayer + a));
          if ((base.addr | mip->pitch) & 3)
             return a == 0 && l == 0 ? false : (*result = VK_ERROR_FORMAT_NOT_SUPPORTED, true);
-         *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_INVALID, 0, base, mip->pitch, w * 4, h, packed, 1);
+         /* a pixel's samples lie next to each other: rows of samples x pitch bytes, as in apple_img_span() (before
+          * 2026-12-23 a 4x clear reached the first quarter of the rows only) */
+         *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_INVALID, 0, base, mip->pitch * ns, w * 4 * ns, h,
+                                          packed, 1);
       }
    }
    return true;
@@ -3168,6 +3172,41 @@ static void apple_split_barrier(VkCommandBuffer commandBuffer)
       .pMemoryBarriers = &mb,
    };
    pvr_rogue_CmdPipelineBarrier2(commandBuffer, &di);
+}
+
+/*
+ * apple-g4p (2026-12-23): a barrier in dynamic rendering before the shader reads the depth / stencil attachment as an
+ * input attachment (VK_KHR_dynamic_rendering_local_read). The A8's fragment programs read the tile's colours only: the
+ * rendering ends here, stored (CmdBeginRendering forces the store ops for such attachments), and resumes loaded; the
+ * read then takes the image from memory through its descriptor. false: not in a rendering this command buffer began.
+ */
+bool pvr_apple_split_rendering(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkCommandBuffer commandBuffer = pvr_cmd_buffer_to_handle(cmd_buffer);
+   if (!state->apple_ri.valid ||
+       (state->apple_ri.info.flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+      return false;
+
+   /* a copy: CmdEndRendering clears the saved state, CmdBeginRendering saves it again */
+   VkRenderingInfo info = state->apple_ri.info;
+   VkRenderingAttachmentInfo color[PVR_MAX_COLOR_ATTACHMENTS], depth = state->apple_ri.depth,
+                                                                  stencil = state->apple_ri.stencil;
+   memcpy(color, state->apple_ri.color, sizeof(color));
+   for (uint32_t i = 0; i < info.colorAttachmentCount; i++)
+      color[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   info.pColorAttachments = color;
+   if (info.pDepthAttachment)
+      info.pDepthAttachment = &depth;
+   if (info.pStencilAttachment)
+      info.pStencilAttachment = &stencil;
+
+   pvr_rogue_CmdEndRendering(commandBuffer);
+   apple_split_barrier(commandBuffer);
+   pvr_rogue_CmdBeginRendering(commandBuffer, &info);
+   return true;
 }
 
 static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer commandBuffer,
