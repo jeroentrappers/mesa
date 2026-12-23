@@ -791,6 +791,11 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->fbfetch = 0;
 #else
    caps->fbfetch = screen->info.have_KHR_dynamic_rendering_local_read;
+   /* every render target, if the shader can have an input attachment for each (one descriptor per target) */
+   const unsigned max_rts = MIN2(screen->info.props.limits.maxColorAttachments, PIPE_MAX_COLOR_BUFS);
+   if (caps->fbfetch && zink_descriptor_mode != ZINK_DESCRIPTOR_MODE_DB &&
+       screen->info.props.limits.maxPerStageDescriptorInputAttachments >= max_rts)
+      caps->fbfetch = max_rts;
 #endif
    caps->fbfetch_coherent = caps->fbfetch && screen->info.have_EXT_rasterization_order_attachment_access;
 
@@ -1028,7 +1033,7 @@ zink_init_screen_caps(struct zink_screen *screen)
    /* GLES 3.1-class extensions (cube map arrays, viewport arrays, primitive bounding box) are otherwise gated on
     * desktop ARB_compute_shader, which needs 1024 invocations a work group: devices with GLES 3.1's 128 lost them
     */
-   caps->essl_feature_level = 310;
+   caps->essl_feature_level = screen->info.feats.features.tessellationShader ? 320 : 310;
    caps->fs_sample_variables = true;
 
    caps->compute = true;
@@ -1218,12 +1223,12 @@ zink_init_screen_caps(struct zink_screen *screen)
         zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP) &&
        screen->info.props.limits.maxVertexOutputComponents == 64){
       /*
-       * The Apple A8 (Imagination driver) emulates geometry shaders with compute, with the same 64-component
-       * limit on the geometry stage's inputs and outputs: 16 varyings stay valid there.
+       * The Apple A8 (Imagination driver) emulates geometry and tessellation shaders with compute, with the same
+       * 64-component limit on those stages' inputs and outputs: 16 varyings stay valid there.
        */
       assert(zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
-             screen->info.feats.features.geometryShader == VK_FALSE);
-      assert(screen->info.feats.features.tessellationShader == VK_FALSE);
+             (screen->info.feats.features.geometryShader == VK_FALSE &&
+              screen->info.feats.features.tessellationShader == VK_FALSE));
       caps->max_varyings = 16;
    }
 

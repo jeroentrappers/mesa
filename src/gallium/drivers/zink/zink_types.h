@@ -2222,7 +2222,7 @@ struct zink_context {
          } db;
       };
 
-      VkDescriptorImageInfo fbfetch;
+      VkDescriptorImageInfo fbfetch[PIPE_MAX_COLOR_BUFS]; /* by colour target; caps.fbfetch of them are bound */
       uint8_t fbfetch_db[ZINK_FBFETCH_DESCRIPTOR_SIZE];
 
       /* the current state of the zs swizzle data */

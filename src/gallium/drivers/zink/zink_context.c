@@ -3162,7 +3162,7 @@ init_null_fbfetch(struct zink_context *ctx)
    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
    info.pNext = NULL;
    info.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-   info.data.pInputAttachmentImage = &ctx->di.fbfetch;
+   info.data.pInputAttachmentImage = &ctx->di.fbfetch[0];
    if (screen->info.db_props.inputAttachmentDescriptorSize)
       VKSCR(GetDescriptorEXT)(screen->dev, &info, screen->info.db_props.inputAttachmentDescriptorSize, ctx->di.fbfetch_db);
 }
@@ -3170,39 +3170,56 @@ init_null_fbfetch(struct zink_context *ctx)
 bool
 zink_update_fbfetch(struct zink_context *ctx)
 {
-   const bool had_fbfetch = ctx->di.fbfetch.imageLayout == VK_IMAGE_LAYOUT_GENERAL;
+   const unsigned count = MIN2(zink_screen(ctx->base.screen)->base.caps.fbfetch, ARRAY_SIZE(ctx->di.fbfetch));
+   const bool had_fbfetch = ctx->di.fbfetch[0].imageLayout == VK_IMAGE_LAYOUT_GENERAL;
    if (!ctx->gfx_stages[MESA_SHADER_FRAGMENT] ||
        !ctx->gfx_stages[MESA_SHADER_FRAGMENT]->info.fs.uses_fbfetch_output) {
       if (!had_fbfetch)
          return false;
       zink_batch_no_rp(ctx);
-      ctx->di.fbfetch.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-      ctx->di.fbfetch.imageView = VK_NULL_HANDLE;
+      for (unsigned i = 0; i < count; i++) {
+         ctx->di.fbfetch[i].imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+         ctx->di.fbfetch[i].imageView = VK_NULL_HANDLE;
+         ctx->dynamic_fb.flags[i].flags &= ~VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR;
+      }
       ctx->invalidate_descriptor_state(ctx, MESA_SHADER_FRAGMENT, ZINK_DESCRIPTOR_TYPE_UBO, 0, 1);
-      ctx->dynamic_fb.flags[0].flags &= ~VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR;
       return true;
    }
 
    bool changed = !had_fbfetch;
-   if (ctx->fb_state.cbufs[0].texture) {
-      struct zink_surface *surf = zink_create_fb_surface(&ctx->base, &ctx->fb_state.cbufs[0]);
-      if (!surf)
-         /* swapchain image: retry later */
-         return false;
-      VkImageView fbfetch = surf->image_view;
-      changed |= fbfetch != ctx->di.fbfetch.imageView;
-      ctx->di.fbfetch.imageView = fbfetch;
-
-      bool fbfetch_ms = ctx->fb_state.cbufs[0].texture->nr_samples > 1;
-      if (zink_get_fs_base_key(ctx)->fbfetch_ms != fbfetch_ms)
-         zink_set_fs_base_key(ctx)->fbfetch_ms = fbfetch_ms;
-      ctx->dynamic_fb.flags[0].flags |= VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR;
-   } else {
-      ctx->di.fbfetch.imageView = VK_NULL_HANDLE;
-      ctx->dynamic_fb.flags[0].flags &= ~VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR;
+   bool fbfetch_ms = zink_get_fs_base_key(ctx)->fbfetch_ms;
+   VkImageView views[PIPE_MAX_COLOR_BUFS] = {0};
+   VkImageView any_view = VK_NULL_HANDLE;
+   for (unsigned i = 0; i < count; i++) {
+      /* the first target always, as before; others only if the shader reads them */
+      const bool read = !i || (ctx->fbfetch_outputs & BITFIELD_BIT(i));
+      if (read && i < ctx->fb_state.nr_cbufs && ctx->fb_state.cbufs[i].texture) {
+         struct zink_surface *surf = zink_create_fb_surface(&ctx->base, &ctx->fb_state.cbufs[i]);
+         if (!surf)
+            /* swapchain image: retry later */
+            return false;
+         views[i] = surf->image_view;
+         if (!any_view)
+            any_view = views[i];
+         fbfetch_ms = ctx->fb_state.cbufs[i].texture->nr_samples > 1;
+         ctx->dynamic_fb.flags[i].flags |= VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR;
+      } else {
+         ctx->dynamic_fb.flags[i].flags &= ~VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR;
+      }
    }
+   /* the elements the shader does not read still need a valid view */
+   for (unsigned i = 0; i < count; i++) {
+      if (!views[i])
+         views[i] = any_view;
+      changed |= views[i] != ctx->di.fbfetch[i].imageView;
+      ctx->di.fbfetch[i].imageView = views[i];
+   }
+   if (zink_get_fs_base_key(ctx)->fbfetch_ms != fbfetch_ms)
+      zink_set_fs_base_key(ctx)->fbfetch_ms = fbfetch_ms;
+
    bool ret = false;
-   ctx->di.fbfetch.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+   for (unsigned i = 0; i < count; i++)
+      ctx->di.fbfetch[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
    if (changed) {
       ctx->invalidate_descriptor_state(ctx, MESA_SHADER_FRAGMENT, ZINK_DESCRIPTOR_TYPE_UBO, 0, 1);
       if (!had_fbfetch) {
