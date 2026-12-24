@@ -517,6 +517,8 @@ zink_descriptor_program_init(struct zink_context *ctx, struct zink_program *pg)
    if (!pg->is_compute && stages[MESA_SHADER_FRAGMENT]->info.fs.uses_fbfetch_output) {
       push_count = 1;
       pg->dd.fbfetch = true;
+      /* the input attachments are in the push set: it is needed without uniforms as well */
+      pg->dd.push_usage |= BITFIELD64_BIT(MESA_SHADER_FRAGMENT);
    }
 
    unsigned entry_idx[ZINK_DESCRIPTOR_BASE_TYPES] = {0};

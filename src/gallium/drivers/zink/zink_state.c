@@ -532,6 +532,8 @@ zink_bind_depth_stencil_alpha_state(struct pipe_context *pctx, void *cso)
          if (!zink_screen(pctx->screen)->info.have_EXT_extended_dynamic_state)
             zink_gfx_pipeline_state_dirty(ctx);
          zink_mark_atom_dirty(ctx, ZINK_ATOM_DSA);
+         /* which back reference applies depends on two-sided stencil */
+         zink_mark_atom_dirty(ctx, ZINK_ATOM_STENCIL_REF);
          ctx->dsa_state->hw_state.depth_compare_op = compare_op(ctx->dsa_state->base.depth_func);
          if (ctx->in_rp)
             zink_update_depth_state(ctx);

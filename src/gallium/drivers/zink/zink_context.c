@@ -5205,6 +5205,10 @@ zink_set_stream_output_targets(struct pipe_context *pctx,
          pipe_so_target_reference(&ctx->so_targets[i], NULL);
       }
       ctx->num_so_targets = 0;
+      if (ctx->xfb_needs_gs) {
+         ctx->xfb_needs_gs = false;
+         zink_mark_atom_dirty(ctx, ZINK_ATOM_PRIMITIVE);
+      }
    } else {
       for (unsigned i = 0; i < num_targets; i++) {
          struct zink_so_target *t = zink_so_target(targets[i]);

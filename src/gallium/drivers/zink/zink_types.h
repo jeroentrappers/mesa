@@ -2101,6 +2101,7 @@ struct zink_context {
    bool last_vertex_stage_dirty;
    bool compute_dirty;
    bool is_generated_gs_bound;
+   bool xfb_needs_gs; /* this capture needs a generated geometry shader (see zink_xfb_needs_gs) */
 
    struct {
       VkRenderingAttachmentInfo attachments[PIPE_MAX_COLOR_BUFS + 2]; //+depth, +stencil

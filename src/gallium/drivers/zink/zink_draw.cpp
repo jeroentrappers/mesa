@@ -394,8 +394,10 @@ emit_dynamic_atoms(struct zink_context *ctx, uint32_t atoms, unsigned num_viewpo
       case ZINK_ATOM_STENCIL_REF: {
          VKCTX(CmdSetStencilReference)(bs->cmdbuf, VK_STENCIL_FACE_FRONT_BIT,
                                   ctx->stencil_ref.ref_value[0]);
+         /* one-sided stencil: the front state applies to both faces, its reference too (st's masked stencil clear
+          * leaves the back one 0) */
          VKCTX(CmdSetStencilReference)(bs->cmdbuf, VK_STENCIL_FACE_BACK_BIT,
-                                  ctx->stencil_ref.ref_value[1]);
+                                  ctx->stencil_ref.ref_value[dsa_state && dsa_state->base.stencil[1].enabled ? 1 : 0]);
          break;
       }
       case ZINK_ATOM_DSA: {
@@ -824,6 +826,21 @@ zink_draw_finish(struct zink_context *ctx,
       pctx->flush(pctx, NULL, 0);
 }
 
+/*
+ * The Imagination driver captures vertex shader outputs with stores from the vertex shader, which only knows its vertex
+ * index: with an index buffer or shared vertices (strips, fans) that is not the position in the captured primitives.
+ * A passthrough geometry shader is captured per primitive.
+ */
+static bool
+zink_xfb_needs_gs(const struct zink_context *ctx, enum mesa_prim mode, unsigned index_size)
+{
+   if (zink_driverid(zink_screen(ctx->base.screen)) != VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
+       ctx->blitting || ctx->unordered_blitting || ctx->gfx_stages[MESA_SHADER_TESS_EVAL] ||
+       !ctx->gfx_stages[MESA_SHADER_VERTEX]->info.has_transform_feedback_varyings)
+      return false;
+   return index_size || (mode != MESA_PRIM_POINTS && mode != MESA_PRIM_LINES && mode != MESA_PRIM_TRIANGLES);
+}
+
 /* the draws which have dirty atoms: out of line, so the draws without any stay compact */
 template <zink_multidraw HAS_MULTIDRAW, zink_dynamic_state DYNAMIC_STATE, bool BATCH_CHANGED, zink_draw_vbs VBS>
 static void ATTRIBUTE_NOINLINE
@@ -881,6 +898,12 @@ zink_draw_atoms(struct zink_context *ctx,
                break;
             zink_mark_atom_dirty(ctx, ZINK_ATOM_STREAMOUT);
             have_streamout = true;
+            {
+               const bool needs_gs = zink_xfb_needs_gs(ctx, mode, index_size);
+               if (needs_gs || ctx->xfb_needs_gs)
+                  zink_mark_atom_dirty(ctx, ZINK_ATOM_PRIMITIVE);
+               ctx->xfb_needs_gs = needs_gs;
+            }
             zink_emit_xfb_counter_barrier(ctx);
             if (ctx->dirty_so_targets) {
                /* have to loop here and below because barriers must be emitted out of renderpass,
@@ -994,7 +1017,7 @@ zink_draw_atoms(struct zink_context *ctx,
                zink_mark_atom_dirty(ctx, ZINK_ATOM_PIPELINE);
             ctx->gfx_pipeline_state.gfx_prim_mode = mode;
             /* with optimal keys, only these can need a generated geometry shader or have one to unbind */
-            if (!screen->optimal_keys || ctx->is_generated_gs_bound || mode == MESA_PRIM_QUADS ||
+            if (!screen->optimal_keys || ctx->is_generated_gs_bound || mode == MESA_PRIM_QUADS || ctx->xfb_needs_gs ||
                 zink_get_gs_key(ctx)->lower_gl_point ||
                 (ctx->gfx_stages[MESA_SHADER_VERTEX] && ctx->gfx_stages[MESA_SHADER_VERTEX]->has_edgeflags))
                zink_set_primitive_emulation_keys(ctx);
