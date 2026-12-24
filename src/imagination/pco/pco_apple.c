@@ -93,6 +93,24 @@ static bool apple_igrp_reads(struct apple_enc *e, pco_igrp *igrp, unsigned r)
             return true;
       }
    }
+   /*
+    * 2026-12-24: and the group's source slots: a vertex output write names its value only there. A constant a literal
+    * FMA and such a write read was never moved into its register (GLES3.1 separate_shader.random.80: a varying of
+    * stale values). Not the slots that are an instruction's destination (smp, ld).
+    */
+   for (unsigned s = 0; s < ARRAY_SIZE(igrp->srcs.s); s++) {
+      const unsigned b = apple_hw_reg(e, igrp->srcs.s[s]);
+      if (b == ~0U || r < b || r >= b + MAX2(pco_ref_get_chans(igrp->srcs.s[s]), 1))
+         continue;
+      bool dest = false;
+      for (unsigned p = 0; p < ARRAY_SIZE(igrp->instrs); p++) {
+         const pco_instr *in = igrp->instrs[p];
+         for (unsigned i = 0; in && i < in->num_dests; i++)
+            dest |= apple_hw_reg(e, apple_group_src(igrp, in->dest[i])) == b;
+      }
+      if (!dest)
+         return true;
+   }
    return false;
 }
 

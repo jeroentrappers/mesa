@@ -54,6 +54,7 @@
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 #include "util/format/u_format.h"
+#include "util/format_srgb.h"
 #include "util/half_float.h"
 #include "vk_format.h"
 #include "vk_log.h"
@@ -6272,7 +6273,15 @@ static uint8_t *apple_stage_dest(struct apple_dst_stage *st, const struct pvr_tr
                      cmd->scissor.offset.y + (int64_t)cmd->scissor.extent.height >= fh &&
                      (tw ? fw == surf->width && fh == surf->height : surf->stride == surf->width) &&
                      MAX2(surf->sample_count, 1) == 1 && !surf->apple_slot;
-   if (!full) {
+   /*
+    * 2026-12-24: one aspect of the combined depth / stencil format leaves the other's bytes of every texel: read in
+    * even when it covers the surface. A full-screen depth clear between draws wrote back whatever the staging buffer
+    * held as the stencil (GLES2 / GLES3 depth_stencil_clear.depth_stencil_masked). Only a fill of both writes all.
+    */
+   const bool one_aspect =
+      util_format_is_depth_and_stencil(vk_format_to_pipe_format(surf->vk_format)) &&
+      (!(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) || (cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE));
+   if (!full || one_aspect) {
       const int64_t t0 = os_time_get_nano();
       memcpy(buf, p, n);
       apple_t_dstin += os_time_get_nano() - t0;
@@ -7395,9 +7404,13 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
       const enum pipe_format pf = vk_format_to_pipe_format(c->format);
       const struct util_format_description *pd = util_format_description(pf);
       const int fc = util_format_get_first_non_void_channel(pf);
-      const bool f16pairs = !g4p_opt(TBRAW) && pd && fc >= 0 && !util_format_is_pure_integer(pf) &&
-                            pd->layout == UTIL_FORMAT_LAYOUT_PLAIN && pd->channel[fc].size <= 16 &&
-                            pd->channel[fc].type != UTIL_FORMAT_TYPE_FLOAT && pd->block.bits != 16 * (pd->nr_channels >= 3);
+      /* 2026-12-24: R11G11B10_FLOAT too (three f16 channels; copied raw it came out as noise, tools/gl/g4pglmrt) */
+      const bool f16pairs =
+         !g4p_opt(TBRAW) && pd &&
+         (pf == PIPE_FORMAT_R11G11B10_FLOAT ||
+          (fc >= 0 && !util_format_is_pure_integer(pf) && pd->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
+           pd->channel[fc].size <= 16 && pd->channel[fc].type != UTIL_FORMAT_TYPE_FLOAT &&
+           pd->block.bits != 16 * (pd->nr_channels >= 3)));
       const enum pipe_format lin = util_format_linear(pf);
       const unsigned rwords = pd && pd->nr_channels > 2 ? 2 : 1;
       const struct pvr_bo *tb = device->tile_buffer_state.buffers[c->tile_buffer];
@@ -7484,6 +7497,13 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
          const uint32_t *m = (const uint32_t *)(src + ((7u << 9 | 13u) * 8 + c->offset_dw) * 4);
          mesa_loge("g4p tb out %u: pixel (13, 7) words %08x %08x %08x %08x", i, m[0], m[1], m[2], m[3]);
       }
+      /*
+       * 2026-12-24: the clear colour in the format (channels narrower than 32 bits: RGBA8I took the red channel's word
+       * for all four: GLES3 draw_buffers_indexed.random.max_required_draw_buffers.0)
+       */
+      uint32_t clear_texel[4] = { 0 };
+      if (in && c->clear && !f16pairs)
+         util_format_pack_rgba(pf, clear_texel, c->clear_raw, 1);
       for (uint32_t y = 0; y < c->height; y++)
          for (uint32_t x = 0; x < c->width; x++) {
             const uint64_t so = (apple_tb_pixel(x, y) * 8 + c->offset_dw) * 4, dofs = apple_texel(&surf, x, y) * bpp;
@@ -7491,9 +7511,12 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                uint16_t *h = (uint16_t *)((uint8_t *)src + so);
                float rgba[4] = { 0, 0, 0, 1 }, ch[4] = { 0, 0, 0, 1 };
                if (in) {
-                  if (c->clear)
+                  if (c->clear) {
                      memcpy(rgba, c->clear_raw, sizeof(rgba));
-                  else
+                     if (lin != pf) /* sRGB: the buffer holds encoded values, as the shader writes them */
+                        for (unsigned k = 0; k < 3; k++)
+                           rgba[k] = util_format_linear_to_srgb_float(rgba[k]);
+                  } else
                      util_format_unpack_rgba(lin, rgba, dst + dofs, 1);
                   for (unsigned k = 0; k < 4; k++)
                      if (pd->swizzle[k] < 4)
@@ -7513,7 +7536,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                if (in && g4p_opt(TBFILL))
                   memset((uint8_t *)src + so, 0xa5, bpp); /* debug: tells a store that did not land from one of 0 */
                else if (in && c->clear)
-                  memcpy((uint8_t *)src + so, c->clear_raw, bpp);
+                  memcpy((uint8_t *)src + so, clear_texel, bpp);
                else if (in)
                   memcpy((uint8_t *)src + so, dst + dofs, bpp);
                else

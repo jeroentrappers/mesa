@@ -469,6 +469,24 @@ void pvr_ResetQueryPool(VkDevice _device,
    memset(availability + firstQuery, 0, sizeof(uint32_t) * queryCount);
 }
 
+/* the complete primitives in a geometry shader's index buffer (struct pvr_apple_xfb_rec) */
+static uint64_t apple_index_prims(const struct pvr_apple_xfb_rec *r)
+{
+   const volatile uint32_t *idx = r->gen_idx;
+   uint64_t prims = 0;
+   uint32_t run = 0;
+
+   for (uint32_t i = 0; i < r->gen_idx_count; i++) {
+      if (idx[i] == UINT32_MAX) {
+         run = 0;
+         continue;
+      }
+      run++;
+      prims += r->gen_list ? run % r->gen_vpp == 0 : run >= r->gen_vpp;
+   }
+   return prims;
+}
+
 /*
  * apple-g4p (9.69): the query programs (availability write, reset, copy of results) as the host does them, run at
  * submission: the precompiled query compute shaders are Rogue code and hung the A8 (device lost under the CTS). The
@@ -497,7 +515,10 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
       for (const struct pvr_apple_xfb_rec *r = info->apple_xfb_result.rec_end;
            r && r != info->apple_xfb_result.rec_start; r = r->prev) {
          if (info->apple_xfb_result.gen) {
-            value += r->gen_src ? *(const volatile uint32_t *)r->gen_src / r->gen_vpp : r->gen;
+            if (r->gen_idx)
+               value += apple_index_prims(r);
+            else
+               value += r->gen_src ? *(const volatile uint32_t *)r->gen_src / r->gen_vpp : r->gen;
          } else {
             value += r->prims;
             value2 += r->needed;

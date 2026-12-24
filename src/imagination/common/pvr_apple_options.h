@@ -54,6 +54,7 @@
    X(RAOLDINTF, TOOL, "build the interference graph with the old pairwise loop (equivalence checks)")                \
    X(NOSELHOME, OFF, "a select never reads a spilled operand straight from its home")                                \
    X(NOSELREUSE, OFF, "a spilled select's definition never takes a source's reload register")                        \
+   X(NOFMADREUSE, OFF, "a spilled fmad's result never takes a source's reload register")                              \
    X(SPILL1, TUNE, "spill one value per round")                                                                      \
    X(SPILLDBG, DEBUG, "vector spills logged")                                                                        \
    X(SPILLROUNDS, TUNE, "give up (stand-in program) after n spill rounds")                                           \
@@ -88,6 +89,8 @@
    X(NODCNATIVE, OFF, "depth cube views: no native cube state for samplers without compare (old)")                   \
    X(NORAWCONST, OFF, "raw-word integer kinds drop to the native state for a swizzle with 0 / 1 lanes (old)")        \
    X(NOTW3DSLICE, OFF, "a twiddled 3D slice's load reads offset whole volumes (old: past the image)")                \
+   X(NOTW3DLAYER, OFF, "a layered render's load of a 3D image: one slice, whole volumes apart (old)")                \
+   X(NOGSGEN, OFF, "primitives generated queries count a geometry shader's input primitives (old)")                  \
    X(S8NATIVE, OFF, "stencil-only (S8) images sampled with their own state (old: unorm values in usamplers)")      \
    X(NOTW3DNATIVE, OFF, "a twiddled 3D slice's load in the 2D sample form (old: read (x, y) only)")               \
    X(NOBRKFLAG, OFF, "a break nested two ifs deep in a loop is encoded as is (not as a flag + top-level break)")     \
@@ -195,6 +198,8 @@
    X(CSBANK1, OFF, "0: compute temporaries in bank 3 (default bank 1, as iOS; falls back where a form refuses)")      \
    X(NOSPILLFUSE, OFF, "bank-1 compute: a spilled FMA keeps its home read / store (not one FMA on the home)")      \
    X(NOLOWMASK, OFF, "bank-1 compute: the frame mask register after the temporaries (refused above r31)")       \
+   X(NOVECREINDEX, OFF, "vector source copies keep an index past the end (old: wrong live ranges)")             \
+   X(NOCSSPLIT, OFF, "compute shaders over the barrier register budget are not cut at their barriers")          \
    X(CSB1TEMPS, OFF, "bank-1 compute: the register allocator's budget (default 52)")                             \
    X(LOWMASKALL, OFF, "bank-1 compute: the frame mask register always r9 (temporaries from r10)")            \
    X(CSB1SPILL, TUNE, "bank-1 compute that spills keeps n temporaries (default 48; homes in bank 3)")              \
@@ -238,6 +243,7 @@
    X(NODEPTHFCONST, OFF, "a constant gl_FragDepth is refused")                                                       \
    X(NOHOMEREUSE, OFF, "no home register reuse by lifetime")                                                         \
    X(NOMEMHOMES, OFF, "no memory homes: compute programs past the home registers are refused")                       \
+   X(NODESCREMAT, OFF, "refused graphics programs: no last retry with descriptor words moved again at each use")          \
    X(NOMEMRETRY, OFF, "compute programs past r127 by a borrowed register: refused, not encoded again with memory homes")   \
    X(PCKDELAY, EXP, "delay the pack's conversion")                                                                   \
    X(POOFF, EXP, "pixel outputs n registers further up")                                                             \

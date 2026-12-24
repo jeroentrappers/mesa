@@ -2147,7 +2147,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
          } else if (col && !(dbg && strstr(dbg, "r32"))) {
             /* RGBA8 unorm packed (Mesa's clear colour) -> two moves of f16 pairs into the outputs, emit two */
             float c4[4];
-            uint16_t prog[32];
+            uint16_t prog[8 * 7 + 4]; /* eight registers, a move of up to seven halfwords each, and the emit */
             unsigned n = 0;
             /* 9.67: Mesa packs the clear colour in the target's format */
             enum pipe_format pf = fmt0 ? vk_format_to_pipe_format(fmt0) : PIPE_FORMAT_NONE;

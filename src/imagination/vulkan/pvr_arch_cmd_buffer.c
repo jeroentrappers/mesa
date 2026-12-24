@@ -69,6 +69,7 @@
 #include "pdsc/pdsc_precomp_programs.h"
 #include "poly/geometry.h"
 #include "poly/tessellator.h"
+#include "poly/prim.h"
 #include "poly/pvr_poly.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
@@ -742,6 +743,18 @@ static VkResult pvr_setup_texture_state_words(
 {
    const struct pvr_image *image = vk_to_pvr_image(image_view->vk.image);
    const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   /* a slice of an A8 twiddled volume: the state is the whole volume's, the slice (view_index too) its z below */
+   const bool slice_3d =
+      pvr_apple_load_3d_slice(device->ws->features.apple_usc, image, image_view->vk.view_type) &&
+      (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D || !g4p_opt(NOTW3DLAYER));
+   /*
+    * 2026-12-24: the layers of a linear 3D image are its slices, those of a twiddled one no address at all: the whole
+    * volume times view_index read past the image (a layered replay render's load: GLES3 texsubimage3d_pbo.*_3d kept
+    * garbage around the upload). G4P_NOTW3DLAYER=1: as before.
+    */
+   uint64_t view_stride = pvr_image_layer_stride(plane, image_view->vk.base_mip_level);
+   if (device->ws->features.apple_usc && image->vk.image_type == VK_IMAGE_TYPE_3D && !g4p_opt(NOTW3DLAYER))
+      view_stride = slice_3d ? 0 : pvr_image_subresource_stride(image, plane, image_view->vk.base_mip_level);
 
    STATIC_ASSERT(sizeof(descriptor->image) ==
                  sizeof(image_view->image_state[PVR_TEXTURE_STATE_SAMPLE]));
@@ -758,11 +771,10 @@ static VkResult pvr_setup_texture_state_words(
                  word1) {
       word1 = image_word1;
       word1.texaddr =
-         PVR_DEV_ADDR_OFFSET(word1.texaddr,
-                             pvr_image_layer_stride(plane, image_view->vk.base_mip_level) * view_index);
+         PVR_DEV_ADDR_OFFSET(word1.texaddr, view_stride * view_index);
    }
 
-   if (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
+   if ((image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D || slice_3d) &&
        image->vk.image_type == VK_IMAGE_TYPE_3D) {
       descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
          fui(image_view->vk.base_array_layer);
@@ -770,9 +782,9 @@ static VkResult pvr_setup_texture_state_words(
        * 2026-12-16: the A8's load samples normalised (below): the slice's centre over the level's depth. Non-zero,
        * which also tells the winsys this load is a 3D one (pvr_g4p.c: Mesa's load program, Apple's is 2D).
        */
-      if (pvr_apple_load_3d_slice(device->ws->features.apple_usc, image, image_view->vk.view_type))
+      if (slice_3d)
          descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
-            fui((image_view->vk.base_array_layer + 0.5f) /
+            fui((image_view->vk.base_array_layer + (g4p_opt(NOTW3DLAYER) ? 0 : view_index) + 0.5f) /
                 MAX2(u_minify(image->vk.extent.depth, image_view->vk.base_mip_level), 1));
    }
 
@@ -803,7 +815,7 @@ static VkResult pvr_setup_texture_state_words(
        * read the texel at x + 0.5 of a 1-texel-wide image (GLES3 texsubimage3d_pbo r16ui / rgba16i 2d_array, the
        * texture's pixels outside the upload).
        */
-      const bool unnorm = image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+      const bool unnorm = image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && !slice_3d;
       /* bit 17 of word 1: unnormalised coordinates (Apple's load program's sampler, 00000fff 02022400) */
       descriptor->sampler.words[0] =
          (uint64_t)(0x02000000u | 2u << 12 | 2u << 9 | (unnorm ? 1u << 17 : 0)) << 32 | 0xfff;
@@ -840,6 +852,7 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
    uint32_t hw_clear_value[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS *
                            PVR_CLEAR_COLOR_ARRAY_SIZE];
    uint32_t next_clear_consts = 0;
+   uint32_t tb_clear[ARRAY_SIZE(hw_clear_value)], tb_words = 0;
    unsigned buffer_size;
    uint8_t *buffer;
 
@@ -885,9 +898,25 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
                                 clear_value->color,
                                 &hw_clear_value[next_clear_consts]);
 
-         next_clear_consts += DIV_ROUND_UP(accum_fmt_size, sizeof(uint32_t));
+         const uint32_t words = DIV_ROUND_UP(accum_fmt_size, sizeof(uint32_t));
+         /*
+          * apple-g4p (2026-12-24): a target in a tile buffer (cleared by its copy-in) goes behind the others: the
+          * background program the winsys builds for a render that loads nothing walks the register targets only, so
+          * every target after one in a tile buffer took the wrong words (GLES3 draw_buffers_indexed.random
+          * max_required_draw_buffers.10). With loads, the load op's own program reads them in this order.
+          */
+         if (cmd_buffer->device->ws->features.apple_usc && !load_op->clears_loads_state.rt_load_mask &&
+             load_op->clears_loads_state.mrt_setup &&
+             load_op->clears_loads_state.mrt_setup->mrt_resources[i].type == USC_MRT_RESOURCE_TYPE_MEMORY) {
+            memcpy(&tb_clear[tb_words], &hw_clear_value[next_clear_consts], words * sizeof(uint32_t));
+            tb_words += words;
+            continue;
+         }
+         next_clear_consts += words;
       }
    }
+   memcpy(&hw_clear_value[next_clear_consts], tb_clear, tb_words * sizeof(uint32_t));
+   next_clear_consts += tb_words;
 
    has_depth_load = false;
    for (uint32_t i = 0;
@@ -1843,7 +1872,7 @@ static VkResult pvr_render_targets_dataset_init(
  * for the layer (a load samples the layer: pvr_setup_texture_state_words' view offset; a clear has the same values).
  * The deferred transfer clears of layers past 0 made at the start of the render are dropped: every layer's render
  * clears itself as layer 0's does. Not for: multiview, SPM barrier renders, tile-buffer targets, subpass load ops,
- * loads of 3D images, suspended renders. Draws of other pipelines in the same render (no gl_Layer: layer 0) are drawn
+ * suspended renders. Draws of other pipelines in the same render (no gl_Layer: layer 0) are drawn
  * into every layer (warned); attachment clears inside the render stay deferred transfers after it (not ordered with
  * the layered draws).
  */
@@ -1875,11 +1904,12 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
       if (hw_render->subpasses[i].load_op)
          why = "subpass load op";
    }
-   /* a load samples the layer at a layer offset (pvr_setup_texture_state_words): not a 3D image's z slice */
+   /* a load samples the layer at a layer offset, a 3D image's at its slice (pvr_setup_texture_state_words,
+    * 2026-12-24; before, GLES3 texsubimage3d_pbo.*_3d uploaded slice 0 only) */
    for (uint32_t i = 0; !why && job->apple_load_usc && render_pass_info->attachments && i < hw_render->color_init_count;
         i++) {
       const struct pvr_image_view *iv = render_pass_info->attachments[hw_render->color_init[i].index];
-      if (iv && iv->vk.image->image_type == VK_IMAGE_TYPE_3D)
+      if (iv && iv->vk.image->image_type == VK_IMAGE_TYPE_3D && g4p_opt(NOTW3DLAYER))
          why = "load of a 3D image";
    }
    if (why) {
@@ -8021,6 +8051,27 @@ static void pvr_cmd_dispatch(
    PVR_TRACE_END_COMPUTE(cmd_buffer);
 }
 
+/*
+ * apple-g4p (2026-12-24): the bound compute pipeline is a shader cut at its barriers (apple_next): binds its next part
+ * for the following dispatch, each after the one before it has finished. Starts with @part NULL; NULL: the last one
+ * was dispatched, the pipeline is bound as before.
+ */
+static const struct pvr_compute_pipeline *
+pvr_apple_next_part(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_compute_pipeline *whole,
+                    const struct pvr_compute_pipeline *part)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_compute_pipeline *next = part ? part->apple_next : whole;
+
+   state->compute_pipeline = next ? next : whole;
+   state->dirty.compute_pipeline_binding = true;
+   state->dirty.compute_desc_dirty = true;
+   state->apple_cs_part = next != NULL;
+   if (part && next && state->current_sub_cmd && state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE)
+      pvr_arch_compute_generate_fence(cmd_buffer, &state->current_sub_cmd->compute, false);
+   return next;
+}
+
 void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                    uint32_t baseGroupX,
                                    uint32_t baseGroupY,
@@ -8032,6 +8083,13 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   const struct pvr_compute_pipeline *whole = cmd_buffer->state.compute_pipeline;
+   if (whole && whole->apple_next && !cmd_buffer->state.apple_cs_part) {
+      for (const struct pvr_compute_pipeline *part = NULL; (part = pvr_apple_next_part(cmd_buffer, whole, part));)
+         PVR_PER_ARCH(CmdDispatchBase)(commandBuffer, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY,
+                                       groupCountZ);
+      return;
+   }
 
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
@@ -8118,6 +8176,12 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   const struct pvr_compute_pipeline *whole = cmd_buffer->state.compute_pipeline;
+   if (whole && whole->apple_next && !cmd_buffer->state.apple_cs_part) {
+      for (const struct pvr_compute_pipeline *part = NULL; (part = pvr_apple_next_part(cmd_buffer, whole, part));)
+         PVR_PER_ARCH(CmdDispatchIndirect)(commandBuffer, _buffer, offset);
+      return;
+   }
 
    struct pvr_winsys *ws = cmd_buffer->device->ws;
    if (ws->features.apple_usc && ws->ops->apple_cpu_ptr && !g4p_opt(INDIRECT)) {
@@ -12039,6 +12103,123 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    return true;
 }
 
+/*
+ * 2026-12-24: a primitives generated query counts what the geometry shader emits; the draw's own primitives were
+ * counted before (GLES3.1 geometry_shading.query.primitives_generated_amplification / _instanced: 8 of 24). A static
+ * topology's count is known here, a dynamic one's is read from the index buffer after the draw (pvr_query.c).
+ */
+static void pvr_apple_poly_count_gen(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_apple_poly_pipeline *p,
+                                     const struct poly_geometry_params *gp, uint32_t count, uint32_t instances)
+{
+   struct pvr_cmd_buffer_xfb_state *xs = &cmd_buffer->state.xfb_state;
+   const struct pvr_winsys *ws = cmd_buffer->device->ws;
+   const enum poly_gs_shape shape = (enum poly_gs_shape)p->gs_shape;
+   const enum mesa_prim mode = (enum mesa_prim)p->gs_mode;
+   const uint64_t own =
+      apple_topo_prims(cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology, count) * instances;
+   struct pvr_apple_xfb_rec rec = {
+      .gen_vpp = mesa_vertices_per_prim(mode),
+      .gen_list = mode == MESA_PRIM_POINTS || mode == MESA_PRIM_LINES || mode == MESA_PRIM_TRIANGLES,
+   };
+
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      uint64_t avail = 0;
+      const uint32_t *idx =
+         ws->ops->apple_cpu_ptr ? ws->ops->apple_cpu_ptr(cmd_buffer->device->ws, gp->output_index_buffer, &avail) : NULL;
+      struct pvr_apple_xfb_rec *r = idx ? pvr_apple_xfb_rec_add(cmd_buffer, false) : NULL;
+      if (!r)
+         return;
+      r->gen_vpp = rec.gen_vpp;
+      r->gen_list = rec.gen_list;
+      r->gen_idx_count = (uint32_t)MIN2(gp->draw.index_count, avail / 4);
+      r->gen_idx = idx;
+      xs->apple_gen -= own;
+      return;
+   }
+
+   uint64_t per_prim;
+   if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      unsigned run = 0;
+      per_prim = 0;
+      for (unsigned i = 0; i < MIN2(p->gs_max_indices, ARRAY_SIZE(p->gs_topology)); i++) {
+         run = p->gs_topology[i] == 0xff ? 0 : run + 1;
+         per_prim += run && (rec.gen_list ? run % rec.gen_vpp == 0 : run >= rec.gen_vpp);
+      }
+   } else {
+      per_prim = u_decomposed_prims_for_vertices(mode, p->gs_max_indices);
+   }
+   xs->apple_gen += per_prim * gp->input_primitives - own;
+}
+
+/*
+ * apple-g4p (2026-12-24): an indexed draw with primitive restart as a list draw without: poly's vertex fetch knows no
+ * restart index (it was fetched as a vertex: device loss). The indices are read at record time, as indirect draws'
+ * parameters (apple_indirect_params: wrong only when the GPU writes them later in the same command buffer). Returns
+ * the address of the list's 32-bit indices and sets its topology and count (0: nothing to draw); returns 0 when
+ * @count's indices hold no restart, or cannot be read.
+ */
+static uint64_t pvr_apple_poly_unroll_restart(struct pvr_cmd_buffer *cmd_buffer, enum mesa_prim *prim, uint32_t *count,
+                                              uint32_t first)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_winsys *ws = cmd_buffer->device->ws;
+   const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+   const uint32_t isz = vk_index_type_to_bytes(state->index_buffer_binding.type);
+   const uint32_t cut = vk_index_to_restart(state->index_buffer_binding.type);
+   const uint64_t off = state->index_buffer_binding.offset + (uint64_t)first * isz;
+   const bool first_vtx =
+      cmd_buffer->vk.dynamic_graphics_state.rs.provoking_vertex != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+
+   if (!ib || off >= ib->vk.size || !ws->ops->apple_cpu_ptr)
+      return 0;
+   uint64_t avail = 0;
+   const void *src = ws->ops->apple_cpu_ptr(ws, ib->dev_addr.addr + off, &avail);
+   if (!src) {
+      mesa_logw_once("apple-g4p: primitive restart of a geometry shader draw: the index buffer cannot be read");
+      return 0;
+   }
+   avail = MIN2(avail, ib->vk.size - off) / isz;
+#define UNROLL_IDX(i)                                                                                                 \
+   ((i) >= avail ? 0u                                                                                                  \
+    : isz == 4   ? ((const uint32_t *)src)[i]                                                                          \
+    : isz == 2   ? ((const uint16_t *)src)[i]                                                                          \
+                 : ((const uint8_t *)src)[i])
+   bool any = false;
+   for (uint32_t i = 0; i < *count && !any; i++)
+      any = UNROLL_IDX(i) == cut;
+   if (!any)
+      return 0;
+
+   const enum mesa_prim mode = *prim;
+   const unsigned vpp = mesa_vertices_per_prim(mode);
+   const uint64_t max = (uint64_t)u_decomposed_prims_for_vertices(mode, *count) * vpp;
+   uint32_t *list = vk_alloc(&cmd_buffer->vk.pool->alloc, MAX2(max, 1) * 4, 8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!list) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      *count = 0;
+      return 0;
+   }
+   uint32_t n = 0;
+   for (uint32_t start = 0, i = 0; i <= *count; i++) {
+      if (i < *count && UNROLL_IDX(i) != cut)
+         continue;
+      const uint32_t np = u_decomposed_prims_for_vertices(mode, i - start);
+      for (uint32_t q = 0; q < np; q++) {
+         for (unsigned v = 0; v < vpp; v++) {
+            const uint32_t at = start + poly_vertex_id_for_topology(mode, first_vtx, q, v, np);
+            list[n++] = UNROLL_IDX(at);
+         }
+      }
+      start = i + 1;
+   }
+#undef UNROLL_IDX
+   *count = n;
+   *prim = u_decomposed_prim(mode);
+   const uint64_t addr = n ? pvr_apple_poly_upload(cmd_buffer, list, n * 4ull) : 0;
+   vk_free(&cmd_buffer->vk.pool->alloc, list);
+   return addr;
+}
+
 /* true: the bound pipeline is a geometry pipeline and the draw was handled here (drawn or dropped) */
 static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
                                 bool indexed,
@@ -12060,8 +12241,6 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
       return true;
    if (p->tess)
       return pvr_apple_poly_tess_draw(cmd_buffer, p, indexed, count, instances, first, vertex_offset, first_instance);
-   if (indexed && dyn->ia.primitive_restart_enable)
-      mesa_logw_once("apple-g4p: geometry shader draws with primitive restart: restart is not unrolled yet");
    if (dbg)
       mesa_loge("g4p poly draw: xfb %d (static %d) active %d", p->xfb, p->xfb_static_prims, state->xfb_state.apple_active);
    if (state->xfb_state.apple_active && p->xfb && p->xfb_static_prims < 0)
@@ -12073,7 +12252,11 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
     */
    const bool layered = p->rast_layered && state->render_pass_info.rstate && state->render_pass_info.rstate->layers > 1;
 
-   const enum mesa_prim prim = pvr_apple_mesa_prim(dyn->ia.primitive_topology);
+   enum mesa_prim prim = pvr_apple_mesa_prim(dyn->ia.primitive_topology);
+   const uint32_t draw_count = count;
+   const uint64_t unrolled = indexed && dyn->ia.primitive_restart_enable
+                                ? pvr_apple_poly_unroll_restart(cmd_buffer, &prim, &count, first)
+                                : 0;
    const enum poly_gs_shape shape = (enum poly_gs_shape)p->gs_shape;
    const uint32_t wg[3] = { 1, 1, 1 };
    const uint32_t prims = u_decomposed_prims_for_vertices(prim, count);
@@ -12103,7 +12286,11 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
 
    struct poly_vertex_params vp;
    poly_vertex_params_init(&vp, p->vs_outputs, wg);
-   if (indexed) {
+   if (unrolled) {
+      vp.index_size_B = 4;
+      vp.index_buffer = unrolled;
+      vp.index_buffer_range_el = count;
+   } else if (indexed) {
       const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
       const uint32_t isz = vk_index_type_to_bytes(state->index_buffer_binding.type);
       const uint64_t off = state->index_buffer_binding.offset;
@@ -12224,6 +12411,8 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
    pvr_apple_poly_dispatch(cmd_buffer, pre, p->vs, &pc, vs_grid);
    if (p->gs)
       pvr_apple_poly_dispatch(cmd_buffer, pre, p->gs, &pc, gs_grid);
+   if (state->xfb_state.apple_gen_pool && !g4p_opt(NOGSGEN))
+      pvr_apple_poly_count_gen(cmd_buffer, p, &gp, draw_count, instances);
 
    /* the rasterisation draw: poly's shape, the rast VS (the pipeline's vertex shader) */
    const bool hw_indexed = poly_gs_indexed(shape);

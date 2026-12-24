@@ -125,6 +125,12 @@ struct pvr_compute_pipeline {
    /* Debug Info */
    struct pvr_stats *cs_stats;
    const char *cs_nir_str;
+
+   /*
+    * apple-g4p (2026-12-24): a shader cut at its workgroup barriers (pvr_apple_cs_phase in pvr_arch_pipeline.c): this
+    * pipeline runs the part up to the first one, the next ones the parts after it, one dispatch each; NULL: none
+    */
+   struct pvr_compute_pipeline *apple_next;
 };
 
 /*

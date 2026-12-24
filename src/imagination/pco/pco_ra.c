@@ -239,6 +239,13 @@ static bool preproc_vecs(pco_func *func)
                                     : PCO_EXEC_CND_E1_ZX,
                      .rpt = pco_ref_get_chans(var));
             *use->ref = dest;
+            /*
+             * 2026-12-24: the live ranges compare indices: a copy numbered past the end started its vector's range at
+             * the vec, where the vec's other sources end, so the vector took one of their registers and the copy
+             * overwrote it (GLES3.1 draw_indirect.compute_interop.*.drawarrays_compute_data). G4P_NOVECREINDEX=1: old.
+             */
+            if (!g4p_opt(NOVECREINDEX))
+               needs_reindex = true;
          } else {
             assert(use->instr->op == PCO_OP_VEC && producer->op == PCO_OP_VEC);
 
@@ -473,6 +480,13 @@ static unsigned apple_reload_busy_dst(pco_instr *instr)
 static bool apple_dst_after_srcs(const pco_instr *instr)
 {
    if (instr->op == PCO_OP_ADD64_32 || instr->op == PCO_OP_IMADD64)
+      return true;
+   /*
+    * 2026-12-24: FMAD too (pco_apple.c enc_float_alu: one fused instruction, or the product in a scratch register and
+    * an add): three spilled sources and a spilled result found no fourth register, and the shader was refused (GLES31
+    * separate_shader.random.64, fragment). G4P_NOFMADREUSE=1: as before.
+    */
+   if (instr->op == PCO_OP_FMAD && !g4p_opt(NOFMADREUSE))
       return true;
    /*
     * A select group (pco_apple.c enc_movc_group) reads its values into its own scratch and writes the destination

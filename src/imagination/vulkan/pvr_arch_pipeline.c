@@ -960,6 +960,175 @@ static unsigned pvr_apple_retry_rounds(void)
    return s ? (unsigned)atoi(s) : 40u;
 }
 
+/*
+ * apple-g4p (2026-12-24): a compute shader over the register budget of Apple's workgroup barrier (four tasks of
+ * instances: 32 registers each) is cut at the barriers instead, one pipeline and dispatch per part: a dispatch that
+ * finished is a barrier for every group. The part to compile, plus one (0: the whole shader), and how many there are
+ * (0: this shader cannot be cut).
+ */
+static __thread unsigned pvr_apple_cs_part;
+static __thread unsigned pvr_apple_cs_parts;
+
+static bool pvr_apple_is_group_barrier(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   return intr->intrinsic == nir_intrinsic_barrier && nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP;
+}
+
+/* an instruction of another part: false: it stays (it has no effect and gives the same value in every part) */
+static bool pvr_apple_cs_drop(nir_builder *b, nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
+   const unsigned pure = NIR_INTRINSIC_CAN_ELIMINATE | NIR_INTRINSIC_CAN_REORDER;
+   if ((info->flags & pure) == pure)
+      return false;
+   if (intr->intrinsic == nir_intrinsic_load_deref &&
+       nir_deref_mode_is_in_set(nir_src_as_deref(intr->src[0]),
+                                nir_var_mem_ubo | nir_var_mem_push_const | nir_var_uniform | nir_var_system_value))
+      return false;
+   if (info->has_dest) {
+      /* a value read from memory, an atomic's result: undefined here, pvr_apple_cs_phase looks for uses */
+      b->cursor = nir_before_instr(instr);
+      nir_def_rewrite_uses(&intr->def, nir_undef(b, intr->def.num_components, intr->def.bit_size));
+   }
+   nir_instr_remove(instr);
+   return true;
+}
+
+static bool pvr_apple_has_undef(nir_function_impl *impl)
+{
+   nir_foreach_block (block, impl)
+      nir_foreach_instr (instr, block)
+         if (instr->type == nir_instr_type_undef)
+            return true;
+   return false;
+}
+
+/*
+ * Leaves part @part (0..) of @nir and returns the number of parts; 0 (and @nir unusable) when the shader cannot be cut:
+ * no barrier, one inside control flow, shared memory or variables (their contents would have to survive the
+ * dispatch), or a part that uses a value another part read from memory.
+ */
+static unsigned pvr_apple_cs_phase(nir_shader *nir, unsigned part)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned barriers = 0;
+
+   if (nir->info.shared_size || nir->scratch_size || !exec_list_is_empty(&impl->locals))
+      return 0;
+   nir_foreach_variable_in_shader (var, nir)
+      if (var->data.mode & (nir_var_mem_shared | nir_var_shader_temp))
+         return 0;
+   NIR_PASS(_, nir, nir_opt_dce);
+   if (pvr_apple_has_undef(impl))
+      return 0;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (!pvr_apple_is_group_barrier(instr))
+            continue;
+         if (block->cf_node.parent != &impl->cf_node)
+            return 0;
+         barriers++;
+      }
+   }
+   if (!barriers)
+      return 0;
+
+   nir_builder b = nir_builder_create(impl);
+   unsigned at = 0;
+   /* source order: a block's successors in the list come after it */
+   nir_foreach_block_safe (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (pvr_apple_is_group_barrier(instr)) {
+            nir_instr_remove(instr);
+            at++;
+         } else if (at != part) {
+            pvr_apple_cs_drop(&b, instr);
+         }
+      }
+   }
+   nir_progress(true, impl, nir_metadata_control_flow);
+   /* and the control flow left empty, whose conditions may be another part's values */
+   for (bool progress = true; progress;) {
+      progress = false;
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+   }
+   return pvr_apple_has_undef(impl) ? 0 : barriers + 1;
+}
+
+static VkResult pvr_compute_pipeline_init(struct pvr_device *device,
+                                          struct vk_pipeline_cache *cache,
+                                          const VkComputePipelineCreateInfo *pCreateInfo,
+                                          const VkAllocationCallbacks *allocator,
+                                          struct pvr_compute_pipeline *compute_pipeline);
+
+static void pvr_compute_pipeline_destroy(struct pvr_device *const device,
+                                         const VkAllocationCallbacks *const allocator,
+                                         struct pvr_compute_pipeline *const compute_pipeline);
+
+static VkResult pvr_compute_pipeline_compile(
+   struct pvr_device *const device,
+   struct vk_pipeline_cache *cache,
+   const VkComputePipelineCreateInfo *pCreateInfo,
+   const VkAllocationCallbacks *const allocator,
+   struct pvr_compute_pipeline *const compute_pipeline);
+
+/* the shader cut at its barriers: this pipeline the first part, the rest in apple_next; false: it cannot be */
+static bool pvr_apple_cs_split(struct pvr_device *const device,
+                               struct vk_pipeline_cache *cache,
+                               const VkComputePipelineCreateInfo *pCreateInfo,
+                               const VkAllocationCallbacks *const allocator,
+                               struct pvr_compute_pipeline *const compute_pipeline)
+{
+   struct pvr_compute_pipeline *rest = NULL, **tail = &rest;
+   VkResult result = VK_SUCCESS;
+   unsigned parts = 2;
+
+   /* the later parts first: @compute_pipeline is only filled in once they all exist */
+   for (unsigned p = 1; p < parts && result == VK_SUCCESS; p++) {
+      struct pvr_compute_pipeline *cp =
+         vk_zalloc2(&device->vk.alloc, allocator, sizeof(*cp), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!cp) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         break;
+      }
+      pvr_apple_cs_part = p + 1;
+      pvr_apple_cs_parts = 0;
+      result = pvr_compute_pipeline_init(device, cache, pCreateInfo, allocator, cp);
+      parts = pvr_apple_cs_parts;
+      if (result != VK_SUCCESS) {
+         vk_free2(&device->vk.alloc, allocator, cp);
+         break;
+      }
+      *tail = cp;
+      tail = &cp->apple_next;
+      if (cp->cs_data.common.apple_stub)
+         result = VK_ERROR_INITIALIZATION_FAILED;
+   }
+   if (result == VK_SUCCESS) {
+      pvr_apple_cs_part = 1;
+      result = pvr_compute_pipeline_compile(device, cache, pCreateInfo, allocator, compute_pipeline);
+   }
+   pvr_apple_cs_part = 0;
+   if (result == VK_SUCCESS) {
+      compute_pipeline->apple_next = rest;
+      return true;
+   }
+   while (rest) {
+      struct pvr_compute_pipeline *next = rest->apple_next;
+      rest->apple_next = NULL;
+      pvr_compute_pipeline_destroy(device, allocator, rest);
+      rest = next;
+   }
+   return false;
+}
+
 static VkResult pvr_compute_pipeline_compile(
    struct pvr_device *const device,
    struct vk_pipeline_cache *cache,
@@ -993,6 +1162,13 @@ static VkResult pvr_compute_pipeline_compile(
 
    pvr_early_init_shader_data(&shader_data, nir, pCreateInfo, device);
    pco_preprocess_nir(pco_ctx, nir, &shader_data);
+   if (pvr_apple_cs_part) {
+      pvr_apple_cs_parts = pvr_apple_cs_phase(nir, pvr_apple_cs_part - 1);
+      if (!pvr_apple_cs_parts) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         goto err_free_build_context;
+      }
+   }
    pvr_preprocess_shader_data(&shader_data,
                               nir,
                               pCreateInfo,
@@ -1090,6 +1266,9 @@ static VkResult pvr_compute_pipeline_compile(
    if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
        pco_shader_data(cs)->common.apple_tgbar_budget_refusal && !pvr_apple_tgbar_fallback) {
       ralloc_free(shader_mem_ctx);
+      if (!pvr_apple_cs_part && !g4p_opt(NOCSSPLIT) &&
+          pvr_apple_cs_split(device, cache, pCreateInfo, allocator, compute_pipeline))
+         return VK_SUCCESS;
       pvr_apple_tgbar_fallback = true;
       result = pvr_compute_pipeline_compile(device, cache, pCreateInfo, allocator, compute_pipeline);
       pvr_apple_tgbar_fallback = false;
@@ -1251,6 +1430,9 @@ static void pvr_compute_pipeline_destroy(
    const VkAllocationCallbacks *const allocator,
    struct pvr_compute_pipeline *const compute_pipeline)
 {
+   if (compute_pipeline->apple_next)
+      pvr_compute_pipeline_destroy(device, allocator, compute_pipeline->apple_next);
+
    pvr_pds_descriptor_program_destroy(device,
                                       allocator,
                                       &compute_pipeline->descriptor_state);
@@ -5009,6 +5191,28 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          }
          mesa_loge("g4p: stage %d compiled again with the vertex inputs above r31, %u fewer temporaries: %s", stage, cut,
                    pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+      }
+      /* apple-g4p (2026-12-23): still refused: the descriptor words moved again at each use (pco_nir_apple_remat_desc),
+       * the temporary budgets from the start. G4P_NODESCREMAT=1: off. */
+      if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub && !g4p_opt(NORETRY) &&
+          !g4p_opt(NODESCREMAT) && (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) &&
+          pco_nir_apple_remat_desc(nir_shaders[stage])) {
+         for (unsigned cut = 0; cut <= 8u && pco_shader_data(*pco)->common.apple_stub; cut += 4) {
+            pco_apple_temp_cut = cut;
+            ralloc_free(*pco);
+            *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
+            if (*pco) {
+               pco_process_ir(pco_ctx, *pco);
+               pco_encode_ir(pco_ctx, *pco);
+            }
+            pco_apple_temp_cut = 0;
+            if (!*pco) {
+               result = VK_ERROR_INITIALIZATION_FAILED;
+               goto err_free_build_context;
+            }
+            mesa_loge("g4p: stage %d compiled again with descriptor words at each use, %u fewer temporaries: %s", stage,
+                      cut, pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+         }
       }
       /* apple-g4p (2026-12-11): refused with clamp-to-border emulations in the pipeline: the caller compiles it again
        * without them */

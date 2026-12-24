@@ -3255,7 +3255,19 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       /* the centre on the face in [-1, 1], then the direction for that face (|ma| = 1) */
       nir_def *s2 = nir_fadd_imm(b, nir_fmul_imm(b, nir_fdiv(b, nir_fadd_imm(b, i0, d[k][0] + 0.5f), w), 2.0f), -1.0f);
       nir_def *t2 = nir_fadd_imm(b, nir_fmul_imm(b, nir_fdiv(b, nir_fadd_imm(b, j0, d[k][1] + 0.5f), w), 2.0f), -1.0f);
-      nir_def *one = nir_imm_float(b, 1.0f), *mone = nir_imm_float(b, -1.0f);
+      /*
+       * 2026-12-24: a centre past an edge is the edge texel of the neighbouring face at the same place along the edge:
+       * the crossed axis is that face's major one (1), this face's becomes its 1 - 1 / w. Left at (1 + 1 / w, t, 1) the
+       * neighbour's t was divided by 1 + 1 / w, between two texels, and a linear filter mixed them (GLES3.1
+       * texture.gather.basic.cube.*_mag_linear). Past a corner no such texel exists: the edge's last one.
+       */
+      nir_def *edge = nir_fsub_imm(b, 1.0f, nir_frcp(b, w));
+      nir_def *s_over = nir_flt_imm(b, nir_fsub_imm(b, 1.0f, nir_fabs(b, s2)), 0.0f);
+      nir_def *t_over = nir_flt_imm(b, nir_fsub_imm(b, 1.0f, nir_fabs(b, t2)), 0.0f);
+      nir_def *t_lim = nir_bcsel(b, s_over, edge, nir_imm_float(b, 1.0f));
+      s2 = nir_fmax(b, nir_fmin(b, s2, nir_imm_float(b, 1.0f)), nir_imm_float(b, -1.0f));
+      t2 = nir_fmax(b, nir_fmin(b, t2, t_lim), nir_fneg(b, t_lim));
+      nir_def *one = nir_bcsel(b, nir_ior(b, s_over, t_over), edge, nir_imm_float(b, 1.0f)), *mone = nir_fneg(b, one);
       /* +X: (1, -t, -s); -X: (-1, -t, s); +Y: (s, 1, t); -Y: (s, -1, -t); +Z: (s, -t, 1); -Z: (-s, -t, -1) */
       nir_def *dx = nir_bcsel(b, isx, nir_bcsel(b, px, one, mone),
                               nir_bcsel(b, isy, s2, nir_bcsel(b, pz, s2, nir_fneg(b, s2))));
@@ -5299,4 +5311,63 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       puts("after pco_postprocess_nir:");
       nir_print_shader(nir, stdout);
    }
+}
+
+/*
+ * apple-g4p (2026-12-23): the descriptor words a graphics program reads (texture / sampler state and metadata at a
+ * constant element: moves from the shared registers) moved again next to every use, one word where one is read.
+ * CSE merges them into one load per descriptor at the top, live across the whole program: 96 of the 184 values live
+ * at once with an array of 8 shadow samplers (GLES3.1 opaque_type_indexing), more than the registers above r31, and
+ * these stages have no memory homes. Run on the final NIR, only for a program every other retry left refused.
+ */
+struct apple_remat_desc_state {
+   nir_builder *b;
+   nir_instr *use;
+   bool progress;
+};
+
+static bool apple_remat_desc_src(nir_src *src, void *data)
+{
+   struct apple_remat_desc_state *st = data;
+   nir_instr *def = nir_def_instr(src->ssa);
+   if (def->type != nir_instr_type_intrinsic || !apple_is_state_load(nir_instr_as_intrinsic(def)) ||
+       !nir_src_is_const(nir_instr_as_intrinsic(def)->src[0]) || nir_instr_prev(st->use) == def)
+      return true;
+
+   st->b->cursor = nir_before_instr(st->use);
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(nir_instr_clone(st->b->shader, def));
+   nir_alu_src *alu = st->use->type == nir_instr_type_alu ? container_of(src, nir_alu_src, src) : NULL;
+   nir_alu_instr *user = alu ? nir_instr_as_alu(st->use) : NULL;
+   if (alu && nir_ssa_alu_instr_src_components(user, alu - user->src) == 1) {
+      nir_intrinsic_set_component(load, nir_intrinsic_component(load) + alu->swizzle[0]);
+      load->num_components = 1;
+      load->def.num_components = 1;
+      alu->swizzle[0] = 0;
+   }
+   nir_builder_instr_insert(st->b, &load->instr);
+   nir_src_rewrite(src, &load->def);
+   st->progress = true;
+   return true;
+}
+
+static bool apple_remat_desc_instr(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type == nir_instr_type_phi)
+      return false;
+   struct apple_remat_desc_state st = { b, instr, false };
+   nir_foreach_src(instr, apple_remat_desc_src, &st);
+   return st.progress;
+}
+
+bool pco_nir_apple_remat_desc(nir_shader *nir)
+{
+   if (!nir_shader_instructions_pass(nir, apple_remat_desc_instr, nir_metadata_control_flow, NULL))
+      return false;
+   nir_opt_dce(nir);
+   nir_foreach_function_impl (impl, nir) {
+      nir_index_blocks(impl);
+      nir_index_instrs(impl);
+      nir_index_ssa_defs(impl);
+   }
+   return true;
 }

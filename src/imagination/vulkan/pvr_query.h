@@ -51,6 +51,13 @@ struct pvr_apple_xfb_rec {
    uint64_t prims, needed, gen;
    const uint32_t *gen_src; /* a draw without a fixup: the tessellator's index count (CPU view), / @gen_vpp */
    uint32_t gen_vpp;
+   /*
+    * 2026-12-24: a geometry shader draw whose output is only known on the GPU: its index buffer (CPU view), strips
+    * ended by 0xffffffff, @gen_vpp vertices per primitive
+    */
+   const uint32_t *gen_idx;
+   uint32_t gen_idx_count;
+   bool gen_list; /* lists, not strips */
 };
 
 struct pvr_query_info {
