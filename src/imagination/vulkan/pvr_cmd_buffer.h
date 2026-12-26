@@ -237,6 +237,26 @@ struct pvr_apple_tessgs_fixup {
    uint32_t xfb_stride[4]; /* 0: the buffer is not written */
    uint32_t xfb_vpp, xfb_prims; /* vertices per primitive, primitives per input primitive */
    bool xfb;
+   uint32_t *counts; /* the count buffer (pvr_apple_poly_count_buffer), NULL: none; @max_counts input primitives */
+   uint32_t count_words;
+   uint64_t max_counts;
+};
+
+/*
+ * apple-g4p (2026-12-25): transform feedback of a geometry shader draw, resolved before its render is submitted: the
+ * GS's count program left each input primitive's captured primitives in @counts (CPU view, @words apart; NULL:
+ * @static_prims each). They become running totals, which the rast VS takes its positions from, and the draw's part
+ * that fits the bound buffers goes into @gp (poly_geometry_params, CPU view).
+ */
+struct pvr_apple_gsxfb_fixup {
+   void (*fn)(const struct pvr_apple_gsxfb_fixup *f);
+   void *gp;
+   uint32_t *counts;
+   uint32_t words, max_inputs, static_prims;
+   struct pvr_apple_xfb_rec *rec;
+   uint64_t xfb_addr[4], xfb_room[4];
+   uint32_t xfb_stride[4]; /* 0: the buffer is not written */
+   uint32_t xfb_vpp;
 };
 
 struct pvr_sub_cmd_gfx {
@@ -356,6 +376,7 @@ struct pvr_sub_cmd_gfx {
     */
    struct util_dynarray apple_count_patches;
    struct util_dynarray apple_draw_patches; /* struct pvr_apple_draw_patch (2026-12-19) */
+   struct util_dynarray apple_gsxfb_fixups; /* struct pvr_apple_gsxfb_fixup, in draw order */
    struct util_dynarray apple_layer_jobs;     /* struct pvr_apple_layer_job, one per layer */
    uint32_t apple_ri_skip, apple_ri_count;    /* the start-of-render deferred layer clears (cmd_buffer->deferred_clears) */
    bool apple_layer_pr_pbe; /* the partial render stores with the render's PBE words (no requires_frag_pr) */
@@ -401,6 +422,7 @@ struct pvr_sub_cmd_compute {
    struct util_dynarray apple_grid_patches;
    struct util_dynarray apple_indirect_patches; /* struct pvr_apple_indirect_patch */
    struct util_dynarray apple_tessgs_fixups; /* struct pvr_apple_tessgs_fixup, run before the grid patches */
+   bool apple_tess; /* a pre-pass with tessellated draws: it allocates from the device's tessellation heap */
 };
 
 struct pvr_sub_cmd_transfer {
@@ -582,6 +604,7 @@ struct pvr_deferred_cs_command {
 struct pvr_cmd_buffer_draw_state {
    uint32_t base_instance;
    uint32_t base_vertex;
+   uint32_t draw_index; /* set by pvr_update_draw_state() */
    bool draw_indirect;
    bool draw_indexed;
 };
@@ -787,16 +810,9 @@ struct pvr_cmd_buffer_state {
     * present; @apple_patch_list: where it went
     */
    bool apple_patch_draw;
+   uint32_t draw_index; /* gl_DrawID of the draw being recorded: its place in a multi-draw, else 0 */
    uint32_t *apple_patch_list;
    uint32_t *apple_patch_base_instance, *apple_patch_base_vertex; /* in its vertex PDS data section, or NULL */
-   /*
-    * apple-g4p (2026-12-05): the tessellation heap every tessellated draw of this command buffer allocates from on
-    * the GPU (poly_heap at apple_tess_heap, its memory at apple_tess_heap_mem): 0 until the first such draw
-    */
-   uint64_t apple_tess_heap;
-   uint64_t apple_tess_heap_mem;
-   uint32_t apple_tess_heap_B;
-   struct pvr_suballoc_bo *apple_tess_heap_bo;
    /*
     * apple-g4p (2026-12-23): the emulation's dispatches run one at a time (a fence before each): they share a spill
     * buffer (@apple_poly_spill_B bytes at @apple_poly_spill), and the instance chunks of one tessellated draw the

@@ -3403,4 +3403,12 @@ static inline unsigned pco_nir_blend_load_to_mask(nir_intrinsic_op op)
  */
 #define APPLE_TXSALPHA (1u << 25)
 
+/*
+ * apple-g4p (2026-12-26): the same bit on a size query of any other dimension: whether the image state is a CUBE / 3D
+ * one (pco_nir.c apple_split_native_cs)
+ */
+#define APPLE_TXSNATIVE APPLE_TXSALPHA
+/* apple-g4p (2026-12-26): a cube / 3D sample of a compute program for a linear image: by face / slice, not native */
+#define APPLE_FACEPATH (1u << 24)
+
 #endif /* PCO_INTERNAL_H */

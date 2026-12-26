@@ -164,6 +164,7 @@ write_image_sampler(const struct pvr_descriptor_set *set,
          memcpy(lanes, image_sampler_desc.sampler.gather_words, sizeof(lanes));
          vk_component_mapping_to_pipe_swizzle(image_view->vk.swizzle, swz);
          const bool is_int = vk_border_color_is_int(sampler->vk.border_color);
+         pvr_apple_border_components(lanes, image_view->vk.view_format, is_int);
          for (unsigned c = 0; c < 4; c++) {
             swizzled[c] = swz[c] <= PIPE_SWIZZLE_W ? lanes[swz[c]]
                           : swz[c] == PIPE_SWIZZLE_1 ? (is_int ? 1u : fui(1.0f))

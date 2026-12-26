@@ -336,7 +336,8 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    const bool xgrad = fs_stage && lod == PCO_LOD_MODE_GRADIENTS && !tao &&
                       !arr && (cube || g4p_opt(SMPGRAD2D));
    if (cube && ((e->shader->stage != MESA_SHADER_FRAGMENT &&
-                 e->shader->stage != MESA_SHADER_VERTEX) ||
+                 e->shader->stage != MESA_SHADER_VERTEX &&
+                 e->shader->stage != MESA_SHADER_COMPUTE) ||
                 (e->shader->stage == MESA_SHADER_FRAGMENT &&
                  lod != PCO_LOD_MODE_NORMAL && lod != PCO_LOD_MODE_REPLACE &&
                  !xbias && !xgrad) ||

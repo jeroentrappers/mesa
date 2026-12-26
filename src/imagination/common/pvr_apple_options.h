@@ -108,6 +108,7 @@
    X(NOPACK11F, OFF, "B10G11R11 targets are not packed in multi-target renders (only the first is stored) (old)")    \
    X(PACK11FSHL, OFF, "packed B10G11R11 channels placed by integer shifts (doubling adds) (old)")                    \
    X(PACK8SLOT, OFF, "a packed target 0 keeps its format's channel selectors (B10G11R11: top byte one) (old)")       \
+   X(NOCSNATIVE, OFF, "compute cube / 3D samples by face / slice (a linear layout)")                                 \
    X(NOCUBEARRAYTXS, OFF, "textureSize of a twiddled cube array returns its face count (old)")                       \
    X(TXSLOD0, OFF, "size queries of texel fetches at level 0 (old)")                                                 \
    X(NOTG4OFFSPLIT, OFF, "textureGatherOffsets split after the A8 gather emulation")                                 \

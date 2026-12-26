@@ -490,8 +490,12 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
    const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
 
    /* the patches below read what earlier jobs wrote and rewrite words the GPU reads: no render in flight */
-   if ((sub_cmd->apple_count_patches.size || sub_cmd->apple_draw_patches.size) && device->ws->ops->apple_drain)
+   if ((sub_cmd->apple_count_patches.size || sub_cmd->apple_draw_patches.size || sub_cmd->apple_gsxfb_fixups.size) &&
+       device->ws->ops->apple_drain)
       device->ws->ops->apple_drain(device->ws);
+
+   util_dynarray_foreach (&sub_cmd->apple_gsxfb_fixups, struct pvr_apple_gsxfb_fixup, xf)
+      xf->fn(xf);
 
    /* apple-g4p (2026-12-04, M6): index counts the render's compute pre-pass wrote (tessellation) */
    util_dynarray_foreach (&sub_cmd->apple_count_patches, struct pvr_apple_count_patch, cp) {
@@ -1004,7 +1008,14 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                                        struct pvr_cmd_buffer *cmd_buffer,
                                        struct pvr_suspended_data *suspended_data)
 {
-   VkResult result;
+   VkResult result = VK_SUCCESS;
+
+   /* apple-g4p (2026-12-25): the device's tessellation heap, held for the whole command buffer (pvr_device.h) */
+   bool tess = false, tess_reset = true;
+   list_for_each_entry (struct pvr_sub_cmd, sub_cmd, &cmd_buffer->sub_cmds, link)
+      tess |= sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE && sub_cmd->compute.apple_tess;
+   if (tess)
+      simple_mtx_lock(&device->apple_tess_submit_mtx);
 
    list_for_each_entry_safe (struct pvr_sub_cmd,
                              sub_cmd,
@@ -1012,6 +1023,8 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                              link) {
       switch (sub_cmd->type) {
       case PVR_SUB_CMD_TYPE_GRAPHICS: {
+         /* the next pre-pass starts with an empty heap */
+         tess_reset = true;
          /* If the fragment job utilizes queries, for data integrity
           * it needs to wait for the query to be processed.
           */
@@ -1079,6 +1092,13 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
       }
 
       case PVR_SUB_CMD_TYPE_COMPUTE:
+         if (sub_cmd->compute.apple_tess && tess_reset) {
+            /* the previous render reads its indices and domain points from it */
+            if (device->ws->ops->apple_drain)
+               device->ws->ops->apple_drain(device->ws);
+            pvr_arch_apple_tess_heap_reset(device);
+            tess_reset = false;
+         }
          result = pvr_process_compute_cmd(device, queue, &sub_cmd->compute);
          /* a failed pre-pass (geometry / tessellation emulation) never reaches its render: dump now */
          if (result != VK_SUCCESS)
@@ -1144,12 +1164,14 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          mesa_loge("g4p sync: device allocator zeroed after sub-command type %d", sub_cmd->type);
 
       if (result != VK_SUCCESS)
-         return result;
+         break;
 
       p_atomic_inc(&device->global_cmd_buffer_submit_count);
    }
 
-   return VK_SUCCESS;
+   if (tess)
+      simple_mtx_unlock(&device->apple_tess_submit_mtx);
+   return result;
 }
 
 static VkResult pvr_clear_last_submits_syncs(struct pvr_queue *queue)

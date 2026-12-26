@@ -82,6 +82,13 @@ static bool lower_tex_query_basic(nir_builder *b,
          break;
       }
 
+      /* the state's texture type (word 0 bits 2:0): 3D (2) or CUBE (3) */
+      if (tex->backend_flags & APPLE_TXSNATIVE) {
+         new_def = nir_replicate(b, nir_b2i32(b, nir_ieq_imm(b, nir_iand_imm(b, nir_channel(b, tex_state, 0), 6), 2)),
+                                 tex->def.num_components);
+         break;
+      }
+
       nir_def *num_comps = nir_imm_int(b, tex->def.num_components);
       nir_def *dim = nir_imm_int(b, tex->sampler_dim);
       nir_def *is_array = nir_imm_bool(b, tex->is_array);
@@ -615,13 +622,14 @@ static nir_def *apple_border_in_weight(nir_builder *b, nir_def *t, nir_def *n, n
 
 /* the product over the border axes of the in-range weights at level d (apple_border_in_weight) */
 static nir_def *apple_border_level(nir_builder *b, nir_def *d, unsigned nax, nir_def **n0, nir_def **t0,
-                                   nir_def *offset, nir_def *fmeta, nir_def *linear)
+                                   nir_def *offset, nir_def *fmeta, nir_def *linear, nir_def *texels)
 {
    nir_def *scale = nir_fexp2(b, nir_fneg(b, d));
    nir_def *pl = nir_imm_float(b, 1.0f);
    for (unsigned a = 0; a < nax; a++) {
       nir_def *n = nir_fmax(b, nir_ffloor(b, nir_fmul(b, n0[a], scale)), nir_imm_float(b, 1.0f));
-      nir_def *t = nir_fmul(b, t0[a], n);
+      /* a sampler with unnormalized coordinates: already in texels */
+      nir_def *t = nir_bcsel(b, texels, t0[a], nir_fmul(b, t0[a], n));
       if (offset && a < offset->num_components)
          t = nir_fadd(b, t, nir_i2f32(b, nir_channel(b, offset, a)));
       nir_def *mode = nir_ine_imm(b, nir_iand_imm(b, fmeta, 1u << (PCO_SAMPLER_META_APPLE_BORDER_AXES_SHIFT + 2 * a)), 0);
@@ -1187,6 +1195,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
             lam = nir_fadd(b, lam, params.lod_bias);
       }
       nir_def *w0 = nir_channel(b, smp_state, 0), *w1 = nir_channel(b, smp_state, 1);
+      /* non_normalized_coords, bit 49 */
+      nir_def *texels = nir_ine_imm(b, nir_iand_imm(b, w1, 1u << (49 - 32)), 0);
       nir_def *mipf = nir_i2b(b, nir_iand_imm(b, w1, 1u << (40 - 32)));
       nir_def *minf = nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, w0, 13, 10)), 1.0f / 64.0f);
       nir_def *maxf = nir_fmul_imm(b, nir_u2f32(b, nir_ior(b, nir_ushr_imm(b, w0, 23), nir_ishl_imm(b, nir_iand_imm(b, w1, 1), 9))),
@@ -1212,9 +1222,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *fr = nir_bcsel(b, mipf, nir_fsub(b, lc, dl), nir_imm_float(b, 0.0f));
       /* the second level only between two (a linear mip filter, a fraction): a branch */
       nir_def *off = params.offset;
-      nir_def *p0 = apple_border_level(b, d0, nax, n0, t0, off, fmeta, linear);
+      nir_def *p0 = apple_border_level(b, d0, nax, n0, t0, off, fmeta, linear, texels);
       nir_push_if(b, nir_fneu_imm(b, fr, 0.0f));
-      nir_def *p1 = apple_border_level(b, d1, nax, n0, t0, off, fmeta, linear);
+      nir_def *p1 = apple_border_level(b, d1, nax, n0, t0, off, fmeta, linear, texels);
       nir_def *pm = nir_ffma(b, nir_fsub(b, p1, p0), fr, p0);
       nir_pop_if(b, NULL);
       nir_def *p = nir_if_phi(b, pm, p0);
@@ -1262,7 +1272,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       UNREACHABLE("");
    }
 
-   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE)));
+   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE | APPLE_FACEPATH)));
 
    /* apple-g4p (2026-12-01): a gather's texel centre outside a clamp-to-border axis (apple_gather_border_hit) */
    nir_def *border_hit = NULL, *border = NULL;
@@ -1434,7 +1444,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                   p.lod_replace = nir_u2f32(b, level);
                   p.sample_components = 1;
                   nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
-                  nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE)));
+                  nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE | APPLE_FACEPATH)));
                   t[k] = nir_channel(b, apple_tex_shadow(b, nir_channel(b, &s4->def, 0), comparator, compare_op), 0);
                }
                /* a nearest filter (blending only between levels): the texel the sample falls in, weights 0 / 1 */
@@ -1550,7 +1560,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
             p.sample_components = tex->def.num_components;
             nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
             nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags &
-                                                                    ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE)));
+                                                                    ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE | APPLE_FACEPATH)));
             t[k] = &s4->def;
          }
          nir_def *nu = nir_b2f32(b, nir_fge_imm(b, fu[li], 0.5f)), *nv = nir_b2f32(b, nir_fge_imm(b, fv[li], 0.5f));
@@ -1587,7 +1597,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          p.addr_hi = nir_channel(b, a2, 1);
          p.sample_components = tex->def.num_components;
          nir_intrinsic_instr *s2 = pco_emit_nir_smp(b, &p);
-         nir_intrinsic_set_access(s2, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE)));
+         nir_intrinsic_set_access(s2, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE | APPLE_FACEPATH)));
          r2[k] = &s2->def;
       }
       nir_def *blend = apple_lerp(b, r2[0], r2[1], f);

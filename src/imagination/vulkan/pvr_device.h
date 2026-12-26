@@ -200,6 +200,15 @@ struct pvr_device {
     * first use (pvr_arch_apple_poly_kernel); NULL until then
     */
    simple_mtx_t apple_poly_kernel_mtx;
+   /*
+    * apple-g4p (2026-12-25): the tessellation heap every tessellated draw allocates from on the GPU, one per device,
+    * made by the first such draw (@apple_tess_mtx): a poly_heap at its end (@apple_tess_heap_B bytes in). It is
+    * emptied before each render's pre-pass; a command buffer with tessellated draws holds @apple_tess_submit_mtx
+    * while it is submitted, so another queue's pre-pass does not come between a pre-pass and its render.
+    */
+   simple_mtx_t apple_tess_mtx, apple_tess_submit_mtx;
+   struct pvr_suballoc_bo *apple_tess_heap_bo;
+   uint32_t apple_tess_heap_B;
    struct pvr_compute_pipeline *apple_poly_kernels[16][13 /* PVR_POLY_KERNEL_SPECS */];
    bool apple_poly_kernel_failed[16][13 /* PVR_POLY_KERNEL_SPECS */];
    struct {
@@ -323,9 +332,11 @@ const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_de
                                                                    const struct pvr_poly_kernel_spec *spec,
                                                                    struct pvr_poly_kernel_info *info);
 void PVR_PER_ARCH(apple_poly_kernels_finish)(struct pvr_device *device);
+void PVR_PER_ARCH(apple_tess_heap_reset)(struct pvr_device *device);
 
 #   define pvr_arch_apple_poly_kernel PVR_PER_ARCH(apple_poly_kernel)
 #   define pvr_arch_apple_poly_kernels_finish PVR_PER_ARCH(apple_poly_kernels_finish)
+#   define pvr_arch_apple_tess_heap_reset PVR_PER_ARCH(apple_tess_heap_reset)
 
 #endif /* PVR_PER_ARCH */
 

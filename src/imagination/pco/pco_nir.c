@@ -3332,6 +3332,63 @@ static bool apple_lower_txd_cube_cb(const nir_tex_instr *tex, UNUSED const void 
 }
 
 /*
+ * whether a cube / 3D sample takes the vertex form of the native sample (pco_apple_tex.c): vertex programs and, 2026-12-25,
+ * compute (compute shaders, and tessellation control / geometry shaders run as compute), there for the images that have
+ * a native state (apple_split_native_cs). G4P_NOCSNATIVE=1: never in compute (old).
+ */
+static bool apple_vtx_native(const nir_builder *b, const nir_tex_instr *tex)
+{
+   return b->shader->info.stage == MESA_SHADER_VERTEX ||
+          (b->shader->info.stage == MESA_SHADER_COMPUTE && !g4p_opt(NOCSNATIVE) &&
+           !(tex->backend_flags & APPLE_FACEPATH));
+}
+
+/*
+ * apple-g4p (2026-12-26): cube / 3D samples of a compute program: images with storage usage are linear, sampled by face /
+ * slice through a 2D-array state (below), all others twiddled with a CUBE / 3D state for the native sample, and the
+ * program is not told which: both, by the state's type. Always the first: wrong colours, and read faults (3D), from
+ * twiddled images (Vulkan binding_model.shader_access *.tess_ctrl.*.{cube,3d}*); always native: GLES3.1
+ * image_load_store.{cube,3d}.load_store.rgba8 failed. The implicit level is the base level (no derivatives), a bias the
+ * level. Vertex and fragment programs always take the native sample: wrong for storage images still.
+ */
+static bool apple_split_native_cs(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   if ((!cube && tex->sampler_dim != GLSL_SAMPLER_DIM_3D) || tex->is_array || tex->is_shadow ||
+       (tex->backend_flags & APPLE_FACEPATH) ||
+       (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
+        (cube || tex->op != nir_texop_txf)) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   if (tex->op == nir_texop_tex) {
+      nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      tex->op = nir_texop_txl;
+   } else if (tex->op == nir_texop_txb) {
+      tex->src[nir_tex_instr_src_index(tex, nir_tex_src_bias)].src_type = nir_tex_src_lod;
+      tex->op = nir_texop_txl;
+   }
+   nir_def *native = nir_build_texture_query(b, tex, nir_texop_txs, cube ? 2 : 3, nir_type_int32, false, false);
+   nir_def_as_tex(native)->backend_flags |= APPLE_TXSNATIVE;
+
+   nir_tex_instr *face = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
+   nir_tex_instr *nat = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
+   face->backend_flags |= APPLE_FACEPATH;
+   nir_push_if(b, nir_ine_imm(b, nir_channel(b, native, 0), 0));
+   nir_builder_instr_insert(b, &nat->instr);
+   nir_push_else(b, NULL);
+   nir_builder_instr_insert(b, &face->instr);
+   nir_pop_if(b, NULL);
+   nir_def_replace(&tex->def, nir_if_phi(b, &nat->def, &face->def));
+   return true;
+}
+
+/*
  * apple-g4p (9.69): cube texture ops as 2D-array ones: the A8's linear cube views are 2D-array stride states of six
  * faces per cube (pvr_arch_tex_state.c), sampled as one tall image (pco_nir_tex.c). The direction picks the face and
  * its (s, t) as GL's cube map selection does (major axis; layer = cube * 6 + face). No filtering across faces; size
@@ -3368,7 +3425,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
        !tex->is_array &&
        ((b->shader->info.stage == MESA_SHADER_FRAGMENT &&
          (tex->op == nir_texop_tex || (tex->op == nir_texop_txl))) ||
-        (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
+        (apple_vtx_native(b, tex) && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
       tex->backend_flags |= APPLE_NATIVE;
       return false;
    }
@@ -3454,7 +3511,7 @@ static bool apple_lower_tex_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       /* native cubes: a vertex textureGrad stays a cube sample at that level (the native cube state) */
       /* 2026-11-28: fragment too, the explicit-level form with the cube bit (09e8, inferred; GLES3 cube set +1, no regressions) */
       if (grad &&
-          (b->shader->info.stage == MESA_SHADER_VERTEX ||
+          (apple_vtx_native(b, tex) ||
            (b->shader->info.stage == MESA_SHADER_FRAGMENT)) && !tex->is_shadow &&
           !tex->is_array) {
          tex->backend_flags |= APPLE_NATIVE;
@@ -3625,7 +3682,7 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
     * linear layout: GLES3 texture_functions 3D cases crashed): fragment txl / txb too, and texelFetch as a native
     * explicit-level sample at the texel centre.
     */
-   if (tex->op == nir_texop_txf &&
+   if (tex->op == nir_texop_txf && !(tex->backend_flags & APPLE_FACEPATH) &&
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) < 0 && nir_tex_instr_src_index(tex, nir_tex_src_ms_index) < 0) {
       const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
       const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
@@ -3714,14 +3771,16 @@ static bool apple_lower_tex_3d(nir_builder *b, nir_instr *instr, UNUSED void *da
          }
          nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_fmax(b, lod, nir_imm_float(b, 0.0f)));
          tex->op = nir_texop_txl;
-         tex->backend_flags |= APPLE_NATIVE;
-         return true;
+         if (!(tex->backend_flags & APPLE_FACEPATH)) {
+            tex->backend_flags |= APPLE_NATIVE;
+            return true;
+         }
       }
    }
    if ((nlod ||
        (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
          (tex->op == nir_texop_tex || tex->op == nir_texop_txl || tex->op == nir_texop_txb)) ||
-        (b->shader->info.stage == MESA_SHADER_VERTEX && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
+        (apple_vtx_native(b, tex) && (tex->op == nir_texop_tex || tex->op == nir_texop_txl)))) {
       tex->backend_flags |= APPLE_NATIVE;
       return false;
    }
@@ -4796,6 +4855,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     */
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txp = ~0u });
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE && !g4p_opt(NOCSNATIVE))
+      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_split_native_cs, nir_metadata_none, NULL);
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_cube, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc) /* 3D gradients to a level first: the 3D rewrite takes levels */

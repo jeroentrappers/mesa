@@ -1924,12 +1924,22 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
                NIR_PASS(progress, c, nir_opt_loop_unroll);
             } while (progress);
             /*
-             * straight-line code only (after unrolling): walk the emits and EndPrimitives in order; a strip of k
-             * vertices is max(0, k - (n - 1)) primitives (points: k), the shader's end closes the last one
+             * straight-line emits only (after unrolling; 2026-12-25: ifs and loops without any are fine): walk the emits
+             * and EndPrimitives in order; a strip of k vertices is max(0, k - (n - 1)) primitives (points: k), the
+             * shader's end closes the last one
              */
             nir_function_impl *ci = nir_shader_get_entrypoint(c);
             const unsigned n = mesa_vertices_per_prim(gs->info.gs.output_primitive);
-            if (exec_list_is_singular(&ci->body)) {
+            bool nested = false;
+            nir_foreach_block (blk, ci) {
+               nir_foreach_instr (instr, blk) {
+                  if (instr->type != nir_instr_type_intrinsic || blk->cf_node.parent == &ci->cf_node)
+                     continue;
+                  const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+                  nested |= op == nir_intrinsic_emit_vertex || op == nir_intrinsic_end_primitive;
+               }
+            }
+            if (!nested) {
                int k = 0;
                prims = 0;
                nir_foreach_block (blk, ci) {
@@ -1951,8 +1961,9 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
             if (g4p_opt(POLYDBG))
                mesa_loge("g4p poly: GS xfb: %d primitives per invocation (invocations %u, streams %#x)", prims,
                          invocations, gs->info.gs.active_stream_mask);
-            /* one stream (all emits counted together), one invocation */
-            info->xfb_static_prims = invocations == 1 && !(gs->info.gs.active_stream_mask & ~1u) ? prims : -1;
+            /* one stream (all emits counted together); every invocation emits the same */
+            info->xfb_stream0 = !(gs->info.gs.active_stream_mask & ~1u);
+            info->xfb_static_prims = info->xfb_stream0 && prims >= 0 ? prims * (int)invocations : -1;
             info->xfb_vpp = mesa_vertices_per_prim(gs->info.gs.output_primitive);
             info->xfb_buffers = gs->xfb_info->buffers_written;
             for (unsigned i = 0; i < 4; i++)

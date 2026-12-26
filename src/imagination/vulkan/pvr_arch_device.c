@@ -997,6 +997,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
    simple_mtx_init(&device->apple_poly_kernel_mtx, mtx_plain);
+   simple_mtx_init(&device->apple_tess_mtx, mtx_plain);
+   simple_mtx_init(&device->apple_tess_submit_mtx, mtx_plain);
 
    /* apple-g4p (2026-12-03): G4P_GPUXFER=1: transfers through vk_meta (rogue/pvr_g4p_meta.c) */
    if (pvr_g4p_meta_init(device) != VK_SUCCESS)
@@ -1101,6 +1103,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
 
    pvr_arch_apple_poly_kernels_finish(device);
    simple_mtx_destroy(&device->apple_poly_kernel_mtx);
+   pvr_bo_suballoc_free(device->apple_tess_heap_bo);
+   simple_mtx_destroy(&device->apple_tess_mtx);
+   simple_mtx_destroy(&device->apple_tess_submit_mtx);
 
    pvr_g4p_meta_finish(device);
    pvr_device_dummy_rt_finish(device);

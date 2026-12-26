@@ -85,6 +85,7 @@ struct pvr_poly_build_info {
     * output primitive's vertices, the buffers written and their strides
     */
    int xfb_static_prims;
+   bool xfb_stream0; /* the GS emits to stream 0 only */
    unsigned xfb_vpp;
    unsigned xfb_buffers;
    unsigned xfb_stride[4];

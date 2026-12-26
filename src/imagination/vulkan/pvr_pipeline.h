@@ -141,6 +141,12 @@ struct pvr_compute_pipeline {
 struct pvr_apple_poly_pipeline {
    struct pvr_compute_pipeline *vs; /* the VS as compute */
    struct pvr_compute_pipeline *gs; /* the GS main program; NULL: nothing to run (static topology) */
+   /*
+    * 2026-12-25: transform feedback of a GS whose output count depends on the shader's run: the count program
+    * (gs_count_words words per input primitive, stream 0's first), NULL: a static count, or not usable
+    */
+   struct pvr_compute_pipeline *gs_count;
+   uint32_t gs_count_words;
    uint32_t gs_mode;                /* rasterised primitive, enum mesa_prim */
    uint32_t gs_shape;               /* enum poly_gs_shape */
    uint32_t gs_max_indices;

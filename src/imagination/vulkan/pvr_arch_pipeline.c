@@ -4166,7 +4166,7 @@ static void pvr_poly_pipeline_destroy(struct pvr_device *device,
 
    if (!p)
       return;
-   struct pvr_compute_pipeline *cps[] = { p->vs, p->gs, p->tcs, p->tes };
+   struct pvr_compute_pipeline *cps[] = { p->vs, p->gs, p->gs_count, p->tcs, p->tes };
    for (unsigned i = 0; i < ARRAY_SIZE(cps); i++) {
       if (!cps[i])
          continue;
@@ -4602,7 +4602,7 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    };
    struct pvr_poly_variant v[PVR_POLY_MAX_VARIANTS];
    struct pvr_poly_build_info info = { 0 };
-   nir_shader *vs = NULL, *gs = NULL, *rast = NULL, *tcs = NULL, *tes = NULL;
+   nir_shader *vs = NULL, *gs = NULL, *count = NULL, *rast = NULL, *tcs = NULL, *tes = NULL;
    VkResult result;
 
    if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI)) {
@@ -4623,6 +4623,8 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
          tcs = v[k].nir;
       else if (!strcmp(v[k].kind, "tes-compute"))
          tes = v[k].nir;
+      else if (!strcmp(v[k].kind, "gs-count"))
+         count = v[k].nir;
    }
    if (info.has_tess) {
       if (!vs || !tcs || !rast || (info.tess_gs && (!tes || !info.has_gs))) {
@@ -4653,6 +4655,7 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
    p->rast_viewport = info.rast_viewport;
    p->xfb = info.gs.xfb;
    p->xfb_static_prims = info.gs.xfb ? info.xfb_static_prims : -1;
+   p->gs_count_words = info.gs.xfb ? info.gs.count_words : 0;
    p->xfb_vpp = info.xfb_vpp;
    p->xfb_buffers = info.xfb_buffers;
    memcpy(p->xfb_stride, info.xfb_stride, sizeof(p->xfb_stride));
@@ -4686,6 +4689,15 @@ static VkResult pvr_poly_pipeline_build(struct pvr_device *device,
       result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, gs, "gs-main", &p->gs);
       if (result != VK_SUCCESS)
          return result;
+   }
+
+   /* 2026-12-25: the captured primitives counted per input primitive (stream 0); without it nothing is captured */
+   if (count && info.gs.xfb && p->xfb_static_prims < 0 && info.xfb_stream0) {
+      result = pvr_poly_compile_compute(device, allocator, ci, layout, gfx_pipeline, count, "gs-count", &p->gs_count);
+      if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+         return result;
+      if (result != VK_SUCCESS)
+         p->gs_count = NULL;
    }
 
    nir_shaders[MESA_SHADER_VERTEX] = rast;

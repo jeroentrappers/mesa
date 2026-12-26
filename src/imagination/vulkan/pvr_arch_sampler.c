@@ -297,6 +297,8 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       if (axes) {
          uint32_t lanes[4];
          memcpy(lanes, color.uint32, sizeof(lanes));
+         if (sampler->vk.format != VK_FORMAT_UNDEFINED)
+            pvr_apple_border_components(lanes, sampler->vk.format, vk_border_color_is_int(sampler->vk.border_color));
          sampler->descriptor.gather_words[0] = (uint64_t)lanes[1] << 32 | lanes[0];
          sampler->descriptor.gather_words[1] = (uint64_t)lanes[3] << 32 | lanes[2];
       }
