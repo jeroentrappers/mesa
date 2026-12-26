@@ -71,6 +71,10 @@
    X(NOFMTLESSCSLOOP, OFF, "formatless images in compute loops keep pck.prog / the sample (refused)")                \
    X(NONARROWIMG, OFF, "no R8 / RG8 / R16 storage images (atomic and + or stores)")                                   \
    X(NOFMTLESSLDMEM, OFF, "vertex / compute formatless image loads keep the sample (wrong colours; 1D from memory)")  \
+   X(NOFMTLESSLDFS, OFF, "fragment formatless image loads keep the sample (wrong texels; old)")  \
+   X(NOTG4CSE, OFF, "the samples of gathers at one place not merged (old)")  \
+   X(NOTG4CUBEARRAY, OFF, "cube array gathers not taken (refused; old)")            \
+   X(NOIMGOOB, OFF, "storage images not bounds-checked (old)")                 \
    X(GATHERBORDERALL, EXP, "the border-aware gather in every shader")                                                \
    X(GPUXFER_NULLGUARD, DEBUG, "null-descriptor guards in the transfer programs too")                                \
    X(MEMVEC16, TUNE, "memory accesses of up to 16 words instead of 4")                                               \
@@ -181,6 +185,7 @@
    X(NOVINRETRY, OFF, "refused vertex programs: no last retry with every vertex input above r31")                            \
    X(NONSEAMLESS, OFF, "VK_EXT_non_seamless_cube_map for every application (the A8 filters across faces anyway; old)") \
    X(RGB16TEX, OFF, "R16G16B16 images sampled (the A8 has no such texture format; old)") \
+   X(NOD16, OFF, "D16_UNORM not offered (old)") \
    X(SHMSPILL, OFF, "shared memory over 12 KB in global memory (refused by the encoder; old)") \
    X(NOKEEPACQ, OFF, "acquire barriers dropped before the loads are sunk: flag and data loads could swap (old)") \
    X(NORENDERCLIP, OFF, "the scissor not clipped to the render area (old)") \

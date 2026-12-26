@@ -2500,7 +2500,7 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
-      return common->robust_image_access && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS &&
+      return (common->robust_image_access || common->apple_image_oob) && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS &&
              nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS_MS;
 
    default:
@@ -3239,6 +3239,8 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
  * (a centre past an edge lands on the neighbouring face). GLES3.1 texture.gather.basic.cube.*.
  * A shadow gather (2026-12-02, as the iPhone 6s driver does it) takes four depth comparisons, the comparator kept as a
  * source of each sample;
+ * Cube arrays (2026-12-26) the same way, the layer kept in each sample's coordinate (KHR-GLES31
+ * texture_cube_map_array.sampling: refused before). G4P_NOTG4CUBEARRAY=1: not taken (old).
  */
 static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -3246,7 +3248,7 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE ||
-       tex->is_array ||
+       (tex->is_array && g4p_opt(NOTG4CUBEARRAY)) ||
        nir_tex_instr_has_explicit_tg4_offsets(tex) || nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
       return false;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -3301,18 +3303,21 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
       nir_tex_instr *t = nir_tex_instr_create(b->shader, nkeep + 2);
       t->op = nir_texop_txl;
       t->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
-      t->coord_components = 3;
+      t->coord_components = tex->is_array ? 4 : 3;
+      t->is_array = tex->is_array;
       t->is_shadow = tex->is_shadow;
       t->is_new_style_shadow = tex->is_shadow;
       t->dest_type = tex->dest_type;
       t->texture_index = tex->texture_index;
       t->sampler_index = tex->sampler_index;
-      t->backend_flags = tex->backend_flags;
+      /* texel centres: no seam filtering of the array's faces (pco_nir_tex.c; a cube's native sample has none) */
+      t->backend_flags = tex->backend_flags | (tex->is_array ? APPLE_GATHER : 0);
       unsigned n = 0;
       for (unsigned s = 0; s < tex->num_srcs; s++)
          if (tex->src[s].src_type != nir_tex_src_coord)
             t->src[n++] = nir_tex_src_for_ssa(tex->src[s].src_type, tex->src[s].src.ssa);
-      t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec3(b, dx, dy, dz));
+      t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord, tex->is_array ? nir_vec4(b, dx, dy, dz, nir_channel(b, coord, 3))
+                                                                         : nir_vec3(b, dx, dy, dz));
       t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
       nir_def_init(&t->instr, &t->def, tex->is_shadow ? 1 : 4, tex->def.bit_size);
       nir_builder_instr_insert(b, &t->instr);
@@ -4000,6 +4005,19 @@ static bool apple_lower_xfb_sysvals(nir_builder *b, nir_intrinsic_instr *intr, v
                                              .range = PVR_APPLE_XFB_OFFSET + PVR_APPLE_XFB_SIZE));
       break;
    case nir_intrinsic_load_raw_vertex_offset:
+      /*
+       * the program's own gl_VertexID, which nir_lower_xfb_to_stores made raw id + this offset: the plain index. The
+       * limit above is for the records only: it is 0 in a draw that captures nothing (every vertex read 0 there,
+       * KHR-GLESEXT draw_elements_base_vertex_tests).
+       */
+      nir_foreach_use_safe (use, &intr->def) {
+         nir_instr *ui = nir_src_use_instr(use);
+         if (ui->type != nir_instr_type_alu || nir_instr_as_alu(ui)->op != nir_op_iadd)
+            continue;
+         b->cursor = nir_before_instr(ui);
+         nir_def_rewrite_uses(&nir_instr_as_alu(ui)->def, nir_load_vertex_id(b));
+      }
+      b->cursor = nir_before_instr(&intr->instr);
       repl = nir_imm_int(b, 0);
       break;
    case nir_intrinsic_store_global: {
@@ -4808,7 +4826,24 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
    if (data->common.robust_image_access)
       NIR_PASS(_, nir, nir_shader_tex_pass, apple_robust_txf, nir_metadata_control_flow, NULL);
-   if (data->common.robust_buffer_access || data->common.robust_image_access) {
+   /*
+    * apple-g4p (2026-12-26): storage images checked without robustness too: their accesses are plain memory loads and
+    * stores here, nothing drops a texel outside the level (a store past a mip level or layer landed in the next one:
+    * KHR-GLES31 shader_image_load_store.advanced-allMips / -sso-simple; GL: such a store does nothing, a load gives
+    * zero). For Zink only (pvr_arch_pipeline.c): undefined for Vulkan without robustImageAccess.
+    */
+   data->common.apple_image_oob &= ctx->apple_usc && !nir->info.internal;
+   /*
+    * apple-g4p (2026-12-26): the null guards of images before the bounds checks, so outside them: the checks give
+    * (0, 0, 0, 1) for a load past an image of unknown format, a null descriptor (size 0, so always past it) must read
+    * (0, 0, 0, 0) (robustness2 ...storage_image / storage_texel_buffer.no_fmt_qual.null_descriptor.*). One guard around the
+    * size query and the access too, not one each. Not for vk_meta's shaders (below).
+    */
+   const bool apple_null_images = ctx->apple_usc && data->common.null_descriptor && !nir->info.internal &&
+                                  (data->common.robust_image_access || data->common.apple_image_oob);
+   if (apple_null_images)
+      NIR_PASS(_, nir, pco_nir_lower_null_descriptors, pco_nir_lower_null_descriptor_image);
+   if (data->common.robust_buffer_access || data->common.robust_image_access || data->common.apple_image_oob) {
       NIR_PASS(_,
                nir,
                nir_lower_robust_access,
@@ -4839,6 +4874,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * nullDescriptor) nor for the fragment shader's uniform buffers (PDS-loaded from a valid address when null)
        */
       unsigned nd_opts = pco_nir_lower_null_descriptor_all;
+      if (apple_null_images) /* guarded before the bounds checks */
+         nd_opts &= ~pco_nir_lower_null_descriptor_image;
       if (ctx->apple_usc && !nir->info.internal && !data->common.apple_null_tex_guard) {
          nd_opts &= ~pco_nir_lower_null_descriptor_texture;
          if (nir->info.stage == MESA_SHADER_FRAGMENT || nir->info.stage == MESA_SHADER_VERTEX)
@@ -4935,10 +4972,31 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (!g4p_opt(NOTG4OFFSPLIT))
          NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_tg4_offsets = true });
       bool border_emul = (apple_count_tg4_2d(nir) <= 2 || g4p_opt(GATHERBORDERALL));
+      const bool several = apple_count_tg4_2d(nir) > 1;
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, &border_emul);
+      /*
+       * 2026-12-26: the gathers of several channels at one place sample the same four texels: merged here, before each
+       * sample gets its format fix-ups (KHR-GLES31 gpu_shader5.texture_gather_offset_color_*: 32 samples, refused for
+       * registers). G4P_NOTG4CSE=1: not merged (old).
+       */
+      if (several && !g4p_opt(NOTG4CSE)) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
    }
-   if (ctx->apple_usc)
-      NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4_cube, nir_metadata_control_flow, NULL);
+   if (ctx->apple_usc) {
+      bool cube = false;
+      NIR_PASS(cube, nir, nir_shader_instructions_pass, apple_lower_tg4_cube, nir_metadata_control_flow, NULL);
+      /* the gathers of several channels at one place: the same four samples, as above */
+      if (cube && !g4p_opt(NOTG4CSE)) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    /*
     * apple-g4p (9.69): projective samples divided up front, for every dimension: the A8's 3D / cube / 1D rewrites
     * below do not carry a projector (GLES3 textureProj* of 3D textures: smp refused, 20 shaders in the sample)

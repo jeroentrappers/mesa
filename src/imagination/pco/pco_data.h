@@ -358,6 +358,7 @@ typedef struct _pco_common_data {
 
    bool robust_buffer_access;
    bool robust_image_access;
+   bool apple_image_oob; /* apple-g4p: storage images bounds-checked without robustness (pco_nir.c) */
    bool null_descriptor;
    bool apple_null_tex_guard; /* apple-g4p: guard texture / image accesses too (not for Zink, pco_nir.c) */
    bool image_2d_view_of_3d;

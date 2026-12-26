@@ -8678,6 +8678,8 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
 
 static float
 pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
+                                              /* apple-g4p: the A8 used the float equation for D16 too */
+                                              bool apple_usc,
                                               VkFormat format,
                                               float depth_bias)
 {
@@ -8715,7 +8717,7 @@ pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
 
    float nudge_factor;
 
-   if (PVR_HAS_ENHANCEMENT(dev_info, 42307)) {
+   if (PVR_HAS_ENHANCEMENT(dev_info, 42307) && !apple_usc) {
       switch (format) {
       case VK_FORMAT_D16_UNORM:
          return depth_bias / (1 << 15);
@@ -8882,6 +8884,7 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
       struct pvr_depth_bias_state depth_bias = {
          .constant_factor = pvr_calculate_final_depth_bias_contant_factor(
             dev_info,
+            cmd_buffer->device->pdevice->ws->features.apple_usc,
             cmd_buffer->state.depth_format,
             dynamic_state->rs.depth_bias.constant_factor),
          .slope_factor = dynamic_state->rs.depth_bias.slope_factor,

@@ -1276,7 +1276,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    /* apple-g4p (2026-12-01): a gather's texel centre outside a clamp-to-border axis (apple_gather_border_hit) */
    nir_def *border_hit = NULL, *border = NULL;
-   if (ctx->apple_usc && (tex->backend_flags & APPLE_GATHER) && tex->is_shadow && tex->op == nir_texop_txl &&
+   if (ctx->apple_usc && (tex->backend_flags & APPLE_GATHER) && !(tex->backend_flags & APPLE_CUBEFACE) && tex->is_shadow && tex->op == nir_texop_txl &&
        smp_desc_set != ~0u && float_coords && float_coords->bit_size == 32 && result->bit_size == 32) {
       nir_def *axes = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
                                             .component = PCO_SAMPLER_META_RSVD0);
@@ -1481,7 +1481,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * shader indexing an array of cube-array samplers spilled 450 temporaries and was refused (GLES31
     * opaque_type_indexing ... vertex.samplercubearray: Timeout)
     */
-   if ((tex->backend_flags & APPLE_CUBEFACE) && !tex->is_shadow && apple_layer && params.addr_lo &&
+   if ((tex->backend_flags & APPLE_CUBEFACE) && !(tex->backend_flags & APPLE_GATHER) && !tex->is_shadow && apple_layer && params.addr_lo &&
        b->shader->info.stage == MESA_SHADER_FRAGMENT && !use_int_coords && params.coords->bit_size == 32 && smp_desc_set != ~0u &&
        (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
        nir_alu_type_get_base_type(tex->dest_type) == nir_type_float && !g4p_opt(NOCUBESEAMCOLOR) &&
@@ -2126,13 +2126,14 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    /*
     * and a formatless load of a 1D image (its sample is refused on the A8), and since 2026-12-23 every vertex / compute
     * one: the sample encoded in most programs but read wrong texels (Vulkan image.load_store.without_format 2d / 3d /
-    * cube, any format). G4P_NOFMTLESSLDMEM=1: 1D only. Fragment programs keep the sample.
+    * cube, any format). G4P_NOFMTLESSLDMEM=1: 1D only. Fragment programs too since 2026-12-26 (image_robustness
+    * no_fmt_qual 2d_array: the sample read wrong texels there as well). G4P_NOFMTLESSLDFS=1: they keep the sample.
     */
    const bool apple_fmtless_ld =
       ctx->apple_usc && !msaa && !apple_cs_loop &&
       intr->intrinsic == nir_intrinsic_image_deref_load && format == PIPE_FORMAT_NONE &&
       ((image_dim == GLSL_SAMPLER_DIM_1D) ||
-       (b->shader->info.stage != MESA_SHADER_FRAGMENT && !g4p_opt(NOFMTLESSLDMEM) &&
+       ((b->shader->info.stage != MESA_SHADER_FRAGMENT || !g4p_opt(NOFMTLESSLDFS)) && !g4p_opt(NOFMTLESSLDMEM) &&
         (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
          image_dim == GLSL_SAMPLER_DIM_BUF)));
 

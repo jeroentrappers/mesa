@@ -329,12 +329,11 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
       return 0;
 
    /*
-    * apple-g4p: the depth buffer path is D32F (9.17: the background depth value and the ZLS words are float; Metal
-    * on the A8 has only Depth32Float and Depth32Float_Stencil8): D16 / D24 would be cleared with their unorm
-    * encodings (0xffffff = ~0.0f), not offered (9.58)
+    * apple-g4p: D32F, and since 2026-12-26 D16 (Vulkan requires it; the clear depth is a float for it too,
+    * pvr_arch_job_render.c). G4P_NOD16=1: not offered. D24 is not offered (9.58)
     */
    if (pdevice->ws->features.apple_usc && vk_format_has_depth(vk_format) && vk_format != VK_FORMAT_D32_SFLOAT &&
-       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
+       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT && !(vk_format == VK_FORMAT_D16_UNORM && !g4p_opt(NOD16)))
       return 0;
    /*
     * apple-g4p: no 3-byte texel formats (the image state has none; GL falls back to RGBA8 with alpha 1, 9.59), and

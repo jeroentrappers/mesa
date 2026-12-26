@@ -562,7 +562,16 @@ static bool enc_move_group(struct apple_enc *e,
                     d0 = igrp->dests.w[0];
       bool ok = pco_ref_is_reg(s0) && pco_ref_is_reg(d0) &&
                 !apple_ref_has_mods(s0);
-      for (unsigned r = 0; ok && r < igrp->hdr.rpt; r++) {
+      /*
+       * 2026-12-26: onto registers overlapping the source from above, the last word first (the first word's move
+       * overwrote a later source: a vector copy r0..r3 -> r2..r5 gave x y x y, KHR-GLES31
+       * shader_image_load_store.basic-allTargets-loadStore*)
+       */
+      const bool down = ok && pco_ref_get_reg_class(s0) == pco_ref_get_reg_class(d0) &&
+                        pco_ref_get_reg_index(d0) > pco_ref_get_reg_index(s0) &&
+                        pco_ref_get_reg_index(d0) < pco_ref_get_reg_index(s0) + igrp->hdr.rpt;
+      for (unsigned k = 0; ok && k < igrp->hdr.rpt; k++) {
+         const unsigned r = down ? igrp->hdr.rpt - 1 - k : k;
          const uint16_t dw =
             apple_dst_word(e, pco_ref_offset(pco_ref_chans(d0, 1), r));
          ok = dw &&

@@ -2071,6 +2071,12 @@ static void pvr_alloc_vs_varyings(pco_data *data, nir_shader *nir)
                     nir_var_shader_out,
                     VARYING_SLOT_POS,
                     1);
+   /*
+    * Position's outputs come first in every program: the fragment coefficients count from them. One that never writes
+    * it (transform feedback without rasterization) had its first varying there (KHR-GLES31 vertex_attrib_binding).
+    */
+   if (!(nir->info.outputs_written & VARYING_BIT_POS))
+      data->vs.vtxouts += 4;
 
    /* Save varying counts. */
    nir_foreach_variable_with_modes (var, nir, nir_var_shader_out) {
@@ -3585,7 +3591,14 @@ static void pvr_early_init_shader_data(pco_data *data,
     */
    {
       const char *eng = device->vk.physical->instance->app_info.engine_name;
-      data->common.apple_null_tex_guard = (g4p_opt(NULLGUARD) || !eng || strcmp(eng, "mesa zink"));
+      const bool zink = eng && !strcmp(eng, "mesa zink");
+      data->common.apple_null_tex_guard = g4p_opt(NULLGUARD) || !zink;
+      /*
+       * 2026-12-26: storage images bounds-checked without robustImageAccess for GL, where an access past the level does
+       * nothing / gives zero (pco_nir.c); for Vulkan applications it is undefined, and the checks cost registers
+       * (robustness2 ...storage_image.no_fmt_qual.null_descriptor.*.frag refused). G4P_NOIMGOOB=1: never (old).
+       */
+      data->common.apple_image_oob = zink && !g4p_opt(NOIMGOOB);
    }
 
    data->common.image_2d_view_of_3d =
