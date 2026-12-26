@@ -1874,7 +1874,8 @@ static VkResult pvr_render_targets_dataset_init(
  * for the layer (a load samples the layer: pvr_setup_texture_state_words' view offset; a clear has the same values).
  * The deferred transfer clears of layers past 0 made at the start of the render are dropped: every layer's render
  * clears itself as layer 0's does. Not for: multiview, SPM barrier renders, tile-buffer targets, subpass load ops,
- * suspended renders. Draws of other pipelines in the same render (no gl_Layer: layer 0) are drawn
+ * suspended renders without their store and load (G4P_NORESUMELOAD=1; else each is a whole render,
+ * pvr_arch_CmdBeginRendering, 2026-12-26: random.seed35_geometry_multiview). Draws of other pipelines in the same render (no gl_Layer: layer 0) are drawn
  * into every layer (warned); attachment clears inside the render stay deferred transfers after it (not ordered with
  * the layered draws).
  */
@@ -1900,7 +1901,7 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
       why = "SPM barrier render";
    else if (job->apple_tbcopy_count)
       why = "tile-buffer targets";
-   else if (!job->run_frag || !job->geometry_terminate)
+   else if ((!job->run_frag || !job->geometry_terminate) && g4p_opt(NORESUMELOAD))
       why = "suspended render";
    for (uint32_t i = 0; !why && hw_render->subpasses && i < hw_render->subpass_count; i++) {
       if (hw_render->subpasses[i].load_op)

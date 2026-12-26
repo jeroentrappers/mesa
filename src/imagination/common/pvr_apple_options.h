@@ -179,6 +179,7 @@
    X(NOB1HOMECAP, OFF, "bank-1 compute: allocate to the end although its homes cannot fit (old: twice the compile)")   \
    X(NOLDCOUNT, OFF, "tile load of two registers in programs without colour writes (old)")                            \
    X(NOVINRETRY, OFF, "refused vertex programs: no last retry with every vertex input above r31")                            \
+   X(NONSEAMLESS, OFF, "VK_EXT_non_seamless_cube_map for every application (the A8 filters across faces anyway; old)") \
    X(NOCUBESEAMCOLOR, OFF, "cube-face colour samples: the hardware's, filtered per face (no seamless edges; old)") \
    X(KEEPBIAS0, OFF, "2D views of 3D: force a 0 bias (the half-rate per-pixel bias form; old)")                              \
    X(NOUSCCACHE, OFF, "internal USC programs: compile every time (no cache; old)")                                           \

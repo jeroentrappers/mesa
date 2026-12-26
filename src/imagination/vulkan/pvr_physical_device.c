@@ -1406,6 +1406,16 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
                                               &supported_features);
    if (ws->features.apple_usc)
       pvr_apple_f16_outputs = true;
+   /*
+    * apple-g4p (2026-12-26): the A8 always filters cubes across their faces: its sampler has no second word (Rogue's
+    * cemedge_dontfilter) and no bit of the first turns it off (all 128 tried), so no VK_EXT_non_seamless_cube_map.
+    * Zink keeps it: its fast shader keys need it, and GLES 2 does not forbid the filtering. G4P_NONSEAMLESS=1: for all.
+    */
+   if (ws->features.apple_usc && !g4p_opt(NONSEAMLESS) &&
+       !(instance->vk.app_info.engine_name && !strcmp(instance->vk.app_info.engine_name, "mesa zink"))) {
+      supported_extensions.EXT_non_seamless_cube_map = false;
+      supported_features.nonSeamlessCubeMap = false;
+   }
    if (ws->features.apple_usc) {
       /*
        * apple-g4p: dynamic colour write enables are emulated with a framebuffer read (the pixel output registers),
