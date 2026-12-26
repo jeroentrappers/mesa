@@ -3338,6 +3338,8 @@ init_driver_workarounds(struct zink_screen *screen)
     */
    switch (zink_driverid(screen)) {
    case VK_DRIVER_ID_IMAGINATION_PROPRIETARY:
+   /* pvr drops what goes to a layer past the framebuffer's; GL ignores gl_Layer without layered attachments */
+   case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
       screen->driver_compiler_workarounds.needs_sanitised_layer = true;
       break;
    default:

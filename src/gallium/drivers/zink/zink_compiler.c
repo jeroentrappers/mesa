@@ -2565,7 +2565,7 @@ clamp_layer_output_emit(nir_builder *b, struct nir_variable *var)
    nir_def *layer = nir_bcsel(b, nir_ieq_imm(b, is_layered, 1),
                                   nir_load_deref(b, var_deref),
                                   nir_imm_int(b, 0));
-   nir_store_deref(b, var_deref, layer, 0);
+   nir_store_deref(b, var_deref, layer, 0x1);
 }
 
 static bool
