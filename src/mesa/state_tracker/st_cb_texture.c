@@ -3514,7 +3514,8 @@ st_texture_storage(struct gl_context *ctx,
       enum pipe_texture_target ptarget = gl_target_to_pipe(texObj->Target);
       bool found = false;
 
-      if (ctx->Const.MaxSamples > 1 && num_samples == 1) {
+      const bool one_sample = num_samples == 1;
+      if (ctx->Const.MaxSamples > 1 && one_sample) {
          /* don't try num_samples = 1 with drivers that support real msaa */
          num_samples = 2;
       }
@@ -3528,6 +3529,17 @@ st_texture_storage(struct gl_context *ctx,
             found = true;
             break;
          }
+      }
+
+      /* ... except for formats without any multisampling (128-bit ones on the
+       * Apple A8), whose reported maximum is one sample.
+       */
+      if (!found && one_sample &&
+          screen->is_format_supported(screen, fmt, ptarget, 1, 1,
+                                      PIPE_BIND_SAMPLER_VIEW)) {
+         num_samples = 1;
+         texImage->NumSamples = 1;
+         found = true;
       }
 
       if (!found) {

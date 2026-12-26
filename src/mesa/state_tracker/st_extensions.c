@@ -1467,6 +1467,17 @@ void st_init_extensions(struct pipe_screen *screen,
          get_max_samples_for_formats(screen, ARRAY_SIZE(int_formats),
                                      int_formats, consts->MaxSamples,
                                      PIPE_BIND_SAMPLER_VIEW);
+      /* The limit holds for every integer format. Where the 128-bit ones have
+       * no multisampling (Apple A8) the others still report their own counts
+       * through GetInternalformativ, which may exceed it.
+       */
+      if (consts->MaxIntegerSamples > 1 &&
+          !screen->is_format_supported(screen, PIPE_FORMAT_R32G32B32A32_SINT,
+                                       PIPE_TEXTURE_2D,
+                                       consts->MaxIntegerSamples,
+                                       consts->MaxIntegerSamples,
+                                       PIPE_BIND_SAMPLER_VIEW))
+         consts->MaxIntegerSamples = 1;
 
       /* ARB_framebuffer_no_attachments, assume max no. of samples 32 */
       consts->MaxFramebufferSamples =
