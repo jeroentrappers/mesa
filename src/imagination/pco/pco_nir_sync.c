@@ -33,6 +33,7 @@ struct pco_barrier_ctx {
    bool *uses_usclib;
    unsigned cnt_seq_offset;
    bool apple;
+   bool keep_acquire; /* apple-g4p: memory barriers kept for apple_sink_buffer_loads */
    bool apple_hw; /* Apple's barrier form (encoder, pco_apple.c enc_tgbarrier) */
 };
 
@@ -146,6 +147,19 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    if (wg_size <= ROGUE_MAX_INSTANCES_PER_TASK || exec_scope == SCOPE_NONE ||
        exec_scope == SCOPE_SUBGROUP) {
+      /*
+       * apple-g4p (2026-12-26): an acquire barrier seen outside the task stays, as a memory barrier only, until the loads are
+       * sunk (pco_nir.c apple_sink_buffer_loads, which then drops it): without it a shared-memory flag was read after
+       * the buffer data it guards (memory_model.message_passing *.guard_nonlocal.workgroup.comp), or one buffer
+       * after another.
+       * G4P_NOKEEPACQ=1: dropped here (old).
+       */
+      if (((struct pco_barrier_ctx *)cb_data)->keep_acquire &&
+          (wg_size > ROGUE_MAX_INSTANCES_PER_TASK || nir_intrinsic_memory_scope(intr) > SCOPE_WORKGROUP) &&
+          (nir_intrinsic_memory_semantics(intr) & NIR_MEMORY_ACQUIRE)) {
+         nir_intrinsic_set_execution_scope(intr, SCOPE_NONE);
+         return true;
+      }
       nir_instr_remove(&intr->instr);
       return true;
    }
@@ -220,6 +234,7 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
    const bool tgb_spin = tgb && !strcmp(tgb, "spin");
    ctx.apple_hw = apple && !tgb_off && !tgb_spin && shader->info.stage == MESA_SHADER_COMPUTE;
    ctx.apple = apple && tgb_spin;
+   ctx.keep_acquire = apple && !g4p_opt(NOKEEPACQ);
    /*
     * 2026-12-02 (cs-v4): the barrier word is threadgroup memory, not a separate store: the phone probe (cs-v3
     * bartrace*) read and wrote the shader's own t[0] through `1516 .. 4000` and t[2] through `.. 4004` (16-bit units,

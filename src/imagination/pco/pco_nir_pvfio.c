@@ -885,6 +885,7 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    if (state->fs->apple && !shader_demotes(shader))
       discard_cond = NULL;
    nir_def *killed = discard_cond;
+   nir_def *mask_drop = NULL;
    /*
     * apple-g4p (2026-12-15): the A8's discard feedback takes the samples to keep (pco_apple_frag.c: r0 = ~cond), so
     * its condition is a 32-bit drop mask here: all samples when discarded, plus those gl_SampleMask, alpha to
@@ -903,7 +904,10 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
                                                     PVR_FS_META_SAMPLE_MASK_LENGTH);
          nir_def *sdrop = nir_inot(b, smask);
          drop = drop ? nir_ior(b, drop, sdrop) : sdrop;
+         mask_drop = sdrop;
       }
+      if (state->apple_drop)
+         mask_drop = mask_drop ? nir_ior(b, mask_drop, state->apple_drop) : state->apple_drop;
       /* one feedback only with a depth (pco_apple_frag.c): a program that does not discard keeps its depth */
       if (state->depth_feedback_src && !shader_demotes(shader))
          drop = NULL;
@@ -923,9 +927,14 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
     * apple-g4p (2026-12-23): the A8 takes one feedback a program (discard first: the survivors are tested with the
     * interpolated depth; depth first: the discard is lost). A discarded fragment feeds back NaN instead, which no
     * compare mode passes, ALWAYS and a disabled depth test included (measured). Limit: it counts as a failed depth
-    * test, so a stencil depth-fail operation runs for it. Partial coverage drops (alpha to coverage, the pipeline
-    * sample mask) are not applied, as in any program that writes depth. G4P_NODISCNAN=1: off (refused).
+    * test, so a stencil depth-fail operation runs for it. Coverage drops (alpha to coverage, gl_SampleMask, the
+    * pipeline sample mask) of all four samples too (2026-12-26: multisample.a2c_with_a2one *_export_frag_depth);
+    * partial ones are not applied, as in any program that writes depth. G4P_NODISCNAN=1: off (refused).
     */
+   if (state->fs->apple && mask_drop && state->depth_feedback_src && !g4p_opt(NODISCNAN)) {
+      nir_def *all = nir_ieq_imm(b, nir_iand_imm(b, mask_drop, 0xf), 0xf);
+      killed = killed ? nir_ior(b, killed, all) : all;
+   }
    if (state->fs->apple && killed && state->depth_feedback_src && !g4p_opt(NODISCNAN)) {
       state->depth_feedback_src =
          nir_bcsel(b, killed, nir_imm_int(b, 0x7fc00000), state->depth_feedback_src);

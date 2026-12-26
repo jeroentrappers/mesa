@@ -3241,6 +3241,20 @@ pvr_preprocess_shader_data(pco_data *data,
       data->fs.uses.alpha_to_coverage = false;
       if (state->ms)
          data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
+      /*
+       * apple-g4p (2026-12-26): enabled dynamically: the program has it and reads the fs meta bit (multisample
+       * a2c_with_a2one.dynamic_a2c*, extended_dynamic_state *_alpha_to_coverage_enable: it was compiled without).
+       * Not with a dynamic sample count, as the sample mask below.
+       */
+      const bool apple_dyn_samples = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+      if (state->ms && !apple_dyn_samples && !g4p_opt(NODYNA2C) &&
+          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE))
+         data->fs.uses.alpha_to_coverage = true;
+
+      data->fs.uses.apple_alpha_to_one =
+         state->ms && !g4p_opt(NODYNA2C) &&
+         (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ? !apple_dyn_samples
+                                                                              : state->ms->alpha_to_one_enable);
 
       /* apple-g4p (2026-12-15): see pco_fs_data.uses.apple_sample_mask */
       data->fs.uses.apple_sample_mask = false;
@@ -3251,7 +3265,7 @@ pvr_preprocess_shader_data(pco_data *data,
       if (state->ms && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
          const unsigned ns = MAX2(state->ms->rasterization_samples, 1);
          if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK))
-            data->fs.uses.apple_sample_mask = ns > 1;
+            data->fs.uses.apple_sample_mask = ns > 1 || !g4p_opt(NODYNA2C);
          else
             data->fs.uses.apple_sample_mask = (state->ms->sample_mask & BITFIELD_MASK(ns)) != BITFIELD_MASK(ns);
       }
@@ -4409,6 +4423,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
       "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB", "G4P_POLYSCRATCHOWN", "G4P_NOTESSPRESPLIT",
+      "G4P_NORENDERCLIP",
    };
    extern char **environ;
    const char *vars[256];

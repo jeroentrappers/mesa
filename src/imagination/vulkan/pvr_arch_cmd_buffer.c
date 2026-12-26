@@ -8826,6 +8826,36 @@ static void pvr_get_viewport_scissor_overlap(const VkViewport *const viewport,
    rect_out->extent.width = (uint32_t)(viewport_rect.x1 - viewport_rect.x0);
 }
 
+/*
+ * apple-g4p (2026-12-26): the render's bounds: fragments of the tiles' pixels past them ran with a larger scissor, and
+ * their image / buffer stores landed elsewhere in the image (image_2d_view_3d_image.fragment.*.mip2: x 16..31 of a
+ * 16 x 16 framebuffer wrote the next row). A secondary command buffer knows them only from an inherited framebuffer.
+ * G4P_NORENDERCLIP=1: off (old).
+ */
+static void pvr_clip_rect_to_render(const struct pvr_cmd_buffer *const cmd_buffer, VkRect2D *const rect)
+{
+   const struct pvr_render_pass_info *const info = &cmd_buffer->state.render_pass_info;
+   VkRect2D bounds = { 0 };
+
+   if (g4p_opt(NORENDERCLIP))
+      return;
+   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      bounds = info->render_area;
+   else if (info->framebuffer && info->framebuffer->rstate)
+      bounds.extent = (VkExtent2D){ info->framebuffer->rstate->width, info->framebuffer->rstate->height };
+   if (!bounds.extent.width || !bounds.extent.height)
+      return;
+
+   const int64_t x0 = MAX2(rect->offset.x, bounds.offset.x), y0 = MAX2(rect->offset.y, bounds.offset.y);
+   const int64_t x1 = MIN2((int64_t)rect->offset.x + rect->extent.width, (int64_t)bounds.offset.x + bounds.extent.width);
+   const int64_t y1 = MIN2((int64_t)rect->offset.y + rect->extent.height,
+                           (int64_t)bounds.offset.y + bounds.extent.height);
+   if (x1 <= x0 || y1 <= y0)
+      *rect = (VkRect2D){ 0 };
+   else
+      *rect = (VkRect2D){ { (int32_t)x0, (int32_t)y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } };
+}
+
 static inline uint32_t
 pvr_get_geom_region_clip_align_size(struct pvr_device_info *const dev_info)
 {
@@ -8897,6 +8927,7 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
       for (uint32_t v = 0; v < MIN2(nvp, 16u); v++) {
          pvr_get_viewport_scissor_overlap(&dynamic_state->vp.viewports[v], &dynamic_state->vp.scissors[v],
                                           &overlap_rect);
+         pvr_clip_rect_to_render(cmd_buffer, &overlap_rect);
          const uint32_t vx = overlap_rect.offset.x, vy = overlap_rect.offset.y;
          const uint32_t vw = overlap_rect.extent.width, vh = overlap_rect.extent.height;
          pvr_csb_pack (&extra[v].w0, IPF_SCISSOR_WORD_0, word0) {
@@ -10388,6 +10419,11 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
    if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
        BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
+       /* the fs meta word's other states (2026-12-26: a change between two draws was not uploaded) */
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
+       BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
        BITSET_TEST(dynamic_state->dirty,
                    MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES)) {
       state->dirty.fragment_descriptors = true;

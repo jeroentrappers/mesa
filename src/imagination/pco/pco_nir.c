@@ -787,6 +787,15 @@ static bool apple_sink_buffer_loads(nir_shader *nir)
    return progress;
 }
 
+/* the acquire barriers pco_nir_lower_barriers kept for the pass above */
+static bool apple_drop_barriers(UNUSED nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_barrier)
+      return false;
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static bool apple_lower_num_wgs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    nir_def **ids = (nir_def **)((pco_data *)data)->common.apple_wg_ids;
@@ -2532,6 +2541,9 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    return false;
 }
 
+/* apple-g4p: the threadgroup memory of a workgroup, the barrier's reserved words included */
+#define APPLE_SHM_BYTES 16384u
+
 /**
  * \brief Returns if shared memory should be spilled according to the threshold.
  *
@@ -2542,6 +2554,15 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 static inline bool should_spill_shmem(const pco_ctx *ctx, unsigned shared_size)
 {
    if (!shared_size)
+      return false;
+
+   /*
+    * apple-g4p (2026-12-26): the global form needs cluster_num, which the A8 encoder does not have: every program over
+    * 12 KB was refused. The hardware holds 16384 bytes, measured: the words past them read back wrong
+    * (max_workgroup_memory with the barrier's 8 reserved bytes: index 4094). So a program with a barrier between
+    * tasks has 16376 (or 16368) bytes and is still refused past them. G4P_SHMSPILL=1: past the threshold global (old).
+    */
+   if (ctx->apple_usc && !g4p_opt(SHMSPILL) && shared_size <= APPLE_SHM_BYTES)
       return false;
 
    const unsigned max_shmem_regs =
@@ -4374,6 +4395,31 @@ static bool apple_lower_alpha_to_coverage(nir_shader *nir)
    return nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/*
+ * apple-g4p (2026-12-26): alpha to one: after alpha to coverage, before the blend is lowered (multisample.alpha_to_one,
+ * extended_dynamic_state *_alpha_to_one_enable); pco_nir_pvfio.c's pass for Rogue is not run on the A8
+ */
+static bool apple_lower_alpha_to_one(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   nir_def *c = intr->src[0].ssa;
+   if (sem.location < FRAG_RESULT_DATA0 || nir_intrinsic_component(intr) || c->num_components != 4 ||
+       nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) != nir_type_float)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *on = nir_ine_imm(b,
+                             nir_ubitfield_extract_imm(b,
+                                                       nir_load_fs_meta_pco(b),
+                                                       PVR_FS_META_ALPHA_TO_ONE_OFFSET,
+                                                       PVR_FS_META_ALPHA_TO_ONE_LENGTH),
+                             0);
+   nir_def *a = nir_bcsel(b, on, nir_imm_floatN_t(b, 1.0, c->bit_size), nir_channel(b, c, 3));
+   nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, c, a, 3));
+   return true;
+}
+
 /* G4P_PERSAMPLE=1: at the FULL rate gl_SampleMaskIn is the running sample's bit (coverage of it assumed) */
 static bool apple_lower_sample_mask_in_persample(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
@@ -4499,10 +4545,52 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
  */
 #define APPLE_SHM_ZERO_PLACEHOLDER 0xa8a8a8a8u
 
+/*
+ * 2026-12-26: may every task clear all the words itself, without the barrier? Only for shared memory too large to
+ * leave room for the barrier's reserved words, when the program never writes it (all tasks then store and read zeros
+ * only) and has no workgroup barrier of its own (it would need the words anyway).
+ */
+static bool apple_zero_shared_nobar(nir_shader *nir)
+{
+   unsigned size = 0;
+   nir_foreach_variable_with_modes (var, nir, nir_var_mem_shared) {
+      unsigned s, a;
+      glsl_get_explicit_type_for_size_align(var->type, shared_var_info, &s, &a);
+      size = align(size, a) + s;
+   }
+   if (size + 16 <= APPLE_SHM_BYTES)
+      return false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_call)
+               return false;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_barrier) {
+               if (nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
+                  return false;
+               continue;
+            }
+            /* anything but a load through a shared pointer may write it */
+            if (intr->intrinsic == nir_intrinsic_load_deref)
+               continue;
+            for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
+               nir_deref_instr *d = nir_src_as_deref(intr->src[i]);
+               if (d && nir_deref_mode_may_be(d, nir_var_mem_shared))
+                  return false;
+            }
+         }
+      }
+   }
+   return true;
+}
+
 static unsigned apple_zero_shared_begin(nir_shader *nir, nir_load_const_instr *bounds[3])
 {
    const unsigned wg = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
-   const bool split = wg <= ROGUE_MAX_INSTANCES_PER_TASK || (!g4p_tgbarrier_off() && !g4p_opt(SHMZERONOBAR));
+   const bool split = wg <= ROGUE_MAX_INSTANCES_PER_TASK || (!g4p_tgbarrier_off() && !g4p_opt(SHMZERONOBAR) && !apple_zero_shared_nobar(nir));
    const unsigned lanes = split ? wg : ROGUE_MAX_INSTANCES_PER_TASK;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
@@ -4673,6 +4761,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
    if (ctx->apple_usc && !g4p_opt(NOSINKBUF))
       NIR_PASS(_, nir, apple_sink_buffer_loads);
+   if (ctx->apple_usc)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_drop_barriers, nir_metadata_control_flow, NULL);
    /*
     * apple-g4p (2026-12-06): 64-bit memory accesses (shaderInt64 / soft-fp64 doubles in buffers) as 32-bit pairs:
     * pco's buffer, global and shared accesses are 32-bit (trans_load_buffer asserted)
@@ -4892,6 +4982,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
       if (!internal && ctx->apple_usc && data->fs.uses.alpha_to_coverage && !g4p_opt(NOCOVMASK))
          NIR_PASS(_, nir, apple_lower_alpha_to_coverage);
+      if (!internal && ctx->apple_usc && data->fs.uses.apple_alpha_to_one)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_alpha_to_one, nir_metadata_control_flow, NULL);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
       if (ctx->apple_usc && !internal && !g4p_opt(NOMASK0KEEP))

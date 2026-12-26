@@ -336,9 +336,15 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
    if (pdevice->ws->features.apple_usc && vk_format_has_depth(vk_format) && vk_format != VK_FORMAT_D32_SFLOAT &&
        vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
       return 0;
-   /* apple-g4p: no 3-byte texel formats (the image state has none; GL falls back to RGBA8 with alpha 1, 9.59) */
+   /*
+    * apple-g4p: no 3-byte texel formats (the image state has none; GL falls back to RGBA8 with alpha 1, 9.59), and
+    * no 6-byte ones (2026-12-26: R16G16B16 integers sampled as white, texture.swizzle *.r16g16b16_uint / _sint):
+    * transfers only, on the CPU (pvr_apple_xfer_only_format), GL takes RGBA16. G4P_RGB16TEX=1: sampled (old).
+    */
+   const uint32_t texel_bytes = vk_format_get_blocksize(vk_format);
    if (pdevice->ws->features.apple_usc && !vk_format_is_depth_or_stencil(vk_format) &&
-       !vk_format_get_ycbcr_info(vk_format) && vk_format_get_blocksize(vk_format) % 2 && vk_format_get_blocksize(vk_format) > 1)
+       !vk_format_get_ycbcr_info(vk_format) && !vk_format_is_compressed(vk_format) &&
+       ((texel_bytes % 2 && texel_bytes > 1) || (texel_bytes == 6 && !g4p_opt(RGB16TEX))))
       return 0;
 
    assert(pvr_format->bind != 0);

@@ -1416,8 +1416,10 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       dst_format,
       vk_format_get_plane_aspect_format(image->vk.format,
                                         region->imageSubresource.aspectMask),
-      buffer_row_length,
-      buffer_image_height,
+      /* the region only, as the buffer to image copy: the buffer need not hold the rest of its row length and image
+       * height (image_to_buffer tightly_sized_buffer_offset_r32g32b32_uint) */
+      region->imageExtent.width,
+      region->imageExtent.height,
       buffer_row_length);
 
    dst_rect.extent.width = region->imageExtent.width;

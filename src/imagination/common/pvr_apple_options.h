@@ -180,6 +180,11 @@
    X(NOLDCOUNT, OFF, "tile load of two registers in programs without colour writes (old)")                            \
    X(NOVINRETRY, OFF, "refused vertex programs: no last retry with every vertex input above r31")                            \
    X(NONSEAMLESS, OFF, "VK_EXT_non_seamless_cube_map for every application (the A8 filters across faces anyway; old)") \
+   X(RGB16TEX, OFF, "R16G16B16 images sampled (the A8 has no such texture format; old)") \
+   X(SHMSPILL, OFF, "shared memory over 12 KB in global memory (refused by the encoder; old)") \
+   X(NOKEEPACQ, OFF, "acquire barriers dropped before the loads are sunk: flag and data loads could swap (old)") \
+   X(NORENDERCLIP, OFF, "the scissor not clipped to the render area (old)") \
+   X(NODYNA2C, OFF, "dynamic alpha to coverage, alpha to one and one-sample dynamic sample masks not compiled in (old)") \
    X(NOCUBESEAMCOLOR, OFF, "cube-face colour samples: the hardware's, filtered per face (no seamless edges; old)") \
    X(KEEPBIAS0, OFF, "2D views of 3D: force a 0 bias (the half-rate per-pixel bias form; old)")                              \
    X(NOUSCCACHE, OFF, "internal USC programs: compile every time (no cache; old)")                                           \

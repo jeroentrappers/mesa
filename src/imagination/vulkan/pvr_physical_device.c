@@ -499,7 +499,12 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_image_2d_view_of_3d */
       .image2DViewOf3D = true,
-      .sampler2DViewOf3D = true,
+      /*
+       * apple-g4p (2026-12-26): not on the A8: its 2D sample ignores the slice of a 3D (twiddled) state, and the 3D one
+       * would need a branch in every 2D sample (Zink enables image2DViewOf3D, but turns this one off itself). Storage
+       * views are memory accesses and take the slice.
+       */
+      .sampler2DViewOf3D = false,
 
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,
