@@ -260,7 +260,7 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
       device->static_clear_state;
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    uint32_t pds_texture_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
-   uint32_t pds_pixel_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
+   uint32_t pds_pixel_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS][2]; /* [1]: at the full sample rate */
    uint32_t usc_program_offsets[PVR_NUM_CLEAR_ATTACH_SHADERS];
    pco_shader *shaders[PVR_NUM_CLEAR_ATTACH_SHADERS] = { 0 };
    struct pvr_clear_attach_props props;
@@ -356,8 +356,10 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
                      pixel_shader_pds_program.data_size;
       program_size = PVR_DW_TO_BYTES(program_size);
 
-      pds_pixel_program_offsets[u] = alloc_size;
-      alloc_size += ALIGN_POT(program_size, pds_prog_alignment);
+      for (unsigned ms = 0; ms < 2; ms++) {
+         pds_pixel_program_offsets[u][ms] = alloc_size;
+         alloc_size += ALIGN_POT(program_size, pds_prog_alignment);
+      }
    }
 
    result = pvr_bo_suballoc(&device->suballoc_pds,
@@ -393,17 +395,23 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
          (uint32_t *)(ptr + pds_texture_program_offsets[u]));
 
       /* Pixel program to load fragment shader. */
-      pixel_shader_pds_program = (struct pvr_pds_kickusc_program){ 0 };
+      /*
+       * apple-g4p (2026-12-26): also at the full sample rate, for multisampled renders: the program stores back the
+       * tile values of the targets it does not clear (pvr_usc.c), each sample's own
+       */
+      for (unsigned ms = 0; ms < 2; ms++) {
+         pixel_shader_pds_program = (struct pvr_pds_kickusc_program){ 0 };
 
-      pvr_pds_setup_doutu(&pixel_shader_pds_program.usc_task_control,
-                          usc_upload_offset + usc_program_offsets[u],
-                          pco_shader_data(shaders[u])->common.temps,
-                          ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
-                          false);
+         pvr_pds_setup_doutu(&pixel_shader_pds_program.usc_task_control,
+                             usc_upload_offset + usc_program_offsets[u],
+                             pco_shader_data(shaders[u])->common.temps,
+                             ms ? ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL : ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
+                             false);
 
-      pvr_pds_generate_pixel_shader_program(
-         &pixel_shader_pds_program,
-         (uint32_t *)(ptr + pds_pixel_program_offsets[u]));
+         pvr_pds_generate_pixel_shader_program(
+            &pixel_shader_pds_program,
+            (uint32_t *)(ptr + pds_pixel_program_offsets[u][ms]));
+      }
 
       /* Setup the PDS program info. */
       pvr_pds_set_sizes_pixel_shader_sa_texture_data(&texture_pds_program,
@@ -414,7 +422,9 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
             .texture_program_offset =
                PVR_DEV_ADDR(pds_upload_offset + pds_texture_program_offsets[u]),
             .pixel_program_offset =
-               PVR_DEV_ADDR(pds_upload_offset + pds_pixel_program_offsets[u]),
+               PVR_DEV_ADDR(pds_upload_offset + pds_pixel_program_offsets[u][0]),
+            .pixel_program_ms_offset =
+               PVR_DEV_ADDR(pds_upload_offset + pds_pixel_program_offsets[u][1]),
 
             .texture_program_pds_temps_count = texture_pds_program.temps_used,
             .texture_program_data_size = texture_pds_program.data_size,

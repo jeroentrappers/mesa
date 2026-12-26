@@ -127,6 +127,7 @@ struct pvr_device_static_clear_state {
    struct pvr_pds_clear_attachment_program_info {
       pvr_dev_addr_t texture_program_offset;
       pvr_dev_addr_t pixel_program_offset;
+      pvr_dev_addr_t pixel_program_ms_offset; /* apple-g4p: the same program once a sample */
 
       uint32_t texture_program_pds_temps_count;
       /* Size in dwords. */

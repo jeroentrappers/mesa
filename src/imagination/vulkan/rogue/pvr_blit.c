@@ -2299,6 +2299,15 @@ static VkResult pvr_clear_color_attachment_static(
    clear_attachment_program =
       &dev_clear_state->pds_clear_attachment_program_info[program_idx];
 
+   /* apple-g4p (2026-12-26): the program stores the other targets back, each sample's own value (pvr_usc.c) */
+   bool per_sample = false;
+   if (device->ws->features.apple_usc && !uses_tile_buffer && !g4p_opt(NOCLEARKEEP)) {
+      const struct pvr_renderpass_hwsetup_render *hw_render =
+         pvr_arch_pass_info_get_hw_render(&cmd_buffer->state.render_pass_info,
+                                          cmd_buffer->state.current_sub_cmd->gfx.hw_render_idx);
+      per_sample = hw_render && hw_render->sample_count > 1;
+   }
+
    /* TODO: This doesn't need to be aligned to slc size. Alignment to 4 is fine.
     * Change pvr_arch_cmd_buffer_alloc_mem() to take in an alignment?
     */
@@ -2326,7 +2335,8 @@ static VkResult pvr_clear_color_attachment_static(
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_SHADERBASE],
                  TA_STATE_PDS_SHADERBASE,
                  shaderbase) {
-      shaderbase.addr = clear_attachment_program->pixel_program_offset;
+      shaderbase.addr = per_sample ? clear_attachment_program->pixel_program_ms_offset
+                                   : clear_attachment_program->pixel_program_offset;
    }
 
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_TEXUNICODEBASE],
@@ -2569,6 +2579,7 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
          recorded_clear.array_layer = rt_id;
          recorded_clear.aspect_mask = attachment->aspectMask;
          recorded_clear.attachment_index = attachment_index;
+         recorded_clear.apple_layers_covered = false;
 
          util_dynarray_append(&sub_cmd->unbound_deferred_clears,
                               recorded_clear);
@@ -2599,6 +2610,7 @@ VkResult pvr_bind_unbound_deferred_clear(
    list_addtail(&transfer_cmd->link, &cmd_buffer->deferred_clears);
 
    transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+   transfer_cmd->apple_layers_covered = recorded_clear->apple_layers_covered;
 
    if (recorded_clear->aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
       for (uint32_t i = 0; i < ARRAY_SIZE(transfer_cmd->clear_color); i++)
@@ -2632,6 +2644,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                   const VkClearAttachment *attachments,
                                   uint32_t rect_count,
                                   const VkClearRect *rects,
+                                  const VkClearRect *apple_layers,
                                   bool is_render_init)
 {
    const struct pvr_render_pass *pass = cmd_buffer->state.render_pass_info.pass;
@@ -2903,6 +2916,18 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
 
          list_add(&vertices_bo->link, &cmd_buffer->bo_list);
 
+         /* apple-g4p: @rects as layer 0's, @apple_layers the same with their layers */
+         if (apple_layers) {
+            struct pvr_apple_clear_patch cp = {
+               .verts = pvr_bo_suballoc_get_map_addr(vertices_bo),
+               .first_layer = apple_layers[j].baseArrayLayer,
+               .layer_count = MAX2(apple_layers[j].layerCount, 1),
+            };
+            memcpy(cp.rect, cp.verts, sizeof(cp.rect));
+            pvr_apple_clear_patch_apply(&cp, 0);
+            util_dynarray_append(&sub_cmd->apple_clear_patches, cp);
+         }
+
          if (vs_has_rt_id_output) {
             if (current_base_array_layer != clear_rect->baseArrayLayer) {
                const uint32_t base_array_layer = clear_rect->baseArrayLayer;
@@ -2982,7 +3007,7 @@ void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
                                        const VkClearAttachment *attachment,
                                        const VkClearRect *rect)
 {
-   pvr_clear_attachments(cmd_buffer, 1, attachment, 1, rect, true);
+   pvr_clear_attachments(cmd_buffer, 1, attachment, 1, rect, NULL, true);
 }
 
 /*
@@ -3282,9 +3307,15 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
       /*
        * 2026-11-30: every layer of the rect (the A8 renders layer 0 only, but a transfer fill reaches any layer:
        * CTS image_clearing clear_color_attachment.multiple_layers / cube_layers)
+       * 2026-12-26: with a view mask the rect's layer 0 is each view's own layer (multiview dynamic_rendering
+       * clear_attachments.no_queries.8: the clear went to array layer 0)
        */
+      const uint32_t views = info.viewMask;
       for (uint32_t r = 0; r < rectCount; r++)
-      for (uint32_t l = pRects[r].baseArrayLayer; l < pRects[r].baseArrayLayer + MAX2(pRects[r].layerCount, 1); l++) {
+      for (uint32_t l = views ? 0 : pRects[r].baseArrayLayer;
+           l < (views ? util_last_bit(views) : pRects[r].baseArrayLayer + MAX2(pRects[r].layerCount, 1)); l++) {
+         if (views && !(views & BITFIELD_BIT(l)))
+            continue;
          struct pvr_transfer_cmd *transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
          if (!transfer_cmd) {
             vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -3401,17 +3432,39 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
     * apple-g4p (9.69): no layered rendering on the A8 yet (clears of layers > 0 hung the GPU under the CTS): layer 0
     * only, other layers skipped with a warning. G4P_LAYERS=1 keeps them.
     */
-   VkClearRect apple_rects[16];
+   VkClearRect apple_rects[16], apple_layers[16];
+   /*
+    * 2026-12-26: a clear of some layers of a framebuffer whose draws may go to every layer (one render per layer): the
+    * rectangles are drawn in the stream, each in its layers' renders (struct pvr_apple_clear_patch), and the deferred
+    * transfers of the layers past 0 are dropped then. A secondary does not know the framebuffer: any clear.
+    * (geometry.layered secondary_cmd_buffer*.) G4P_NOLAYERCLEARDROP=1: late transfers only (old).
+    */
+   bool apple_partial = false;
+   const struct pvr_render_pass_info *const rpi = &state->render_pass_info;
+   const bool multiview = rpi->pass ? rpi->pass->multiview_enabled
+                                    : rpi->dr_info && rpi->dr_info->hw_render.multiview_enabled;
+   if (cmd_buffer->device->ws->features.apple_usc && !multiview && !g4p_opt(LAYERS) && !g4p_opt(NOLAYERCLEARDROP) &&
+       rectCount <= ARRAY_SIZE(apple_rects)) {
+      const struct pvr_render_state *rstate = state->render_pass_info.rstate;
+      for (uint32_t i = 0; i < rectCount; i++) {
+         apple_partial |= rstate ? rstate->layers > 1 && (pRects[i].baseArrayLayer || pRects[i].layerCount < rstate->layers)
+                                 : cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+         apple_layers[i] = pRects[i];
+      }
+   }
    if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(LAYERS)) {
       /* 2026-11-30: a clear of layers past 0 goes by render split, every layer filled by transfer */
       bool layered = false;
       for (uint32_t i = 0; i < rectCount; i++)
          layered |= pRects[i].baseArrayLayer || pRects[i].layerCount > 1;
-      if (layered && apple_split_clear(cmd_buffer, commandBuffer, attachmentCount, pAttachments, rectCount, pRects))
+      if ((layered || apple_partial) && apple_split_clear(cmd_buffer, commandBuffer, attachmentCount, pAttachments, rectCount, pRects))
          return;
       /*
        * a render pass object (no saved dynamic rendering): the layers past 0 as deferred transfer fills after the
        * render (the A8 renders layer 0 only, so nothing draws them in between); layer 0 continues below
+       * 2026-12-26: a render replayed for every layer does draw them: a clear of all layers is then dropped here and
+       * left to layer 0's, which every replay runs (it wiped the layers past 0: renderpasses multisample_resolve
+       * layers_*), a clear of some to apple_partial's rectangles. G4P_NOLAYERCLEARDROP=1: kept (old).
        */
       /*
        * 2026-12-20: dynamic rendering too, when the split does not apply (a resumed render, a secondary buffer's
@@ -3446,7 +3499,20 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                if (g4p_opt(WSIDBG))
                   mesa_loge("g4p: deferred layer clear: rect %u layers %u+%u, view mask %#x", i, pRects[i].baseArrayLayer,
                             pRects[i].layerCount, hw_render->view_mask);
+               const uint32_t before = list_length(&cmd_buffer->deferred_clears);
+               const uint32_t before_unbound = sub_cmd->unbound_deferred_clears.size;
                VkResult r = pvr_add_deferred_rta_clear(cmd_buffer, ca, &pRects[i], false);
+               if (apple_partial || (!pRects[i].baseArrayLayer && pi->rstate &&
+                                     pRects[i].layerCount >= pi->rstate->layers && !g4p_opt(NOLAYERCLEARDROP))) {
+                  uint32_t k = 0;
+                  list_for_each_entry (struct pvr_transfer_cmd, t, &cmd_buffer->deferred_clears, link)
+                     if (k++ >= before)
+                        t->apple_layers_covered = true;
+                  for (uint32_t o = before_unbound; o < sub_cmd->unbound_deferred_clears.size;
+                       o += sizeof(struct pvr_unbound_deferred_clear))
+                     ((struct pvr_unbound_deferred_clear *)((uint8_t *)sub_cmd->unbound_deferred_clears.data + o))
+                        ->apple_layers_covered = true;
+               }
                if (r != VK_SUCCESS) {
                   pvr_cmd_buffer_set_error_unwarned(cmd_buffer, r);
                   return;
@@ -3455,7 +3521,14 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
          }
       }
    }
-   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(LAYERS)) {
+   if (apple_partial) {
+      for (uint32_t i = 0; i < rectCount; i++) {
+         apple_rects[i] = pRects[i];
+         apple_rects[i].baseArrayLayer = 0;
+         apple_rects[i].layerCount = 1;
+      }
+      pRects = apple_rects;
+   } else if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(LAYERS)) {
       uint32_t n = 0;
       bool dropped = false;
       for (uint32_t i = 0; i < rectCount; i++) {
@@ -3473,7 +3546,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
       rectCount = n;
       pRects = apple_rects;
    }
-   if (apple_clear_attachments_as_load_op(cmd_buffer, attachmentCount, pAttachments, rectCount, pRects))
+   if (!apple_partial && apple_clear_attachments_as_load_op(cmd_buffer, attachmentCount, pAttachments, rectCount, pRects))
       return;
    /*
     * apple-g4p (9.69): a clear after draws is drawn as geometry with the static clear programs, which hung the A8
@@ -3484,7 +3557,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
     * skipped by default again: the GL crash after a skipped clear was the musl thread-stack overflow (c11), and the
     * geometry clear hangs the A8 (GLES2 fragment_ops.depth_stencil: scissored clears; 621 tests run, none hang)
     */
-   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(GEOMCLEAR) &&
+   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(GEOMCLEAR) && !apple_partial &&
        apple_split_clear(cmd_buffer, commandBuffer, attachmentCount, pAttachments, rectCount, pRects))
       return;
    /*
@@ -3535,7 +3608,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                                             rectCount,
                                             pRects);
 
-      if (full_screen_clear_count > 0) {
+      if (full_screen_clear_count > 0 && !apple_partial) {
          if (has_stencil_clear &&
              sub_cmd->stencil_usage == PVR_DEPTH_STENCIL_USAGE_UNDEFINED) {
             sub_cmd->stencil_usage = PVR_DEPTH_STENCIL_USAGE_NEVER;
@@ -3553,6 +3626,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                          pAttachments,
                          rectCount,
                          pRects,
+                         apple_partial ? apple_layers : NULL,
                          false);
 }
 

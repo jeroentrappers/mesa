@@ -2348,6 +2348,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       /*
        * 2026-12-18: over four output registers as iOS (cap1218 d18-mrt-mix4-*, 6 / 7 registers): +0x6a0 = 8 (4 below),
        * +0x3cc = 0x3e (0x1fd), +0x3c8 = 0x1500f (0x1700f)
+       * 2026-12-26: +0x3cc is Rogue's USC_PIXEL_OUTPUT_CTRL (width 0..1, 4th partition 2, partition mask 3..) and
+       * +0x3c8 ISP_CTL (tiles in flight - 1 in 12..15, never more than the partitions). At 4x only one partition of
+       * this size works, so one tile in flight: 0x0e and 0x31007, found on the phone (no iOS capture of it). With two
+       * or three partitions a draw's first pixels in the tile are lost at random (renderpasses multisample_resolve,
+       * 8-register formats), with one partition and iOS's three tiles a shader that spills does not finish
+       * (multisample.misc multi_renderpass random_71 / 167).
        */
       if (g4p_opt(WSIDBG))
          mesa_loge("g4p: Mesa's pixel output control %#x (8 registers %d), %u target registers", mesa_poc, mesa_poc8,
@@ -2356,9 +2362,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       if (fmt_regs > 4 || (rgba8 && mrtn && mesa_poc8)) {
          pixel_output_ctrl = 8;
          if (!g4p_opt(3CC))
-            w32(td, 0x3cc, 0x3e);
+            w32(td, 0x3cc, ms4 ? 0x0e : 0x3e);
          if (!g4p_opt(3C8))
-            w32(td, 0x3c8, 0x1500f);
+            w32(td, 0x3c8, ms4 ? 0x31007 : 0x1500f);
       }
       /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */
       if ((rgba8 && tile_regs > 2 && tile_regs <= 4 && !(mrtn && mesa_poc8)) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */

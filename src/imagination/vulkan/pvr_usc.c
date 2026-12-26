@@ -1894,6 +1894,27 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
 
          nir_frag_store_pco(&b, data, u + props->offset);
       }
+
+      /*
+       * apple-g4p (2026-12-26): the pixel emit stores registers 0 .. n - 1 (n: 1, 2, 4..8, pco_apple.c), so a clear of
+       * a target that does not start at register 0 also stored what the program left in the others: of four targets
+       * cleared one after the other only the last came out right (renderpasses multisample_resolve *.samples_4: the
+       * samples the mask drops showed it). Their tile values are read and stored back. G4P_NOCLEARKEEP=1: off.
+       */
+      if (pvr_apple_f16_outputs && !g4p_opt(NOCLEARKEEP)) {
+         const unsigned end = props->offset + props->dword_count;
+         const unsigned emit = end == 3 ? 4 : end;
+         for (unsigned r = 0; r < emit; r++) {
+            if (r >= props->offset && r < end)
+               continue;
+            data.fs.outputs[FRAG_RESULT_DATA0 + r] = (pco_range){ .start = r, .count = 1 };
+            /* the packed form (pco_nir_pvfio.c is_processed): the raw register */
+            nir_def *v = nir_load_output(&b, 1, 32, nir_imm_int(&b, 0),
+                                         .dest_type = nir_type_invalid | 32,
+                                         .io_semantics = { .location = FRAG_RESULT_DATA0 + r, .num_slots = 1 });
+            nir_frag_store_pco(&b, v, r);
+         }
+      }
    }
 
    nir_jump(&b, nir_jump_return);

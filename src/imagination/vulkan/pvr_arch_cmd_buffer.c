@@ -154,6 +154,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.apple_count_patches);
          util_dynarray_fini(&sub_cmd->gfx.apple_draw_patches);
          util_dynarray_fini(&sub_cmd->gfx.apple_gsxfb_fixups);
+         util_dynarray_fini(&sub_cmd->gfx.apple_clear_patches);
          util_dynarray_fini(&sub_cmd->gfx.apple_layer_jobs);
          pvr_csb_finish(&sub_cmd->gfx.control_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
@@ -2018,6 +2019,14 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
       sub_cmd->apple_ri_count = 0;
    }
 
+   /* and the later ones the stream has too: they run in each layer's render, in order with its draws */
+   list_for_each_entry_safe (struct pvr_transfer_cmd, transfer_cmd, &cmd_buffer->deferred_clears, link) {
+      if (transfer_cmd->apple_layers_covered) {
+         list_del(&transfer_cmd->link);
+         vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+      }
+   }
+
    sub_cmd->apple_layers = layers;
    sub_cmd->apple_layer_pr_pbe = !hw_render->requires_frag_pr;
    if (dbg)
@@ -3392,6 +3401,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.apple_count_patches = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_draw_patches = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_gsxfb_fixups = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.apple_clear_patches = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_layer_jobs = UTIL_DYNARRAY_INIT;
       break;
 
@@ -11636,6 +11646,19 @@ static void pvr_apple_poly_viewports_restore(struct vk_dynamic_graphics_state *d
 }
 
 /*
+ * Whether a draw of @p may be replayed for every layer. A secondary command buffer need not know the framebuffer
+ * (2026-12-26, geometry.layered secondary_cmd_buffer*): its layer words are noted then too, and used if the primary's
+ * has layers (pvr_apple_layer_jobs_init); with one layer they stay 0.
+ */
+static bool pvr_apple_poly_layered(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr_apple_poly_pipeline *p)
+{
+   const struct pvr_render_state *rstate = cmd_buffer->state.render_pass_info.rstate;
+   if (!p->rast_layered)
+      return false;
+   return rstate ? rstate->layers > 1 : cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+}
+
+/*
  * A validated rasterisation draw of a pipeline whose geometry shader writes gl_Layer: its push constants' layer words
  * are set to each layer before that layer's render is submitted (pvr_apple_layer_jobs_init)
  */
@@ -11899,7 +11922,7 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
    const struct pvr_cmd_buffer_draw_state draw_state = { .draw_indexed = hw_indexed };
 
    /* gl_Layer and gl_ViewportIndex as for a geometry pipeline (pvr_apple_poly_draw) */
-   const bool layered = p->rast_layered && state->render_pass_info.rstate && state->render_pass_info.rstate->layers > 1;
+   const bool layered = pvr_apple_poly_layered(cmd_buffer, p);
    struct pvr_apple_poly_viewports vps;
    pvr_apple_poly_viewports_save(dyn, p, &vps);
 
@@ -12404,7 +12427,7 @@ static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer,
     * M4: a layered GS draws layer 0's primitives only (PVR_POLY_PC_LAYER 0) unless G4P_LAYERREPLAY=1 renders once
     * per layer (below, pvr_arch_queue.c)
     */
-   const bool layered = p->rast_layered && state->render_pass_info.rstate && state->render_pass_info.rstate->layers > 1;
+   const bool layered = pvr_apple_poly_layered(cmd_buffer, p);
 
    enum mesa_prim prim = pvr_apple_mesa_prim(dyn->ia.primitive_topology);
    const uint32_t draw_count = count;
@@ -13516,6 +13539,12 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_count_patches, &sec_sub_cmd->gfx.apple_count_patches);
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_draw_patches, &sec_sub_cmd->gfx.apple_draw_patches);
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_gsxfb_fixups, &sec_sub_cmd->gfx.apple_gsxfb_fixups);
+      /* 2026-12-26: and its layered draws make the primary's render one per layer */
+      util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_layer_words, &sec_sub_cmd->gfx.apple_layer_words);
+      util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_clear_patches, &sec_sub_cmd->gfx.apple_clear_patches);
+      primary_sub_cmd->gfx.apple_draws += sec_sub_cmd->gfx.apple_draws;
+      primary_sub_cmd->gfx.apple_layered_draws += sec_sub_cmd->gfx.apple_layered_draws;
+      primary_sub_cmd->gfx.apple_poly_draws += sec_sub_cmd->gfx.apple_poly_draws;
 
       if (sec_sub_cmd->gfx.query_pool) {
          primary_sub_cmd->gfx.query_pool = sec_sub_cmd->gfx.query_pool;

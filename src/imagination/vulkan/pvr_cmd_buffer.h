@@ -127,6 +127,12 @@ struct pvr_transfer_cmd {
     * cmd_buffer::bo_list head.
     */
    struct pvr_cmd_buffer *cmd_buffer;
+   /*
+    * apple-g4p (2026-12-26): a deferred clear that the render's own stream also makes, for every layer or by struct
+    * pvr_apple_clear_patch: dropped when the render is submitted once per layer (pvr_apple_layer_jobs_init), each
+    * then clears itself
+    */
+   bool apple_layers_covered;
 };
 
 struct pvr_unbound_deferred_clear {
@@ -136,6 +142,7 @@ struct pvr_unbound_deferred_clear {
    uint32_t array_layer;
    VkImageAspectFlags aspect_mask;
    uint32_t attachment_index;
+   bool apple_layers_covered; /* struct pvr_transfer_cmd's, for the clear made of this one */
 };
 
 struct pvr_color_attachment_output_map {
@@ -377,10 +384,29 @@ struct pvr_sub_cmd_gfx {
    struct util_dynarray apple_count_patches;
    struct util_dynarray apple_draw_patches; /* struct pvr_apple_draw_patch (2026-12-19) */
    struct util_dynarray apple_gsxfb_fixups; /* struct pvr_apple_gsxfb_fixup, in draw order */
+   struct util_dynarray apple_clear_patches; /* struct pvr_apple_clear_patch */
    struct util_dynarray apple_layer_jobs;     /* struct pvr_apple_layer_job, one per layer */
    uint32_t apple_ri_skip, apple_ri_count;    /* the start-of-render deferred layer clears (cmd_buffer->deferred_clears) */
    bool apple_layer_pr_pbe; /* the partial render stores with the render's PBE words (no requires_frag_pr) */
 };
+
+/*
+ * apple-g4p (2026-12-26): a clear rectangle of some of the layers drawn into a render that may be submitted once per
+ * layer: its vertices are the rectangle in those layers' renders and one point (nothing) in the others. Recorded as
+ * for layer 0, which a render submitted once draws.
+ */
+struct pvr_apple_clear_patch {
+   float *verts; /* the GPU's */
+   float rect[4 * 3];
+   uint32_t first_layer, layer_count;
+};
+
+static inline void pvr_apple_clear_patch_apply(const struct pvr_apple_clear_patch *cp, uint32_t layer)
+{
+   const bool in = layer >= cp->first_layer && layer - cp->first_layer < cp->layer_count;
+   for (unsigned v = 0; v < 4; v++)
+      memcpy(&cp->verts[v * 3], &cp->rect[in ? v * 3 : 0], 3 * sizeof(float));
+}
 
 /* apple-g4p (2026-12-03, G4P_LAYERREPLAY=1): what differs between the per-layer renders of one render job */
 struct pvr_apple_layer_job {

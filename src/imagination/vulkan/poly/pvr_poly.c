@@ -1973,6 +1973,9 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
 
       pvr_poly_lower_io(gs);
       const unsigned gs_atomic_results = pvr_poly_pass_atomic_results(gs);
+      /* 2026-12-26: gl_PrimitiveIDIn is then the patch the TES stored, not the tessellated primitive's number */
+      if (tes)
+         gs->info.prev_stage = MESA_SHADER_TESS_EVAL;
       NIR_PASS(_, gs, poly_nir_lower_gs, &count, &rast, &pre, &gs_info);
 
       pvr_poly_make_compute(gs, 1);
@@ -2012,7 +2015,14 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          pvr_poly_finish(rast);
          pvr_poly_mark_invocation_loops(rast, invocations);
          {
-            const bool layered = pvr_poly_cull_other(rast, VARYING_SLOT_LAYER, PVR_POLY_PC_LAYER, false);
+            /*
+             * 2026-12-26: the layer's own store goes too, as the viewport's below: with it only the draw's last
+             * triangle came out (renderpasses multisample_resolve layers_3 / _6: layers past 0 empty). The FS has
+             * the layer from its push constants; only the varying form (G4P_FSLAYERVAR=1) copies the store.
+             * G4P_LAYERSTORE=1: kept (old).
+             */
+            const bool layered = pvr_poly_cull_other(rast, VARYING_SLOT_LAYER, PVR_POLY_PC_LAYER,
+                                                     !g4p_opt(LAYERSTORE) && !g4p_opt(FSLAYERVAR));
             const bool viewport = pvr_poly_cull_other(rast, VARYING_SLOT_VIEWPORT, PVR_POLY_PC_VIEWPORT, true);
             if (info) {
                info->rast_layered = layered;

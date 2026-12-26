@@ -165,6 +165,9 @@
    X(NOMINCLIPX, OFF, "end of tile: drop the render area's min x clip from the PBE word (old)")                      \
    X(NODRLAYERDEFER, OFF, "dynamic rendering: drop attachment clears of layers past 0 the split cannot take (old)")  \
    X(NORESUMELOAD, OFF, "dynamic rendering: keep the load / store ops of suspended / resumed renders (old)")         \
+   X(LAYERSTORE, OFF, "a geometry shader's gl_Layer stays an output of the rasterised vertex shader (old)")           \
+   X(NOLAYERCLEARDROP, OFF, "layered renders: clears of layers past 0 only run after the render (old)")                \
+   X(NOCLEARKEEP, OFF, "attachment clears store register garbage in the targets before theirs (old)")               \
    X(NOCLEAROUT8, OFF, "attachment clears: precompiled programs for output registers 0..3 only (old)")               \
    X(NOPOC8, OFF, "end of tile: tile registers by the stored targets, not the render's outputs (old)")                       \
    X(SPAN8000, OFF, "TA +0x454: always 0x8000, not the render's tile span (old, before 12-22)")                             \

@@ -450,6 +450,8 @@ static VkResult pvr_apple_process_layers(struct pvr_device *device,
          device->ws->ops->apple_drain(device->ws);
       util_dynarray_foreach (&sub_cmd->apple_layer_words, uint32_t *, w)
          **w = layer;
+      util_dynarray_foreach (&sub_cmd->apple_clear_patches, struct pvr_apple_clear_patch, cp)
+         pvr_apple_clear_patch_apply(cp, layer);
       __sync_synchronize();
 
       if (g4p_opt(WSIDBG) || g4p_opt(LAYERDBG))
@@ -469,6 +471,8 @@ static VkResult pvr_apple_process_layers(struct pvr_device *device,
       device->ws->ops->apple_drain(device->ws);
    util_dynarray_foreach (&sub_cmd->apple_layer_words, uint32_t *, w)
       **w = 0;
+   util_dynarray_foreach (&sub_cmd->apple_clear_patches, struct pvr_apple_clear_patch, cp)
+      pvr_apple_clear_patch_apply(cp, 0);
    memcpy(job->pbe_cs_words0, saved.pbe_cs_words[0], sizeof(job->pbe_cs_words0));
    memcpy(job->pbe_cs_wordsn, &saved.pbe_cs_words[1], sizeof(job->pbe_cs_wordsn));
    job->view_state.view[0].pds_pixel_event_data_offset = saved.pds_pixel_event_data_offset;
