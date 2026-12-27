@@ -438,6 +438,7 @@ static void setup_spill_base(pco_shader *shader,
  * threads); a shader the A8 encoder refused is compiled again with fewer (pvr_arch_pipeline.c)
  */
 __thread unsigned pco_apple_temp_cut;
+__thread uint64_t pco_apple_ra_work;
 __thread bool pco_apple_no_b1;
 __thread bool pco_apple_cf_borrow;
 __thread unsigned pco_apple_vin_keep = PCO_APPLE_VIN_KEEP;
@@ -1135,6 +1136,8 @@ static unsigned apple_live_homes_peak(pco_func *func)
 static unsigned apple_compact_homes(pco_func *func, unsigned nidx)
 {
    const unsigned gap = 2;
+   if (nidx > PCO_APPLE_HOME_INDICES) /* G4P_NOHOMECAP=1: references past the table are not followed */
+      return nidx;
    unsigned *first = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 3);
    if (!first)
       return nidx;
@@ -2414,6 +2417,44 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       /*
+       * 2026-12-08: the home index table full: compact it first (apple_compact_homes), and refuse below only if
+       * that frees less than a quarter of it. 64 indices early: a round adds up to 32 scalar homes or a 16-wide vector.
+       * G4P_NOHOMECOMPACT=1: refuse at once. G4P_HOMECOMPACT_AT=n (test): compact from n indices on, every round
+       * (tools: the same programs emulated with and without it).
+       * 2026-12-27: before every kind of spill: the vector and vreg ones returned ahead of it and went on past the
+       * table (2778 indices: the next compaction wrote behind its arrays).
+       */
+      const unsigned compact_at = g4p_opt(HOMECOMPACT_AT) ? (unsigned)atoi(g4p_opt(HOMECOMPACT_AT)) : 0;
+      if (apple_homes(func, ctx) &&
+          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at)) && !g4p_opt(NOHOMECOMPACT)) {
+         const unsigned before = ctx->spilled_temps;
+         const unsigned after = apple_compact_homes(func, before);
+         if (g4p_opt(RADBG))
+            mesa_loge("pco/apple RADBG: home indices compacted %u -> %u (round %u)", before, after, ctx->spill_rounds);
+         if (after <= PCO_APPLE_HOME_INDICES * 3 / 4 || (compact_at && after < before))
+            ctx->spilled_temps = after;
+      }
+      /*
+       * 2026-12-08: past the home index table every further home is refused by the encoder (legalised through idx0,
+       * "mbyp form"), so allocation stops there instead of spilling on: robustness2 ...unroll...null_descriptor...comp
+       * spilled 5997 values in 28 minutes and was refused at the end (a timeout in the shim runs).
+       * G4P_NOHOMECAP=1: spill on.
+       */
+      const bool apple_homes_full = apple_homes(func, ctx) &&
+                                    ctx->spilled_temps >= PCO_APPLE_HOME_INDICES &&
+                                    !g4p_opt(NOHOMECAP);
+      if (apple_homes_full) {
+         mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
+                   ctx->spilled_temps);
+         if (!pco_apple_refusal[0])
+            snprintf(pco_apple_refusal, sizeof(pco_apple_refusal), "register allocation (home indices full)");
+         func->parent_shader->data.common.apple_stub = true;
+         ctx->state = PCO_RA_CTX_STATE_DONE;
+         ralloc_free(ra_regs);
+         return false;
+      }
+
+      /*
        * apple-g4p (2026-12-02): past the homes the registers hold, the emulation's compute programs spill their vregs
        * first: each lives across loops and branches, where spilling SSA values instead took thousands of homes
        * (tess_tri: 2111, near the 1900 home indices; 273 so). Below that as before (vregs first from the start lost
@@ -2580,31 +2621,6 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * keep the batches at 1-2 values), 60-80 s on the phone, and then encodes and passes.
        */
       /*
-       * 2026-12-08: past the home index table every further home is refused by the encoder (legalised through idx0,
-       * "mbyp form"), so allocation stops there instead of spilling on: robustness2 ...unroll...null_descriptor...comp
-       * spilled 5997 values in 28 minutes and was refused at the end (a timeout in the shim runs).
-       * G4P_NOHOMECAP=1: spill on.
-       */
-      /*
-       * 2026-12-08: the home index table full: compact it first (apple_compact_homes), and refuse below only if
-       * that frees less than a quarter of it. 64 indices early: a round adds up to 32 scalar homes or a 16-wide vector.
-       * G4P_NOHOMECOMPACT=1: refuse at once. G4P_HOMECOMPACT_AT=n (test): compact from n indices on, every round
-       * (tools: the same programs emulated with and without it).
-       */
-      const unsigned compact_at = g4p_opt(HOMECOMPACT_AT) ? (unsigned)atoi(g4p_opt(HOMECOMPACT_AT)) : 0;
-      if (apple_homes(func, ctx) &&
-          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at)) && !g4p_opt(NOHOMECOMPACT)) {
-         const unsigned before = ctx->spilled_temps;
-         const unsigned after = apple_compact_homes(func, before);
-         if (g4p_opt(RADBG))
-            mesa_loge("pco/apple RADBG: home indices compacted %u -> %u (round %u)", before, after, ctx->spill_rounds);
-         if (after <= PCO_APPLE_HOME_INDICES * 3 / 4 || (compact_at && after < before))
-            ctx->spilled_temps = after;
-      }
-      const bool apple_homes_full = apple_homes(func, ctx) &&
-                                    ctx->spilled_temps >= PCO_APPLE_HOME_INDICES &&
-                                    !g4p_opt(NOHOMECAP);
-      /*
        * 2026-12-08: vertex / fragment programs have no memory homes, so more than 96 homes live at once is refused
        * by the encoder ("home reuse failed"), and further spills only add homes: stop at the first round that gets
        * there (robustness2 ...unroll...sampled_image...frag: 159 rounds, 1911 homes, 78 s before the refusal).
@@ -2612,7 +2628,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * 2026-12-27: not in the last compile (vectors first) for 300 rounds: the encoder's reuse of homes takes programs
        * this count does not (a home is live here from its first instruction to its last).
        */
-      const bool apple_live_full = !apple_homes_full && apple_homes(func, ctx) &&
+      const bool apple_live_full = apple_homes(func, ctx) &&
                                    func->parent_shader->stage != MESA_SHADER_COMPUTE &&
                                    ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !g4p_opt(NOLIVEHOMECAP) &&
                                    !(pco_apple_vec_first && ctx->spill_rounds < 300) &&
@@ -2627,7 +2643,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                  g4p_csbank1() && g4p_csb3homes() && !pco_apple_no_b1 &&
                                  ctx->spilled_temps > PCO_APPLE_B3HOMES_MAX && !(ctx->spill_rounds % 8) &&
                                  !g4p_opt(NOB1HOMECAP) && apple_live_homes_peak(func) > PCO_APPLE_B3HOMES_MAX;
-      if (apple_homes_full || apple_live_full || apple_b1_full ||
+      if (apple_live_full || apple_b1_full ||
           (pco_apple_spill_one && ctx->spill_rounds >= APPLE_SPILL1_ROUNDS) ||
           (func->parent_shader->ctx->apple_usc && g4p_opt(SPILLROUNDS) &&
            ctx->spill_rounds >= (unsigned)atoi(g4p_opt(SPILLROUNDS)))) {
@@ -2635,8 +2651,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                    ctx->spilled_temps);
          if (!pco_apple_refusal[0])
             snprintf(pco_apple_refusal, sizeof(pco_apple_refusal),
-                     apple_homes_full ? "register allocation (home indices full)"
-                     : apple_live_full ? "register allocation (more than 96 homes live)"
+                     apple_live_full ? "register allocation (more than 96 homes live)"
                      : apple_b1_full   ? "register allocation (bank-1 homes past bank 3)"
                                        : "register allocation (spill rounds)");
          func->parent_shader->data.common.apple_stub = true;
@@ -3196,6 +3211,7 @@ bool pco_ra(pco_shader *shader)
       _mesa_set_destroy(ctx.remat_done, NULL);
    shader->data.common.spilled_temps = ctx.spilled_temps;
    shader->data.common.apple_spill_rounds = ctx.spill_rounds;
+   pco_apple_ra_work += (uint64_t)ctx.spill_rounds * pco_entrypoint(shader)->next_ssa;
    if (shader->ctx->apple_usc && ctx.spill_rounds && g4p_opt(RADBG))
       mesa_loge("pco/apple RADBG: stage %d allocation ended after %u spill rounds (%u spilled), %.1f s, %.1f s colouring, %u values",
                 shader->stage, ctx.spill_rounds, ctx.spilled_temps, ctx.time_total / 1e9, ctx.time_color / 1e9,
