@@ -48,6 +48,7 @@
    X(NOLOADKEEP, OFF, "a subpass load program does not keep the outputs it does not write (old)")                    \
    X(NOPASSSPLIT, OFF, "a render pass is not split where its depth / stencil becomes an input attachment (old)")     \
    X(NOMRT1, OFF, "one stored target of several outputs: always the one-target end of tile, register 0 (old)")        \
+   X(MS4PART7, OFF, "4x with four output registers: seven partitions as at 1x (old)")                                 \
    X(BARRIERSPLIT, OFF, "a barrier inside a render may end it (old)")                                               \
    X(NOEMPTYGRID, OFF, "a patched dispatch with an empty grid runs one group (old)")                                \
    X(NOTBCLEAR, OFF, "tile buffer clears: the Rogue tiled store program, refused by the encoder (old)")               \
@@ -81,6 +82,8 @@
    X(NOTG4CUBEARRAY, OFF, "cube array gathers not taken (refused; old)")            \
    X(NOIMGOOB, OFF, "storage images not bounds-checked (old)")                 \
    X(GATHERBORDERALL, EXP, "the border-aware gather in every shader")                                                \
+   X(GATHERBORDER2, OFF, "clamp to border in gathers: at most two a shader (old)")                                   \
+   X(NODEPTHCLIPCTL, OFF, "no VK_EXT_depth_clip_control (old)")                                                      \
    X(GPUXFER_NULLGUARD, DEBUG, "null-descriptor guards in the transfer programs too")                                \
    X(MEMVEC16, TUNE, "memory accesses of up to 16 words instead of 4")                                               \
    X(NOMSVTX, OFF, "vertex multisample fetches ignore the sample index (old)")                                       \
@@ -123,6 +126,7 @@
    X(TXSLOD0, OFF, "size queries of texel fetches at level 0 (old)")                                                 \
    X(NOTG4OFFSPLIT, OFF, "textureGatherOffsets split after the A8 gather emulation")                                 \
    X(NOSINKBUF, OFF, "buffer loads are not sunk to their uses")                                                      \
+   X(NOLOADREMAT, OFF, "vertex programs do not load read-only values again in each block")                           \
    X(PACKDBG, DEBUG, "the uses of 64-bit packs left after the folds")                                                \
    X(SHMZERONOBAR, EXP, "the shared-memory zeroing loop without the barrier split")                                  \
    X(SMPGRAD2D, EXP, "fragment 2D textureGrad as the 01b8 form (inferred)")                                          \
@@ -266,6 +270,8 @@
    X(NOMEMHOMES, OFF, "no memory homes: compute programs past the home registers are refused")                       \
    X(NODIV64SPLIT, OFF, "64-bit vector divisions not split by component")                                                 \
    X(NOVECFIRST, OFF, "no compile with vectors spilled before scalars")                                                   \
+   X(NOSPILLONE, OFF, "no last compile with one spill a round")                                                           \
+   X(KEEPDEADVEC, OFF, "vector spilling leaves dead vecs behind (old)")                                                   \
    X(NODESCREMAT, OFF, "refused graphics programs: no last retry with descriptor words moved again at each use")          \
    X(NOMEMRETRY, OFF, "compute programs past r127 by a borrowed register: refused, not encoded again with memory homes")   \
    X(PCKDELAY, EXP, "delay the pack's conversion")                                                                   \
@@ -304,6 +310,7 @@
    X(DESCMEM, TOOL, "every used descriptor set in memory")                                                           \
    X(DESCRESV, TUNE, "a flat shared-register reserve for descriptors")                                               \
    X(IMG16, TUNE, "at most 16 copied image states")                                                                  \
+   X(NOIMGJOIN, OFF, "image states: one DMA each, however many (old)")                                               \
    X(INDBG, DEBUG, "the stages' inputs")                                                                             \
    X(NOF64, OFF, "no shaderFloat64")                                                                                 \
    X(NOINT64, OFF, "no shaderInt64")                                                                                 \

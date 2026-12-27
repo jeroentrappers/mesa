@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hwdef/rogue_hw_utils.h"
+#include "util/os_time.h"
 #include "util/log.h"
 #include "pco.h"
 #include "pco_builder.h"
@@ -76,6 +77,9 @@ typedef struct _pco_ra_ctx {
    pco_ref spill_data;
    pco_ref spill_addr;
    pco_ref spill_addr_data;
+
+   /** G4P_RADBG: nanoseconds, in all and in ra_allocate(). */
+   int64_t time_total, time_color;
 } pco_ra_ctx;
 
 /**
@@ -461,6 +465,14 @@ __thread bool pco_apple_vecspill_cs;
  */
 __thread bool pco_apple_vec_first;
 
+/*
+ * apple-g4p (2026-12-27): one value a round, at most APPLE_SPILL1_ROUNDS of them, for the very last compile of a refused
+ * program. A batch picks all its values from one round's graph and so spills some that a round later need not go:
+ * robustness.image_robustness rg32f dontunroll fragment programs took more than 96 homes in batches, 91 this way.
+ */
+__thread bool pco_apple_spill_one;
+#define APPLE_SPILL1_ROUNDS 300
+
 /* apple-g4p: spilling to homes is on: r0..r2 are the reload registers (Rogue's memory spilling reserves five) */
 static inline bool apple_homes(const pco_func *func, const pco_ra_ctx *ctx)
 {
@@ -524,10 +536,58 @@ static unsigned apple_reload_busy(pco_instr *instr)
    return busy;
 }
 
-/* apple-g4p: whether spilling @picks (SSA indices) leaves every instruction within the three reload registers */
-static bool apple_spill_fits(pco_func *func, const unsigned *picks, unsigned np)
+/*
+ * apple-g4p (2026-12-27): the instructions that read or write each SSA value, in program order, for one spill round.
+ * Every candidate's fit check and every pick's rewrite walked the whole program (two thirds of the compile time of
+ * large unrolled shaders). It stays valid while a round spills: the moves put in only touch hardware registers and
+ * new constants (apple_remat), and only those moves and a remade constant's own definition are deleted.
+ */
+struct apple_ssa_instrs {
+   unsigned *first; /* num_ssas + 1 offsets into instrs */
+   pco_instr **instrs;
+};
+
+static struct apple_ssa_instrs apple_index_ssa_instrs(void *mem, pco_func *func, unsigned num_ssas)
 {
-   pco_foreach_instr_in_func (instr, func) {
+   struct apple_ssa_instrs ix = { .first = rzalloc_array_size(mem, sizeof(*ix.first), num_ssas + 2) };
+   pco_instr **last = rzalloc_array_size(mem, sizeof(*last), num_ssas);
+
+   /* counts at [val + 2], so that filling from [val + 1] leaves the offsets at [val] */
+   for (unsigned pass = 0; pass < 2; pass++) {
+      pco_foreach_instr_in_func (instr, func) {
+         for (unsigned d = 0; d < 2; d++) {
+            const unsigned nrefs = d ? instr->num_dests : instr->num_srcs;
+            for (unsigned i = 0; i < nrefs; i++) {
+               const pco_ref ref = d ? instr->dest[i] : instr->src[i];
+               if (!pco_ref_is_ssa(ref) || ref.val >= num_ssas || last[ref.val] == instr)
+                  continue;
+               last[ref.val] = instr;
+               if (pass)
+                  ix.instrs[ix.first[ref.val + 1]++] = instr;
+               else
+                  ix.first[ref.val + 2]++;
+            }
+         }
+      }
+      if (!pass) {
+         for (unsigned u = 2; u < num_ssas + 2; u++)
+            ix.first[u] += ix.first[u - 1];
+         ix.instrs = rzalloc_array_size(mem, sizeof(*ix.instrs), MAX2(ix.first[num_ssas + 1], 1u));
+         memset(last, 0, sizeof(*last) * num_ssas);
+      }
+   }
+   ralloc_free(last);
+   return ix;
+}
+
+#define apple_foreach_ssa_instr(instr, ix, val)                                              \
+   for (pco_instr **_p = (ix)->instrs + (ix)->first[val], *instr;                            \
+        _p < (ix)->instrs + (ix)->first[(val) + 1] && ((instr) = *_p, true); _p++)
+
+/* apple-g4p: whether spilling @picks (SSA indices) leaves every instruction within the three reload registers */
+static bool apple_spill_fits(const struct apple_ssa_instrs *ix, const unsigned *picks, unsigned np)
+{
+   for (unsigned p = 0; p < np; p++) apple_foreach_ssa_instr (instr, ix, picks[p]) {
       const unsigned dbusy = apple_reload_busy_dst(instr);
       unsigned need = util_bitcount(apple_reload_busy(instr)), nsrc = util_bitcount(apple_reload_busy(instr) & ~dbusy),
                ndst = util_bitcount(dbusy);
@@ -623,13 +683,14 @@ static unsigned apple_sel_unreload(pco_instr *instr)
 }
 
 /* apple-g4p: a spill into a home above r31 (pco_ra's spilling state with homes) */
-static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bool reindex)
+static void spill_home(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, const struct apple_ssa_instrs *ix,
+                       bool reindex)
 {
    const unsigned n = ctx->spilled_temps++;
    const pco_ref home = pco_ref_hwreg(PCO_APPLE_HOME_BASE + n, PCO_REG_CLASS_TEMP);
    pco_ref r = pco_ref_hwreg(n % APPLE_RELOAD_REGS, PCO_REG_CLASS_TEMP);
 
-   pco_foreach_instr_in_func (instr, func) {
+   apple_foreach_ssa_instr (instr, ix, spill_index) {
       pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
       pco_foreach_instr_dest_ssa (pdest, instr) {
          if (pdest->val != spill_index)
@@ -1288,6 +1349,40 @@ static pco_ref vspill_src_home(pco_builder *b, pco_ra_ctx *ctx, pco_func *func, 
    return nv;
 }
 
+/*
+ * apple-g4p (2026-12-27): vecs nothing reads any more, left where vspill_src_home rebuilt a nested one next to its use:
+ * their sources still counted as sharing their registers (overrides), so those were never spilled and stayed live up
+ * to the dead vec (KHR gpu_shader5.texture_gather_offset_color_*: nine dead vec4, 36 values pinned, "nothing left to
+ * spill"). A vec of such a vec dies with it. G4P_KEEPDEADVEC=1: old.
+ */
+static void vspill_delete_dead_vecs(pco_func *func, pco_ra_ctx *ctx)
+{
+   if (g4p_opt(KEEPDEADVEC))
+      return;
+   bool *used = malloc(func->next_ssa * sizeof(*used));
+   bool progress = used != NULL;
+   while (progress) {
+      progress = false;
+      memset(used, 0, func->next_ssa * sizeof(*used));
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr)
+            used[psrc->val] = true;
+      }
+      pco_foreach_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond))
+            used[pif->cond.val] = true;
+      }
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (instr->op != PCO_OP_VEC || !pco_ref_is_ssa(instr->dest[0]) || used[instr->dest[0].val] ||
+             _mesa_set_search(ctx->vspill_done, instr))
+            continue;
+         pco_instr_delete(instr);
+         progress = true;
+      }
+   }
+   free(used);
+}
+
 static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
 {
    void *mem = ralloc_context(NULL);
@@ -1340,6 +1435,7 @@ static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
          if (g4p_opt(SPILLDBG))
             mesa_loge("pco/apple: vec %%%u: %u sources to homes", vi, nsrc);
          ralloc_free(mem);
+         vspill_delete_dead_vecs(func, ctx);
          pco_index(func->parent_shader, false);
          return;
       }
@@ -1453,10 +1549,11 @@ static unsigned apple_pick_vector(pco_func *func, pco_ra_ctx *ctx, struct ra_gra
  * constants live across thousands of instructions (Vulkan robustness2 *.dontunroll.*.frag: 13 of the 43 values live
  * at the peak, 248 homes, refused past 96). The new moves are never spilled again. G4P_NOREMAT=1: off.
  */
-static bool apple_remat(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, bool reindex)
+static bool apple_remat(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, const struct apple_ssa_instrs *ix,
+                        bool reindex)
 {
    pco_instr *def = NULL;
-   pco_foreach_instr_in_func (instr, func) {
+   apple_foreach_ssa_instr (instr, ix, spill_index) {
       pco_foreach_instr_dest_ssa (pdest, instr) {
          if (pdest->val == spill_index)
             def = instr;
@@ -1472,7 +1569,7 @@ static bool apple_remat(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, b
    if (!ctx->remat_done)
       ctx->remat_done = _mesa_pointer_set_create(NULL);
    const pco_ref imm = def->src[0];
-   pco_foreach_instr_in_func_safe (instr, func) {
+   apple_foreach_ssa_instr (instr, ix, spill_index) {
       if (instr == def)
          continue;
       pco_ref t = pco_ref_null();
@@ -1495,13 +1592,13 @@ static bool apple_remat(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, b
    return true;
 }
 
-static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
+static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx, const struct apple_ssa_instrs *ix)
 {
    if (apple_homes(func, ctx) && !g4p_opt(NOREMAT) &&
-       apple_remat(spill_index, func, ctx, true))
+       apple_remat(spill_index, func, ctx, ix, true))
       return;
    if (apple_homes(func, ctx)) {
-      spill_home(spill_index, func, ctx, true);
+      spill_home(spill_index, func, ctx, ix, true);
       return;
    }
    unsigned spill_offset = ctx->spilled_temps++;
@@ -2114,33 +2211,36 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       const unsigned np = util_dynarray_num_elements(&pairs, unsigned) / 2;
       const unsigned *pr = util_dynarray_begin(&pairs);
       unsigned *first = calloc(num_vars + 1, sizeof(*first));
-      unsigned *hi = malloc(sizeof(*hi) * MAX2(np, 1u));
-      for (unsigned e = 0; e < np; ++e)
+      unsigned *fill = calloc(num_vars + 1, sizeof(*fill));
+      /* by higher node, then stably by lower node: each node's higher neighbours in ascending order */
+      unsigned *lo = malloc(sizeof(*lo) * MAX2(np, 1u));
+      for (unsigned e = 0; e < np; ++e) {
          first[pr[2 * e] + 1]++;
-      for (unsigned v = 1; v <= num_vars; ++v)
+         fill[pr[2 * e + 1] + 1]++;
+      }
+      for (unsigned v = 1; v <= num_vars; ++v) {
          first[v] += first[v - 1];
-      unsigned *fill = malloc(sizeof(*fill) * MAX2(num_vars, 1u));
-      memcpy(fill, first, sizeof(*fill) * num_vars);
+         fill[v] += fill[v - 1];
+      }
       for (unsigned e = 0; e < np; ++e)
-         hi[fill[pr[2 * e]]++] = pr[2 * e + 1];
+         lo[fill[pr[2 * e + 1]]++] = pr[2 * e];
+      util_dynarray_fini(&pairs);
+      /* fill[h] is now the end of node h's lower neighbours */
+      unsigned *hi = malloc(sizeof(*hi) * MAX2(np, 1u));
+      unsigned *at = malloc(sizeof(*at) * MAX2(num_vars, 1u));
+      memcpy(at, first, sizeof(*at) * num_vars);
+      for (unsigned h = 0, e = 0; h < num_vars; ++h)
+         for (; e < fill[h]; ++e)
+            hi[at[lo[e]]++] = h;
+      free(at);
+      free(lo);
       for (unsigned v = 0; v < num_vars; ++v) {
-         const unsigned b0 = first[v], b1 = first[v + 1];
-         for (unsigned x = b0 + 1; x < b1; ++x) { /* insertion sort: few neighbours each */
-            const unsigned t = hi[x];
-            unsigned y = x;
-            while (y > b0 && hi[y - 1] > t) {
-               hi[y] = hi[y - 1];
-               y--;
-            }
-            hi[y] = t;
-         }
-         for (unsigned x = b0; x < b1; ++x)
-            ra_add_node_interference(ra_graph, v, hi[x]);
+         for (unsigned x = first[v]; x < first[v + 1]; ++x)
+            ra_add_new_node_interference(ra_graph, v, hi[x]); /* the sweep gives each pair once */
       }
       free(fill);
       free(hi);
       free(first);
-      util_dynarray_fini(&pairs);
       free(sorted);
       free(bucket);
       free(active);
@@ -2231,7 +2331,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                           ctx->allocable_temps + ctx->allocable_vtxins, loop_blk, hist };
       ra_set_select_reg_callback(ra_graph, g4p_bank_select, &bank_data);
    }
+   const int64_t ra_t0 = os_time_get_nano();
    bool allocated = ra_allocate(ra_graph);
+   ctx->time_color += os_time_get_nano() - ra_t0;
    bool force_spill = PCO_DEBUG(RA_FORCE_SPILL);
    if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated && !force_spill) {
       ralloc_free(ra_regs);
@@ -2526,6 +2628,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                  ctx->spilled_temps > PCO_APPLE_B3HOMES_MAX && !(ctx->spill_rounds % 8) &&
                                  !g4p_opt(NOB1HOMECAP) && apple_live_homes_peak(func) > PCO_APPLE_B3HOMES_MAX;
       if (apple_homes_full || apple_live_full || apple_b1_full ||
+          (pco_apple_spill_one && ctx->spill_rounds >= APPLE_SPILL1_ROUNDS) ||
           (func->parent_shader->ctx->apple_usc && g4p_opt(SPILLROUNDS) &&
            ctx->spill_rounds >= (unsigned)atoi(g4p_opt(SPILLROUNDS)))) {
          mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
@@ -2553,11 +2656,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * before), then twice as many every 8 rounds, up to 32. The SSA indices stay valid until one re-index at the
        * end. G4P_SPILL1=1: one a round.
        */
-      const bool batch = apple_homes(func, ctx) && !g4p_opt(SPILL1);
+      const bool batch = apple_homes(func, ctx) && !g4p_opt(SPILL1) && !pco_apple_spill_one;
       unsigned nbatch = batch ? MIN2(1u << MIN2(ctx->spill_rounds / 8, 5u), 32u) : 1;
+      const struct apple_ssa_instrs ix = apple_index_ssa_instrs(ra_regs, func, num_ssas);
       ctx->spill_rounds++;
       if (apple_homes(func, ctx) &&
-          !apple_spill_fits(func, &spill_index, 1)) {
+          !apple_spill_fits(&ix, &spill_index, 1)) {
          /* the best candidate would overflow an instruction's reload registers: the next best that fits */
          ra_set_node_spill_cost(ra_graph, spill_index, 0.0f);
          for (unsigned tries = 0; tries < 64; tries++) {
@@ -2565,7 +2669,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             if (next == ~0u)
                break;
             ra_set_node_spill_cost(ra_graph, next, 0.0f);
-            if (apple_spill_fits(func, &next, 1)) {
+            if (apple_spill_fits(&ix, &next, 1)) {
                spill_index = next;
                break;
             }
@@ -2593,7 +2697,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                break;
             ra_set_node_spill_cost(ra_graph, next, 0.0f);
             picks[np] = next;
-            if (apple_spill_fits(func, picks, np + 1))
+            if (apple_spill_fits(&ix, picks, np + 1))
                np++;
          }
          /*
@@ -2610,10 +2714,14 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           * opaque_type_indexing tessellation samplercubeshadow, 612 rounds before. From 64 on, 80 programs of
           * vk-ra-quick.txt grew 13 %. G4P_BATCHFILL=n: from round n on, every stage (0: always); G4P_NOBATCHFILL=1:
           * never.
+          * 2026-12-27: programs of more than 30000 values from round 32 on, every stage: a round is dear there and
+          * they are far past the size of those that lost their allocation (robustness2 unroll null_descriptor: 194 ->
+          * 69 rounds, 167 -> 72, 264 -> 121; they timed out on the phone).
           */
-         const unsigned fill_from = g4p_opt(BATCHFILL) ? (unsigned)atoi(g4p_opt(BATCHFILL)) : 256;
+         const bool huge = num_ssas > 30000;
+         const unsigned fill_from = g4p_opt(BATCHFILL) ? (unsigned)atoi(g4p_opt(BATCHFILL)) : huge ? 32 : 256;
          if (np < nbatch && !g4p_opt(NOBATCHFILL) && ctx->spill_rounds > fill_from &&
-             (g4p_opt(BATCHFILL) || func->parent_shader->stage == MESA_SHADER_COMPUTE)) {
+             (g4p_opt(BATCHFILL) || huge || func->parent_shader->stage == MESA_SHADER_COMPUTE)) {
             unsigned cand[32], ncand = 0;
             float score[32];
             for (unsigned u = 0; u < num_ssas; ++u) {
@@ -2642,24 +2750,24 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             }
             for (unsigned i = 0; i < ncand && np < nbatch; i++) {
                picks[np] = cand[i];
-               if (apple_spill_fits(func, picks, np + 1))
+               if (apple_spill_fits(&ix, picks, np + 1))
                   np++;
             }
          }
          if (g4p_opt(SPILLDBG))
             for (unsigned i = 0; i < np; i++)
-               mesa_loge("pco/apple: round %u batch pick %%%u fits %d", ctx->spill_rounds, picks[i], apple_spill_fits(func, picks, i + 1));
+               mesa_loge("pco/apple: round %u batch pick %%%u fits %d", ctx->spill_rounds, picks[i], apple_spill_fits(&ix, picks, i + 1));
          for (unsigned i = 0; i < np; i++) {
             if (apple_homes(func, ctx) && !g4p_opt(NOREMAT) &&
-                apple_remat(picks[i], func, ctx, false))
+                apple_remat(picks[i], func, ctx, &ix, false))
                continue;
-            spill_home(picks[i], func, ctx, false);
+            spill_home(picks[i], func, ctx, &ix, false);
          }
          pco_index(func->parent_shader, false);
       } else {
          if (g4p_opt(SPILLDBG))
-            mesa_loge("pco/apple: round %u single pick %%%u fits %d", ctx->spill_rounds, spill_index, apple_spill_fits(func, &spill_index, 1));
-         spill(spill_index, func, ctx);
+            mesa_loge("pco/apple: round %u single pick %%%u fits %d", ctx->spill_rounds, spill_index, apple_spill_fits(&ix, &spill_index, 1));
+         spill(spill_index, func, ctx, &ix);
       }
 
       ralloc_free(ra_regs);
@@ -3066,7 +3174,9 @@ bool pco_ra(pco_shader *shader)
       }
       progress |= preproc_vecs(func);
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
+         const int64_t ra_t0 = os_time_get_nano();
          progress |= pco_ra_func(func, &ctx);
+         ctx.time_total += os_time_get_nano() - ra_t0;
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
             /* Fallback to maximum temp allocation in case optimal allocation
              * fails
@@ -3087,8 +3197,9 @@ bool pco_ra(pco_shader *shader)
    shader->data.common.spilled_temps = ctx.spilled_temps;
    shader->data.common.apple_spill_rounds = ctx.spill_rounds;
    if (shader->ctx->apple_usc && ctx.spill_rounds && g4p_opt(RADBG))
-      mesa_loge("pco/apple RADBG: stage %d allocation ended after %u spill rounds (%u spilled)", shader->stage,
-                ctx.spill_rounds, ctx.spilled_temps);
+      mesa_loge("pco/apple RADBG: stage %d allocation ended after %u spill rounds (%u spilled), %.1f s, %.1f s colouring, %u values",
+                shader->stage, ctx.spill_rounds, ctx.spilled_temps, ctx.time_total / 1e9, ctx.time_color / 1e9,
+                pco_entrypoint(shader)->next_ssa);
    /* 2026-12-01: compute homes that do not fit the registers go to memory (pco_apple.c apple_map_homes) */
    if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES && shader->stage == MESA_SHADER_COMPUTE &&
        (g4p_opt(MEMHOMES) || g4p_opt(MEMHOMECAP))) {

@@ -61,6 +61,9 @@ typedef struct _pco_vs_data {
     */
    unsigned apple_xfb_topo;
 
+   /* apple-g4p: clip-space z is -w .. w (VK_EXT_depth_clip_control): converted in the last vertex program */
+   bool apple_neg_one_to_one;
+
    unsigned f32_smooth; /** Number of F32 linear varyings. */
    unsigned f32_flat; /** Number of F32 flat varyings. */
    unsigned f32_npc; /** Number of F32 NPC varyings. */
@@ -319,6 +322,7 @@ typedef struct _pco_common_data {
       uint8_t set;
       uint16_t binding; /* 2026-11-28: was 8 bits: bindings 32766 / 65534 matched 254 (binding_model arbitrary) */
       uint16_t elem, src_dw, start;
+      uint8_t dma_dw; /* 2026-12-27: dwords its DMA loads: more when it takes the next one's along, that one's 0 */
    } apple_img[31]; /* 2026-12-07: 31 (was 16): sampler slots + images <= 32 four-dword slots, sh0..sh124 */
    unsigned apple_img_count;
 

@@ -2381,6 +2381,19 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */
       if ((rgba8 && tile_regs > 2 && tile_regs <= 4 && !(mrtn && mesa_poc8)) || g4p_opt(3CC)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */
          w32(td, 0x3cc, g4p_opt(3CC) ? (uint32_t)strtoul(g4p_opt(3CC), NULL, 16) : 0x1fd);
+      /*
+       * 2026-12-27: not at 4x. A tile's output registers there take samples x the room: partitions x registers fit up
+       * to about 14 (iOS's 7 x 2, and the 1 x 8 above), so three partitions of four, and as many tiles in flight. With
+       * four or more, tiles ran into each other once a render had enough of them: RGBA32F at 64x64, blocks of one
+       * triangle in another 16 rows away (multiview *.multisample.*.8 and 17 more; 16x16 renders pass either way).
+       * Metal has no 4x RGBA32F, so this is from trials on the phone. G4P_MS4PART7=1: as at 1x (old).
+       */
+      if (ms4 && rgba8 && tile_regs > 2 && tile_regs <= 4 && !(mrtn && mesa_poc8) && !g4p_opt(MS4PART7)) {
+         if (!g4p_opt(3CC))
+            w32(td, 0x3cc, 0x3d);
+         if (!g4p_opt(3C8))
+            w32(td, 0x3c8, 0x32007);
+      }
       mesa_logd("g4p: target %#" PRIx64 " %s pitch %u px", addr, linear ? "linear" : "twiddled", pitch_px);
    } else {
       w32(td, 0x5f4, eot_data ? sbase + ST_EOT_CODE : 0);

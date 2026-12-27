@@ -516,9 +516,27 @@ ra_get_adjacency_bit_index(unsigned n1, unsigned n2)
    return ra_get_num_adjacency_bits(k1) + k2;
 }
 
+/* The adjacency bitset takes n^2 / 2 bits, and is cleared for every new graph:
+ * 400 MB at 80k nodes.  Graphs of large shaders are sparse, so past this many
+ * nodes there is no bitset and the shorter adjacency list is searched instead.
+ */
+#define RA_MAX_BITSET_NODES 16384
+
 static bool
 ra_test_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
 {
+   if (!g->adjacency) {
+      if (g->nodes[n1].adjacency.size > g->nodes[n2].adjacency.size)
+         SWAP(n1, n2);
+
+      const struct ra_list *adj = &g->nodes[n1].adjacency;
+      for (unsigned i = 0; i < adj->size; i++) {
+         if (adj->elems[i] == n2)
+            return true;
+      }
+      return false;
+   }
+
    uint64_t index = ra_get_adjacency_bit_index(n1, n2);
    return BITSET_TEST(g->adjacency, index);
 }
@@ -526,14 +544,20 @@ ra_test_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
 static void
 ra_set_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
 {
-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
+   if (!g->adjacency)
+      return;
+
+   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
    BITSET_SET(g->adjacency, index);
 }
 
 static void
 ra_clear_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
 {
-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
+   if (!g->adjacency)
+      return;
+
+   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
    BITSET_CLEAR(g->adjacency, index);
 }
 
@@ -587,9 +611,14 @@ ra_realloc_interference_graph(struct ra_graph *g, unsigned int alloc)
    alloc = align(alloc, BITSET_WORDBITS);
    g->nodes = rerzalloc(g, g->nodes, struct ra_node, g->alloc, alloc);
    g->nodes_extra = rerzalloc(g, g->nodes_extra, struct ra_node_extra, g->alloc, alloc);
-   g->adjacency = rerzalloc(g, g->adjacency, BITSET_WORD,
-                            BITSET_WORDS(ra_get_num_adjacency_bits(g->alloc)),
-                            BITSET_WORDS(ra_get_num_adjacency_bits(alloc)));
+   if (alloc <= RA_MAX_BITSET_NODES) {
+      g->adjacency = rerzalloc(g, g->adjacency, BITSET_WORD,
+                               BITSET_WORDS(ra_get_num_adjacency_bits(g->alloc)),
+                               BITSET_WORDS(ra_get_num_adjacency_bits(alloc)));
+   } else {
+      ralloc_free(g->adjacency);
+      g->adjacency = NULL;
+   }
 
    /* Initialize new nodes. */
    for (unsigned i = g->alloc; i < alloc; i++) {
@@ -613,6 +642,11 @@ ra_realloc_interference_graph(struct ra_graph *g, unsigned int alloc)
                                  bitset_count);
    g->tmp.min_q_node = reralloc(g, g->tmp.min_q_node, unsigned int,
                                 bitset_count);
+   unsigned group_count = BITSET_WORDS(bitset_count);
+   g->tmp.pq_words = reralloc(g, g->tmp.pq_words, BITSET_WORD, group_count);
+   g->tmp.min_q_dirty = reralloc(g, g->tmp.min_q_dirty, bool, group_count);
+   g->tmp.group_min_q_node = reralloc(g, g->tmp.group_min_q_node, unsigned int,
+                                      group_count);
 
    g->alloc = alloc;
 }
@@ -683,6 +717,21 @@ ra_add_node_interference(struct ra_graph *g,
    }
 }
 
+/**
+ * Like ra_add_node_interference(), for a pair of different nodes that the
+ * caller knows not to interfere yet: saves the search for it.
+ */
+void
+ra_add_new_node_interference(struct ra_graph *g,
+                             unsigned int n1, unsigned int n2)
+{
+   assert(n1 < g->count && n2 < g->count);
+   assert(n1 != n2);
+   ra_set_adjacency_bit(g, n1, n2);
+   ra_add_node_adjacency(g, n1, n2);
+   ra_add_node_adjacency(g, n2, n1);
+}
+
 void
 ra_reset_node_interference(struct ra_graph *g, unsigned int n)
 {
@@ -701,6 +750,7 @@ update_pq_info(struct ra_graph *g, unsigned int n)
    int n_class = g->nodes[n].class;
    if (g->nodes[n].tmp.q_total < g->regs->classes[n_class]->p) {
       BITSET_SET(g->tmp.pq_test, n);
+      BITSET_SET(g->tmp.pq_words, i);
    } else if (g->tmp.min_q_total[i] != UINT_MAX) {
       /* Only update min_q_total and min_q_node if min_q_total != UINT_MAX so
        * that we don't update while we have stale data and accidentally mark
@@ -713,6 +763,7 @@ update_pq_info(struct ra_graph *g, unsigned int n)
            n > g->tmp.min_q_node[i])) {
          g->tmp.min_q_total[i] = g->nodes[n].tmp.q_total;
          g->tmp.min_q_node[i] = n;
+         g->tmp.min_q_dirty[i / BITSET_WORDBITS] = true;
       }
    }
 }
@@ -743,6 +794,68 @@ add_node_to_stack(struct ra_graph *g, unsigned int n)
 
    /* Flag the min_q_total for n's block as dirty so it gets recalculated */
    g->tmp.min_q_total[n / BITSET_WORDBITS] = UINT_MAX;
+   g->tmp.min_q_dirty[n / BITSET_WORDBITS / BITSET_WORDBITS] = true;
+}
+
+/**
+ * Returns the node with the lowest q total that is neither in the stack nor
+ * assigned a register, the highest one if several have it, or ~0.
+ *
+ * The minimum is kept for each BITSET_WORD of nodes and for each group of
+ * BITSET_WORDBITS of those words, so that only the groups that changed since
+ * the last call are looked at again.
+ */
+static unsigned int
+ra_get_min_q_node(struct ra_graph *g)
+{
+   const unsigned words = BITSET_WORDS(g->count);
+   unsigned int min_q_node = UINT_MAX;
+
+   for (int group = BITSET_WORDS(words) - 1; group >= 0; group--) {
+      if (g->tmp.min_q_dirty[group]) {
+         const int first = group * BITSET_WORDBITS;
+         unsigned int group_total = UINT_MAX;
+
+         g->tmp.min_q_dirty[group] = false;
+         g->tmp.group_min_q_node[group] = UINT_MAX;
+
+         for (int i = MIN2(first + BITSET_WORDBITS, words) - 1; i >= first; i--) {
+            BITSET_WORD left = ~(g->tmp.in_stack[i] | g->tmp.reg_assigned[i]);
+            if (i == words - 1)
+               left &= ~(BITSET_WORD)0 >> (31 - (g->count - 1) % BITSET_WORDBITS);
+            if (!left)
+               continue;
+
+            if (g->tmp.min_q_total[i] == UINT_MAX) {
+               /* The min_q_total and min_q_node are dirty because we added
+                * one of these nodes to the stack.  It needs to be
+                * recalculated.
+                */
+               while (left) {
+                  const unsigned j = util_last_bit(left) - 1;
+                  const unsigned n = i * BITSET_WORDBITS + j;
+                  left &= ~BITSET_BIT(j);
+                  if (g->nodes[n].tmp.q_total < g->tmp.min_q_total[i]) {
+                     g->tmp.min_q_total[i] = g->nodes[n].tmp.q_total;
+                     g->tmp.min_q_node[i] = n;
+                  }
+               }
+            }
+            if (g->tmp.min_q_total[i] < group_total) {
+               group_total = g->tmp.min_q_total[i];
+               g->tmp.group_min_q_node[group] = g->tmp.min_q_node[i];
+            }
+         }
+      }
+
+      const unsigned int n = g->tmp.group_min_q_node[group];
+      if (n != UINT_MAX &&
+          (min_q_node == UINT_MAX ||
+           g->nodes[n].tmp.q_total < g->nodes[min_q_node].tmp.q_total))
+         min_q_node = n;
+   }
+
+   return min_q_node;
 }
 
 /**
@@ -768,6 +881,10 @@ ra_simplify(struct ra_graph *g)
 
    /* Do a quick pre-pass to set things up */
    g->tmp.stack_count = 0;
+   for (unsigned group = 0; group < BITSET_WORDS(BITSET_WORDS(g->count)); group++) {
+      g->tmp.pq_words[group] = 0;
+      g->tmp.min_q_dirty[group] = true;
+   }
    for (int i = BITSET_WORDS(g->count) - 1, high_bit = top_word_high_bit;
         i >= 0; i--, high_bit = BITSET_WORDBITS - 1) {
       g->tmp.in_stack[i] = 0;
@@ -786,28 +903,32 @@ ra_simplify(struct ra_graph *g)
    }
 
    while (progress) {
-      unsigned int min_q_total = UINT_MAX;
-      unsigned int min_q_node = UINT_MAX;
-
       progress = false;
 
-      for (int i = BITSET_WORDS(g->count) - 1, high_bit = top_word_high_bit;
-           i >= 0; i--, high_bit = BITSET_WORDBITS - 1) {
-         BITSET_WORD mask = ~(BITSET_WORD)0 >> (31 - high_bit);
+      /* From the last word of nodes to the first, only those with nodes that
+       * pass the pq test.  add_node_to_stack() adds words while this goes on:
+       * lower ones are still reached, the others wait for the next iteration.
+       */
+      for (int group = BITSET_WORDS(BITSET_WORDS(g->count)) - 1; group >= 0; group--) {
+         BITSET_WORD below = ~(BITSET_WORD)0;
+         BITSET_WORD words;
+         while ((words = g->tmp.pq_words[group] & below)) {
+            const unsigned bit = util_last_bit(words) - 1;
+            const unsigned i = group * BITSET_WORDBITS + bit;
+            below = BITSET_BIT(bit) - 1;
+            g->tmp.pq_words[group] &= ~BITSET_BIT(bit);
 
-         BITSET_WORD skip = g->tmp.in_stack[i] | g->tmp.reg_assigned[i];
-         if (skip == mask)
-            continue;
+            const BITSET_WORD skip = g->tmp.in_stack[i] | g->tmp.reg_assigned[i];
+            BITSET_WORD pq = g->tmp.pq_test[i] & ~skip;
+            if (!pq)
+               continue;
 
-         BITSET_WORD pq = g->tmp.pq_test[i] & ~skip;
-         if (pq) {
             /* In this case, we have stuff we can immediately take off the
              * stack.  This also means that we're guaranteed to make progress
-             * and we don't need to bother updating lowest_q_total because we
-             * know we're going to loop again before attempting to do anything
+             * and we're going to loop again before attempting to do anything
              * optimistic.
              */
-            for (int j = high_bit; j >= 0; j--) {
+            for (int j = BITSET_WORDBITS - 1; j >= 0; j--) {
                if (pq & BITSET_BIT(j)) {
                   unsigned int n = i * BITSET_WORDBITS + j;
                   assert(n < g->count);
@@ -816,40 +937,21 @@ ra_simplify(struct ra_graph *g)
                    * we need to update our local copy.
                    */
                   pq = g->tmp.pq_test[i] & ~skip;
-                  progress = true;
                }
             }
-         } else if (!progress) {
-            if (g->tmp.min_q_total[i] == UINT_MAX) {
-               /* The min_q_total and min_q_node are dirty because we added
-                * one of these nodes to the stack.  It needs to be
-                * recalculated.
-                */
-               for (int j = high_bit; j >= 0; j--) {
-                  if (skip & BITSET_BIT(j))
-                     continue;
-
-                  unsigned int n = i * BITSET_WORDBITS + j;
-                  assert(n < g->count);
-                  if (g->nodes[n].tmp.q_total < g->tmp.min_q_total[i]) {
-                     g->tmp.min_q_total[i] = g->nodes[n].tmp.q_total;
-                     g->tmp.min_q_node[i] = n;
-                  }
-               }
-            }
-            if (g->tmp.min_q_total[i] < min_q_total) {
-               min_q_node = g->tmp.min_q_node[i];
-               min_q_total = g->tmp.min_q_total[i];
-            }
+            progress = true;
          }
       }
 
-      if (!progress && min_q_total != UINT_MAX) {
-         if (stack_optimistic_start == UINT_MAX)
-            stack_optimistic_start = g->tmp.stack_count;
+      if (!progress) {
+         const unsigned int min_q_node = ra_get_min_q_node(g);
+         if (min_q_node != UINT_MAX) {
+            if (stack_optimistic_start == UINT_MAX)
+               stack_optimistic_start = g->tmp.stack_count;
 
-         add_node_to_stack(g, min_q_node);
-         progress = true;
+            add_node_to_stack(g, min_q_node);
+            progress = true;
+         }
       }
    }
 

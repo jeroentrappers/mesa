@@ -509,6 +509,9 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
    return VK_SUCCESS;
 }
 
+/* apple-g4p: the DMAs a descriptor PDS program can hold: three dwords of data each, 128 addressable */
+#define PVR_APPLE_PDS_MAX_DMAS 42
+
 static VkResult pvr_pds_descriptor_program_create_and_upload(
    struct pvr_device *const device,
    const VkAllocationCallbacks *const allocator,
@@ -600,6 +603,8 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
    }
 
    for (unsigned u = 0; u < data->common.apple_img_count; u++) {
+      if (!data->common.apple_img[u].dma_dw)
+         continue; /* came with the one before */
       if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
          mesa_loge("apple-g4p: PDS buffer list full: image state %u not loaded", u);
          break;
@@ -607,7 +612,7 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       /* the same DMA as a sampler state's: four dwords from the bound set */
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_APPLE_SMP,
-         .size_in_dwords = ROGUE_NUM_TEXSTATE_DWORDS,
+         .size_in_dwords = data->common.apple_img[u].dma_dw,
          .destination = data->common.apple_img[u].start,
          .desc_set = data->common.apple_img[u].set,
          .source_offset = data->common.apple_img[u].src_dw,
@@ -796,6 +801,20 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
                                               pds_info);
 
    assert(pds_info->code_size_in_dwords <= code_size_in_dwords);
+   if (g4p_opt(SHDBG) || g4p_opt(WSIDBG))
+      mesa_loge("g4p sh: stage %d descriptor PDS program: %u buffers, %u sets, %u data + %u code dwords", stage,
+                program.buffer_count, program.descriptor_set_count, pds_info->data_size_in_dwords,
+                pds_info->code_size_in_dwords);
+   /*
+    * apple-g4p (2026-12-27): the program addresses 128 dwords of data (PVR_APPLE_PDS_MAX_DMAS of three each); past
+    * them it took other DMAs' words and the shader read VA 0: refused instead of a hang.
+    */
+   if (device->ws->features.apple_usc && pds_info->data_size_in_dwords > 128) {
+      mesa_loge("apple-g4p: stage %d needs %u dwords of descriptor PDS data, at most 128: pipeline not created", stage,
+                pds_info->data_size_in_dwords);
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      goto err_free_staging_buffer;
+   }
 
    new_entries = vk_realloc2(&device->vk.alloc,
                              allocator,
@@ -3475,8 +3494,39 @@ static void pvr_postprocess_shader_data(pco_data *data,
          if (data->common.apple_img_count > img_max)
             data->common.apple_img_count = img_max;
       }
-      for (unsigned u = 0; u < data->common.apple_img_count; u++)
+      /*
+       * 2026-12-27: the descriptor PDS program takes PVR_APPLE_PDS_MAX_DMAS DMAs, not 64. Where that is short, two
+       * states eight dwords apart in a set come with one DMA of twelve, the four between them in a slot of their own
+       * (descriptorset_random.sets4.noarray *.outimgtexlow: 22 and 23 images, 43 and 45 DMAs, device lost). The
+       * number is an estimate from above, the uniform buffers' copies are only known later. G4P_NOIMGJOIN=1: off.
+       */
+      unsigned dmas = data->common.apple_smp_count + data->common.apple_img_count + 5;
+      for (unsigned ds = 0; ds < layout->set_count; ds++) {
+         const struct pvr_descriptor_set_layout *sl = vk_to_pvr_descriptor_set_layout(layout->set_layouts[ds]);
+         if (!sl || !(BITFIELD_BIT(nir->info.stage) & sl->stage_flags))
+            continue;
+         dmas += 1 + (sl->dynamic_buffer_count > 0);
+         for (unsigned b = 0; b < sl->binding_count; b++)
+            if (sl->bindings[b].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                sl->bindings[b].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+               dmas += sl->bindings[b].descriptor_count;
+      }
+      unsigned join = dmas > PVR_APPLE_PDS_MAX_DMAS && !g4p_opt(NOIMGJOIN) ? dmas - PVR_APPLE_PDS_MAX_DMAS : 0;
+      join = MIN2(join, slot + data->common.apple_img_count < 32 ? 32 - slot - data->common.apple_img_count : 0);
+      unsigned first = 0; /* the state whose DMA the last one came with */
+      for (unsigned u = 0; u < data->common.apple_img_count; u++) {
+         const bool joined = join && u && data->common.apple_img[u].set == data->common.apple_img[u - 1].set &&
+                             data->common.apple_img[u].src_dw == data->common.apple_img[u - 1].src_dw + 8;
+         if (joined) {
+            join--;
+            slot++;
+            data->common.apple_img[first].dma_dw += 8;
+         } else {
+            first = u;
+         }
+         data->common.apple_img[u].dma_dw = joined ? 0 : ROGUE_NUM_TEXSTATE_DWORDS;
          data->common.apple_img[u].start = 4 * (slot + u);
+      }
       data->common.shareds += 4 * (slot + data->common.apple_img_count);
    }
 
@@ -4444,7 +4494,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
       "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB", "G4P_TESSGSOWNMB", "G4P_POLYSCRATCHOWN", "G4P_NOTESSPRESPLIT",
-      "G4P_NORENDERCLIP",
+      "G4P_NORENDERCLIP", "G4P_MS4PART7",
    };
    extern char **environ;
    const char *vars[256];
@@ -5106,6 +5156,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                nir_pvr_lower_ycbcr_tex,
                lookup_ycbcr_conversion,
                &ycbcr_state);
+      if (stage == MESA_SHADER_VERTEX && state && state->vp)
+         shader_data[stage].vs.apple_neg_one_to_one = state->vp->depth_clip_negative_one_to_one;
       /* apple-g4p (9.69): a static strip / fan topology for transform feedback capture (pco_data apple_xfb_topo) */
       if (stage == MESA_SHADER_VERTEX && state && state->ia &&
           !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) {
@@ -5282,6 +5334,31 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
             goto err_free_build_context;
          }
          mesa_loge("g4p: stage %d compiled again with vectors spilled first, %u fewer temporaries: %s", stage, cut,
+                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+      }
+      /*
+       * apple-g4p (2026-12-27): still refused: one spill a round (pco_ra.c), giving up one register at a time, as more
+       * registers for scratch are more homes. G4P_NOSPILLONE=1: off.
+       */
+      for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+                             (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) && cut <= 3u &&
+                             !g4p_opt(NORETRY) && !g4p_opt(NOSPILLONE);
+           cut++) {
+         pco_apple_temp_cut = cut;
+         pco_apple_spill_one = true;
+         ralloc_free(*pco);
+         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
+         if (*pco) {
+            pco_process_ir(pco_ctx, *pco);
+            pco_encode_ir(pco_ctx, *pco);
+         }
+         pco_apple_spill_one = false;
+         pco_apple_temp_cut = 0;
+         if (!*pco) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto err_free_build_context;
+         }
+         mesa_loge("g4p: stage %d compiled again with one spill a round, %u fewer temporaries: %s", stage, cut,
                    pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
       }
       /* apple-g4p (2026-12-11): refused with clamp-to-border emulations in the pipeline: the caller compiles it again

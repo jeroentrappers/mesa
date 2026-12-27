@@ -145,6 +145,7 @@ struct ra_graph {
    /* Less used per-node data.  Keep it out of the tight loops. */
    struct ra_node_extra *nodes_extra;
 
+   /** One bit per pair of nodes; NULL for graphs with too many nodes. */
    BITSET_WORD *adjacency;
    unsigned int count; /**< count of nodes. */
 
@@ -175,6 +176,16 @@ struct ra_graph {
        * min_q_total[i] != ~0.
        */
       unsigned int *min_q_node;
+
+      /** Bit-set with a bit for each BITSET_WORD that pq_test has bits in */
+      BITSET_WORD *pq_words;
+
+      /**
+       * For each group of BITSET_WORDBITS BITSET_WORDs, the node with the
+       * minimum q_total or ~0, valid if min_q_dirty is false.
+       */
+      unsigned int *group_min_q_node;
+      bool *min_q_dirty;
 
       /**
        * Tracks the start of the set of optimistically-colored registers in the

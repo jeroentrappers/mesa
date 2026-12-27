@@ -812,6 +812,135 @@ static bool apple_sink_buffer_loads(nir_shader *nir)
    return progress;
 }
 
+/*
+ * apple-g4p (2026-12-27): a vertex program that reads many values from read-only memory and uses them in more than one
+ * block loads them again in each: poly's rasterisation vertex program loads every varying, stores them for transform
+ * feedback behind a branch, then writes them as outputs. All of them stayed live across the branch, and with their
+ * homes that is more than the 96 registers above r31 hold (KHR tessellation max_in_out_attributes, 16 vec4: refused).
+ * The addresses are computed again as well (ALU down to other instructions' values), else those stay live instead.
+ * Only from 48 such components on. G4P_NOLOADREMAT=1: off.
+ */
+#define APPLE_LOAD_REMAT_COMPS 48
+
+static bool apple_remat_load_cand(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if ((intr->intrinsic != nir_intrinsic_load_global && intr->intrinsic != nir_intrinsic_load_global_2x32) ||
+       !nir_intrinsic_can_reorder(intr))
+      return false;
+   bool other = false;
+   nir_foreach_use_including_if (src, &intr->def) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src)->type == nir_instr_type_phi)
+         return false;
+      other |= nir_src_use_instr(src)->block != instr->block;
+   }
+   return other;
+}
+
+struct apple_remat_load_ctx {
+   nir_shader *nir;
+   nir_block *block;
+   nir_cursor cursor;
+   struct hash_table *map; /* def -> its copy in this block */
+};
+
+static nir_def *apple_remat_load_clone(struct apple_remat_load_ctx *c, nir_def *def, bool root);
+
+static bool apple_remat_load_src(nir_src *src, void *data)
+{
+   nir_src_rewrite(src, apple_remat_load_clone(data, src->ssa, false));
+   return true;
+}
+
+static nir_def *apple_remat_load_clone(struct apple_remat_load_ctx *c, nir_def *def, bool root)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (!root && ((instr->type != nir_instr_type_alu && instr->type != nir_instr_type_load_const) ||
+                 instr->block == c->block))
+      return def;
+   struct hash_entry *e = _mesa_hash_table_search(c->map, def);
+   if (e)
+      return e->data;
+   nir_instr *copy = nir_instr_clone(c->nir, instr);
+   /* the sources first: their copies go before this one */
+   nir_instr_insert(c->cursor, copy);
+   c->cursor = nir_before_instr(copy);
+   nir_foreach_src(copy, apple_remat_load_src, c);
+   c->cursor = nir_after_instr(copy);
+   nir_def *nd = nir_instr_def(copy);
+   _mesa_hash_table_insert(c->map, def, nd);
+   return nd;
+}
+
+struct apple_remat_load_use {
+   struct apple_remat_load_ctx *c;
+   struct set *cands;
+};
+
+/* a use of a candidate outside the load's block reads the copy made in the use's block */
+static bool apple_remat_load_use(nir_src *src, void *data)
+{
+   struct apple_remat_load_use *u = data;
+   if (nir_def_instr(src->ssa)->block != u->c->block && _mesa_set_search(u->cands, src->ssa))
+      nir_src_rewrite(src, apple_remat_load_clone(u->c, src->ssa, true));
+   return true;
+}
+
+static bool apple_remat_loads(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      unsigned comps = 0;
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block)
+            comps += apple_remat_load_cand(instr) ? nir_instr_def(instr)->num_components : 0;
+      }
+      if (comps < APPLE_LOAD_REMAT_COMPS) {
+         nir_no_progress(impl);
+         continue;
+      }
+      struct set *cands = _mesa_pointer_set_create(NULL);
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (apple_remat_load_cand(instr))
+               _mesa_set_add(cands, nir_instr_def(instr));
+         }
+      }
+      nir_foreach_block (block, impl) {
+         struct apple_remat_load_ctx c = { nir, block, .map = _mesa_pointer_hash_table_create(NULL) };
+         nir_foreach_instr_safe (instr, block) {
+            c.cursor = nir_before_instr(instr);
+            struct apple_remat_load_use u = { &c, cands };
+            nir_foreach_src(instr, apple_remat_load_use, &u);
+         }
+         _mesa_hash_table_destroy(c.map, NULL);
+      }
+      _mesa_set_destroy(cands, NULL);
+      progress = true;
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+/* nir_lower_clip_halfz for output intrinsics (vectorised: the position is one store) */
+static bool apple_lower_clip_halfz(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
+      return false;
+   if (nir_intrinsic_component(intr) != 0 || intr->src[0].ssa->num_components != 4) {
+      mesa_loge("pco/apple: position not written as one vec4: its z is not converted (depth clip control)");
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *pos = intr->src[0].ssa;
+   nir_def *z = nir_fmul_imm(b, nir_fadd(b, nir_channel(b, pos, 2), nir_channel(b, pos, 3)), 0.5f);
+   nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, pos, z, 2));
+   return true;
+}
+
 /* the acquire barriers pco_nir_lower_barriers kept for the pass above */
 static bool apple_drop_barriers(UNUSED nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
@@ -4804,6 +4933,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
    if (ctx->apple_usc && !g4p_opt(NOSINKBUF))
       NIR_PASS(_, nir, apple_sink_buffer_loads);
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_VERTEX && !g4p_opt(NOLOADREMAT)) {
+      bool remat = false;
+      NIR_PASS(remat, nir, apple_remat_loads);
+      if (remat)
+         NIR_PASS(_, nir, nir_opt_dce); /* the first loads: a later CSE would take the copies back to them */
+   }
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_drop_barriers, nir_metadata_control_flow, NULL);
    /*
@@ -4980,6 +5115,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (!internal)
       NIR_PASS(_, nir, nir_unlower_io_to_vars, true);
 
+   /*
+    * apple-g4p (2026-12-27): VK_EXT_depth_clip_control: z = (z + w) / 2 on the way to the rasteriser only. After the
+    * transform feedback stores (above, and poly's in its rasterisation vertex program), which take z as written: Zink
+    * did this itself in the captured stage without the extension (KHR tessellation max_in_out_attributes).
+    */
+   if (nir->info.stage == MESA_SHADER_VERTEX && !internal && data->vs.apple_neg_one_to_one)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_clip_halfz, nir_metadata_control_flow, NULL);
+
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
 
@@ -4988,6 +5131,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * 2026-12-01: the clamp-to-border emulation for at most two gathers a shader: textureGatherOffsets (four
        * gathers) of 2D arrays ran out of scratch registers with it (GLES3.1 texture.gather.offsets.*.2d_array.rgba8,
        * refused); G4P_GATHERBORDERALL=1: every shader
+       * 2026-12-27: up to 16 (KHR gpu_shader5.texture_gather_offset_color_clamp_to_*: six); past two they count as
+       * emulations, so a program refused with them is compiled again without (pvr_arch_pipeline.c,
+       * pco_apple_no_border). G4P_GATHERBORDER2=1: two (old).
        */
       /*
        * 2026-12-10: textureGatherOffsets (explicit tg4 offsets, Vulkan ConstOffsets) split into four gathers first, so
@@ -4996,8 +5142,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        */
       if (!g4p_opt(NOTG4OFFSPLIT))
          NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_tg4_offsets = true });
-      bool border_emul = (apple_count_tg4_2d(nir) <= 2 || g4p_opt(GATHERBORDERALL));
-      const bool several = apple_count_tg4_2d(nir) > 1;
+      const unsigned gathers = apple_count_tg4_2d(nir);
+      bool border_emul = gathers <= 2 || g4p_opt(GATHERBORDERALL) ||
+                         (gathers <= 16 && !pco_apple_no_border && !g4p_opt(GATHERBORDER2));
+      if (border_emul && gathers > 2)
+         pco_apple_border_emitted++;
+      const bool several = gathers > 1;
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, &border_emul);
       /*
        * 2026-12-26: the gathers of several channels at one place sample the same four texels: merged here, before each
