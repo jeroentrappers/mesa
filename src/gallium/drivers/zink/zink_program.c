@@ -671,7 +671,7 @@ zink_gfx_program_update(struct zink_context *ctx)
       simple_mtx_unlock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
       if (prog && prog != ctx->curr_program)
          zink_batch_reference_program(ctx, &prog->base);
-      ctx->curr_program = prog;
+      zink_gfx_program_reference(zink_screen(ctx->base.screen), &ctx->curr_program, prog);
       ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
       ctx->gfx_dirty = false;
    } else if (ctx->dirty_gfx_stages) {
@@ -857,7 +857,7 @@ zink_gfx_program_update_optimal(struct zink_context *ctx)
       simple_mtx_unlock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
       if (prog && prog != ctx->curr_program)
          zink_batch_reference_program(ctx, &prog->base);
-      ctx->curr_program = prog;
+      zink_gfx_program_reference(zink_screen(ctx->base.screen), &ctx->curr_program, prog);
       ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
    } else if (ctx->dirty_gfx_stages) {
       /* remove old hash */
@@ -877,7 +877,7 @@ zink_gfx_program_update_optimal(struct zink_context *ctx)
          const uint32_t hash = ctx->gfx_hash;
          simple_mtx_lock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
          struct hash_entry *entry = _mesa_hash_table_search_pre_hashed(ht, hash, ctx->gfx_stages);
-         ctx->curr_program = replace_separable_prog(ctx, entry, prog);
+         zink_gfx_program_reference(screen, &ctx->curr_program, replace_separable_prog(ctx, entry, prog));
          simple_mtx_unlock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
       }
       update_gfx_program_optimal(ctx, ctx->curr_program);
@@ -2123,7 +2123,7 @@ bind_gfx_stage(struct zink_context *ctx, mesa_shader_stage stage, struct zink_sh
       if (stage < MESA_SHADER_COMPUTE) {
          if (ctx->curr_program)
             ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
-         ctx->curr_program = NULL;
+         zink_gfx_program_reference(zink_screen(ctx->base.screen), &ctx->curr_program, NULL);
       }
       if (stage == MESA_SHADER_FRAGMENT || stage > MESA_SHADER_COMPUTE) {
          if (ctx->mesh_program)

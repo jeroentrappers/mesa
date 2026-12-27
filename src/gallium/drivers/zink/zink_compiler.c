@@ -6115,6 +6115,8 @@ gfx_shader_prune(struct zink_screen *screen, struct zink_shader *shader)
    assert(!mesa_shader_stage_is_compute(stage));
    util_queue_fence_wait(&prog->base.cache_fence);
    util_queue_drop_job(&screen->cache_get_thread, &prog->bg_fence);
+   /* a program can be pruned from several of its shaders at once, by different contexts */
+   simple_mtx_lock(&screen->program_prune_lock);
    unsigned stages_present = prog->stages_present;
    bool is_mesh = (stages_present & BITFIELD_BIT(MESA_SHADER_MESH)) > 0;
    unsigned stages_remaining = prog->stages_remaining;
@@ -6141,6 +6143,29 @@ gfx_shader_prune(struct zink_screen *screen, struct zink_shader *shader)
             util_queue_fence_wait(&pc_entry->fence);
          }
       }
+
+      /* The program can't be found anymore: release the references of its other shaders too. Those may live much
+       * longer (the live shader cache shares them between programs), and the program would keep its pipelines until
+       * the last one is freed. A shader still set here has yet to take the prune lock, so it exists.
+       */
+      for (unsigned i = 0; !is_mesh && i < ZINK_GFX_SHADER_COUNT; i++) {
+         struct zink_shader *other = prog->shaders[i];
+         if (!other || other == shader)
+            continue;
+         simple_mtx_lock(&other->lock);
+         struct set_entry *other_entry = _mesa_set_search(other->programs, prog);
+         if (other_entry)
+            _mesa_set_remove(other->programs, other_entry);
+         simple_mtx_unlock(&other->lock);
+         /* being pruned from that shader as well: it releases its own */
+         if (!other_entry)
+            continue;
+         prog->shaders[i] = NULL;
+         prog->stages_remaining &= ~BITFIELD_BIT(i);
+         /* never the last reference: this shader's is released below */
+         struct zink_gfx_program *ref = prog;
+         zink_gfx_program_reference(screen, &ref, NULL);
+      }
    }
    if (stage == MESA_SHADER_FRAGMENT || !shader->non_fs.is_generated) {
       prog->shaders[stage] = NULL;
@@ -6154,6 +6179,7 @@ gfx_shader_prune(struct zink_screen *screen, struct zink_shader *shader)
       prog->shaders[MESA_SHADER_GEOMETRY]->non_fs.parent == shader) {
       prog->shaders[MESA_SHADER_GEOMETRY] = NULL;
    }
+   simple_mtx_unlock(&screen->program_prune_lock);
    zink_gfx_program_reference(screen, &prog, NULL);
    return true;
 }

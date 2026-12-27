@@ -4232,6 +4232,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    }
 
    simple_mtx_init(&screen->free_batch_states_lock, mtx_plain);
+   simple_mtx_init(&screen->program_prune_lock, mtx_plain);
    simple_mtx_init(&screen->submit_lock, mtx_plain);
    simple_mtx_init(&screen->buffer_objs.lock, mtx_plain);
    screen->buffer_objs.max_bytes = MIN2(ZINK_OBJ_CACHE_MAX_BYTES, get_video_mem(screen) / ZINK_OBJ_CACHE_MEM_DIV);

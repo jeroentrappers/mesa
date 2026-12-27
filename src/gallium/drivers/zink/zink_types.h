@@ -1536,6 +1536,7 @@ struct zink_screen {
    struct zink_batch_state *free_batch_states; //unused batch states
    struct zink_batch_state *last_free_batch_state; //for appending
    simple_mtx_t free_batch_states_lock;
+   simple_mtx_t program_prune_lock; /* zink_gfx_program::shaders of programs whose shaders are being freed */
    simple_mtx_t submit_lock;
 
    struct zink_struct_pool {
@@ -2080,7 +2081,7 @@ struct zink_context {
    struct hash_table program_cache[8];
    simple_mtx_t program_lock[8];
    uint32_t gfx_hash;
-   struct zink_gfx_program *curr_program;
+   struct zink_gfx_program *curr_program; /* holds a reference */
    struct set gfx_inputs;
    struct set gfx_outputs;
 

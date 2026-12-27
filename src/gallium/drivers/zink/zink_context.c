@@ -190,6 +190,8 @@ zink_context_destroy(struct pipe_context *pctx)
       simple_mtx_unlock((&ctx->mesh_lock[i]));
    }
 
+   zink_gfx_program_reference(screen, &ctx->curr_program, NULL);
+
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);
 
