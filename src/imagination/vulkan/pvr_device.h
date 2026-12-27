@@ -32,6 +32,7 @@
 #include "pdsc/pdsc.h"
 #include "pvr_bo.h"
 #include "pvr_common.h"
+#include "pvr_compile_cache.h"
 #include "pvr_macros.h"
 #include "pvr_pds.h"
 #include "pvr_spm.h"
@@ -89,6 +90,8 @@ struct pvr_device {
    struct pvr_compute_query_shader availability_shader;
    struct pvr_compute_query_shader reset_queries_shader;
    struct pvr_compute_query_shader copy_results_shader;
+
+   struct pvr_compile_cache compile_cache;
 
    struct pvr_suballocator suballoc_general;
    struct pvr_suballocator suballoc_pds;

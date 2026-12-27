@@ -126,6 +126,9 @@
    X(TXSLOD0, OFF, "size queries of texel fetches at level 0 (old)")                                                 \
    X(NOTG4OFFSPLIT, OFF, "textureGatherOffsets split after the A8 gather emulation")                                 \
    X(NOSINKBUF, OFF, "buffer loads are not sunk to their uses")                                                      \
+   X(NOPIPECACHE, OFF, "compiled pipelines are neither kept nor looked up (pvr_compile_cache.c)")                    \
+   X(PIPECACHEVERIFY, DEBUG, "a cached pipeline is compiled again and compared")                                     \
+   X(PIPECACHEDBG, DEBUG, "the compile cache's hits and misses at the end")                                          \
    X(NOLOADREMAT, OFF, "vertex programs do not load read-only values again in each block")                           \
    X(PACKDBG, DEBUG, "the uses of 64-bit packs left after the folds")                                                \
    X(SHMZERONOBAR, EXP, "the shared-memory zeroing loop without the barrier split")                                  \
@@ -321,6 +324,7 @@
    X(REFUSEABORT, TOOL, "an encoder refusal ends the process with its reason (shim triage)")                         \
    X(REFUSEPIPE, TOOL, "pipeline creation fails on a refusal (the Vulkan CTS runs)")                                 \
    X(RETRYROUNDS, TUNE, "retry with fewer registers only below n spill rounds (default 40)")                         \
+   X(RETRYWORK, TUNE, "no further retry past n million spill rounds x values (default 16)")                          \
    X(RETRYSTEP4, TUNE, "retry steps 4, 8 instead of 4, 6, 8")                                                        \
    X(SHDBG, DEBUG, "each stage's shared-register count")                                                             \
    X(UBOSHPAD, EXP, "pad the fragment UBO shared registers")                                                         \

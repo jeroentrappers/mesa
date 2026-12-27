@@ -882,6 +882,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       goto err_vk_device_finish;
    pvr_rt_pool_init(device); /* apple-g4p (2026-12-03): pooled render target datasets (pvr_rt_dataset.c) */
 
+   pvr_compile_cache_init(device);
+
    pvr_bo_suballocator_init(&device->suballoc_general,
                             device->heaps.general_heap,
                             device,
@@ -1063,6 +1065,7 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
    pvr_bo_suballocator_fini(&device->suballoc_general);
+   pvr_compile_cache_finish(device);
 
    pvr_bo_store_destroy(device);
 
@@ -1131,6 +1134,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
    pvr_bo_suballocator_fini(&device->suballoc_general);
+   pvr_compile_cache_finish(device);
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);

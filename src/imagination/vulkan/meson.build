@@ -130,6 +130,7 @@ pvr_files = files(
   'winsys/pvr_winsys.c',
   'winsys/pvr_winsys_helper.c',
   'pvr_bo.c',
+  'pvr_compile_cache.c',
   'pvr_csb.c',
   'pvr_descriptor_set.c',
   'pvr_device.c',
