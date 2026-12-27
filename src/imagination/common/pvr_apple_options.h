@@ -129,6 +129,7 @@
    X(NOPIPECACHE, OFF, "compiled pipelines are neither kept nor looked up (pvr_compile_cache.c)")                    \
    X(PIPECACHEVERIFY, DEBUG, "a cached pipeline is compiled again and compared")                                     \
    X(PIPECACHEDBG, DEBUG, "the compile cache's hits and misses at the end")                                          \
+   X(NOWG3DGUESS, OFF, "programs with the 3-D group ID are allocated to the end before the linear grid")               \
    X(NOLOADREMAT, OFF, "vertex programs do not load read-only values again in each block")                           \
    X(PACKDBG, DEBUG, "the uses of 64-bit packs left after the folds")                                                \
    X(SHMZERONOBAR, EXP, "the shared-memory zeroing loop without the barrier split")                                  \

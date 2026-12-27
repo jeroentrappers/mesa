@@ -1663,7 +1663,9 @@ static VkResult pvr_compute_pipeline_compile(
       goto err_free_build_context;
    }
 
+   pco_apple_wg3d_retry = !pco_apple_no_wg3d;
    pco_process_ir(pco_ctx, cs);
+   pco_apple_wg3d_retry = false;
    pco_encode_ir(pco_ctx, cs);
    /*
     * apple-g4p (2026-12-21): a program bank 1 refused (samples, threadgroup memory, atomics, barriers) was allocated

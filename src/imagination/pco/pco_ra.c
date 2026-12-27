@@ -439,6 +439,7 @@ static void setup_spill_base(pco_shader *shader,
  */
 __thread unsigned pco_apple_temp_cut;
 __thread uint64_t pco_apple_ra_work;
+__thread bool pco_apple_wg3d_retry;
 __thread bool pco_apple_no_b1;
 __thread bool pco_apple_cf_borrow;
 __thread unsigned pco_apple_vin_keep = PCO_APPLE_VIN_KEEP;
@@ -2643,7 +2644,21 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                  g4p_csbank1() && g4p_csb3homes() && !pco_apple_no_b1 &&
                                  ctx->spilled_temps > PCO_APPLE_B3HOMES_MAX && !(ctx->spill_rounds % 8) &&
                                  !g4p_opt(NOB1HOMECAP) && apple_live_homes_peak(func) > PCO_APPLE_B3HOMES_MAX;
-      if (apple_live_full || apple_b1_full ||
+      /*
+       * 2026-12-27: a compute program with the 3-D group ID that ends with homes in memory is refused by the encoder and
+       * compiled again with the linear grid (apple_wg3d_refused), after the whole allocation (precision_double
+       * normalize.compute.vec3: 475 rounds, then 476). One that spills this long with this many homes live is
+       * expected to: compiled again now. A wrong guess costs the 3-D grid, no more; small
+       * programs (opaque_type_indexing samplercubeshadow: 78 rounds, 0.3 s, fits) have nothing to save. G4P_NOWG3DGUESS=1: off.
+       */
+      const bool apple_wg3d_full = apple_homes(func, ctx) && func->parent_shader->stage == MESA_SHADER_COMPUTE &&
+                                   func->parent_shader->data.cs.apple_wg3d && pco_apple_wg3d_retry &&
+                                   !(g4p_csbank1() && !pco_apple_no_b1) && ctx->spill_rounds >= 64 && num_ssas > 10000 &&
+                                   !(ctx->spill_rounds % 16) && !g4p_opt(NOWG3DGUESS) &&
+                                   apple_live_homes_peak(func) >= 50;
+      if (apple_wg3d_full)
+         func->parent_shader->data.common.apple_wg3d_refused = true;
+      if (apple_wg3d_full || apple_live_full || apple_b1_full ||
           (pco_apple_spill_one && ctx->spill_rounds >= APPLE_SPILL1_ROUNDS) ||
           (func->parent_shader->ctx->apple_usc && g4p_opt(SPILLROUNDS) &&
            ctx->spill_rounds >= (unsigned)atoi(g4p_opt(SPILLROUNDS)))) {
@@ -2651,7 +2666,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                    ctx->spilled_temps);
          if (!pco_apple_refusal[0])
             snprintf(pco_apple_refusal, sizeof(pco_apple_refusal),
-                     apple_live_full ? "register allocation (more than 96 homes live)"
+                     apple_wg3d_full ? "register allocation (memory homes with the 3-D group ID)"
+                     : apple_live_full ? "register allocation (more than 96 homes live)"
                      : apple_b1_full   ? "register allocation (bank-1 homes past bank 3)"
                                        : "register allocation (spill rounds)");
          func->parent_shader->data.common.apple_stub = true;

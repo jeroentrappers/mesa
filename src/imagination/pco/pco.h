@@ -58,6 +58,7 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 /* apple-g4p: temporaries taken off the register-allocation limits (thread-local), for the encoder's retry */
 extern __thread unsigned pco_apple_temp_cut;
 extern __thread uint64_t pco_apple_ra_work; /* spill rounds x values of every allocation since it was cleared */
+extern __thread bool pco_apple_wg3d_retry; /* the caller compiles apple_wg3d_refused programs again */
 /* apple-g4p (2026-12-21): compute compiled for bank 3 only (bank 1 refused it: the bank-3 register budget) */
 extern __thread bool pco_apple_no_b1;
 extern __thread bool pco_apple_no_wg3d;
