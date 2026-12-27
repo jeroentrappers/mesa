@@ -580,6 +580,14 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    /* the address override's bits: W1 bit 15 (.tao) with the bias-level W3
     * 0x0998 (re/A8-GPU-MODEL.md P1) */
    const bool arrbits = tao;
+   /*
+    * the sample index of a multisample fetch: the same two bits in the vertex form, 05ad (2026-12-26, measured: each of
+    * the 4 samples read on its own; without them every index read one sample, KHR-GLES31 texture_storage_multisample
+    * verify_sample_masking_for_non_integer). The fragment form gave garbage in a vertex program. Not the vertex form
+    * with an address override (2D multisample arrays): its copied vector has no sample word [M]. G4P_NOMSVTX=1: old.
+    */
+   const bool sno = pco_instr_get_mod(instr, PCO_OP_MOD_SNO) &&
+                    (!vtx || (!tao && !g4p_opt(NOMSVTX)));
    EMIT(e,
         (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14),
         (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),
@@ -597,8 +605,7 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                     : xgrad            ? 0x01b8
                                        : 0x0188) |
                    (cube ? 0x0040 : 0) |
-                   (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx ? 0x0001
-                                                                     : 0) |
+                   (sno ? 0x0001 : 0) |
                    /*
                     * 2026-12-01: Apple's multisample read
                     * (`texture2d_ms.read`, iOS cap1130, confirmed in the
@@ -607,8 +614,7 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                     * 16). Default since 2026-12-02 (GLES3.1 multisample
                     * cases 19 -> 20 / 31, none lost);
                     */
-                   (pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !vtx ? 0x0004
-                                                                     : 0)),
+                   (sno ? 0x0004 : 0)),
         (uint16_t)(0x0100 | 2 * cr),
         vlod  ? 0x8000
         : vtx ? 0x801c

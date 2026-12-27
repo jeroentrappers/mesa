@@ -64,6 +64,9 @@ struct pvr_transfer_cmd_surface {
     */
    float apple_z;
    bool apple_z_set;
+   /* a linear 3D source (depth above is 1 for it): the level's slices and the bytes from one to the next (else 0) */
+   uint32_t apple_z_slices;
+   uint64_t apple_z_pitch;
 
    /* Stride in texels. */
    uint32_t stride;
@@ -188,6 +191,31 @@ struct pvr_apple_grid_patch {
    uint32_t *num_wgs; /* NULL: the program does not read it */
    const uint32_t *src;
    uint32_t max_groups; /* the workgroups the program's spill buffer holds (UINT32_MAX: it does not spill) */
+   /* 2026-12-27: an empty grid: KERNEL0 / 1 become a stream link to @next_va (0: not known, one group runs) */
+   uint32_t k01[2];
+   uint64_t next_va;
+};
+
+/*
+ * apple-g4p (2026-12-27): an indirect draw of a geometry pipeline (no tessellation), its parameters read before its
+ * pre-pass is submitted: @fn fills the vertex shader's poly_vertex_params and the GS's poly_geometry_params (@vp /
+ * @gp, CPU views) as poly_gs_setup_indirect would. The buffers are the draw's own when the parameters read at record
+ * time were enough (@own_vb / @own_ib), else from the tessellation heap (@heap, CPU view of its poly_heap). The grid
+ * and count patches copy from @vp / @gp.
+ */
+#define PVR_APPLE_GSIND_MAX_PC 18 /* the vertex and geometry dispatches, a draw per viewport */
+struct pvr_apple_gsind_fixup {
+   void (*fn)(const struct pvr_apple_gsind_fixup *f);
+   const uint32_t *src; /* VkDrawIndirectCommand / VkDrawIndexedIndirectCommand */
+   bool indexed;
+   void *vp, *gp, *heap;
+   uint64_t vs_outputs, ro_sink;
+   uint64_t own_vb, own_vb_B, own_ib, own_ib_B;
+   uint64_t index_base; /* the bound index buffer, @index_range indices of @index_size bytes */
+   uint32_t index_range, index_size;
+   uint32_t prim, shape, max_indices;
+   uint32_t *pc[PVR_APPLE_GSIND_MAX_PC]; /* the uploaded push constants (first vertex, base instance) */
+   uint32_t pc_count;
 };
 
 /*
@@ -247,6 +275,13 @@ struct pvr_apple_tessgs_fixup {
    uint32_t *counts; /* the count buffer (pvr_apple_poly_count_buffer), NULL: none; @max_counts input primitives */
    uint32_t count_words;
    uint64_t max_counts;
+   /*
+    * 2026-12-27: @heap (CPU view of the tessellation heap's poly_heap, NULL: the draw has buffers of its own): the TES
+    * outputs and the GS indices are allocated there, as large as this draw needs; @sink: where the one group of an
+    * empty grid writes
+    */
+   void *heap;
+   uint64_t sink;
 };
 
 /*
@@ -447,6 +482,8 @@ struct pvr_sub_cmd_compute {
    uint32_t *apple_last_kernel3;
    struct util_dynarray apple_grid_patches;
    struct util_dynarray apple_indirect_patches; /* struct pvr_apple_indirect_patch */
+   struct util_dynarray apple_gsind_fixups; /* struct pvr_apple_gsind_fixup, run before the grid patches */
+   uint64_t apple_last_pc; /* the push constants the last dispatch of the emulation reads */
    struct util_dynarray apple_tessgs_fixups; /* struct pvr_apple_tessgs_fixup, run before the grid patches */
    bool apple_tess; /* a pre-pass with tessellated draws: it allocates from the device's tessellation heap */
 };
@@ -847,6 +884,7 @@ struct pvr_cmd_buffer_state {
    bool apple_poly_dispatch;
    uint64_t apple_poly_spill, apple_poly_spill_B;
    uint64_t apple_tess_chunk_vb;
+   uint64_t apple_tessgs_own_B; /* bytes of the tessellation + GS draws' own buffers (PVR_APPLE_TESSGS_OWN_MAX) */
    /*
     * 2026-12-23: the emulation kernels' scratch memory, shared by every dispatch (they run one at a time and leave
     * nothing in it): its address and size
@@ -986,6 +1024,8 @@ pvr_get_descriptors_state(struct pvr_cmd_buffer *cmd_buffer,
 }
 
 #ifdef PVR_PER_ARCH
+
+void PVR_PER_ARCH(apple_split_store_all)(struct pvr_cmd_buffer *cmd_buffer);
 
 void PVR_PER_ARCH(apple_sec_clears_execute)(struct pvr_cmd_buffer *cmd_buffer,
                                             const struct pvr_cmd_buffer *sec_cmd_buffer);

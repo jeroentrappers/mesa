@@ -303,6 +303,20 @@ static uint32_t pvr_ctx_pixel_size(const struct pvr_renderpass_context *ctx, VkF
    return DIV_ROUND_UP(pvr_get_accum_format_bitsize(vk_format), 32U);
 }
 
+/*
+ * 2026-12-27: the registers (or tile buffer words) an allocated attachment holds: ctx->apple_pack8 is the subpass being
+ * placed, the attachment may be from an earlier one. A tile buffer never holds the packed word.
+ */
+static uint32_t pvr_resource_pixel_size(const struct pvr_renderpass_context *ctx,
+                                        VkFormat vk_format,
+                                        enum usc_mrt_resource_type type,
+                                        bool apple_packed)
+{
+   if (type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && apple_packed)
+      return 1;
+   return DIV_ROUND_UP(pvr_get_accum_format_bitsize(vk_format), 32U);
+}
+
 /** Copy information about allocated color storage. */
 static VkResult pvr_copy_alloc(struct pvr_renderpass_context *ctx,
                                struct pvr_renderpass_alloc *dst,
@@ -432,7 +446,8 @@ pvr_surface_setup_render_init(struct pvr_renderpass_context *ctx,
                               VkAttachmentLoadOp load_op,
                               bool *use_render_init)
 {
-   const uint32_t pixel_size = pvr_ctx_pixel_size(ctx, attachment->vk_format);
+   const uint32_t pixel_size =
+      pvr_resource_pixel_size(ctx, attachment->vk_format, resource->type, resource->apple_packed);
    struct pvr_renderpass_hwsetup_render *hw_render = ctx->hw_render;
    struct pvr_renderpass_storage_firstuse_buffer *buffer;
    uint32_t start;
@@ -629,7 +644,8 @@ pvr_mark_storage_allocated(struct pvr_renderpass_context *ctx,
                            struct pvr_renderpass_resource *resource)
 {
    /* Number of dwords to allocate for the attachment. */
-   const uint32_t pixel_size = pvr_ctx_pixel_size(ctx, attachment->vk_format);
+   const uint32_t pixel_size =
+      pvr_resource_pixel_size(ctx, attachment->vk_format, resource->type, resource->apple_packed);
 
    if (resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG) {
       /* Update the locations used in the pixel output registers. */
@@ -678,7 +694,7 @@ pvr_surface_alloc_color_storage(const struct pvr_device_info *dev_info,
                                 struct pvr_renderpass_resource *resource)
 {
    /* Number of dwords to allocate for the attachment. */
-   const uint32_t pixel_size = pvr_ctx_pixel_size(ctx, attachment->vk_format);
+   uint32_t pixel_size = pvr_ctx_pixel_size(ctx, attachment->vk_format);
    resource->apple_packed = false;
 
    /* Try allocating pixel output registers. */
@@ -695,6 +711,7 @@ pvr_surface_alloc_color_storage(const struct pvr_device_info *dev_info,
 
       /* Mark the attachment as using a tile buffer. */
       resource->type = USC_MRT_RESOURCE_TYPE_MEMORY;
+      pixel_size = pvr_resource_pixel_size(ctx, attachment->vk_format, resource->type, false);
 
       /* Try allocating from an existing tile buffer. */
       for (i = 0U; i < alloc->tile_buffers_count; i++) {
@@ -728,13 +745,16 @@ pvr_surface_alloc_color_storage(const struct pvr_device_info *dev_info,
 
 /** Free the storage allocated to an attachment. */
 static void
-pvr_free_buffer_storage(struct pvr_renderpass_alloc_buffer *buffer,
+pvr_free_buffer_storage(struct pvr_renderpass_context *ctx,
+                        struct pvr_renderpass_alloc_buffer *buffer,
                         struct pvr_render_int_attachment *int_attach,
                         uint32_t start)
 {
-   const uint32_t pixel_size = DIV_ROUND_UP(
-      pvr_get_accum_format_bitsize(int_attach->attachment->vk_format),
-      32U);
+   /* a packed attachment's one register: its neighbour's stays taken */
+   const uint32_t pixel_size = pvr_resource_pixel_size(ctx,
+                                                       int_attach->attachment->vk_format,
+                                                       int_attach->resource.type,
+                                                       int_attach->resource.apple_packed);
 
    BITSET_CLEAR_COUNT(buffer->allocs, start, pixel_size);
 }
@@ -751,7 +771,8 @@ pvr_free_surface_storage(struct pvr_renderpass_context *ctx,
 
    /* Mark the storage as free. */
    if (resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG) {
-      pvr_free_buffer_storage(&alloc->output_reg,
+      pvr_free_buffer_storage(ctx,
+                              &alloc->output_reg,
                               int_attach,
                               resource->reg.output_reg);
    } else {
@@ -761,7 +782,7 @@ pvr_free_surface_storage(struct pvr_renderpass_context *ctx,
 
       assert(resource->mem.tile_buffer < alloc->tile_buffers_count);
       tile_buffer = &alloc->tile_buffers[resource->mem.tile_buffer];
-      pvr_free_buffer_storage(tile_buffer, int_attach, resource->mem.offset_dw);
+      pvr_free_buffer_storage(ctx, tile_buffer, int_attach, resource->mem.offset_dw);
    }
 
    /* Mark that the attachment doesn't have allocated storage. */

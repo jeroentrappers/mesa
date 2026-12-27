@@ -142,7 +142,7 @@ static VkResult pvr_alloc_mrt(const struct pvr_device_info *dev_info,
    resource->apple_packed = false;
 
    /* apple-g4p (2026-11-28): a packed RGBA8 / BGRA8 target of an over-full multi-target render: one register */
-   const uint32_t pixel_size =
+   uint32_t pixel_size =
       apple_pack8 && pvr_apple_mrt_pack8_fmt(vk_format_to_pipe_format(format))
          ? 1
          : DIV_ROUND_UP(pvr_get_accum_format_bitsize(format), 32U);
@@ -160,6 +160,8 @@ static VkResult pvr_alloc_mrt(const struct pvr_device_info *dev_info,
          MAX2(alloc->output_regs_count, resource->reg.output_reg + pixel_size);
    } else {
       resource->type = USC_MRT_RESOURCE_TYPE_MEMORY;
+      /* 2026-12-27: a tile buffer never holds the packed word */
+      pixel_size = DIV_ROUND_UP(pvr_get_accum_format_bitsize(format), 32U);
 
       unsigned tib = 0;
       for (; tib < alloc->tile_buffers_count; tib++) {

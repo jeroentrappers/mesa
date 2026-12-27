@@ -446,8 +446,7 @@ static bool lower_pfo_store(nir_builder *b,
       }
       output = nir_f2u32(b, acc);
    } else if (state->fs->apple && location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + 4 &&
-              pvr_apple_mrt_pack8_fmt(apple_orig) &&
-              pvr_apple_mrt_pack8_slots(&state->fs->output_formats[FRAG_RESULT_DATA0])) {
+              (state->fs->output_packed & BITFIELD_BIT(location - FRAG_RESULT_DATA0))) {
       /*
        * 2026-11-28 (common/pvr_apple_mrt.h): a multi-target render over 4 registers: this RGBA8 / BGRA8 target packed
        * into one raw register, the bytes in memory order: round(saturate(c) * 255) << 8 i, by integer multiplies and
@@ -609,9 +608,11 @@ static bool lower_pfo_load(nir_builder *b,
        * here. Read as f16 pairs it took two registers, the second another target's (GLES3 draw_buffers_indexed
        * random.max_required_draw_buffers.12: RGBA8 with mask (0, 1, 1, 0), masked channels 0). G4P_NOPACK8LOAD=1: off.
        */
-      const bool apple_pack8 = state->fs->apple && location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + 4 &&
-                               !g4p_opt(NOPACK8LOAD) && pvr_apple_mrt_pack8_fmt(ofmt) &&
-                               pvr_apple_mrt_pack8_slots(&state->fs->output_formats[FRAG_RESULT_DATA0]);
+      const bool apple_pack8 =
+         state->fs->apple && !g4p_opt(NOPACK8LOAD) && ofmt != PIPE_FORMAT_NONE &&
+         (ia ? state->fs->ia_packed & BITFIELD_BIT(base)
+             : location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + 4 &&
+                  (state->fs->output_packed & BITFIELD_BIT(location - FRAG_RESULT_DATA0)));
       if (apple_pack8) {
          nir_def *w = packed_comps[0];
          nir_def *l[4] = { nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f),
@@ -1708,7 +1709,8 @@ clone_clip_cull_stores(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
 
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-   if (deref->deref_type != nir_deref_type_array)
+   if (deref->deref_type != nir_deref_type_array &&
+       deref->deref_type != nir_deref_type_var)
       return false;
 
    nir_variable *var = nir_deref_instr_get_variable(deref);
@@ -1717,6 +1719,27 @@ clone_clip_cull_stores(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
 
    b->cursor = nir_after_instr(&intr->instr);
+
+   /* A geometry shader's rasterization VS (vulkan/poly) stores whole vectors
+    * rather than the elements of a compact array.
+    */
+   if (deref->deref_type == nir_deref_type_var) {
+      nir_variable *clone_var = data;
+      const unsigned base =
+         (var->data.location - VARYING_SLOT_CLIP_DIST0) * 4 +
+         var->data.location_frac;
+
+      if (!glsl_type_is_vector_or_scalar(var->type))
+         return false;
+
+      u_foreach_bit (c, nir_intrinsic_write_mask(intr)) {
+         if (base + c < glsl_get_length(clone_var->type))
+            nir_store_array_var_imm(b, clone_var, base + c,
+                                    nir_channel(b, intr->src[1].ssa, c), 1);
+      }
+
+      return true;
+   }
 
    unsigned var_index = var->data.location - VARYING_SLOT_CLIP_DIST0;
    nir_def *index =

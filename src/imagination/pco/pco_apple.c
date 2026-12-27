@@ -1482,11 +1482,10 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
       unsigned need = apple_fs_pixout_read_regs(shader);
       if (e->fs_noout && !shader->is_internal) {
          const enum pipe_format *of = &shader->data.fs.output_formats[FRAG_RESULT_DATA0];
-         const bool pack8 = pvr_apple_mrt_pack8_slots(of);
          unsigned regs = 0;
          for (unsigned i = 0; i < 4; i++)
             if (of[i] != PIPE_FORMAT_NONE && !(shader->data.fs.output_tile_buffers & BITFIELD_BIT(i)))
-               regs += pack8 && pvr_apple_mrt_pack8_fmt(of[i]) ? 1 : pvr_apple_mrt_regs_pipe(of[i]);
+               regs += shader->data.fs.output_packed & BITFIELD_BIT(i) ? 1 : pvr_apple_mrt_regs_pipe(of[i]);
          need = MAX2(need, regs);
       }
       if (need > 2 && need <= pvr_apple_out_regs_max())
@@ -1519,17 +1518,13 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
    bool mrt2 = ntargets > 1;
    unsigned mrt_reg = 0;
    /* 2026-11-28: RGBA8 / BGRA8 targets packed into one register each when
-    * the f16 pairs do not fit (pco_nir_pvfio.c) */
-   enum pipe_format mrt_fl[4] = { PIPE_FORMAT_NONE };
-   for (unsigned i = 0; i < ntargets && i < 4; i++)
-      mrt_fl[i] = shader->data.fs.output_formats[FRAG_RESULT_DATA0 + i];
-   const bool mrt_pack8 = ntargets <= 4 &&
-                          pvr_apple_mrt_pack8(mrt_fl, ntargets);
+    * the f16 pairs do not fit (pco_fs_data::output_packed) */
+   const uint8_t packed = shader->data.fs.output_packed;
    for (unsigned i = FRAG_RESULT_DATA0;
         mrt2 && i < FRAG_RESULT_DATA0 + ntargets;
         i++) {
       const enum pipe_format f = shader->data.fs.output_formats[i];
-      const unsigned regs = mrt_pack8 && pvr_apple_mrt_pack8_fmt(f)
+      const unsigned regs = packed & BITFIELD_BIT(i - FRAG_RESULT_DATA0)
                                ? 1
                                : pvr_apple_mrt_regs_pipe(f);
       if (!regs || !shader->data.fs.outputs[i].count ||
@@ -1547,8 +1542,6 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
     * (bits 4..6 of its format word, pvr_g4p.c).
     */
    if (ntargets > 1 && !mrt2) {
-      const bool pack8 = pvr_apple_mrt_pack8_slots(
-         &shader->data.fs.output_formats[FRAG_RESULT_DATA0]);
       unsigned used = 0;
       mrt2 = true;
       for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_DATA0 + 4; i++) {
@@ -1557,7 +1550,7 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
              (shader->data.fs.output_tile_buffers &
               BITFIELD_BIT(i - FRAG_RESULT_DATA0)))
             continue;
-         const unsigned regs = pack8 && pvr_apple_mrt_pack8_fmt(f)
+         const unsigned regs = packed & BITFIELD_BIT(i - FRAG_RESULT_DATA0)
                                   ? 1
                                   : pvr_apple_mrt_regs_pipe(f);
          const unsigned start = shader->data.fs.outputs[i].start;

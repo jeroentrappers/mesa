@@ -350,6 +350,7 @@ struct pvr_winsys_render_submit_info {
          bool get_vis_results : 1;
          bool has_spm_scratch_buffer : 1;
          bool disable_pixel_merging : 1;
+         bool apple_long_job : 1; /* apple-g4p: the longest deadline (pvr_device::apple_long_code) */
       } flags;
 
       struct vk_sync *wait;

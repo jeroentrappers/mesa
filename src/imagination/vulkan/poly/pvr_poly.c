@@ -19,6 +19,7 @@
 #include "pco/pco.h"
 #include "poly/cl/libpoly.h"
 #include "poly/geometry.h"
+#include "poly/prim.h"
 #include "poly/tessellator.h"
 #include "poly/nir/poly_nir.h"
 #include "pvr_poly_cl.h"
@@ -551,6 +552,51 @@ static bool pvr_poly_add_base_instance(nir_builder *b, nir_intrinsic_instr *intr
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-27): an indirect element of a compact array (gl_ClipDistance[i], gl_TessLevelOuter[i]: four
+ * elements a slot). nir_lower_io turns the index into a slot offset at component 0, so element 1 was read from and
+ * written to the next slot (clipping.user_defined.*_dynamic_index.vert_tess*). Loads read every element (at most 8)
+ * and select, stores branch per element. Only the element index: nir_lower_indirect_derefs_to_if_else_trees expands
+ * the vertex index with it (32 x 8 cases).
+ */
+static bool pvr_poly_lower_compact_indirect(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   const bool store = intr->intrinsic == nir_intrinsic_store_deref;
+   if (!store && intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is_one_of(deref, nir_var_shader_in | nir_var_shader_out) ||
+       deref->deref_type != nir_deref_type_array || nir_src_is_const(deref->arr.index))
+      return false;
+
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || !var->data.compact || !glsl_type_is_scalar(deref->type))
+      return false;
+
+   nir_deref_instr *parent = nir_deref_instr_parent(deref);
+   nir_def *index = deref->arr.index.ssa;
+   const unsigned length = glsl_get_length(parent->type);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   if (store) {
+      for (unsigned i = 0; i < length; i++) {
+         nir_push_if(b, nir_ieq_imm(b, index, i));
+         nir_store_deref(b, nir_build_deref_array_imm(b, parent, i), intr->src[1].ssa, 1);
+         nir_pop_if(b, NULL);
+      }
+   } else {
+      nir_def *val = nir_load_deref(b, nir_build_deref_array_imm(b, parent, 0));
+      for (unsigned i = 1; i < length; i++) {
+         nir_def *elem = nir_load_deref(b, nir_build_deref_array_imm(b, parent, i));
+         val = nir_bcsel(b, nir_ieq_imm(b, index, i), elem, val);
+      }
+      nir_def_rewrite_uses(&intr->def, val);
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static void pvr_poly_lower_io(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -572,6 +618,7 @@ static void pvr_poly_lower_io(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, pvr_poly_lower_compact_indirect, nir_metadata_none, NULL);
 
    /*
     * apple-g4p (2026-12-02, M4): not the GS's inputs: poly reads them from memory at a computed address
@@ -1411,7 +1458,8 @@ static nir_variable *pvr_poly_rast_var(nir_shader *nir, struct pvr_poly_rast_var
 {
    for (unsigned i = 0; i < rv->n && loc != rv->prim_id_slot; i++) {
       const nir_variable *v = rv->gs_vars[i];
-      if (v->data.location != (int)loc || !glsl_type_is_vector_or_scalar(v->type) || v->data.compact)
+      if (v->data.location != (int)loc || !glsl_type_is_vector_or_scalar(v->type) || v->data.compact ||
+          glsl_type_is_64bit(v->type)) /* the stores are its 32-bit halves: poly_out */
          continue;
       if (comp < v->data.location_frac || comp >= v->data.location_frac + glsl_get_components(v->type))
          continue;
@@ -1453,7 +1501,8 @@ static bool pvr_poly_rast_comp_unused(const struct pvr_poly_rast_vars *rv, gl_va
       return false;
    for (unsigned i = 0; i < rv->n; i++) {
       const nir_variable *v = rv->gs_vars[i];
-      if (v->data.location != (int)loc || !glsl_type_is_vector_or_scalar(v->type) || v->data.compact)
+      if (v->data.location != (int)loc || !glsl_type_is_vector_or_scalar(v->type) || v->data.compact ||
+          glsl_type_is_64bit(v->type)) /* the stores are its 32-bit halves: poly_out */
          continue;
       if (comp >= v->data.location_frac && comp < v->data.location_frac + glsl_get_components(v->type))
          return false;
@@ -1766,8 +1815,17 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
       }
    }
 
-   if (state && state->ia && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY))
+   if (state && state->ia && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) {
       st.topology = vk_topology_to_mesa(state->ia->primitive_topology);
+      /*
+       * 2026-12-27: an indexed draw with primitive restart is drawn as a list (pvr_apple_poly_unroll_restart): the
+       * topology is the draw's then (geometry.*.primitive_id_in_restarted: the list was assembled as a line strip)
+       */
+      if ((state->ia->primitive_restart_enable ||
+           BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE)) &&
+          u_decomposed_prim((enum mesa_prim)st.topology) != (enum mesa_prim)st.topology)
+         st.topology = -1;
+   }
    if (state && state->rs && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX))
       st.provoking_last = state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
    /* after tessellation the GS's input is the tessellator's output primitive, not the draw's patch list */

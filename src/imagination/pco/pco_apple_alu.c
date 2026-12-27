@@ -1052,8 +1052,7 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       if (var == _s && _s == nxt)                                         \
          nxt++;                                                           \
       else if (var != _s && _s != nxt)                                    \
-         e->reload_taken &=                                               \
-            ~(1u << (e->cs && _s < 5 ? 16 + _s : _s - e->nvtx));          \
+         apple_reload_release(e, _s);                                     \
    } while (0)
    unsigned regx, regy, rega, regb;
    MOVC_TAKE(regx, rx, zx);

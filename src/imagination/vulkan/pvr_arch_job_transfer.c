@@ -6122,7 +6122,7 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
 static bool apple_texel_z_ok(const struct pvr_transfer_cmd_surface *surf)
 {
    return (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(3DSLICES)) ||
-          (surf->mem_layout == PVR_MEMLAYOUT_LINEAR && surf->apple_z_set);
+          (surf->mem_layout == PVR_MEMLAYOUT_LINEAR && surf->apple_z_set && surf->apple_z_slices > 1);
 }
 
 /*
@@ -6137,7 +6137,7 @@ static const uint8_t *apple_texel_z(const struct pvr_transfer_cmd_surface *surf,
    if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
       return p + apple_texel3(surf, x, y, (uint32_t)z) * slot;
    const int64_t dz = (int64_t)z - (int64_t)floorf(surf->apple_z);
-   return p + dz * (int64_t)surf->height * surf->stride * slot + apple_texel(surf, x, y) * slot;
+   return p + dz * (int64_t)surf->apple_z_pitch + apple_texel(surf, x, y) * slot;
 }
 
 /* G4P_XFERTIME: phase times of the current CPU transfer (ns) */
@@ -6202,7 +6202,8 @@ static const uint8_t *apple_stage_source(const struct pvr_transfer_cmd_surface *
    static __thread uint8_t *buf;
    static __thread uint64_t cap;
    const uint64_t n = apple_last_extent;
-   if (!p || !n || n > (64ull << 20) || (surf->depth > 1 && surf->mem_layout == PVR_MEMLAYOUT_LINEAR))
+   if (!p || !n || n > (64ull << 20) || (surf->depth > 1 && surf->mem_layout == PVR_MEMLAYOUT_LINEAR) ||
+       surf->apple_z_slices > 1)
       return p;
    if (n > cap) {
       uint8_t *nb = realloc(buf, n);
@@ -7036,7 +7037,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
     * range's midpoint for this destination slice (pvr_blit.c), so the two nearest slices are blended by its fraction
     * (CTS blit_image 3d *_linear: the slice at floor(z) alone failed).
     */
-   const int32_t sd = (int32_t)MAX2(src->surface.depth, 1);
+   const int32_t sd = (int32_t)MAX3(src->surface.depth, src->surface.apple_z_slices, 1);
    const bool lz = linear && sd > 1 && apple_texel_z_ok(&src->surface);
    const float gz = (src->surface.apple_z_set ? src->surface.apple_z : src->surface.z_position) - 0.5f;
    const int32_t iz = (int32_t)floorf(gz);

@@ -99,6 +99,14 @@ typedef struct _pco_fs_data {
    /** If outputs are to be placed in tile buffers. */
    uint8_t output_tile_buffers;
 
+   /*
+    * apple-g4p (2026-12-27): outputs / on-chip input attachments held as the packed raw word (one register), from the
+    * render's layout (usc_mrt_resource::apple_packed). Worked out from the formats of the subpass before: wrong when
+    * the layout is another subpass's.
+    */
+   uint8_t output_packed;
+   uint8_t ia_packed;
+
    /** Fragment output formats. */
    enum pipe_format output_formats[FRAG_RESULT_MAX];
 

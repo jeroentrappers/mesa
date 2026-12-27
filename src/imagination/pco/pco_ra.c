@@ -454,6 +454,13 @@ __thread bool pco_apple_no_border;
  */
 __thread bool pco_apple_vecspill_cs;
 
+/*
+ * apple-g4p (2026-12-27): vectors before scalars, for the compile after every other one was refused: a vertex program's
+ * vec4 inputs, passed through behind 2000 instructions of 64-bit division, held 16 registers to the end while hundreds
+ * of short scalars went to homes, which freed nothing (spirv_assembly.type.vec4.i64.rem_vert).
+ */
+__thread bool pco_apple_vec_first;
+
 /* apple-g4p: spilling to homes is on: r0..r2 are the reload registers (Rogue's memory spilling reserves five) */
 static inline bool apple_homes(const pco_func *func, const pco_ra_ctx *ctx)
 {
@@ -2316,6 +2323,19 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          return false;
       }
 
+      if (pco_apple_vec_first && apple_homes(func, ctx) && func->parent_shader->stage != MESA_SHADER_COMPUTE &&
+          !g4p_opt(NOVECSPILL)) {
+         if (!ctx->vspill_done)
+            ctx->vspill_done = _mesa_pointer_set_create(NULL);
+         const unsigned vi = apple_pick_vector(func, ctx, ra_graph, ra_regs, overrides, num_ssas);
+         if (vi != ~0u) {
+            ctx->spill_rounds++;
+            spill_vec_home(vi, func, ctx);
+            ralloc_free(ra_regs);
+            return false;
+         }
+      }
+
       unsigned *uses = rzalloc_array_size(ra_regs, sizeof(*uses), num_ssas);
       pco_foreach_instr_in_func (instr, func) {
          pco_foreach_instr_src_ssa (psrc, instr) {
@@ -2487,10 +2507,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * by the encoder ("home reuse failed"), and further spills only add homes: stop at the first round that gets
        * there (robustness2 ...unroll...sampled_image...frag: 159 rounds, 1911 homes, 78 s before the refusal).
        * G4P_NOLIVEHOMECAP=1: spill on.
+       * 2026-12-27: not in the last compile (vectors first) for 300 rounds: the encoder's reuse of homes takes programs
+       * this count does not (a home is live here from its first instruction to its last).
        */
       const bool apple_live_full = !apple_homes_full && apple_homes(func, ctx) &&
                                    func->parent_shader->stage != MESA_SHADER_COMPUTE &&
                                    ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !g4p_opt(NOLIVEHOMECAP) &&
+                                   !(pco_apple_vec_first && ctx->spill_rounds < 300) &&
                                    apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES;
       /*
        * 2026-12-23: a bank-1 compute program with more homes live at once than bank 3 holds is refused by the encoder

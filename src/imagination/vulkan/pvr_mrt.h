@@ -239,4 +239,9 @@ void PVR_PER_ARCH(mrt_load_op_state_cleanup)(const struct pvr_device *device,
 
 #endif /* PVR_PER_ARCH */
 
+/* apple-g4p: rogue/pvr_blit.c */
+unsigned pvr_apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_t out[4]);
+unsigned pvr_apple_loadop_clear_words(const struct pvr_load_op *load_op, uint32_t rt, VkClearColorValue v,
+                                      uint32_t out[4]);
+
 #endif /* PVR_MRT_H */

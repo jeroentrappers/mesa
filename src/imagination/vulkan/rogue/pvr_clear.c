@@ -276,7 +276,7 @@ pvr_device_init_clear_attachment_programs(struct pvr_device *device)
          for (unsigned uses_tile_buffer = 0; uses_tile_buffer <= 1;
               ++uses_tile_buffer) {
             /* apple-g4p (2026-12-20): output registers up to 8 (pvr_usc.h); G4P_NOCLEAROUT8=1: 4 (old) */
-            const unsigned lim = device->ws->features.apple_usc && !uses_tile_buffer && !g4p_opt(NOCLEAROUT8) ? 8 : 4;
+            const unsigned lim = device->ws->features.apple_usc && !g4p_opt(NOCLEAROUT8) ? 8 : 4;
             if (dword_count + offset > lim)
                continue;
 

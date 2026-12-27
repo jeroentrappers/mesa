@@ -1292,6 +1292,14 @@ void pco_print_shader(pco_shader *shader, FILE *fp, const char *when)
 
    _pco_print_shader_info(&state, shader);
 
+   /* the constants behind sc192.. (apple_imm_stash), as bits */
+   if (shader->apple_nimm) {
+      fputs("apple_imm:", fp);
+      for (unsigned i = 0; i < shader->apple_nimm; ++i)
+         fprintf(fp, " 0x%08x", shader->apple_imm[i]);
+      fputs("\n", fp);
+   }
+
    pco_foreach_func_in_shader (func, shader) {
       pco_print_func(&state, func);
    }

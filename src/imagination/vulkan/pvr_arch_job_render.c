@@ -1327,6 +1327,13 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
                          pvr_apple_out_reg_flags(job->pbe_out_reg[k]) |
                          ((uint32_t)job->pbe_formatn[k - 1] & 0xffffffU) << 8;
       }
+      /* 2026-12-27: {"G4P" | 7, the packed targets' mask, 0, 0} */
+      if (job->pbe_packed && (uint8_t *)(stream_ptr + 4) <= state->fw_stream + ARRAY_SIZE(state->fw_stream)) {
+         *stream_ptr++ = 0x47345000U | 7U;
+         *stream_ptr++ = job->pbe_packed;
+         *stream_ptr++ = 0;
+         *stream_ptr++ = 0;
+      }
    }
 
    state->fw_stream_len = (uint8_t *)stream_ptr - (uint8_t *)state->fw_stream;
@@ -1402,6 +1409,7 @@ pvr_render_job_ws_fragment_state_init(struct pvr_render_ctx *ctx,
 
    state->wait = wait;
    pvr_frag_state_flags_init(job, &state->flags);
+   state->flags.apple_long_job = p_atomic_read(&ctx->device->apple_long_code);
 }
 
 /**

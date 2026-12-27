@@ -562,6 +562,24 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    return true;
 }
 
+static bool apple_div64_filter(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu((nir_instr *)instr);
+   switch (alu->op) {
+   case nir_op_idiv:
+   case nir_op_udiv:
+   case nir_op_imod:
+   case nir_op_umod:
+   case nir_op_irem:
+      return alu->def.bit_size == 64;
+   default:
+      return false;
+   }
+}
+
 /* apple-g4p (2026-12-06): a pass, named on stderr when it still makes progress near the loop cap */
 #define APPLE_OPT_PASS(...)                                                                                            \
    do {                                                                                                                \
@@ -625,6 +643,13 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       if (pco_lower_fp64_hook)
          APPLE_OPT_PASS(pco_lower_fp64_hook);
 
+      /*
+       * apple-g4p (2026-12-27): 64-bit divisions one component at a time: nir_lower_int64 runs the 64 steps of every
+       * component side by side, all their values live at once (spirv_assembly.type.vec4.i64.rem_vert: past the 96
+       * registers above r31).
+       */
+      if (!g4p_opt(NODIV64SPLIT))
+         APPLE_OPT_PASS(nir_lower_alu_to_scalar, apple_div64_filter, NULL);
       APPLE_OPT_PASS(nir_lower_int64);
       APPLE_OPT_PASS(nir_shader_alu_pass, apple_lower_f16_conv, nir_metadata_control_flow, NULL);
 

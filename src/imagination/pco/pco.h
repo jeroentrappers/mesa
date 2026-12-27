@@ -65,6 +65,7 @@ extern __thread bool pco_apple_cf_borrow;
 
 /* apple-g4p: the vertex inputs kept below r32 (PCO_APPLE_VIN_KEEP; the pipeline's last retry of a vertex program: 0) */
 extern __thread unsigned pco_apple_vin_keep;
+extern __thread bool pco_apple_vec_first; /* spill vectors before scalars (pco_ra.c) */
 /*
  * apple-g4p (2026-12-18): a compute program compiled again to fit the register budget of Apple's workgroup barrier
  * (pco_apple.c): fewer RA temporaries, every spill in memory, the spill address below r32

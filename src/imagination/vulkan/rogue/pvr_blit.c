@@ -546,6 +546,11 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                   src_z_base + src_info.depthPitch * (uint64_t)(uint32_t)floorf(MAX2(src_z, 0.0f));
                src_surface.apple_z = MAX2(src_z, 0.0f);
                src_surface.apple_z_set = true;
+               /* 2026-12-27: without them no blend between slices (CTS blit_image 3d r16g16b16_sfloat, *_stripes_z) */
+               if (src->vk.image_type == VK_IMAGE_TYPE_3D) {
+                  src_surface.apple_z_slices = u_minify(src->vk.extent.depth, region->srcSubresource.mipLevel);
+                  src_surface.apple_z_pitch = src_info.depthPitch;
+               }
             }
 
             /* TODO: See if we can allocate all the transfer cmds in one go. */
@@ -2109,7 +2114,7 @@ pvr_clear_needs_rt_id_output(struct pvr_device_info *dev_info,
  * in that form (Mesa's accumulation packing put R8's 0xff where an f16 is read: the clear came out 0). Returns the
  * output registers (one for one / two channels, two for more), 0 when the format keeps Mesa's packing.
  */
-static unsigned apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_t out[4])
+unsigned pvr_apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_t out[4])
 {
    if (!pvr_apple_f16_outputs)
       return 0;
@@ -2154,6 +2159,31 @@ static unsigned apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_
    for (unsigned r = 0; r < regs; r++)
       out[r] = _mesa_float_to_half(ch[2 * r]) | (uint32_t)_mesa_float_to_half(ch[2 * r + 1]) << 16;
    return regs;
+}
+
+/*
+ * apple-g4p (2026-12-27): the constants of a load op's clear, for a program that runs itself (some targets loaded, or a
+ * later subpass's, drawn): in the target's register form, as the fragment programs write it. Returns the words, 0:
+ * Mesa's packing (the format's own form already, or a render that loads nothing: the winsys's background program
+ * converts it). Before, an RGBA8 target cleared next to loaded ones got its 8-bit word where the f16 pair is read
+ * (suballocation.attachment_allocation.grow_shrink.18, .61, roll.3).
+ */
+unsigned pvr_apple_loadop_clear_words(const struct pvr_load_op *load_op, uint32_t rt, VkClearColorValue v,
+                                      uint32_t out[4])
+{
+   if (!pvr_apple_f16_outputs || g4p_opt(NOLOADCLRF16) || !load_op->clears_loads_state.mrt_setup ||
+       (load_op->is_hw_object && !load_op->clears_loads_state.rt_load_mask))
+      return 0;
+   const struct usc_mrt_resource *r = &load_op->clears_loads_state.mrt_setup->mrt_resources[rt];
+   const VkFormat format = load_op->clears_loads_state.dest_vk_format[rt];
+   if (r->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && r->apple_packed) {
+      uint32_t w = 0;
+      util_format_pack_rgba(vk_format_to_pipe_format(format), &w, v.float32, 1);
+      memset(out, 0, 4 * sizeof(uint32_t));
+      out[0] = w;
+      return 1;
+   }
+   return pvr_apple_f16_clear_color(format, v, out);
 }
 
 static VkResult pvr_clear_color_attachment_static_create_consts_buffer(
@@ -2239,7 +2269,7 @@ static VkResult pvr_clear_color_attachment_static(
       DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
    {
       uint32_t tmp[4];
-      const unsigned ar = apple_f16_clear_color(format, (VkClearColorValue){ 0 }, tmp);
+      const unsigned ar = pvr_apple_f16_clear_color(format, (VkClearColorValue){ 0 }, tmp);
       if (ar)
          out_reg_count = ar;
       /* 2026-12-02: a packed target of a pack8 render: its raw word, one register (the caller packs it) */
@@ -2303,7 +2333,7 @@ static VkResult pvr_clear_color_attachment_static(
 
    /* apple-g4p (2026-12-26): the program stores the other targets back, each sample's own value (pvr_usc.c) */
    bool per_sample = false;
-   if (device->ws->features.apple_usc && !uses_tile_buffer && !g4p_opt(NOCLEARKEEP)) {
+   if (device->ws->features.apple_usc && !g4p_opt(NOCLEARKEEP)) {
       const struct pvr_renderpass_hwsetup_render *hw_render =
          pvr_arch_pass_info_get_hw_render(&cmd_buffer->state.render_pass_info,
                                           cmd_buffer->state.current_sub_cmd->gfx.hw_render_idx);
@@ -2756,7 +2786,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          pvr_get_hw_clear_color(format,
                                 attachment->clearValue.color,
                                 packed_clear_color);
-         apple_f16_clear_color(format, attachment->clearValue.color, packed_clear_color);
+         pvr_apple_f16_clear_color(format, attachment->clearValue.color, packed_clear_color);
          /*
           * apple-g4p (2026-12-02): a packed target of a pack8 render (usc_mrt_resource::apple_packed): the format's
           * packed word in one register, as the shaders write it (renderpasses unused_clear_attachments with four
@@ -3230,6 +3260,7 @@ bool pvr_apple_split_rendering(struct pvr_cmd_buffer *cmd_buffer)
    if (info.pStencilAttachment)
       info.pStencilAttachment = &stencil;
 
+   pvr_rogue_apple_split_store_all(cmd_buffer);
    pvr_rogue_CmdEndRendering(commandBuffer);
    apple_split_barrier(commandBuffer);
    pvr_rogue_CmdBeginRendering(commandBuffer, &info);
@@ -3264,6 +3295,7 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
    if (info.pStencilAttachment)
       info.pStencilAttachment = &stencil;
 
+   pvr_rogue_apple_split_store_all(cmd_buffer);
    pvr_rogue_CmdEndRendering(commandBuffer);
    apple_split_barrier(commandBuffer);
 

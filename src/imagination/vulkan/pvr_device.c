@@ -928,6 +928,13 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
    map = pvr_bo_suballoc_get_map_addr(suballoc_bo);
    memcpy(map, code, code_size);
 
+   /*
+    * apple-g4p (2026-12-27): 64-bit divisions of vectors make programs of 450 KB and more, correct but slower than the
+    * default deadlines (spirv_assembly.type.vec3 / vec4.i64.div_geom: "compute job did not finish")
+    */
+   if (code_size > PVR_APPLE_LONG_CODE)
+      p_atomic_set(&device->apple_long_code, true);
+
    *pvr_bo_out = suballoc_bo;
 
    return VK_SUCCESS;

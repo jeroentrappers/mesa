@@ -44,8 +44,13 @@
    X(NOLIVEHOMECAP, OFF, "vertex / fragment: keep spilling past 96 live homes")                                      \
    X(NODISCNAN, OFF, "a program that discards and writes depth: NaN as the discarded depth (off: refused)")          \
    X(NOIMGROBUST, OFF, "robustImageAccess is not offered (old)")                                                     \
+   X(NOLOADCLRF16, OFF, "a load program's clear constants stay in Mesa's packing (old)")                             \
    X(NOLOADKEEP, OFF, "a subpass load program does not keep the outputs it does not write (old)")                    \
    X(NOPASSSPLIT, OFF, "a render pass is not split where its depth / stencil becomes an input attachment (old)")     \
+   X(NOMRT1, OFF, "one stored target of several outputs: always the one-target end of tile, register 0 (old)")        \
+   X(BARRIERSPLIT, OFF, "a barrier inside a render may end it (old)")                                               \
+   X(NOEMPTYGRID, OFF, "a patched dispatch with an empty grid runs one group (old)")                                \
+   X(NOTBCLEAR, OFF, "tile buffer clears: the Rogue tiled store program, refused by the encoder (old)")               \
    X(NOTILEREGS, OFF, "the tile is sized for the stored targets only, not every output register (old)")              \
    X(NOREMAT, OFF, "spilled constants go to homes instead of being made again before each use")                      \
    X(NOVECSPILL, OFF, "no vector spilling")                                                                          \
@@ -78,6 +83,7 @@
    X(GATHERBORDERALL, EXP, "the border-aware gather in every shader")                                                \
    X(GPUXFER_NULLGUARD, DEBUG, "null-descriptor guards in the transfer programs too")                                \
    X(MEMVEC16, TUNE, "memory accesses of up to 16 words instead of 4")                                               \
+   X(NOMSVTX, OFF, "vertex multisample fetches ignore the sample index (old)")                                       \
    X(MSPERM, EXP, "the 4x surface's sample order to try (hex)")                                                      \
    X(NOIAPACKED16, OFF, "16-bit packed input attachments are not loaded packed")                                     \
    X(NOPACK8LOAD, OFF, "a pack8 target read back (blending, colour masks) as f16 pairs (old)")                       \
@@ -258,6 +264,8 @@
    X(NODEPTHFCONST, OFF, "a constant gl_FragDepth is refused")                                                       \
    X(NOHOMEREUSE, OFF, "no home register reuse by lifetime")                                                         \
    X(NOMEMHOMES, OFF, "no memory homes: compute programs past the home registers are refused")                       \
+   X(NODIV64SPLIT, OFF, "64-bit vector divisions not split by component")                                                 \
+   X(NOVECFIRST, OFF, "no compile with vectors spilled before scalars")                                                   \
    X(NODESCREMAT, OFF, "refused graphics programs: no last retry with descriptor words moved again at each use")          \
    X(NOMEMRETRY, OFF, "compute programs past r127 by a borrowed register: refused, not encoded again with memory homes")   \
    X(PCKDELAY, EXP, "delay the pack's conversion")                                                                   \
@@ -381,6 +389,7 @@
    X(TESPASSALL, TOOL, "the pass-through geometry stage behind every tessellation stage")                            \
    X(TESSBATCH, TUNE, "tessellate in batches of n")                                                                  \
    X(TESSDUMP, DEBUG, "a tessellation draw's heap and blob as files in DIR")                                         \
+   X(TESSGSOWNMB, EXP, "MB of own buffers for tessellation + GS draws before the heap")                              \
    X(TESSHEAPMB, TUNE, "the tessellation heap size in MB")                                                           \
    X(TESSSKIP, DEBUG, "tessellation passes to skip (bit mask)")                                                      \
    X(TEX3DPROBE, TOOL, "3D-twiddle probe: each texel its own memory index")                                          \

@@ -69,19 +69,4 @@ static inline bool pvr_apple_mrt_pack8(const enum pipe_format *f, unsigned n)
    return wide > pvr_apple_out_regs_max() && packed <= pvr_apple_out_regs_max();
 }
 
-/*
- * the pack8 decision of a fragment shader from its four colour slots' formats (pco_nir_pvfio.c, pco_apple.c): the
- * formatted slots from the first; with gaps allowed, every formatted slot (the render setup's compacted list).
- */
-static inline bool pvr_apple_mrt_pack8_slots(const enum pipe_format *slot_fmt)
-{
-   enum pipe_format fl[4];
-   unsigned nf = 0;
-   for (unsigned i = 0; i < 4; i++) {
-      if (slot_fmt[i] != PIPE_FORMAT_NONE)
-         fl[nf++] = slot_fmt[i];
-   }
-   return pvr_apple_mrt_pack8(fl, nf);
-}
-
 #endif

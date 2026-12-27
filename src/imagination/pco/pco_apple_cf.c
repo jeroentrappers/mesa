@@ -445,10 +445,7 @@ static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
          for (unsigned r = APPLE_MAX_REG - 1; r >= 1; r--) {
             bool skip = false;
             for (unsigned q = r; q <= r + 1 && !skip; q++)
-               skip =
-                  q == c || (e->fs_mask && q == e->fs_mask) ||
-                  (e->pos_reg && (q == e->pos_reg || q == e->pos_reg + 1)) ||
-                  (e->cov_reg && (q == e->cov_reg || q == e->cov_reg + 1));
+               skip = q == c || apple_reg_kept(e, q);
             if (skip)
                continue;
             const unsigned h = apple_high_scratch(e) + 1;

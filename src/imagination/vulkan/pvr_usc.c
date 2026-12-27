@@ -26,6 +26,7 @@
 #include "pvr_hw_pass.h"
 #include "pvr_pass.h"
 #include "pvr_sampler.h"
+#include "pvr_mrt.h"
 #include "pvr_usc.h"
 #include "common/pvr_apple_options.h"
 #include "compiler/nir/nir_serialize.h"
@@ -1354,12 +1355,13 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
       uint32_t format, type, intermediate_size, apple_packed, word[2];
    };
    struct {
-      uint32_t gen, clear_mask, load_mask, view_3d_mask, rta_load_clear, msaa_mask, keep;
+      uint32_t gen, hw_object, clear_mask, load_mask, view_3d_mask, rta_load_clear, msaa_mask, keep;
       int32_t depth_idx;
       struct usc_front_rt rt[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS], depth;
    } in;
    memset(&in, 0, sizeof(in));
-   in.gen = 3;
+   in.gen = 4;
+   in.hw_object = load_op->is_hw_object;
    in.keep = apple_loadop_keep(load_op);
    in.clear_mask = load_op->clears_loads_state.rt_clear_mask;
    in.load_mask = load_op->clears_loads_state.rt_load_mask;
@@ -1437,8 +1439,14 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
                       sizeof(uint32_t));
       /*
        * apple-g4p: loads write f16 pairs, two output registers (9.60); clears keep Mesa's packed constants, which
-       * the winsys's own background program reads
+       * the winsys's own background program reads, unless this program runs itself (pvr_apple_loadop_clear_words())
        */
+      if (is_clear) {
+         uint32_t tmp[4];
+         const unsigned words = pvr_apple_loadop_clear_words(load_op, rt_idx, (VkClearColorValue){ 0 }, tmp);
+         if (words)
+            accum_size_dwords = words;
+      }
       if (pvr_apple_f16_outputs && !is_clear && !vk_format_is_int(vk_format) && !vk_format_is_uint(vk_format))
          accum_size_dwords = MAX2(accum_size_dwords, 2);
       /* 2026-12-02: a packed target of a pack8 render (usc_mrt_resource::apple_packed): one raw word */
@@ -1846,9 +1854,44 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
       props->offset);
 
    /* apple-g4p (2026-12-20): output registers up to 8 (rogue/pvr_clear.c) */
-   assert(props->dword_count + props->offset <= (props->uses_tile_buffer ? 4 : 8));
+   assert(props->dword_count + props->offset <= 8);
 
-   if (props->uses_tile_buffer) {
+   if (props->uses_tile_buffer && pvr_apple_f16_outputs && !g4p_opt(NOTBCLEAR)) {
+      /*
+       * apple-g4p (2026-12-27): tile buffers are plain memory on the A8, written as a draw's program writes them
+       * (pco_trans_nir.c). The tiled store below was refused: its stand-in cleared nothing and emitted two registers
+       * of garbage over the target in output register 0 (suballocation.attachment_allocation.grow_shrink.61). The
+       * dummy keeps the tile's registers.
+       */
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
+         .start = 0,
+         .count = props->dword_count,
+         .offset = props->offset,
+      };
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R32G32B32A32_UINT;
+      data.fs.output_tile_buffers = BITFIELD_BIT(0);
+      data.fs.num_tile_buffers = 1;
+      data.fs.tile_buffers = (pco_range){
+         .start = PVR_CLEAR_ATTACH_DATA_TILE_ADDR_LO,
+         .count = 2,
+         .stride = 2,
+      };
+      nir_create_variable_with_location(b.shader, nir_var_shader_out, FRAG_RESULT_DATA0, glsl_uvec4_type());
+      for (unsigned u = 0; u < props->dword_count; ++u) {
+         nir_def *data_u = nir_load_preamble(&b, 1, 32, .base = PVR_CLEAR_ATTACH_DATA_DWORD0 + u);
+         nir_store_output(&b,
+                          data_u,
+                          nir_imm_int(&b, 0),
+                          .base = 0,
+                          .component = u,
+                          .src_type = nir_type_invalid | 32,
+                          .write_mask = 1,
+                          .io_semantics.location = FRAG_RESULT_DATA0,
+                          .io_semantics.num_slots = 1);
+      }
+
+      nir_dummy_load_store_pco(&b);
+   } else if (props->uses_tile_buffer) {
       nir_def *valid_mask = nir_load_savmsk_vm_pco(&b);
 
       nir_def *tile_addr_lo =

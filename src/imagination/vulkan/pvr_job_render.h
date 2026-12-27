@@ -167,6 +167,7 @@ struct pvr_render_job {
    bool pbe_widen[3];
    /* apple-g4p (2026-12-02): every emit's first output register in the render's layout, ~0: none (flags bits 5..7) */
    uint32_t pbe_out_reg[4];
+   uint32_t pbe_packed; /* apple-g4p: bit per target: the shader's packed raw word (usc_mrt_resource::apple_packed) */
    /* apple-g4p: a render-pass load (the load op's USC program and shared count, for the winsys's background) */
    uint64_t apple_load_usc;
    uint32_t apple_load_shareds;

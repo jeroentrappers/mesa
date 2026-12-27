@@ -569,7 +569,7 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    VkResult result;
 
    /* the patches below read what earlier jobs wrote and rewrite words the GPU reads: no render in flight */
-   if ((sub_cmd->apple_tessgs_fixups.size || sub_cmd->apple_grid_patches.size ||
+   if ((sub_cmd->apple_tessgs_fixups.size || sub_cmd->apple_gsind_fixups.size || sub_cmd->apple_grid_patches.size ||
         sub_cmd->apple_indirect_patches.size) &&
        device->ws->ops->apple_drain)
       device->ws->ops->apple_drain(device->ws);
@@ -580,7 +580,18 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
     */
    util_dynarray_foreach (&sub_cmd->apple_tessgs_fixups, struct pvr_apple_tessgs_fixup, f)
       f->fn(f);
+   util_dynarray_foreach (&sub_cmd->apple_gsind_fixups, struct pvr_apple_gsind_fixup, f)
+      f->fn(f);
    util_dynarray_foreach (&sub_cmd->apple_grid_patches, struct pvr_apple_grid_patch, gp) {
+      /* 2026-12-27: an empty grid runs nothing (one group of it ran the GS's stores and atomics) */
+      if (gp->next_va) {
+         uint32_t *k = gp->kernel3 - 3;
+         const bool empty = !gp->src[0] || !gp->src[1] || !gp->src[2];
+         k[0] = empty ? 1u << 30 | (uint32_t)(gp->next_va >> 32 & 0xff) : gp->k01[0]; /* STREAM_LINK0 */
+         k[1] = empty ? (uint32_t)gp->next_va & ~3u : gp->k01[1];                      /* STREAM_LINK1 */
+         if (empty)
+            continue;
+      }
       const volatile uint32_t *src = gp->src;
       const uint32_t x = src[0], y = MAX2(src[1], 1u), z = MAX2(src[2], 1u);
       const uint64_t groups = MAX2((uint64_t)x * y * z, 1u);

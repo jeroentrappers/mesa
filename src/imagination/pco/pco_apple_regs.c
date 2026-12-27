@@ -236,6 +236,17 @@ static unsigned borrow_max(struct apple_enc *e)
    return e->cs || g4p_opt(BORROW4) ? 4 : 6;
 }
 
+/*
+ * registers the encoder keeps for the whole program: the pixel position, the fragment mask, the stores' coverage pair.
+ * 2026-12-27: the coverage pair was missing in both functions below: a fragment store that borrowed it for its address
+ * lost the high word to the store's own guard and wrote to a wild address (spirv_assembly.type.vec2.i64.div_frag).
+ */
+bool apple_reg_kept(const struct apple_enc *e, unsigned r)
+{
+   return (e->pos_reg && (r == e->pos_reg || r == e->pos_reg + 1)) || (e->fs_mask && r == e->fs_mask) ||
+          (e->cov_reg && (r == e->cov_reg || r == e->cov_reg + 1));
+}
+
 unsigned apple_borrow_scratch(struct apple_enc *e)
 {
    /*
@@ -250,9 +261,7 @@ unsigned apple_borrow_scratch(struct apple_enc *e)
    for (unsigned r = APPLE_MAX_REG + 1; r-- > 0;) {
       /* 2026-11-28: nor a scratch register this group already has (r >=
        * grp_scratch, below nscratch) */
-      bool skip = group_uses_reg(e, e->cur_igrp, r) ||
-                  (e->pos_reg && (r == e->pos_reg || r == e->pos_reg + 1)) ||
-                  (e->fs_mask && r == e->fs_mask) ||
+      bool skip = group_uses_reg(e, e->cur_igrp, r) || apple_reg_kept(e, r) ||
                   (r >= grp_lo(e) && r < e->nscratch) ||
                   (e->cs && r < 5) || /* compute: r0..r4 are the stores' /
                                          reload scratch */
@@ -307,9 +316,7 @@ unsigned apple_scratch_pair(struct apple_enc *e)
    for (unsigned r = APPLE_MAX_REG; r-- > 0;) {
       bool skip = false;
       for (unsigned q = r; q <= r + 1 && !skip; q++) {
-         skip = group_uses_reg(e, e->cur_igrp, q) ||
-                (e->pos_reg && (q == e->pos_reg || q == e->pos_reg + 1)) ||
-                (e->fs_mask && q == e->fs_mask) ||
+         skip = group_uses_reg(e, e->cur_igrp, q) || apple_reg_kept(e, q) ||
                 (q >= grp_lo(e) && q < e->nscratch) || (e->cs && q < 5) ||
                 /* 2026-12-01: as apple_borrow_scratch */
                 (!e->cs && q >= e->grp_scratch);
@@ -422,6 +429,23 @@ unsigned apple_reload_scratch(struct apple_enc *e)
       }
    }
    return apple_borrow_scratch(e);
+}
+
+/*
+ * a register of apple_reload_scratch() not needed after all. A borrowed one (apple_borrow_scratch) has no bit and stays
+ * borrowed until the group's end. 2026-12-26: it cleared bit r - nvtx, another register's: with 10 inputs r30 freed r4
+ * (bit 20), handed out twice, and the integer compare of the group was 0 < 0 (KHR-GLES31
+ * geometry_shader.rendering.points_input_*: every vertex after the first got the second one's colour).
+ */
+void apple_reload_release(struct apple_enc *e, unsigned r)
+{
+   for (unsigned b = 0; b < e->borrow_n; b++)
+      if (e->borrow_reg[b] == r)
+         return;
+   if (e->cs && r < 5)
+      e->reload_taken &= ~(1u << (16 + r));
+   else if (r >= e->nvtx && r < e->nvtx + 3)
+      e->reload_taken &= ~(1u << (r - e->nvtx));
 }
 
 unsigned apple_src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)

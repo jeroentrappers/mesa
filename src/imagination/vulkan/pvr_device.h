@@ -201,6 +201,11 @@ struct pvr_device {
     */
    simple_mtx_t apple_poly_kernel_mtx;
    /*
+    * a program past PVR_APPLE_LONG_CODE was uploaded (pvr_gpu_upload_usc, never cleared): the jobs get the kernel's
+    * longest deadline, 10 s for 1 s (compute) / 2 s (render)
+    */
+   bool apple_long_code;
+   /*
     * apple-g4p (2026-12-25): the tessellation heap every tessellated draw allocates from on the GPU, one per device,
     * made by the first such draw (@apple_tess_mtx): a poly_heap at its end (@apple_tess_heap_B bytes in). It is
     * emptied before each render's pre-pass; a command buffer with tessellated draws holds @apple_tess_submit_mtx
@@ -278,6 +283,8 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
                             uint32_t code_alignment,
                             uint64_t min_alignment,
                             struct pvr_pds_upload *const pds_upload_out);
+#define PVR_APPLE_LONG_CODE (64u * 1024u) /* bytes */
+
 VkResult pvr_gpu_upload_usc(struct pvr_device *device,
                             const void *code,
                             size_t code_size,

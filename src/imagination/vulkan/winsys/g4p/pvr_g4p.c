@@ -1450,13 +1450,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    /* 9.69: the second colour target (Mesa's second tail record; used with G4P_MRT=1, still experimental) */
    uint32_t pbe_staten[3][2] = { { 0 } }, pbe_flagsn[3] = { 0 };
    unsigned nextra = 0;
+   uint32_t pbe_packed = 0; /* 2026-12-27: bit per target: one register, the shader's packed raw word */
    uint64_t load_usc = 0;
    bool have_state = false;
    {
       const uint32_t *f = (const uint32_t *)info->fragment.fw_stream;
       const unsigned n = info->fragment.fw_stream_len / 4;
       /* Mesa may append quirk extension words after it: look in the last few words */
-      for (unsigned i = n >= 32 ? n - 32 : 0; i + 4 <= n && !have_state; i++)
+      for (unsigned i = n >= 40 ? n - 40 : 0; i + 4 <= n && !have_state; i++)
          if (f[i] == (0x47345000U | 3U)) {
             pbe_state[0] = f[i + 1];
             pbe_state[1] = f[i + 2];
@@ -1468,7 +1469,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                load_temps = f[i + 7];
             }
          }
-      for (unsigned i = n >= 32 ? n - 32 : 0; i + 4 <= n; i++)
+      for (unsigned i = n >= 40 ? n - 40 : 0; i + 4 <= n; i++)
          if (f[i] == (0x47345000U | 4U)) {
             pbe_staten[0][0] = f[i + 1];
             pbe_staten[0][1] = f[i + 2];
@@ -1480,6 +1481,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
             pbe_staten[k][1] = f[i + 2];
             pbe_flagsn[k] = f[i + 3];
             nextra = MAX2(nextra, k + 1);
+         } else if (f[i] == (0x47345000U | 7U)) {
+            pbe_packed = f[i + 1];
          }
    }
 
@@ -1755,37 +1758,46 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        */
       struct g4p_mrt_target mt[4];
       const unsigned nt = 1 + nextra;
-      bool mrtn = nextra;
+      /*
+       * 2026-12-27: one stored target of a render with more outputs (the others not stored) too, when its registers do
+       * not start at 0 or the render's pass register 3: the one-target form stored and loaded register 0
+       * (suballocation.attachment_allocation.shrink.12, 13, 53, 55, 56). G4P_NOMRT1=1: the one-target form (old).
+       */
+      const bool mrt1 = !nextra && (pbe_flags & 0x80) && ((pbe_flags & 0x64) || mesa_poc8 || pbe_packed) && !g4p_opt(NOMRT1);
+      bool mrtn = nextra || mrt1;
       unsigned mt_regs = 0;
       for (unsigned k = 0; mrtn && k < nt; k++) {
          mt[k].fmt = k ? (VkFormat)(pbe_flagsn[k - 1] >> 8) : fmt0;
          mt[k].swap = k ? pbe_flagsn[k - 1] & 1 : pbe_flags & 1;
          mt[k].addr = k ? ((uint64_t)(pbe_staten[k - 1][1] & 0x3f) << 32 | pbe_staten[k - 1][0]) << 2 : addr;
          mrtn = g4p_mrt_format(&mt[k]);
+         if (mrt1) { /* a wide image's word and channels */
+            mt[k].word = tf0.word;
+            mt[k].slot = tf0.slot;
+         }
          mt[k].reg = mt_regs;
          mt_regs += mt[k].regs;
       }
-      /* 2026-11-28: RGBA8 / BGRA8 targets as the shader's packed raw word when the f16 pairs do not fit
-       * (common/pvr_apple_mrt.h, the same decision as the compiler's): RGBA8UI's word, one register */
+      /*
+       * 2026-11-28: RGBA8 / BGRA8 targets as the shader's packed raw word when the f16 pairs do not fit
+       * (common/pvr_apple_mrt.h): RGBA8UI's word, one register.
+       * 2026-12-27: which ones, from the render's layout. Worked out from the stored targets before: with a target not
+       * stored the rest fitted as f16 pairs here and not in the shaders (attachment_allocation.grow.70).
+       */
       bool t0_packed = false;
-      if (mrtn && mt_regs > pvr_apple_out_regs_max()) {
-         enum pipe_format fl[4];
-         for (unsigned k = 0; k < nt; k++)
-            fl[k] = vk_format_to_pipe_format(mt[k].fmt);
-         if (pvr_apple_mrt_pack8(fl, nt)) {
-            mt_regs = 0;
-            for (unsigned k = 0; k < nt; k++) {
-               if (pvr_apple_mrt_pack8_fmt(fl[k])) {
-                  t0_packed |= k == 0;
-                  mt[k].word = 0 << 16 | 8;
-                  mt[k].packed = true;
-                  mt[k].regs = 1;
-                  mt[k].slot = 0;
-                  mt[k].swap = false;
-               }
-               mt[k].reg = mt_regs;
-               mt_regs += mt[k].regs;
+      if (mrtn && pbe_packed) {
+         mt_regs = 0;
+         for (unsigned k = 0; k < nt; k++) {
+            if (pbe_packed & BITFIELD_BIT(k)) {
+               t0_packed |= k == 0;
+               mt[k].word = 0 << 16 | 8;
+               mt[k].packed = true;
+               mt[k].regs = 1;
+               mt[k].slot = 0;
+               mt[k].swap = false;
             }
+            mt[k].reg = mt_regs;
+            mt_regs += mt[k].regs;
          }
       }
       mrtn = mrtn && mt_regs <= pvr_apple_out_regs_max();
@@ -2677,6 +2689,10 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       for (unsigned i = 0; i < ARRAY_SIZE(td); i += 8)
          mesa_loge("g4p: td %03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, td[i], td[i + 1], td[i + 2],
                    td[i + 3], td[i + 4], td[i + 5], td[i + 6], td[i + 7]);
+   }
+   if (info->fragment.flags.apple_long_job) { /* 2026-12-27: a very large program */
+      s.flags |= APPLE_G4P_RENDER_TIMEOUT;
+      s.timeout_ms = 10000;
    }
    {
       struct g4p_winsys *g = to_g4p_ws(ws);

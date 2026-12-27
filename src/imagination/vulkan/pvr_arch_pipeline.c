@@ -2298,6 +2298,8 @@ pvr_init_fs_outputs(pco_data *data,
          fs->num_tile_buffers =
             MAX2(fs->num_tile_buffers, mrt_resource->mem.tile_buffer + 1);
          fs->output_tile_buffers |= BITFIELD_BIT(u);
+      } else if (mrt_resource->apple_packed) {
+         fs->output_packed |= BITFIELD_BIT(u);
       }
    }
 
@@ -2346,6 +2348,8 @@ static void pvr_init_fs_outputs_mrt(pco_data *data,
          fs->num_tile_buffers =
             MAX2(fs->num_tile_buffers, mrt_resource->mem.tile_buffer + 1);
          fs->output_tile_buffers |= BITFIELD_BIT(u);
+      } else if (mrt_resource->apple_packed) {
+         fs->output_packed |= BITFIELD_BIT(u);
       }
    }
 
@@ -2492,6 +2496,8 @@ static void pvr_init_fs_input_attachments(
          fs->num_tile_buffers =
             MAX2(fs->num_tile_buffers, mrt_resource->mem.tile_buffer + 1);
          fs->ia_tile_buffers |= BITFIELD_BIT(u);
+      } else if (mrt_resource->apple_packed) {
+         fs->ia_packed |= BITFIELD_BIT(u);
       }
    }
 }
@@ -2532,6 +2538,8 @@ pvr_init_fs_input_attachments_mrt(pco_data *data,
          fs->num_tile_buffers =
             MAX2(fs->num_tile_buffers, mrt_resource->mem.tile_buffer + 1);
          fs->ia_tile_buffers |= BITFIELD_BIT(idx);
+      } else if (mrt_resource->apple_packed) {
+         fs->ia_packed |= BITFIELD_BIT(idx);
       }
    }
 }
@@ -4435,7 +4443,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
       "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_NOPOLYTESS", "G4P_POLYCHECK", "G4P_POLYCHECK_ONLY",
       "G4P_POLYCHECK_SPEC", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
-      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB", "G4P_POLYSCRATCHOWN", "G4P_NOTESSPRESPLIT",
+      "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_CSSDNONE", "G4P_GSKEEPWRITES", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_K8MAXINST", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_VPTSIZE", "G4P_TESPASSALL", "G4P_TESSHEAPMB", "G4P_TESSGSOWNMB", "G4P_POLYSCRATCHOWN", "G4P_NOTESSPRESPLIT",
       "G4P_NORENDERCLIP",
    };
    extern char **environ;
@@ -5253,6 +5261,28 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
             mesa_loge("g4p: stage %d compiled again with descriptor words at each use, %u fewer temporaries: %s", stage,
                       cut, pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
          }
+      }
+      /* apple-g4p (2026-12-27): still refused: vectors spilled before scalars (pco_ra.c). G4P_NOVECFIRST=1: off. */
+      for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+                             (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) && cut <= 8u &&
+                             !g4p_opt(NORETRY) && !g4p_opt(NOVECFIRST);
+           cut += 4) {
+         pco_apple_temp_cut = cut;
+         pco_apple_vec_first = true;
+         ralloc_free(*pco);
+         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
+         if (*pco) {
+            pco_process_ir(pco_ctx, *pco);
+            pco_encode_ir(pco_ctx, *pco);
+         }
+         pco_apple_vec_first = false;
+         pco_apple_temp_cut = 0;
+         if (!*pco) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto err_free_build_context;
+         }
+         mesa_loge("g4p: stage %d compiled again with vectors spilled first, %u fewer temporaries: %s", stage, cut,
+                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
       }
       /* apple-g4p (2026-12-11): refused with clamp-to-border emulations in the pipeline: the caller compiles it again
        * without them */
