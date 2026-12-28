@@ -1076,6 +1076,23 @@ struct pvr_suspended_data {
    const struct pvr_query_pool *query_pool;
 };
 
+/*
+ * apple-g4p: one job of the device at a time from its patches (which need the render in flight drained) to its submission:
+ * the winsys builds every job in one static buffer. Not held between jobs: a wait for an event the application sets is
+ * a job of its own.
+ */
+static void pvr_apple_job_lock(struct pvr_device *device)
+{
+   if (device->ws->features.apple_usc)
+      simple_mtx_lock(&device->apple_job_mtx);
+}
+
+static void pvr_apple_job_unlock(struct pvr_device *device)
+{
+   if (device->ws->features.apple_usc)
+      simple_mtx_unlock(&device->apple_job_mtx);
+}
+
 static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                                        struct pvr_queue *queue,
                                        struct pvr_cmd_buffer *cmd_buffer,
@@ -1156,8 +1173,10 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          }
 
          assert(sub_cmd->gfx.job.view_state.rt_datasets);
+         pvr_apple_job_lock(device);
          result =
             pvr_process_graphics_cmd(device, queue, cmd_buffer, &sub_cmd->gfx);
+         pvr_apple_job_unlock(device);
          /* G4P_POLYDUMP=1: after the render holding the poly draws (an earlier render of the buffer has none) */
          if (sub_cmd->gfx.apple_poly_draws)
             pvr_apple_poly_dump_after_submit();
@@ -1192,7 +1211,9 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                break;
          }
 
+         pvr_apple_job_lock(device);
          result = pvr_process_transfer_cmds(device, queue, &sub_cmd->transfer);
+         pvr_apple_job_unlock(device);
 
          if (serialize_with_frag) {
             struct pvr_sub_cmd_event_barrier barrier = {
@@ -1210,10 +1231,12 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
       }
 
       case PVR_SUB_CMD_TYPE_QUERY:
+         pvr_apple_job_lock(device);
          /* apple-g4p: the CPU query reads what the render in flight writes */
          if (sub_cmd->compute.apple_cpu_query && device->ws->ops->apple_drain)
             device->ws->ops->apple_drain(device->ws);
          result = pvr_process_query_cmd(device, queue, &sub_cmd->compute);
+         pvr_apple_job_unlock(device);
          break;
 
       case PVR_SUB_CMD_TYPE_EVENT:

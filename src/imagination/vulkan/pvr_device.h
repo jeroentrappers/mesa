@@ -215,6 +215,7 @@ struct pvr_device {
     * while it is submitted, so another queue's pre-pass does not come between a pre-pass and its render.
     */
    simple_mtx_t apple_tess_mtx, apple_tess_submit_mtx;
+   simple_mtx_t apple_job_mtx; /* pvr_apple_job_lock() */
    struct pvr_suballoc_bo *apple_tess_heap_bo;
    uint32_t apple_tess_heap_B;
    struct pvr_compute_pipeline *apple_poly_kernels[16][13 /* PVR_POLY_KERNEL_SPECS */];
