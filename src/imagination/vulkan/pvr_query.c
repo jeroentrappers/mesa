@@ -556,8 +556,11 @@ void pvr_apple_cpu_query(struct pvr_device *device, const struct pvr_query_info 
                         ? device->ws->ops->apple_cpu_ptr(device->ws, buffer->dev_addr.addr +
                                                                          info->copy_query_results.dst_offset, &avail)
                         : NULL;
+      const uint32_t words = (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2 : 1) +
+                             (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 1 : 0);
       const uint64_t need = info->copy_query_results.query_count
-                               ? (uint64_t)(info->copy_query_results.query_count - 1) * info->copy_query_results.stride + 24
+                               ? (uint64_t)(info->copy_query_results.query_count - 1) * info->copy_query_results.stride +
+                                    words * (flags & VK_QUERY_RESULT_64_BIT ? 8 : 4)
                                : 0;
       if (!dst || need > avail)
          break;
