@@ -215,6 +215,11 @@ struct pvr_apple_gsind_fixup {
    uint32_t index_range, index_size;
    uint32_t prim, shape, max_indices;
    uint32_t max_inputs; /* input primitives the draw's buffers hold */
+   /* @restart: the indices are unrolled to a list, into @list (@list_B bytes) or the heap */
+   bool restart, first_vtx;
+   struct pvr_winsys *ws;
+   uint32_t *list;
+   uint64_t list_addr, list_B;
    uint32_t *pc[PVR_APPLE_GSIND_MAX_PC]; /* the uploaded push constants (first vertex, base instance) */
    uint32_t pc_count;
 };

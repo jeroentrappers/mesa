@@ -12616,11 +12616,48 @@ static void pvr_apple_poly_count_gen(struct pvr_cmd_buffer *cmd_buffer, const st
 }
 
 /*
- * apple-g4p (2026-12-24): an indexed draw with primitive restart as a list draw without: poly's vertex fetch knows no
- * restart index (it was fetched as a vertex: device loss). The indices are read at record time, as indirect draws'
- * parameters (apple_indirect_params: wrong only when the GPU writes them later in the same command buffer). Returns
- * the address of the list's 32-bit indices and sets its topology and count (0: nothing to draw); returns 0 when
- * @count's indices hold no restart, or cannot be read.
+ * apple-g4p: the @count indices at @src (@avail readable ones of @isz bytes, the rest read as 0) as a list draw without
+ * primitive restart: poly's vertex fetch knows no restart index (it was fetched as a vertex: device loss). Returns the
+ * list's index count and writes them to @list (NULL: only counted); @any: whether there was a restart index at all.
+ */
+static uint32_t pvr_apple_unroll_restart(const void *src, uint64_t avail, uint32_t isz, enum mesa_prim mode,
+                                         bool first_vtx, uint32_t count, uint32_t *list, bool *any)
+{
+   const uint32_t cut = isz == 4 ? UINT32_MAX : isz == 2 ? UINT16_MAX : UINT8_MAX;
+   const unsigned vpp = mesa_vertices_per_prim(mode);
+   uint32_t n = 0;
+#define UNROLL_IDX(i)                                                                                                 \
+   ((i) >= avail ? 0u                                                                                                  \
+    : isz == 4   ? ((const uint32_t *)src)[i]                                                                          \
+    : isz == 2   ? ((const uint16_t *)src)[i]                                                                          \
+                 : ((const uint8_t *)src)[i])
+
+   *any = false;
+   for (uint32_t start = 0, i = 0; i <= count; i++) {
+      if (i < count && UNROLL_IDX(i) != cut)
+         continue;
+      *any |= i < count;
+      const uint32_t np = u_decomposed_prims_for_vertices(mode, i - start);
+      for (uint32_t q = 0; list && q < np; q++)
+         for (unsigned v = 0; v < vpp; v++)
+            list[n + q * vpp + v] = UNROLL_IDX(start + poly_vertex_id_for_topology(mode, first_vtx, q, v, np));
+      n += np * vpp;
+      start = i + 1;
+   }
+#undef UNROLL_IDX
+   return n;
+}
+
+static bool pvr_apple_first_vertex_provokes(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   return cmd_buffer->vk.dynamic_graphics_state.rs.provoking_vertex != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+}
+
+/*
+ * apple-g4p (2026-12-24): an indexed draw with primitive restart that cannot wait for the submission
+ * (pvr_apple_poly_late_ok): its indices are read now, wrong when they are written later. Returns the address of the
+ * list's 32-bit indices and sets its topology and count (0: nothing to draw); returns 0 when @count's indices hold no
+ * restart, or cannot be read.
  */
 static uint64_t pvr_apple_poly_unroll_restart(struct pvr_cmd_buffer *cmd_buffer, enum mesa_prim *prim, uint32_t *count,
                                               uint32_t first)
@@ -12629,10 +12666,8 @@ static uint64_t pvr_apple_poly_unroll_restart(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_winsys *ws = cmd_buffer->device->ws;
    const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
    const uint32_t isz = vk_index_type_to_bytes(state->index_buffer_binding.type);
-   const uint32_t cut = vk_index_to_restart(state->index_buffer_binding.type);
    const uint64_t off = state->index_buffer_binding.offset + (uint64_t)first * isz;
-   const bool first_vtx =
-      cmd_buffer->vk.dynamic_graphics_state.rs.provoking_vertex != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+   const bool first_vtx = pvr_apple_first_vertex_provokes(cmd_buffer);
 
    if (!ib || off >= ib->vk.size || !ws->ops->apple_cpu_ptr)
       return 0;
@@ -12643,45 +12678,61 @@ static uint64_t pvr_apple_poly_unroll_restart(struct pvr_cmd_buffer *cmd_buffer,
       return 0;
    }
    avail = MIN2(avail, ib->vk.size - off) / isz;
-#define UNROLL_IDX(i)                                                                                                 \
-   ((i) >= avail ? 0u                                                                                                  \
-    : isz == 4   ? ((const uint32_t *)src)[i]                                                                          \
-    : isz == 2   ? ((const uint16_t *)src)[i]                                                                          \
-                 : ((const uint8_t *)src)[i])
-   bool any = false;
-   for (uint32_t i = 0; i < *count && !any; i++)
-      any = UNROLL_IDX(i) == cut;
+
+   bool any;
+   const uint32_t n = pvr_apple_unroll_restart(src, avail, isz, *prim, first_vtx, *count, NULL, &any);
    if (!any)
       return 0;
-
-   const enum mesa_prim mode = *prim;
-   const unsigned vpp = mesa_vertices_per_prim(mode);
-   const uint64_t max = (uint64_t)u_decomposed_prims_for_vertices(mode, *count) * vpp;
-   uint32_t *list = vk_alloc(&cmd_buffer->vk.pool->alloc, MAX2(max, 1) * 4, 8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-   if (!list) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      *count = 0;
-      return 0;
-   }
-   uint32_t n = 0;
-   for (uint32_t start = 0, i = 0; i <= *count; i++) {
-      if (i < *count && UNROLL_IDX(i) != cut)
-         continue;
-      const uint32_t np = u_decomposed_prims_for_vertices(mode, i - start);
-      for (uint32_t q = 0; q < np; q++) {
-         for (unsigned v = 0; v < vpp; v++) {
-            const uint32_t at = start + poly_vertex_id_for_topology(mode, first_vtx, q, v, np);
-            list[n++] = UNROLL_IDX(at);
-         }
+   struct pvr_suballoc_bo *bo = NULL;
+   if (n) {
+      const VkResult result =
+         pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, n * 4ull, &bo);
+      if (result != VK_SUCCESS) {
+         *count = 0;
+         return 0;
       }
-      start = i + 1;
+      pvr_apple_unroll_restart(src, avail, isz, *prim, first_vtx, *count, pvr_bo_suballoc_get_map_addr(bo), &any);
    }
-#undef UNROLL_IDX
    *count = n;
-   *prim = u_decomposed_prim(mode);
-   const uint64_t addr = n ? pvr_apple_poly_upload(cmd_buffer, list, n * 4ull) : 0;
-   vk_free(&cmd_buffer->vk.pool->alloc, list);
-   return addr;
+   *prim = u_decomposed_prim(*prim);
+   return bo ? bo->dev_addr.addr : 0;
+}
+
+/*
+ * The draw @first, @count of a fixup with primitive restart as a list: its address (0: no restart index, or nothing to
+ * draw), its topology and count
+ */
+static uint64_t pvr_apple_gsind_unroll(const struct pvr_apple_gsind_fixup *f, uint32_t first, enum mesa_prim *prim,
+                                       uint32_t *count)
+{
+   const uint64_t off = (uint64_t)first * f->index_size;
+   uint64_t avail = 0;
+   const void *src = first < f->index_range ? f->ws->ops->apple_cpu_ptr(f->ws, f->index_base + off, &avail) : NULL;
+
+   if (!src || *count > 1u << 24)
+      return 0;
+   avail = MIN2(avail / f->index_size, f->index_range - first);
+   bool any;
+   const uint32_t n =
+      pvr_apple_unroll_restart(src, avail, f->index_size, *prim, f->first_vtx, *count, NULL, &any);
+   if (!any)
+      return 0;
+   uint32_t *list = f->list;
+   uint64_t addr = f->list_addr, room = 0;
+   if (n * 4ull > f->list_B) {
+      addr = pvr_apple_tess_heap_take(f->heap, n * 4ull);
+      list = addr ? f->ws->ops->apple_cpu_ptr(f->ws, addr, &room) : NULL;
+      if (!list || room < n * 4ull) {
+         mesa_logw_once("apple-g4p: geometry shader draw dropped: no room for its indices without restarts");
+         *count = 0;
+         return 0;
+      }
+   }
+   if (n)
+      pvr_apple_unroll_restart(src, avail, f->index_size, *prim, f->first_vtx, *count, list, &any);
+   *count = n;
+   *prim = u_decomposed_prim(*prim);
+   return n ? addr : 0;
 }
 
 /* struct pvr_apple_gsind_fixup: before the draw's pre-pass is submitted */
@@ -12693,8 +12744,9 @@ static void pvr_apple_gsind_fixup_fn(const struct pvr_apple_gsind_fixup *f)
    uint32_t count = src[0], instances = src[1];
    const uint32_t first = src[2], base_instance = src[f->indexed ? 4 : 3];
    const uint32_t first_vertex = f->indexed ? src[3] : first;
-   const enum mesa_prim prim = (enum mesa_prim)f->prim;
+   enum mesa_prim prim = (enum mesa_prim)f->prim;
    const enum poly_gs_shape shape = (enum poly_gs_shape)f->shape;
+   const uint64_t list = f->restart && count && instances ? pvr_apple_gsind_unroll(f, first, &prim, &count) : 0;
 
    const uint64_t inputs = (uint64_t)u_decomposed_prims_for_vertices(prim, count) * instances;
    if (!pvr_apple_poly_fits((uint64_t)count * instances, inputs, f->max_indices) || inputs > f->max_inputs) {
@@ -12726,13 +12778,20 @@ static void pvr_apple_gsind_fixup_fn(const struct pvr_apple_gsind_fixup *f)
    gp->draw.first_index = 0;
    if (!count)
       gp->draw.index_count = 0;
-   if (f->indexed) {
+   gp->input_topology = prim;
+   if (list) {
+      vp->index_size_B = 4;
+      vp->index_buffer = list;
+      vp->index_buffer_range_el = count;
+   } else if (f->indexed) {
+      vp->index_size_B = f->index_size;
       vp->index_buffer = poly_index_buffer(f->index_base, f->index_range, first, f->index_size, f->ro_sink);
       vp->index_buffer_range_el = poly_index_buffer_range_el(f->index_range, first);
    }
    for (uint32_t i = 0; i < f->pc_count; i++) {
       f->pc[i][PVR_POLY_PC_FIRST_VERTEX / 4] = first_vertex;
       f->pc[i][PVR_POLY_PC_BASE_INSTANCE / 4] = base_instance;
+      f->pc[i][PVR_POLY_PC_TOPOLOGY / 4] = prim;
    }
    if (g4p_opt(POLYDBG))
       mesa_loge("g4p poly indirect: %u x %u from %u (vertex %d, instance %u) read at submission: %u rast indices x %u",
@@ -12757,10 +12816,10 @@ static bool pvr_apple_gsind_add_pc(struct pvr_cmd_buffer *cmd_buffer, struct pvr
 
 /*
  * apple-g4p (2026-12-27): whether an indirect draw of the bound geometry pipeline reads its parameters at submission
- * (struct pvr_apple_gsind_fixup). Not with tessellation, transform feedback, a primitives-generated query or restart
- * indices (sized or counted on the CPU at record time). G4P_INDIRECTREC=1: at record time, as before.
+ * (struct pvr_apple_gsind_fixup). Not with tessellation, transform feedback or a primitives-generated query (sized or
+ * counted on the CPU at record time). G4P_INDIRECTREC=1: at record time, as before.
  */
-static bool pvr_apple_poly_late_ok(struct pvr_cmd_buffer *cmd_buffer, bool indexed)
+static bool pvr_apple_poly_late_ok(struct pvr_cmd_buffer *cmd_buffer)
 {
    const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const struct pvr_apple_poly_pipeline *p = state->gfx_pipeline ? state->gfx_pipeline->apple_poly : NULL;
@@ -12768,7 +12827,6 @@ static bool pvr_apple_poly_late_ok(struct pvr_cmd_buffer *cmd_buffer, bool index
 
    return p && !p->tess && !g4p_opt(INDIRECTREC) && !state->xfb_state.apple_active &&
           !state->xfb_state.apple_gen_pool && !pvr_cmd_uses_deferred_cs_cmds(cmd_buffer) &&
-          !(indexed && cmd_buffer->vk.dynamic_graphics_state.ia.primitive_restart_enable) &&
           pvr_apple_tess_heap(cmd_buffer->device, &mem, &heap);
 }
 
@@ -12817,9 +12875,14 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
 
    enum mesa_prim prim = pvr_apple_mesa_prim(dyn->ia.primitive_topology);
    const uint32_t draw_count = count;
-   const uint64_t unrolled = indexed && dyn->ia.primitive_restart_enable
-                                ? pvr_apple_poly_unroll_restart(cmd_buffer, &prim, &count, first)
-                                : 0;
+   const enum mesa_prim draw_prim = prim;
+   const bool restart = indexed && dyn->ia.primitive_restart_enable;
+   const uint64_t unrolled = restart && !src ? pvr_apple_poly_unroll_restart(cmd_buffer, &prim, &count, first) : 0;
+   if (restart && src) {
+      /* unrolled at submission: the longest list the draw can become sizes its buffers */
+      count = u_decomposed_prims_for_vertices(prim, count) * mesa_vertices_per_prim(prim);
+      prim = u_decomposed_prim(prim);
+   }
    const enum poly_gs_shape shape = (enum poly_gs_shape)p->gs_shape;
    const uint32_t wg[3] = { 1, 1, 1 };
    const uint32_t prims = u_decomposed_prims_for_vertices(prim, count);
@@ -12951,7 +13014,8 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
    const uint64_t vp_addr =
       pvr_arch_cmd_buffer_upload_general(cmd_buffer, &vp, sizeof(vp), &vp_bo) == VK_SUCCESS ? vp_bo->dev_addr.addr : 0;
    /* a late draw: as many input primitives as a dispatch takes */
-   const uint64_t max_inputs = src ? PVR_APPLE_POLY_ATOMIC_TESS_INVOCATIONS : gp.input_primitives;
+   const uint64_t max_inputs =
+      src ? MAX2(PVR_APPLE_POLY_ATOMIC_TESS_INVOCATIONS, gp.input_primitives) : gp.input_primitives;
    uint32_t *counts;
    struct pvr_suballoc_bo *gp_bo;
    if (!pvr_apple_poly_count_buffer(cmd_buffer, p, &gp, max_inputs, &counts) ||
@@ -13107,11 +13171,23 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
          late.index_range = ib && ib->vk.size > off ? (uint32_t)MIN2((ib->vk.size - off) / isz, UINT32_MAX) : 0;
          late.index_size = isz;
       }
-      late.prim = prim;
+      late.prim = draw_prim;
+      struct pvr_suballoc_bo *list_bo;
+      if (restart) {
+         late.restart = true;
+         late.first_vtx = pvr_apple_first_vertex_provokes(cmd_buffer);
+         late.ws = cmd_buffer->device->ws;
+         if (count && pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, count * 4ull,
+                                                    &list_bo) == VK_SUCCESS) {
+            late.list = pvr_bo_suballoc_get_map_addr(list_bo);
+            late.list_addr = list_bo->dev_addr.addr;
+            late.list_B = count * 4ull;
+         }
+      }
       late.shape = shape;
       late.max_indices = p->gs_max_indices;
       /* the count buffer and the atomic results are sized at record time (@max_inputs above) */
-      late.max_inputs = p->gs_count_words || p->gs_atomic_results ? PVR_APPLE_POLY_ATOMIC_TESS_INVOCATIONS : UINT32_MAX;
+      late.max_inputs = p->gs_count_words || p->gs_atomic_results ? (uint32_t)max_inputs : UINT32_MAX;
       if (late_ok)
          util_dynarray_append(&pre->compute.apple_gsind_fixups, late);
    }
@@ -13140,6 +13216,19 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
 static bool pvr_apple_poly_draw(struct pvr_cmd_buffer *cmd_buffer, bool indexed, uint32_t count, uint32_t instances,
                                 uint32_t first, int32_t vertex_offset, uint32_t first_instance)
 {
+   const struct pvr_graphics_pipeline *gfx = cmd_buffer->state.gfx_pipeline;
+
+   /* primitive restart: as an indirect draw, so that the indices are read when they are final */
+   if (gfx && gfx->apple_poly && indexed && cmd_buffer->vk.dynamic_graphics_state.ia.primitive_restart_enable &&
+       pvr_apple_poly_late_ok(cmd_buffer)) {
+      const VkDrawIndexedIndirectCommand d = { count, instances, first, vertex_offset, first_instance };
+      struct pvr_suballoc_bo *bo;
+
+      if (!count || !instances || pvr_arch_cmd_buffer_upload_general(cmd_buffer, &d, sizeof(d), &bo) != VK_SUCCESS)
+         return true;
+      return pvr_apple_poly_draw_src(cmd_buffer, true, count, instances, first, vertex_offset, first_instance,
+                                     pvr_bo_suballoc_get_map_addr(bo), false);
+   }
    return pvr_apple_poly_draw_src(cmd_buffer, indexed, count, instances, first, vertex_offset, first_instance, NULL,
                                   false);
 }
@@ -13440,7 +13529,7 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
       state->draw_index = 0;
       return;
    }
-   if (ap && pvr_apple_poly_late_ok(cmd_buffer, true)) {
+   if (ap && pvr_apple_poly_late_ok(cmd_buffer)) {
       pvr_apple_poly_draw_late(cmd_buffer, true, ap, drawCount, drawCount > 1 ? stride : 20);
       return;
    }
@@ -13519,7 +13608,7 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
       state->draw_index = 0;
       return;
    }
-   if (ap && pvr_apple_poly_late_ok(cmd_buffer, false)) {
+   if (ap && pvr_apple_poly_late_ok(cmd_buffer)) {
       pvr_apple_poly_draw_late(cmd_buffer, false, ap, drawCount, drawCount > 1 ? stride : 16);
       return;
    }
