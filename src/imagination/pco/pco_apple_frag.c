@@ -89,17 +89,21 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
        * taken to write two registers, see the prologue): zero there, and the
        * compare's destination.
        */
-      if (!e->fs_mask || !apple_fsst_guard_depth_ok(e))
+      /*
+       * no guard, no store: without it helper and invalid lanes write memory. The refusal gets the shader compiled
+       * again with fewer registers (pvr_arch_pipeline.c).
+       */
+      if (!e->fs_mask || !apple_fsst_guard_depth_ok(e)) {
+         apple_unsupported(e, "fragment store below the deepest mask level", e->fs_depth);
          return false;
+      }
       unsigned c = e->cov_reg;
       if (!c) {
          /* no room for it in the prologue: read before this store, into a pair
           * of this group (scratch or borrowed) */
          c = apple_scratch_pair(e);
          if (c == ~0U || c + 1 > APPLE_MAX_REG) {
-            if (g4p_opt(WSIDBG))
-               mesa_loge(
-                  "pco/apple: G4P_FSSTGUARD=5: no register pair for the coverage, store unguarded");
+            apple_unsupported(e, "no register pair for a fragment store's coverage", e->nscratch);
             return false;
          }
          EMIT(e, 0x8104, (uint16_t)(2 * c), A8_WAIT(0));
@@ -128,8 +132,10 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
               0x0120,
               0x46d1);
       } else {
-         if (e->fs_mask > APPLE_MAX_REG && !g4p_opt(FSSTGUARDOLDMASK))
+         if (e->fs_mask > APPLE_MAX_REG && !g4p_opt(FSSTGUARDOLDMASK)) {
+            apple_unsupported(e, "fragment store in an if with its mask register past r31", e->fs_mask);
             return false;
+         }
          apple_fs_mask_op(e, 0x46d1, e->fs_depth == 0, false);
       }
       e->fs_depth++;
