@@ -3267,6 +3267,20 @@ static unsigned apple_count_tg4_2d(nir_shader *nir)
    return n;
 }
 
+/* the level that makes a gather's samples read level 0: less the sampler's LOD bias, which the hardware adds */
+static nir_def *apple_gather_lod(nir_builder *b, const nir_tex_instr *tex)
+{
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_backend2);
+   unsigned set, binding;
+
+   if (tex->sampler_index == ~0u)
+      return nir_imm_float(b, 0.0f);
+   pco_unpack_desc(tex->sampler_index, &set, &binding);
+   nir_def *w = nir_load_smp_state_pco(b, ROGUE_NUM_TEXSTATE_DWORDS, si >= 0 ? tex->src[si].src.ssa : nir_imm_int(b, 0),
+                                       .desc_set = set, .binding = binding);
+   return nir_fneg(b, pco_apple_smp_lod_bias(b, nir_channel(b, w, 0)));
+}
+
 /*
  * apple-g4p (9.69): textureGather as four explicit-level samples at the footprint's texel centres (no A8 gather form
  * is known; a sample at a texel centre is that texel with any filter, and the hardware applies the wrap mode):
@@ -3346,6 +3360,7 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
       border_mask = m ? nir_iand(b, m, axes) : NULL;
    }
 
+   nir_def *lod0 = apple_gather_lod(b, tex);
    nir_def *chans[4];
    for (unsigned k = 0; k < 4; k++) {
       nir_def *u = nir_fdiv(b, nir_fadd_imm(b, i0, d[k][0] + 0.5f), w);
@@ -3379,7 +3394,7 @@ static bool apple_lower_tg4(nir_builder *b, nir_instr *instr, void *data)
          t->src[n++] = nir_tex_src_for_ssa(tex->src[s].src_type, tex->src[s].src.ssa);
       }
       t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord, c);
-      t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod0);
       nir_def_init(&t->instr, &t->def, 4, tex->def.bit_size);
       nir_builder_instr_insert(b, &t->instr);
       chans[k] = nir_channel(b, &t->def, tex->is_shadow ? 0 : tex->component);
@@ -3437,6 +3452,7 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
    nir_def *i0 = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, fs, w), -0.5f));
    nir_def *j0 = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, ft, w), -0.5f));
    static const int d[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
+   nir_def *lod0 = apple_gather_lod(b, tex);
    nir_def *chans[4];
    for (unsigned k = 0; k < 4; k++) {
       /* the centre on the face in [-1, 1], then the direction for that face (|ma| = 1) */
@@ -3482,7 +3498,7 @@ static bool apple_lower_tg4_cube(nir_builder *b, nir_instr *instr, UNUSED void *
             t->src[n++] = nir_tex_src_for_ssa(tex->src[s].src_type, tex->src[s].src.ssa);
       t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord, tex->is_array ? nir_vec4(b, dx, dy, dz, nir_channel(b, coord, 3))
                                                                          : nir_vec3(b, dx, dy, dz));
-      t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod0);
       nir_def_init(&t->instr, &t->def, tex->is_shadow ? 1 : 4, tex->def.bit_size);
       nir_builder_instr_insert(b, &t->instr);
       chans[k] = nir_channel(b, &t->def, tex->is_shadow ? 0 : tex->component);

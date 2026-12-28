@@ -731,6 +731,16 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
       return result;
 }
 
+/*
+ * apple-g4p: the sampler's LOD bias (word 0's dadjust, 5.8 fixed point). The hardware adds it to every level, an explicit
+ * one too: a level computed here has it added (as Vulkan's lambda'), one that is final passes the sample less the bias.
+ */
+nir_def *pco_apple_smp_lod_bias(nir_builder *b, nir_def *smp_word0)
+{
+   nir_def *raw = nir_u2f32(b, nir_iand_imm(b, smp_word0, 0x1fff));
+   return nir_fmul_imm(b, nir_fadd_imm(b, raw, -4095.0f /* DADJUST ZERO_UINT */), 1.0f / 256.0f);
+}
+
 static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 {
    struct state *state = cb_data;
@@ -1114,6 +1124,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       /* a zero footprint: a large negative LOD (the test's bound is -maxSamplerLodBias), not -inf / NaN */
       nir_def *lambda = nir_fmax(b, nir_fmul_imm(b, nir_flog2(b, rho2), 0.5f), nir_imm_float(b, -1000.0f));
       nir_def *w0 = nir_channel(b, smp_state, 0), *w1 = nir_channel(b, smp_state, 1);
+      lambda = nir_fadd(b, lambda, pco_apple_smp_lod_bias(b, w0));
       nir_def *mipf = nir_i2b(b, nir_iand_imm(b, w1, 1u << (40 - 32)));
       nir_def *minl = nir_ubitfield_extract_imm(b, w0, 13, 10);
       nir_def *maxl = nir_ior(b, nir_ushr_imm(b, w0, 23), nir_ishl_imm(b, nir_iand_imm(b, w1, 1), 9));
@@ -1198,6 +1209,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
             lam = nir_fadd(b, lam, params.lod_bias);
       }
       nir_def *w0 = nir_channel(b, smp_state, 0), *w1 = nir_channel(b, smp_state, 1);
+      lam = nir_fadd(b, lam, pco_apple_smp_lod_bias(b, w0));
       /* non_normalized_coords, bit 49 */
       nir_def *texels = nir_ine_imm(b, nir_iand_imm(b, w1, 1u << (49 - 32)), 0);
       nir_def *mipf = nir_i2b(b, nir_iand_imm(b, w1, 1u << (40 - 32)));
@@ -1377,6 +1389,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                                         .binding = smp_binding, .component = PCO_SAMPLER_META_RSVD1);
                   nir_def *maxl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
                                                         .binding = smp_binding, .component = PCO_SAMPLER_META_RSVD2);
+                  lam = nir_fadd(b, lam, pco_apple_smp_lod_bias(b, nir_channel(b, smp_state, 0)));
                   lam = nir_fmin(b, nir_fmax(b, lam, minl), maxl);
                }
                if (lam) {
@@ -1445,6 +1458,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                   p.lod_bias = NULL;
                   p.lod_ddx = p.lod_ddy = NULL;
                   p.lod_replace = nir_u2f32(b, level);
+                  if (lvl_w) /* (else level 0 or the explicit one: the hardware's bias applies) */
+                     p.lod_replace = nir_fsub(b, p.lod_replace, pco_apple_smp_lod_bias(b, nir_channel(b, smp_state, 0)));
                   p.sample_components = 1;
                   nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
                   nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags & ~(APPLE_TEX3D | APPLE_BUF2D | APPLE_GATHER | APPLE_CUBEFACE | APPLE_FACEPATH)));
@@ -1500,6 +1515,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *maxl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
                                             .component = PCO_SAMPLER_META_RSVD2);
       nir_def *lam = params.lod_replace ? params.lod_replace : nir_imm_float(b, 0.0f);
+      lam = nir_fadd(b, lam, pco_apple_smp_lod_bias(b, nir_channel(b, smp_state, 0)));
       lam = nir_fmin(b, nir_fmax(b, lam, minl), maxl);
       nir_def *linear = nir_ine_imm(b, nir_iand(b, fmeta, nir_bcsel(b, nir_fle_imm(b, lam, 0.0f), nir_imm_int(b, 1),
                                                                     nir_imm_int(b, 2))), 0);
@@ -1560,7 +1576,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
             p.addr_hi = nir_unpack_64_2x32_split_y(b, a64);
             p.lod_bias = NULL;
             p.lod_ddx = p.lod_ddy = NULL;
-            p.lod_replace = nir_u2f32(b, level);
+            p.lod_replace = nir_fsub(b, nir_u2f32(b, level), pco_apple_smp_lod_bias(b, nir_channel(b, smp_state, 0)));
             p.sample_components = tex->def.num_components;
             nir_intrinsic_instr *s4 = pco_emit_nir_smp(b, &p);
             nir_intrinsic_set_access(s4, (enum gl_access_qualifier)(tex->backend_flags &
