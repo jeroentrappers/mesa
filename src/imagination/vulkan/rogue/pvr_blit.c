@@ -2196,8 +2196,6 @@ static VkResult pvr_clear_color_attachment_static_create_consts_buffer(
 {
    struct pvr_device *device = cmd_buffer->device;
    struct pvr_suballoc_bo *const_shareds_buffer;
-   struct pvr_bo *tile_buffer;
-   uint64_t tile_dev_addr = 0;
    uint32_t *buffer;
    VkResult result;
 
@@ -2220,13 +2218,13 @@ static VkResult pvr_clear_color_attachment_static_create_consts_buffer(
    buffer[PVR_CLEAR_ATTACH_DATA_DWORD2] = clear_color[2];
    buffer[PVR_CLEAR_ATTACH_DATA_DWORD3] = clear_color[3];
 
+   STATIC_ASSERT(PVR_CLEAR_ATTACH_DATA_TILE_ADDR_HI == PVR_CLEAR_ATTACH_DATA_TILE_ADDR_LO + 1);
    if (uses_tile_buffer) {
-      tile_buffer = device->tile_buffer_state.buffers[tile_buffer_idx];
-      tile_dev_addr = tile_buffer->vma->dev_addr.addr;
+      pvr_tile_buffer_write_addr(cmd_buffer, &buffer[PVR_CLEAR_ATTACH_DATA_TILE_ADDR_LO], tile_buffer_idx);
+   } else {
+      buffer[PVR_CLEAR_ATTACH_DATA_TILE_ADDR_LO] = 0;
+      buffer[PVR_CLEAR_ATTACH_DATA_TILE_ADDR_HI] = 0;
    }
-
-   buffer[PVR_CLEAR_ATTACH_DATA_TILE_ADDR_LO] = tile_dev_addr & 0xffffffff;
-   buffer[PVR_CLEAR_ATTACH_DATA_TILE_ADDR_HI] = tile_dev_addr >> 32;
 
    *const_shareds_buffer_out = const_shareds_buffer;
 

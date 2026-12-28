@@ -396,7 +396,6 @@
    X(TB32ONLY, EXP, "tile buffers for 32-bit channels only")                                                         \
    X(TBDBG, DEBUG, "tile buffer use logged")                                                                         \
    X(TBEMIT, EXP, "targets in tile buffers emitted too")                                                             \
-   X(TBFILL, DEBUG, "fill the tile buffer with a5a5a5a5 first")                                                      \
    X(TBRAW, EXP, "tile buffer copies raw (no conversion)")                                                           \
    X(TESPASSALL, TOOL, "the pass-through geometry stage behind every tessellation stage")                            \
    X(TESSBATCH, TUNE, "tessellate in batches of n")                                                                  \

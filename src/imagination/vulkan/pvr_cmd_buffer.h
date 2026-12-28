@@ -227,6 +227,16 @@ struct pvr_apple_gsind_fixup {
  * runs).
  */
 /*
+ * apple-g4p: the two words of tile buffer @buffer's address that a program reads (a draw's, a load's or a clear's
+ * constants). Written at submission: only then the render's size is known (a secondary has none) and no render uses
+ * the buffers, which can be replaced by larger ones (pvr_apple_tile_buffers_prepare).
+ */
+struct pvr_apple_tb_patch {
+   uint32_t *words;
+   uint32_t buffer;
+};
+
+/*
  * apple-g4p (2026-12-19): an indirect draw, its parameters read at submission (the render job runs after the compute
  * jobs before it, which may have written them). @list: its VDMCTRL_INDEX_LIST0..4 words (LIST1 only when indexed;
  * LIST3 and LIST4 always present), @saved: LIST0 and the word after it as recorded, @link: a stream link to the
@@ -418,6 +428,7 @@ struct pvr_sub_cmd_gfx {
     */
    struct util_dynarray apple_count_patches;
    struct util_dynarray apple_draw_patches; /* struct pvr_apple_draw_patch (2026-12-19) */
+   struct util_dynarray apple_tb_patches;   /* struct pvr_apple_tb_patch: every use of a tile buffer's address */
    struct util_dynarray apple_gsxfb_fixups; /* struct pvr_apple_gsxfb_fixup, in draw order */
    struct util_dynarray apple_clear_patches; /* struct pvr_apple_clear_patch */
    struct util_dynarray apple_layer_jobs;     /* struct pvr_apple_layer_job, one per layer */
@@ -1228,6 +1239,9 @@ VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer);
 
 /* apple-g4p debug (G4P_POLYDUMP=1, pvr_arch_cmd_buffer.c) */
 void pvr_apple_poly_dump_after_submit(void);
+
+/* the two words of a tile buffer's address into a program's constants (mapped memory), pvr_arch_cmd_buffer.c */
+void pvr_tile_buffer_write_addr(struct pvr_cmd_buffer *cmd_buffer, uint32_t *words, uint32_t tile_buffer);
 
 /* apple-g4p: rogue/pvr_blit.c */
 bool pvr_apple_split_rendering(struct pvr_cmd_buffer *cmd_buffer);

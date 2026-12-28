@@ -39,6 +39,8 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include "hwdef/pvr_hw_utils.h"
+#include "pvr_bo.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
@@ -486,6 +488,55 @@ static VkResult pvr_apple_process_layers(struct pvr_device *device,
    return result;
 }
 
+/*
+ * apple-g4p: before a render that uses tile buffers, none in flight: buffers of at least the render's size, and
+ * their addresses and pitch into the constants of its programs (struct pvr_apple_tb_patch).
+ */
+static VkResult pvr_apple_tile_buffers_prepare(struct pvr_device *device,
+                                               const struct pvr_render_job *job,
+                                               const struct util_dynarray *patches)
+{
+   struct pvr_device_tile_buffer_state *state = &device->tile_buffer_state;
+   const uint64_t size = (uint64_t)job->apple_tb_pitch * job->apple_tb_rows * 8 * sizeof(uint32_t);
+   VkResult result = VK_SUCCESS;
+   uint32_t count = 0;
+
+   util_dynarray_foreach (patches, struct pvr_apple_tb_patch, p)
+      count = MAX2(count, p->buffer + 1);
+   for (uint32_t i = 0; i < job->apple_tbcopy_count; i++)
+      count = MAX2(count, job->apple_tbcopy[i].tile_buffer + 1);
+
+   simple_mtx_lock(&state->mtx);
+   assert(count <= state->buffer_count);
+   for (uint32_t i = 0; i < count; i++) {
+      struct pvr_bo *larger;
+
+      if (state->buffers[i]->bo->size >= size)
+         continue;
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            size,
+                            pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                            0,
+                            &larger);
+      if (result != VK_SUCCESS)
+         break;
+      pvr_bo_free(device, state->buffers[i]);
+      state->buffers[i] = larger;
+   }
+   if (result == VK_SUCCESS) {
+      util_dynarray_foreach (patches, struct pvr_apple_tb_patch, p) {
+         const uint64_t addr = state->buffers[p->buffer]->vma->dev_addr.addr;
+
+         p->words[0] = (uint32_t)addr;
+         p->words[1] = (uint32_t)(addr >> 32) | job->apple_tb_pitch << 8; /* apple_tb_offset() */
+      }
+   }
+   simple_mtx_unlock(&state->mtx);
+
+   return result;
+}
+
 static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
                                          struct pvr_queue *queue,
                                          struct pvr_cmd_buffer *cmd_buffer,
@@ -494,9 +545,16 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
    const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
 
    /* the patches below read what earlier jobs wrote and rewrite words the GPU reads: no render in flight */
-   if ((sub_cmd->apple_count_patches.size || sub_cmd->apple_draw_patches.size || sub_cmd->apple_gsxfb_fixups.size) &&
+   if ((sub_cmd->apple_count_patches.size || sub_cmd->apple_draw_patches.size || sub_cmd->apple_gsxfb_fixups.size ||
+        sub_cmd->apple_tb_patches.size || sub_cmd->job.apple_tbcopy_count) &&
        device->ws->ops->apple_drain)
       device->ws->ops->apple_drain(device->ws);
+
+   if (sub_cmd->apple_tb_patches.size || sub_cmd->job.apple_tbcopy_count) {
+      const VkResult result = pvr_apple_tile_buffers_prepare(device, &sub_cmd->job, &sub_cmd->apple_tb_patches);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    util_dynarray_foreach (&sub_cmd->apple_gsxfb_fixups, struct pvr_apple_gsxfb_fixup, xf)
       xf->fn(xf);

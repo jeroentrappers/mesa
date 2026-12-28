@@ -7350,21 +7350,12 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
 }
 
 /*
- * apple-g4p (2026-11-28, G4P_TILEBUF): after a render, the targets in tile buffers (8 dwords per pixel, 512 pixels a
- * row, written by the fragment shader's plain stores: pco_trans_nir.c) into their images, through the CPU transfer
+ * apple-g4p (2026-11-28, G4P_TILEBUF): after a render, the targets in tile buffers (8 dwords per pixel, apple_tb_pitch
+ * pixels a row, written by the fragment shader's plain stores: pco_trans_nir.c) into their images, through the CPU transfer
  * path's addressing (linear rows or the A8's twiddle). Formats of 32-bit channels only (the tile buffer holds the
  * output registers' raw words); others are left as they are, with a warning.
  */
 static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_render_job *job, bool in);
-
-/*
- * 2026-12-01: the pixel index in a tile buffer, as the fragment shader computes it (pco_trans_nir.c): row y + 32 (x >> 9),
- * column x & 511, so renders wider than 512 (the GLES shader executor's 8192-wide targets) do not overlap rows.
- */
-static uint64_t apple_tb_pixel(uint32_t x, uint32_t y)
-{
-   return (uint64_t)(y + 32 * (x >> 9)) << 9 | (x & 511);
-}
 
 void pvr_apple_tilebuf_copyout(struct pvr_device *device, const struct pvr_render_job *job)
 {
@@ -7425,80 +7416,6 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
          .mem_layout = c->layout, .sample_count = 1,
       };
       /*
-       * 2026-12-01 (debug, G4P_TBDBG=1 with G4P_TBFILL=1): the whole tile buffer is filled with a5a5a5a5 before the
-       * render, and afterwards every dword the render wrote is counted and the first / last ones are printed (dword
-       * index, the pixel index it falls in, the (x, y) of that index under both layouts): where the fragment shader's
-       * stores actually landed, independent of the target's size.
-       */
-      const uint64_t tb_bytes = MIN2(savail, (uint64_t)512 * 512 * 8 * 4);
-      bool tb_first = true; /* the first copy of this tile buffer (later ones would wipe the earlier copy-ins) */
-      for (uint32_t j = 0; j < i; j++)
-         tb_first &= job->apple_tbcopy[j].tile_buffer != c->tile_buffer;
-      if (g4p_opt(TBDBG) && g4p_opt(TBFILL) && in && tb_first)
-         memset((uint8_t *)src, 0xa5, tb_bytes);
-      if (g4p_opt(TBDBG) && g4p_opt(TBFILL) && !in) {
-         const uint32_t *w = (const uint32_t *)src;
-         uint64_t nw = 0, first[8], last = 0;
-         for (uint64_t k = 0; k < tb_bytes / 4; k++) {
-            if (w[k] == 0xa5a5a5a5u)
-               continue;
-            if (nw < 8)
-               first[nw] = k;
-            nw++;
-            last = k;
-         }
-         mesa_loge("g4p tb scan %u: %" PRIu64 " dwords written (target %ux%u, offset %u), last at dword %" PRIu64, i, nw,
-                   c->width, c->height, c->offset_dw, last);
-         /*
-          * written pixels outside the target (decoded with the layout in use) and 2x2 quads whose four pixels hold
-          * the same words: a store from lanes the primitive does not cover (helper / quad lanes) writes the
-          * neighbours' slots with its own data
-          */
-         {
-            uint64_t outside = 0, quads = 0, same = 0;
-            for (uint64_t pi = 0; pi < tb_bytes / 32; pi++) {
-               const uint32_t *pw = w + pi * 8 + c->offset_dw;
-               if (pw[0] == 0xa5a5a5a5u && pw[1] == 0xa5a5a5a5u && pw[2] == 0xa5a5a5a5u && pw[3] == 0xa5a5a5a5u)
-                  continue;
-               const unsigned x = (unsigned)((pi & 511) + 512 * ((pi >> 9) / 32));
-               const unsigned y = (unsigned)((pi >> 9) % 32);
-               if (x >= c->width || y >= c->height) {
-                  if (outside < 8)
-                     mesa_loge("g4p tb scan %u: written outside the target: pixel (%u, %u) words %08x %08x %08x %08x", i,
-                               x, y, pw[0], pw[1], pw[2], pw[3]);
-                  outside++;
-               }
-            }
-            for (uint32_t y = 0; y + 1 < c->height; y += 2)
-               for (uint32_t x = 0; x + 1 < c->width; x += 2) {
-                  const uint32_t *q[4];
-                  for (unsigned k = 0; k < 4; k++)
-                     q[k] = w + apple_tb_pixel(x + (k & 1), y + (k >> 1)) * 8 + c->offset_dw;
-                  if (q[0][0] == 0xa5a5a5a5u)
-                     continue;
-                  quads++;
-                  same += !memcmp(q[0], q[1], 16) && !memcmp(q[0], q[2], 16) && !memcmp(q[0], q[3], 16);
-               }
-            mesa_loge("g4p tb scan %u: %" PRIu64 " pixels written outside the %ux%u target; %" PRIu64 " of %" PRIu64
-                      " written 2x2 quads hold one value in all four pixels", i, outside, c->width, c->height, same,
-                      quads);
-         }
-         for (uint64_t k = 0; k < MIN2(nw, 8); k++) {
-            const uint64_t px = first[k] / 8;
-            mesa_loge("g4p tb scan %u: dword %" PRIu64 " = %08x: pixel index %" PRIu64 " comp %u; y<<9|x: (%u, %u); "
-                      "banded: (%u, %u)", i, first[k], w[first[k]], px, (unsigned)(first[k] % 8),
-                      (unsigned)(px & 511), (unsigned)(px >> 9), (unsigned)((px & 511) + 512 * ((px >> 9) / 32)),
-                      (unsigned)((px >> 9) % 32));
-         }
-      }
-      if (g4p_opt(TBDBG) && !in) {
-         const uint32_t *w = (const uint32_t *)src, *t = (const uint32_t *)dst;
-         mesa_loge("g4p tb out %u: buffer words %08x %08x %08x %08x | %08x %08x; target %08x %08x %08x %08x", i, w[0],
-                   w[1], w[2], w[3], w[8], w[9], t[0], t[1], t[2], t[3]);
-         const uint32_t *m = (const uint32_t *)(src + ((7u << 9 | 13u) * 8 + c->offset_dw) * 4);
-         mesa_loge("g4p tb out %u: pixel (13, 7) words %08x %08x %08x %08x", i, m[0], m[1], m[2], m[3]);
-      }
-      /*
        * 2026-12-24: the clear colour in the format (channels narrower than 32 bits: RGBA8I took the red channel's word
        * for all four: GLES3 draw_buffers_indexed.random.max_required_draw_buffers.0)
        */
@@ -7507,7 +7424,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
          util_format_pack_rgba(pf, clear_texel, c->clear_raw, 1);
       for (uint32_t y = 0; y < c->height; y++)
          for (uint32_t x = 0; x < c->width; x++) {
-            const uint64_t so = (apple_tb_pixel(x, y) * 8 + c->offset_dw) * 4, dofs = apple_texel(&surf, x, y) * bpp;
+            const uint64_t so = (((uint64_t)y * job->apple_tb_pitch + x) * 8 + c->offset_dw) * 4, dofs = apple_texel(&surf, x, y) * bpp;
             if (f16pairs && so + 4 * rwords <= savail && dofs + bpp <= davail) {
                uint16_t *h = (uint16_t *)((uint8_t *)src + so);
                float rgba[4] = { 0, 0, 0, 1 }, ch[4] = { 0, 0, 0, 1 };
@@ -7534,9 +7451,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                continue;
             }
             if (so + bpp <= savail && dofs + bpp <= davail) {
-               if (in && g4p_opt(TBFILL))
-                  memset((uint8_t *)src + so, 0xa5, bpp); /* debug: tells a store that did not land from one of 0 */
-               else if (in && c->clear)
+               if (in && c->clear)
                   memcpy((uint8_t *)src + so, clear_texel, bpp);
                else if (in)
                   memcpy((uint8_t *)src + so, dst + dofs, bpp);

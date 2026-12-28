@@ -153,6 +153,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.apple_layer_words);
          util_dynarray_fini(&sub_cmd->gfx.apple_count_patches);
          util_dynarray_fini(&sub_cmd->gfx.apple_draw_patches);
+         util_dynarray_fini(&sub_cmd->gfx.apple_tb_patches);
          util_dynarray_fini(&sub_cmd->gfx.apple_gsxfb_fixups);
          util_dynarray_fini(&sub_cmd->gfx.apple_clear_patches);
          util_dynarray_fini(&sub_cmd->gfx.apple_layer_jobs);
@@ -834,6 +835,24 @@ static VkResult pvr_setup_texture_state_words(
    return VK_SUCCESS;
 }
 
+void pvr_tile_buffer_write_addr(struct pvr_cmd_buffer *cmd_buffer, uint32_t *words, uint32_t tile_buffer)
+{
+   struct pvr_device *device = cmd_buffer->device;
+
+   if (device->ws->features.apple_usc) {
+      const struct pvr_apple_tb_patch patch = { .words = words, .buffer = tile_buffer };
+
+      words[0] = words[1] = 0;
+      util_dynarray_append(&cmd_buffer->state.current_sub_cmd->gfx.apple_tb_patches, patch);
+      return;
+   }
+
+   assert(tile_buffer < device->tile_buffer_state.buffer_count);
+   const uint64_t addr = device->tile_buffer_state.buffers[tile_buffer]->vma->dev_addr.addr;
+   words[0] = (uint32_t)addr;
+   words[1] = addr >> 32;
+}
+
 static VkResult
 pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
                                         const struct pvr_load_op *load_op,
@@ -1028,19 +1047,9 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
           texture_states,
           texture_count * sizeof(struct pvr_combined_image_sampler_descriptor));
 
-   struct pvr_device *const device = cmd_buffer->device;
-   const struct pvr_device_tile_buffer_state *tile_buffer_state =
-      &device->tile_buffer_state;
-
    uint32_t *tile_buffers = (uint32_t *)&buffer[tile_buffer_offset];
-   for (unsigned u = 0; u < load_op->num_tile_buffers; ++u) {
-      assert(u < tile_buffer_state->buffer_count);
-      uint64_t tile_buffer_addr =
-         tile_buffer_state->buffers[u]->vma->dev_addr.addr;
-
-      tile_buffers[2 * u] = tile_buffer_addr & 0xffffffff;
-      tile_buffers[2 * u + 1] = tile_buffer_addr >> 32;
-   }
+   for (unsigned u = 0; u < load_op->num_tile_buffers; ++u)
+      pvr_tile_buffer_write_addr(cmd_buffer, &tile_buffers[2 * u], u);
 
    *addr_out = clear_bo->dev_addr;
 
@@ -1802,15 +1811,9 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                   .tile_buffer = mrt_resource->mem.tile_buffer,
                   .offset_dw = mrt_resource->mem.offset_dw,
                   .addr = a,
-                  /*
-                   * 2026-12-01: past 512 columns too, as far as the banded layout keeps pixels apart (pco_trans_nir.c:
-                   * 8192 columns of up to 32 rows; the shader executor's 8192 x 3 targets were copied for x < 512
-                   * only).
-                   */
-                  .width = MIN2(iview->vk.extent.width, 8192),
-                  .height = iview->vk.extent.width <= 512
-                               ? MIN2(iview->vk.extent.height, 512)
-                               : MIN2(iview->vk.extent.height, 32),
+                  /* the buffer holds the framebuffer's pixels, the view can be larger */
+                  .width = MIN2(iview->vk.extent.width, rstate->width),
+                  .height = MIN2(iview->vk.extent.height, rstate->height),
                   .stride = pvr_stride_from_pitch(ml->pitch, iview->vk.format),
                   .format = iview->vk.format,
                   .layout = img->memlayout,
@@ -2167,6 +2170,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          memcpy(job->pbe_cs_words0,
                 emit_state.pbe_cs_words[0],
                 sizeof(job->pbe_cs_words0));
+      job->apple_tb_pitch = ALIGN_POT(rstate->width, 32);
+      job->apple_tb_rows = ALIGN_POT(rstate->height, 32);
       job->pbe_emit_count = emit_state.emit_count;
       for (unsigned k = 0; k < 4; k++)
          job->pbe_out_reg[k] = k < emit_state.emit_count && hw_render->eot_surface_count ? emit_state.out_reg[k] : ~0U;
@@ -3419,6 +3424,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.apple_layer_words = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_count_patches = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_draw_patches = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.apple_tb_patches = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_gsxfb_fixups = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_clear_patches = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.apple_layer_jobs = UTIL_DYNARRAY_INIT;
@@ -6886,8 +6892,6 @@ static VkResult pvr_setup_descriptor_mappings(
          }
 
          case PVR_BUFFER_TYPE_TILE_BUFFERS: {
-            const struct pvr_device_tile_buffer_state *tile_buffer_state =
-               &device->tile_buffer_state;
             const struct pvr_graphics_pipeline *const gfx_pipeline =
                cmd_buffer->state.gfx_pipeline;
             const pco_data *const fs_data = &gfx_pipeline->fs_data;
@@ -6895,26 +6899,18 @@ static VkResult pvr_setup_descriptor_mappings(
             unsigned num_tile_buffers =
                fs_data->fs.tile_buffers.count / fs_data->fs.tile_buffers.stride;
 
-            uint32_t tile_buffer_addrs[PVR_MAX_TILE_BUFFER_COUNT * 2];
-
-            for (unsigned u = 0; u < num_tile_buffers; ++u) {
-               assert(u < tile_buffer_state->buffer_count);
-               uint64_t tile_buffer_addr =
-                  tile_buffer_state->buffers[u]->vma->dev_addr.addr;
-
-               tile_buffer_addrs[2 * u] = tile_buffer_addr & 0xffffffff;
-               tile_buffer_addrs[2 * u + 1] = tile_buffer_addr >> 32;
-            }
-
             struct pvr_suballoc_bo *tile_buffer_bo;
-            result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                        &tile_buffer_addrs,
-                                                        num_tile_buffers *
-                                                           sizeof(uint64_t),
-                                                        &tile_buffer_bo);
-
+            result = pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                                   device->heaps.general_heap,
+                                                   num_tile_buffers *
+                                                      sizeof(uint64_t),
+                                                   &tile_buffer_bo);
             if (result != VK_SUCCESS)
                return result;
+
+            uint32_t *const words = pvr_bo_suballoc_get_map_addr(tile_buffer_bo);
+            for (unsigned u = 0; u < num_tile_buffers; ++u)
+               pvr_tile_buffer_write_addr(cmd_buffer, &words[2 * u], u);
 
             PVR_WRITE(qword_buffer,
                       tile_buffer_bo->dev_addr.addr,
@@ -13943,6 +13939,7 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       /* M6: the secondary's GPU-written index counts are applied with the primary's render */
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_count_patches, &sec_sub_cmd->gfx.apple_count_patches);
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_draw_patches, &sec_sub_cmd->gfx.apple_draw_patches);
+      util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_tb_patches, &sec_sub_cmd->gfx.apple_tb_patches);
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_gsxfb_fixups, &sec_sub_cmd->gfx.apple_gsxfb_fixups);
       /* 2026-12-26: and its layered draws make the primary's render one per layer */
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_layer_words, &sec_sub_cmd->gfx.apple_layer_words);

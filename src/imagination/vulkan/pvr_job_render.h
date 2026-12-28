@@ -161,6 +161,7 @@ struct pvr_render_job {
       uint32_t clear_raw[4]; /* the clear colour's raw channels (32-bit formats) */
    } apple_tbcopy[PVR_MAX_COLOR_ATTACHMENTS];
    uint32_t apple_tbcopy_count;
+   uint32_t apple_tb_pitch, apple_tb_rows; /* the tile buffers' layout for this render, pixels: whole tiles */
    uint32_t pbe_cs_wordsn[3][ROGUE_NUM_PBESTATE_STATE_WORDS];
    bool pbe_swap_rbn[3];
    VkFormat pbe_formatn[3];
