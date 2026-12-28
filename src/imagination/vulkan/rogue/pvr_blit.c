@@ -3557,7 +3557,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
          apple_rects[n++].layerCount = 1;
       }
       if (dropped)
-         mesa_logw_once("apple-g4p: attachment clears of layers other than 0 skipped (no layered rendering yet)");
+         pvr_g4p_not_done("attachment clears of layers other than 0 skipped (no layered rendering yet)");
       if (!n)
          return;
       rectCount = n;

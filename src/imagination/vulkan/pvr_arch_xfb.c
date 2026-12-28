@@ -17,6 +17,7 @@
 #include "pdsc/programs/pdsc_xfb_init.h"
 #include "pdsc/programs/pdsc_xfb_main.h"
 
+#include "pvr_g4p_meta.h"
 #include "pvr_buffer.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_device.h"
@@ -1290,7 +1291,7 @@ static void apple_query_result(struct pvr_cmd_buffer *cmd_buffer, struct pvr_que
       xfb_state->apple_results[xfb_state->apple_nresults].gen = gen;
       xfb_state->apple_nresults++;
    } else {
-      mesa_logw_once("apple-g4p: too many queries ended within a render: results lost");
+      pvr_g4p_not_done("too many queries ended within a render: results lost");
    }
 }
 

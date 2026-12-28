@@ -145,6 +145,7 @@
    X(LAYERMAX, DEBUG, "render only the first n layers")                                                              \
    X(PBEDBG, DEBUG, "each target's subresource and address")                                                         \
    X(NOPERSAMPLE, OFF, "no per-sample shading (except multisampled input attachments)")                            \
+   X(NOTDONELOG, TOOL, "append every draw, dispatch or copy left out to this file")                                   \
    X(POLYCHECK, TOOL, "check the poly kernels against the prebuilt ones")                                            \
    X(POLYDBG, DEBUG, "each emulated draw logged")                                                                    \
    X(POLYDUMP, DEBUG, "emulated draws' buffers dumped")                                                              \

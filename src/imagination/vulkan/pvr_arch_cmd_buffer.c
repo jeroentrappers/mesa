@@ -1949,7 +1949,7 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
    /* a load samples the layer at a layer offset, a 3D image's at its slice (pvr_setup_texture_state_words,
     * 2026-12-24; before, GLES3 texsubimage3d_pbo.*_3d uploaded slice 0 only) */
    if (why) {
-      mesa_logw_once("apple-g4p: layered geometry shader output drawn into layer 0 only (%s)", why);
+      pvr_g4p_not_done("layered geometry shader output drawn into layer 0 only (%s)", why);
       return VK_SUCCESS;
    }
 
@@ -8058,7 +8058,7 @@ static void pvr_cmd_dispatch_into(
     * (the spill info shared registers, pvr_setup_descriptor_mappings): mapped again for each dispatch
     */
    if (cs_data->common.apple_spill_group_bytes && indirect_addr.addr) {
-      mesa_logw_once("apple-g4p: a GPU-side indirect dispatch of a compute shader with homes in memory is skipped");
+      pvr_g4p_not_done("a GPU-side indirect dispatch of a compute shader with homes in memory is skipped");
       goto end_cmd_dispatch;
    }
    if (cs_data->common.apple_spill_group_bytes) {
@@ -8103,7 +8103,7 @@ static void pvr_cmd_dispatch(
     * builtin precision compute cases): its dispatches are skipped, as stand-in draws are. G4P_STUBDRAW=1 runs them.
     */
    if (cmd_buffer->device->ws->features.apple_usc && cs_data->common.apple_stub && !g4p_opt(STUBDRAW)) {
-      mesa_logw_once("apple-g4p: dispatches with a compute shader the A8 cannot encode yet are skipped");
+      pvr_g4p_not_done("dispatches with a compute shader the A8 cannot encode yet are skipped");
       pvr_g4p_stub_skips++; /* apple-g4p (2026-12-03): seen by the vk_meta variant probe (rogue/pvr_g4p_meta.c) */
       return;
    }
@@ -10859,7 +10859,7 @@ static bool apple_skip_stub_draw(struct pvr_cmd_buffer *cmd_buffer)
       return false;
    if (!p || !p->apple_stub)
       return false;
-   mesa_logw_once("apple-g4p: draws with a pipeline the A8 cannot encode yet are skipped");
+   pvr_g4p_not_done("draws with a pipeline the A8 cannot encode yet are skipped");
    pvr_g4p_stub_skips++; /* apple-g4p (2026-12-03): seen by the vk_meta variant probe (rogue/pvr_g4p_meta.c) */
    return true;
 }
@@ -11624,7 +11624,7 @@ void PVR_PER_ARCH(apple_tess_heap_check)(struct pvr_device *device)
    volatile uint32_t *need_KiB = (volatile uint32_t *)(h + sizeof(struct poly_heap));
    if (!*need_KiB)
       return;
-   mesa_loge("apple-g4p: tessellated draw dropped: the tessellation heap is %u KiB, up to %u needed (G4P_TESSHEAPMB)",
+   pvr_g4p_not_done("tessellated draw dropped: the tessellation heap is %u KiB, up to %u needed (G4P_TESSHEAPMB)",
              (device->apple_tess_heap_B + 64) >> 10, *need_KiB);
    *need_KiB = 0;
 }
@@ -11750,12 +11750,12 @@ static void pvr_apple_tessgs_fixup_fn(const struct pvr_apple_tessgs_fixup *f)
 
    n -= n % vpp;
    if ((uint64_t)poly_tcs_in_size(n, f->tes_outputs) > f->vb_cap) {
-      mesa_logw_once("apple-g4p: tessellation + GS draw dropped: the TES outputs are past the draw's buffer");
+      pvr_g4p_not_done("tessellation + GS draw dropped: the TES outputs are past the draw's buffer");
       n = 0;
    }
    poly_geometry_params_set_draw(gp, (enum mesa_prim)f->gs_in, (enum poly_gs_shape)f->shape, f->max_indices, n, 1);
    if (f->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED && (uint64_t)gp->draw.index_count * 4 > f->ib_cap) {
-      mesa_logw_once("apple-g4p: tessellation + GS draw dropped: the GS indices are past the draw's buffer");
+      pvr_g4p_not_done("tessellation + GS draw dropped: the GS indices are past the draw's buffer");
       n = 0;
       poly_geometry_params_set_draw(gp, (enum mesa_prim)f->gs_in, (enum poly_gs_shape)f->shape, f->max_indices, 0, 1);
    }
@@ -11765,7 +11765,7 @@ static void pvr_apple_tessgs_fixup_fn(const struct pvr_apple_tessgs_fixup *f)
       const uint64_t ib_B = n && dyn_idx ? (uint64_t)gp->draw.index_count * 4 : 0;
       const uint64_t mem = vb_B + ib_B ? pvr_apple_tess_heap_take(f->heap, align64(vb_B, 64) + ib_B) : 0;
       if (vb_B + ib_B && !mem) {
-         mesa_logw_once("apple-g4p: tessellation + GS draw dropped: the tessellation heap is full");
+         pvr_g4p_not_done("tessellation + GS draw dropped: the tessellation heap is full");
          n = 0;
          poly_geometry_params_set_draw(gp, (enum mesa_prim)f->gs_in, (enum poly_gs_shape)f->shape, f->max_indices, 0,
                                        1);
@@ -12298,7 +12298,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
       return ok;
    }
    if (!pvr_apple_poly_fits((uint64_t)count * instances, unrolled, 1)) {
-      mesa_loge("apple-g4p: tessellation draw dropped: %u vertices x %u instances (%" PRIu64 " patches)", count,
+      pvr_g4p_not_done("tessellation draw dropped: %u vertices x %u instances (%" PRIu64 " patches)", count,
                 instances, unrolled);
       return true;
    }
@@ -12344,7 +12344,11 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    pre->compute.apple_tess = true;
    struct pvr_suballoc_bo *blob_bo;
    const uint64_t blob_B = unrolled * (p->tcs_stride_B + 8) + 5 * 4;
-   if (!heap_bo || !ro_sink || !vp.output_buffer ||
+   if (!heap_bo) {
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return true;
+   }
+   if (!ro_sink || !vp.output_buffer ||
        pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, blob_B, &blob_bo) != VK_SUCCESS)
       return true;
    const uint64_t blob = blob_bo->dev_addr.addr;
@@ -12453,7 +12457,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
    };
    if ((!(tskip & 4) && !pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, tess_kernel, &tspec, &targs, 12, (uint32_t)unrolled)) ||
        (!(tskip & 8) && !pvr_apple_poly_kernel_dispatch(cmd_buffer, pre, "prefix_sum_tess", NULL, &sargs, 28, 1))) {
-      mesa_logw_once("apple-g4p: tessellation draws dropped: the tessellator kernels are not usable on the A8");
+      pvr_g4p_not_done("tessellation draws dropped: the tessellator kernels are not usable on the A8");
       return true;
    }
    targs.mode = POLY_TESS_MODE_WITH_COUNTS;
@@ -12698,7 +12702,7 @@ static uint64_t pvr_apple_gsind_unroll(const struct pvr_apple_gsind_fixup *f, ui
       addr = pvr_apple_tess_heap_take(f->heap, n * 4ull);
       list = addr ? f->ws->ops->apple_cpu_ptr(f->ws, addr, &room) : NULL;
       if (!list || room < n * 4ull) {
-         mesa_logw_once("apple-g4p: geometry shader draw dropped: no room for its indices without restarts");
+         pvr_g4p_not_done("geometry shader draw dropped: no room for its indices without restarts");
          *count = 0;
          return 0;
       }
@@ -12725,7 +12729,7 @@ static void pvr_apple_gsind_fixup_fn(const struct pvr_apple_gsind_fixup *f)
 
    const uint64_t inputs = (uint64_t)u_decomposed_prims_for_vertices(prim, count) * instances;
    if (!pvr_apple_poly_fits((uint64_t)count * instances, inputs, f->max_indices) || inputs > f->max_inputs) {
-      mesa_loge("apple-g4p: indirect geometry shader draw dropped: %u vertices x %u instances", count, instances);
+      pvr_g4p_not_done("indirect geometry shader draw dropped: %u vertices x %u instances", count, instances);
       count = 0;
    }
    if (!instances || !u_decomposed_prims_for_vertices(prim, count))
@@ -12742,7 +12746,7 @@ static void pvr_apple_gsind_fixup_fn(const struct pvr_apple_gsind_fixup *f)
    if (ib_B && !ib)
       ib = pvr_apple_tess_heap_take(f->heap, ib_B);
    if ((vb_B && !vb) || (ib_B && !ib)) {
-      mesa_logw_once("apple-g4p: indirect geometry shader draw dropped: the tessellation heap is full");
+      pvr_g4p_not_done("indirect geometry shader draw dropped: the tessellation heap is full");
       count = instances = 0;
       poly_geometry_params_set_draw(gp, prim, shape, f->max_indices, 0, 0);
    }
@@ -12782,7 +12786,7 @@ static bool pvr_apple_gsind_add_pc(struct pvr_cmd_buffer *cmd_buffer, struct pvr
    uint32_t *m = addr ? (uint32_t *)ws->ops->apple_cpu_ptr(ws, addr, &avail) : NULL;
 
    if (!m || avail < PVR_POLY_PC_OFFSET + PVR_APPLE_POLY_PC_SIZE || f->pc_count >= ARRAY_SIZE(f->pc)) {
-      mesa_logw_once("apple-g4p: an indirect geometry shader draw's push constants were not found");
+      pvr_g4p_not_done("an indirect geometry shader draw's push constants were not found");
       return false;
    }
    f->pc[f->pc_count++] = m;
@@ -12865,7 +12869,7 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
    if (!prims && !src)
       return true;
    if (!pvr_apple_poly_fits((uint64_t)count * instances, (uint64_t)prims * instances, p->gs_max_indices)) {
-      mesa_loge("apple-g4p: geometry shader draw dropped: %u vertices x %u instances", count, instances);
+      pvr_g4p_not_done("geometry shader draw dropped: %u vertices x %u instances", count, instances);
       return true;
    }
 
@@ -12914,7 +12918,7 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
                               : shape == POLY_GS_SHAPE_STATIC_INDEXED ? (uint64_t)p->gs_max_indices * 4
                                                                       : 0;
    if (vb_size > PVR_APPLE_POLY_MAX_BUFFER || idx_bytes > PVR_APPLE_POLY_MAX_BUFFER) {
-      mesa_loge("apple-g4p: geometry shader draw dropped: vertex outputs %" PRIu64 " bytes, indices %" PRIu64
+      pvr_g4p_not_done("geometry shader draw dropped: vertex outputs %" PRIu64 " bytes, indices %" PRIu64
                 " bytes (cap %llu)",
                 vb_size, idx_bytes, PVR_APPLE_POLY_MAX_BUFFER);
       return true;
@@ -12924,8 +12928,10 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
    uint64_t heap_mem = 0, heap_addr = 0;
    if (src) {
       struct pvr_suballoc_bo *heap_bo = pvr_apple_tess_heap(cmd_buffer->device, &heap_mem, &heap_addr);
-      if (!heap_bo)
+      if (!heap_bo) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return true;
+      }
       late.heap = (uint8_t *)pvr_bo_suballoc_get_map_addr(heap_bo) + cmd_buffer->device->apple_tess_heap_B;
       late.own_vb = vb_size ? vp.output_buffer : 0;
       late.own_vb_B = vb_size;
@@ -13522,7 +13528,7 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    /* apple-g4p (2026-12-02): GPU-side parameters with a geometry pipeline: not emulated yet (M5) */
    if (state->gfx_pipeline && state->gfx_pipeline->apple_poly) {
-      mesa_logw_once("apple-g4p: indirect geometry shader draws with GPU-side parameters are skipped");
+      pvr_g4p_not_done("indirect geometry shader draws with GPU-side parameters are skipped");
       return;
    }
 
@@ -13600,7 +13606,7 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
 
    /* apple-g4p (2026-12-02): GPU-side parameters with a geometry pipeline: not emulated yet (M5) */
    if (state->gfx_pipeline && state->gfx_pipeline->apple_poly) {
-      mesa_logw_once("apple-g4p: indirect geometry shader draws with GPU-side parameters are skipped");
+      pvr_g4p_not_done("indirect geometry shader draws with GPU-side parameters are skipped");
       return;
    }
 

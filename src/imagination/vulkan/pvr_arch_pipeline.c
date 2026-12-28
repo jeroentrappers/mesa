@@ -24,6 +24,7 @@
  * SOFTWARE.
  */
 
+#include "pvr_g4p_meta.h"
 #include "pvr_fp64.h"
 #include "pvr_pipeline.h"
 
@@ -590,7 +591,7 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
 
    for (unsigned u = 0; u < data->common.apple_smp_count; u++) {
       if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
-         mesa_loge("apple-g4p: PDS buffer list full: sampler state %u not loaded", u);
+         pvr_g4p_not_done("PDS buffer list full: sampler state %u not loaded", u);
          break;
       }
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
@@ -606,7 +607,7 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       if (!data->common.apple_img[u].dma_dw)
          continue; /* came with the one before */
       if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
-         mesa_loge("apple-g4p: PDS buffer list full: image state %u not loaded", u);
+         pvr_g4p_not_done("PDS buffer list full: image state %u not loaded", u);
          break;
       }
       /* the same DMA as a sampler state's: four dwords from the bound set */
@@ -628,7 +629,7 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
          const unsigned edw = dsd->bindings[binding].apple_ubo_dw;
          for (unsigned e = 0; e < MAX2(dsd->bindings[binding].apple_ubo_elems, 1); e++) {
             if (program.buffer_count >= PVR_PDS_MAX_BUFFERS) {
-               mesa_loge("apple-g4p: PDS buffer list full: uniform buffer %u/%u not loaded", desc_set, binding);
+               pvr_g4p_not_done("PDS buffer list full: uniform buffer %u/%u not loaded", desc_set, binding);
                break;
             }
             program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
@@ -4902,7 +4903,7 @@ static void pvr_poly_prebuilt_key(const char *name, unsigned spec, char hex[BLAK
     * kernel's compile
     */
    static const char *const benign[] = {
-      "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_NOPOLYTESS", "G4P_POLYCHECK", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG",
+      "G4P_POLYDBG", "G4P_POLYKERNELS", "G4P_POLYPREBUILD", "G4P_POLYTESS", "G4P_NOPOLYTESS", "G4P_POLYCHECK", "G4P_POLYDUMP", "G4P_POLYNIR", "G4P_POLYNIRDUMP", "G4P_WSIDBG", "G4P_RENDERLOG", "G4P_NOTDONELOG",
       "G4P_BOTRACE", "G4P_SYNCDBG", "G4P_DEBUG", "G4P_CODEDUMP", "G4P_VSATOM", "G4P_FSATOM", "G4P_NOPOLYGS",
       "G4P_TESSDUMP", "G4P_REFUSEPIPE", "G4P_REFUSEABORT", "G4P_TESSSKIP", "G4P_TESSBATCH", "G4P_SPILLGROUPS", "G4P_CSTEMPSMIN", "G4P_MULTIVP", "G4P_INT64", "G4P_INT16", "G4P_F16", "G4P_F64", "G4P_NOF64", "G4P_NOINT64", "G4P_TESPASSALL", "G4P_TESSHEAPMB", "G4P_TESSGSOWNMB",
    };

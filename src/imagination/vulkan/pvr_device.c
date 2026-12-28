@@ -62,6 +62,7 @@
 #include "pvr_wsi.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/u_math.h"
@@ -812,6 +813,36 @@ VkResult pvr_CreateBuffer(VkDevice _device,
 }
 
 __thread unsigned pvr_g4p_stub_skips;
+
+static uint32_t g4p_not_done_count;
+
+void pvr_g4p_not_done(const char *fmt, ...)
+{
+   const uint32_t n = p_atomic_inc_return(&g4p_not_done_count);
+   const bool log = n <= PVR_G4P_NOT_DONE_LOGGED || g4p_opt(WSIDBG);
+   const char *file = g4p_opt(NOTDONELOG);
+   if (!log && !file)
+      return;
+   char what[256];
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(what, sizeof(what), fmt, ap);
+   va_end(ap);
+   if (log)
+      mesa_loge("apple-g4p: not done (%u): %s", n, what);
+   FILE *f = file ? fopen(file, "a") : NULL;
+   if (f) {
+      fprintf(f, "%s\n", what);
+      fclose(f);
+   }
+}
+
+void pvr_g4p_not_done_total(void)
+{
+   const uint32_t n = p_atomic_read(&g4p_not_done_count);
+   if (n)
+      mesa_loge("apple-g4p: not done: %u in total", n);
+}
 
 /* apple-g4p (2026-12-03): G4P_GPUXFER=1: A8 transfers as GPU work (rogue/pvr_g4p_meta.c), read once */
 bool pvr_g4p_gpuxfer(void)

@@ -7,6 +7,7 @@
 #define PVR_G4P_META_H
 
 #include <stdbool.h>
+#include "util/macros.h"
 #include <vulkan/vulkan_core.h>
 
 struct pvr_buffer;
@@ -16,6 +17,16 @@ struct pvr_image;
 
 /* draws / dispatches of refused (stand-in) pipelines skipped on this thread (pvr_arch_cmd_buffer.c, pvr_device.c) */
 extern __thread unsigned pvr_g4p_stub_skips;
+
+/*
+ * Work the driver was asked for and leaves out (a draw, a dispatch, a copy, a descriptor): every such place calls this.
+ * Counted for the process; the first PVR_G4P_NOT_DONE_LOGGED are logged (all with G4P_WSIDBG) and the total when a
+ * device is destroyed; G4P_NOTDONELOG=FILE gets a line for each (tools count them after a test list). Whether the application also gets an error is the caller's decision: Zink loses the whole batch
+ * with a command buffer that failed.
+ */
+#define PVR_G4P_NOT_DONE_LOGGED 16
+void pvr_g4p_not_done(const char *fmt, ...) PRINTFLIKE(1, 2);
+void pvr_g4p_not_done_total(void);
 
 /* G4P_GPUXFER=1 (read once, pvr_device.c); also widens the transfer stages of barriers (pvr_pipeline.h) */
 bool pvr_g4p_gpuxfer(void);

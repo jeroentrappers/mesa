@@ -31,6 +31,7 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#include "pvr_g4p_meta.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_csb_enum_helpers.h"
@@ -6175,7 +6176,7 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
                 surf->dev_addr.addr, (void *)p, avail, extent, surf->width, surf->height, surf->stride, *bpp,
                 surf->mem_layout);
    if (slice + extent > avail) {
-      mesa_logw("apple-g4p: CPU transfer surface %ux%u (stride %u, %u bytes per texel) exceeds its buffer (%" PRIu64
+      pvr_g4p_not_done("CPU transfer surface %ux%u (stride %u, %u bytes per texel) exceeds its buffer (%" PRIu64
                 " bytes): not done", surf->width, surf->height, surf->stride, *bpp, avail);
       return NULL;
    }
@@ -7248,7 +7249,7 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
          mesa_loge("g4p xfer: after wait, device allocator free %p", (void *)ctx->device->vk.alloc.pfnFree);
       list_for_each_entry (struct pvr_transfer_cmd, transfer_cmd, sub_cmd->transfer_cmds, link) {
          if (!apple_cpu_transfer(ctx->device, transfer_cmd))
-            mesa_logw("apple-g4p: transfer not done on the CPU (flags %#x, %u sources, format %d -> %d, layout %d)",
+            pvr_g4p_not_done("transfer not done on the CPU (flags %#x, %u sources, format %d -> %d, layout %d)",
                       transfer_cmd->flags, transfer_cmd->source_count,
                       transfer_cmd->source_count ? transfer_cmd->sources[0].surface.vk_format : 0,
                       transfer_cmd->dst.vk_format, transfer_cmd->dst.mem_layout);
@@ -7337,7 +7338,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
          uint8_t *image = ws->ops->apple_cpu_ptr(ws, c->addr, &image_B);
          if (!bounce || !image || (uint64_t)c->bounce_pitch * c->height > bounce_B ||
              (uint64_t)c->pitch * (c->height - 1) + c->row_B > image_B) {
-            mesa_loge("apple-g4p: colour target %ux%u at %#" PRIx64 " not copied", c->width, c->height, c->addr);
+            pvr_g4p_not_done("colour target %ux%u at %#" PRIx64 " not copied", c->width, c->height, c->addr);
             continue;
          }
          for (uint32_t y = 0; y < c->height; y++) {
@@ -7356,7 +7357,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
       /* 2026-11-30: any whole-word format (16-bit channels are packed pairs in the registers, as in memory) */
       if (!d || bpp > 16 ||
           c->tile_buffer >= device->tile_buffer_state.buffer_count || c->offset_dw * 4 + bpp > 32) {
-         mesa_logw_once("apple-g4p: tile-buffer target format %d not copied out", c->format);
+         pvr_g4p_not_done("tile-buffer target format %d not copied out", c->format);
          continue;
       }
       /*
