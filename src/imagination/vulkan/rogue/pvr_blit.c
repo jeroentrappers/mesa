@@ -3440,16 +3440,19 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   VkClearRect apple_rects[16], apple_layers[16];
+   /* the A8's paths below keep that many rectangles: more in turns (the ones past 16 were dropped) */
+   if (cmd_buffer->device->ws->features.apple_usc && rectCount > ARRAY_SIZE(apple_rects)) {
+      for (uint32_t i = 0; i < rectCount; i += ARRAY_SIZE(apple_rects))
+         pvr_rogue_CmdClearAttachments(commandBuffer, attachmentCount, pAttachments,
+                                       MIN2(rectCount - i, ARRAY_SIZE(apple_rects)), pRects + i);
+      return;
+   }
    if (g4p_opt(WSIDBG))
       mesa_loge("g4p: ClearAttachments: %u attachments, %u rects, first %ux%u", attachmentCount, rectCount,
                 rectCount ? pRects[0].rect.extent.width : 0, rectCount ? pRects[0].rect.extent.height : 0);
    if (pvr_apple_sec_clear_defer(cmd_buffer, attachmentCount, pAttachments, rectCount, pRects))
       return;
-   /*
-    * apple-g4p (9.69): no layered rendering on the A8 yet (clears of layers > 0 hung the GPU under the CTS): layer 0
-    * only, other layers skipped with a warning.
-    */
-   VkClearRect apple_rects[16], apple_layers[16];
    /*
     * 2026-12-26: a clear of some layers of a framebuffer whose draws may go to every layer (one render per layer): the
     * rectangles are drawn in the stream, each in its layers' renders (struct pvr_apple_clear_patch), and the deferred
@@ -3460,8 +3463,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
    const struct pvr_render_pass_info *const rpi = &state->render_pass_info;
    const bool multiview = rpi->pass ? rpi->pass->multiview_enabled
                                     : rpi->dr_info && rpi->dr_info->hw_render.multiview_enabled;
-   if (cmd_buffer->device->ws->features.apple_usc && !multiview &&
-       rectCount <= ARRAY_SIZE(apple_rects)) {
+   if (cmd_buffer->device->ws->features.apple_usc && !multiview) {
       const struct pvr_render_state *rstate = state->render_pass_info.rstate;
       for (uint32_t i = 0; i < rectCount; i++) {
          apple_partial |= rstate ? rstate->layers > 1 && (pRects[i].baseArrayLayer || pRects[i].layerCount < rstate->layers)
@@ -3469,6 +3471,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
          apple_layers[i] = pRects[i];
       }
    }
+   bool layers_queued = false;
    if (cmd_buffer->device->ws->features.apple_usc) {
       /* 2026-11-30: a clear of layers past 0 goes by render split, every layer filled by transfer */
       bool layered = false;
@@ -3491,6 +3494,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
       const bool dr = state->current_sub_cmd->is_dynamic_render && state->render_pass_info.dr_info &&
                       state->render_pass_info.attachments;
       if (layered && ((!state->current_sub_cmd->is_dynamic_render && state->render_pass_info.pass) || dr)) {
+         layers_queued = true;
          const struct pvr_render_pass_info *pi = &state->render_pass_info;
          const struct pvr_render_subpass *sp = NULL;
          if (!dr) {
@@ -3551,13 +3555,13 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
       for (uint32_t i = 0; i < rectCount; i++) {
          if (pRects[i].baseArrayLayer || pRects[i].layerCount > 1)
             dropped = true;
-         if (pRects[i].baseArrayLayer || n == ARRAY_SIZE(apple_rects))
+         if (pRects[i].baseArrayLayer)
             continue;
          apple_rects[n] = pRects[i];
          apple_rects[n++].layerCount = 1;
       }
-      if (dropped)
-         pvr_g4p_not_done("attachment clears of layers other than 0 skipped (no layered rendering yet)");
+      if (dropped && !layers_queued)
+         pvr_g4p_not_done("attachment clears of layers other than 0 skipped");
       if (!n)
          return;
       rectCount = n;
