@@ -753,15 +753,14 @@ static VkResult pvr_setup_texture_state_words(
    const struct pvr_image_plane *plane = pvr_single_plane_const(image);
    /* a slice of an A8 twiddled volume: the state is the whole volume's, the slice (view_index too) its z below */
    const bool slice_3d =
-      pvr_apple_load_3d_slice(device->ws->features.apple_usc, image, image_view->vk.view_type) &&
-      (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D || !g4p_opt(NOTW3DLAYER));
+      pvr_apple_load_3d_slice(device->ws->features.apple_usc, image, image_view->vk.view_type);
    /*
     * 2026-12-24: the layers of a linear 3D image are its slices, those of a twiddled one no address at all: the whole
     * volume times view_index read past the image (a layered replay render's load: GLES3 texsubimage3d_pbo.*_3d kept
-    * garbage around the upload). G4P_NOTW3DLAYER=1: as before.
+    * garbage around the upload).
     */
    uint64_t view_stride = pvr_image_layer_stride(plane, image_view->vk.base_mip_level);
-   if (device->ws->features.apple_usc && image->vk.image_type == VK_IMAGE_TYPE_3D && !g4p_opt(NOTW3DLAYER))
+   if (device->ws->features.apple_usc && image->vk.image_type == VK_IMAGE_TYPE_3D)
       view_stride = slice_3d ? 0 : pvr_image_subresource_stride(image, plane, image_view->vk.base_mip_level);
 
    STATIC_ASSERT(sizeof(descriptor->image) ==
@@ -792,7 +791,7 @@ static VkResult pvr_setup_texture_state_words(
        */
       if (slice_3d)
          descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
-            fui((image_view->vk.base_array_layer + (g4p_opt(NOTW3DLAYER) ? 0 : view_index) + 0.5f) /
+            fui((image_view->vk.base_array_layer + view_index + 0.5f) /
                 MAX2(u_minify(image->vk.extent.depth, image_view->vk.base_mip_level), 1));
    }
 
@@ -1837,10 +1836,9 @@ pvr_setup_emit_state(struct pvr_cmd_buffer *cmd_buffer,
                /*
                 * 2026-11-30: a target in a tile buffer is copied out after the render (the A8's end of tile stores
                 * the output registers only): no end-of-tile emit, so the winsys counts the register targets alone
-                * (it saw 3 targets / 6 registers for 2 + 1 and stored the first only). G4P_TBEMIT=1: emitted too.
+                * (it saw 3 targets / 6 registers for 2 + 1 and stored the first only).
                 */
-               if (!g4p_opt(TBEMIT))
-                  continue;
+               continue;
             }
             /* rows or a base the end of tile cannot store (MMU fault, hung GPU): into a buffer, copied after the render */
             if (cmd_buffer->device->ws->features.apple_usc && img->memlayout == PVR_MEMLAYOUT_LINEAR &&
@@ -1920,7 +1918,7 @@ static VkResult pvr_render_targets_dataset_init(
  * for the layer (a load samples the layer: pvr_setup_texture_state_words' view offset; a clear has the same values).
  * The deferred transfer clears of layers past 0 made at the start of the render are dropped: every layer's render
  * clears itself as layer 0's does. Not for: multiview, SPM barrier renders, tile-buffer targets, subpass load ops,
- * suspended renders without their store and load (G4P_NORESUMELOAD=1; else each is a whole render,
+ * suspended renders without their store and load (each is a whole render,
  * pvr_arch_CmdBeginRendering, 2026-12-26: random.seed35_geometry_multiview). Draws of other pipelines in the same render (no gl_Layer: layer 0) are drawn
  * into every layer (warned); attachment clears inside the render stay deferred transfers after it (not ordered with
  * the layered draws).
@@ -1947,20 +1945,12 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
       why = "SPM barrier render";
    else if (job->apple_tbcopy_count)
       why = "tile-buffer targets";
-   else if ((!job->run_frag || !job->geometry_terminate) && g4p_opt(NORESUMELOAD))
-      why = "suspended render";
    for (uint32_t i = 0; !why && hw_render->subpasses && i < hw_render->subpass_count; i++) {
       if (hw_render->subpasses[i].load_op)
          why = "subpass load op";
    }
    /* a load samples the layer at a layer offset, a 3D image's at its slice (pvr_setup_texture_state_words,
     * 2026-12-24; before, GLES3 texsubimage3d_pbo.*_3d uploaded slice 0 only) */
-   for (uint32_t i = 0; !why && job->apple_load_usc && render_pass_info->attachments && i < hw_render->color_init_count;
-        i++) {
-      const struct pvr_image_view *iv = render_pass_info->attachments[hw_render->color_init[i].index];
-      if (iv && iv->vk.image->image_type == VK_IMAGE_TYPE_3D && g4p_opt(NOTW3DLAYER))
-         why = "load of a 3D image";
-   }
    if (why) {
       mesa_logw_once("apple-g4p: layered geometry shader output drawn into layer 0 only (%s)", why);
       return VK_SUCCESS;
@@ -5166,7 +5156,7 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
             pbe_emits++;
          } else if (!attachment->is_pbe_downscalable) {
             surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
-         } else if (pvr_apple_f16_outputs && !g4p_opt(PBERESOLVE2)) {
+         } else if (pvr_apple_f16_outputs) {
             /* apple-g4p (2026-11-30): the source stored too: a transfer resolve (pvr_arch_hw_pass.c, the same rule) */
             surface->resolve_type = PVR_RESOLVE_TYPE_TRANSFER;
          } else {
@@ -5614,13 +5604,13 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
     * apple-g4p (2026-12-20): the A8 winsys runs every submit as a whole render (pvr_arch_queue.c), so a suspended
     * render and the one resuming it are two renders: the suspended one stores what it drew, the resuming one loads it
     * instead of applying the load op again (its CLEAR wiped the suspended part's draws: renderpasses
-    * dynamic_rendering random.seed0). G4P_NORESUMELOAD=1: the load / store ops as given (old).
+    * dynamic_rendering random.seed0).
     */
    VkRenderingInfo apple_sr_info;
    VkRenderingAttachmentInfo apple_sr_color[PVR_MAX_COLOR_ATTACHMENTS], apple_sr_depth, apple_sr_stencil;
    /* a barrier may split it later: everything stored */
    const bool may_split = pvr_apple_ds_local_read(device, pRenderingInfo);
-   if (device->ws->features.apple_usc && (suspend || resume || may_split) && !g4p_opt(NORESUMELOAD) &&
+   if (device->ws->features.apple_usc && (suspend || resume || may_split) &&
        pRenderingInfo->colorAttachmentCount <= PVR_MAX_COLOR_ATTACHMENTS) {
       apple_sr_info = *pRenderingInfo;
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
@@ -7472,8 +7462,7 @@ static void pvr_compute_update_kernel_apple(
        * every captured kernel, with shareds or not): a USC sequential dependency is the prime suspect for the
        * barrier hang (if it serializes the tasks of a workgroup, a waiting task never lets the next start).
        */
-      .sd_type = cs_data->common.shareds && !cs_data->cs.apple_tgbar_kick &&
-                       !g4p_opt(CSSDNONE)	/* 2026-12-06 probe: does SD USC serialize the clusters? */
+      .sd_type = cs_data->common.shareds && !cs_data->cs.apple_tgbar_kick
                     ? ROGUE_CDMCTRL_SD_TYPE_USC
                     : ROGUE_CDMCTRL_SD_TYPE_NONE,
       .usc_unified_size = DIV_ROUND_UP(unified_regs << 2U, ROGUE_CDMCTRL_KERNEL0_USC_UNIFIED_SIZE_UNIT_SIZE),
@@ -7494,12 +7483,10 @@ static void pvr_compute_update_kernel_apple(
                                                                 : ALIGN_POT(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
                       1, 1 },
       /*
-       * cs-v5 probe: G4P_K8MAXINST=n (1..32) overrides KERNEL8 max_instances (iOS's barrier kernels: 8, the pipeline's
-       * +1692 word 0x40000000; ours: size mod 32, 0 = 32, which the A10 notes found decides threadgroup aliasing).
-       * Hang risk (8.56: groups of 32 with 1..16 hung): only in the cross-task probe step that names it.
+       * iOS's barrier kernels: 8 (the pipeline's +1692 word 0x40000000); ours: size mod 32, 0 = 32. Groups of 32 with
+       * 1..16 hung (8.56).
        */
-      .max_instances = g4p_opt(K8MAXINST) ? CLAMP(atoi(g4p_opt(K8MAXINST)), 1, 32)
-                                               : MIN2(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
+      .max_instances = MIN2(work_size, ROGUE_MAX_INSTANCES_PER_TASK),
    };
 
    pvr_compute_generate_control_stream(&sub_cmd->control_stream, sub_cmd, &info);
@@ -8419,9 +8406,6 @@ static void pvr_setup_output_select(struct pvr_cmd_buffer *const cmd_buffer)
       state.tsp_unclamped_z_pres = fs_data->fs.uses.z;
 
       state.vtxsize = vs_data->vs.vtxouts;
-      /* G4P_VPTSIZE=1 (experiment): the viewport target word outside the vertex size */
-      if (has_viewport && g4p_opt(VPTSIZE))
-         state.vtxsize -= 1;
       state.psprite_size_pres = has_point_size;
       state.vpt_tgt_pres = has_viewport;
       state.render_tgt_pres = has_layer;
@@ -8890,15 +8874,12 @@ static void pvr_get_viewport_scissor_overlap(const VkViewport *const viewport,
  * apple-g4p (2026-12-26): the render's bounds: fragments of the tiles' pixels past them ran with a larger scissor, and
  * their image / buffer stores landed elsewhere in the image (image_2d_view_3d_image.fragment.*.mip2: x 16..31 of a
  * 16 x 16 framebuffer wrote the next row). A secondary command buffer knows them only from an inherited framebuffer.
- * G4P_NORENDERCLIP=1: off (old).
  */
 static void pvr_clip_rect_to_render(const struct pvr_cmd_buffer *const cmd_buffer, VkRect2D *const rect)
 {
    const struct pvr_render_pass_info *const info = &cmd_buffer->state.render_pass_info;
    VkRect2D bounds = { 0 };
 
-   if (g4p_opt(NORENDERCLIP))
-      return;
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       bounds = info->render_area;
    else if (info->framebuffer && info->framebuffer->rstate)
@@ -11676,13 +11657,12 @@ static bool pvr_apple_poly_kernel_dispatch(struct pvr_cmd_buffer *cmd_buffer, st
    if (ki.scratch_B) {
       /*
        * 2026-12-23: one per command buffer, not per dispatch: tess_quad takes 160 + 400 bytes a patch, so 33 draws of
-       * 16383 patches ran out of GPU memory (tessellation.misc_draw.tess_factor_barrier_bug). G4P_POLYSCRATCHOWN=1:
-       * per dispatch (old).
+       * 16383 patches ran out of GPU memory (tessellation.misc_draw.tess_factor_barrier_bug).
        */
       struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
       const uint64_t need = (uint64_t)ki.scratch_B * groups;
       uint64_t scratch = state->apple_poly_scratch;
-      if (!scratch || state->apple_poly_scratch_B < need || g4p_opt(POLYSCRATCHOWN)) {
+      if (!scratch || state->apple_poly_scratch_B < need) {
          scratch = pvr_apple_poly_alloc(cmd_buffer, need);
          if (!scratch)
             return false;
@@ -11920,7 +11900,7 @@ static void pvr_apple_poly_mark_layered(struct pvr_cmd_buffer *cmd_buffer)
       gsub->apple_layered_draws++;
    }
    const struct pvr_push_constants *fpc = &cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_FRAGMENT];
-   if (!g4p_opt(FSLAYERVAR) && fpc->apple_map && fpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
+   if (fpc->apple_map && fpc->bytes_updated >= PVR_POLY_PC_LAYER + 4) {
       uint32_t *w = (uint32_t *)((uint8_t *)fpc->apple_map + PVR_POLY_PC_LAYER);
       util_dynarray_append(&gsub->apple_layer_words, w);
    }
@@ -12208,7 +12188,7 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
                             blk);
       pvr_apple_poly_viewports_select(dyn, &vps, v);
       state->dirty.isp_userpass = true;
-      if (layered && !g4p_opt(FSLAYERVAR)) {
+      if (layered) {
          const uint32_t zero = 0;
          update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT], PVR_POLY_PC_LAYER, 4, &zero);
       }
@@ -12304,11 +12284,11 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
       state->apple_tess_chunk_vb = chunk_vb ? pvr_apple_poly_alloc(cmd_buffer, chunk_vb) : 0;
       /*
        * 2026-12-23: a compute job has 10 s at most (the kernel's cap): a new pre-pass every four chunks (one job for
-       * all 33 of tess_factor_barrier_bug, 170 million atomics, ran past it: device lost). G4P_NOTESSPRESPLIT=1: one.
+       * all 33 of tess_factor_barrier_bug, 170 million atomics, ran past it: device lost).
        */
       for (uint32_t i = 0, k = 0; ok && i < instances; i += chunk, k++) {
          struct pvr_sub_cmd *cur = state->current_sub_cmd;
-         if (k && k % 4 == 0 && !g4p_opt(NOTESSPRESPLIT) && cur && cur->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+         if (k && k % 4 == 0 && cur && cur->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
              cur->gfx.apple_poly_pre) {
             result = pvr_apple_poly_pre_finish(cmd_buffer, &cur->gfx);
             if (result != VK_SUCCESS) {
@@ -13116,7 +13096,7 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
       pvr_apple_poly_viewports_select(dyn, &vps, v);
       state->dirty.isp_userpass = true;
       /* the FS's gl_Layer word (pvr_poly_link_fs_layer), rewritten before each layer's render as the rast VS's */
-      if (layered && !g4p_opt(FSLAYERVAR)) {
+      if (layered) {
          const uint32_t zero = 0;
          update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT], PVR_POLY_PC_LAYER, 4, &zero);
       }

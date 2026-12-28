@@ -297,7 +297,6 @@ typedef struct _pco_common_data {
    unsigned apple_b3_regs; /* apple-g4p: bank 3 of a bank-1 compute program with its homes there (0: the inputs only) */
    bool apple_wg3d_refused; /* apple-g4p: a spill frame with the 3-D group ID (compiled again with a linear grid) */
    bool apple_b1_refused; /* apple-g4p: a compute program bank 1 refused (compiled again for bank 3's budget) */
-   bool apple_form_refusal; /* apple-g4p: refused for an instruction form fewer temporaries cannot fix (no retry) */
    bool apple_tgbar_budget_refusal; /* apple-g4p: a barrier workgroup over the register budget (pco_apple.c) */
    bool apple_cf_scratch_refusal; /* apple-g4p: refused for want of the fragment control-flow compare pair (retried) */
    unsigned apple_pc_skip; /* apple-g4p: push-constant dwords not DMA'd (compute: the workgroup count alone) */

@@ -6039,7 +6039,7 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
  */
 /*
  * a texel's index in a surface: linear rows, or Mesa's twiddled layout (Morton order over power-of-two extents, y in
- * the even bits on the A8; the larger dimension's extra bits above; G4P_TWXY=1 swaps x / y) for the G4P_TWIDDLE experiment
+ * the even bits on the A8; the larger dimension's extra bits above) for the G4P_TWIDDLE experiment
  */
 /*
  * 2026-11-28 (G4P_NATIVE3D): 3D-twiddled levels as their slices one after another, each a 2D-twiddled image of the
@@ -6093,7 +6093,7 @@ static inline uint64_t apple_spread16(uint32_t v)
 
 static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_t x, uint32_t y)
 {
-   if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(3DSLICES))
+   if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
       return apple_texel3(surf, x, y, (uint32_t)surf->z_position);
    /*
     * 2026-11-28: a multisampled (linear) surface keeps each pixel's samples next to each other in sample order,
@@ -6107,12 +6107,8 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
    const unsigned lw = util_logbase2(w), lh = util_logbase2(h), lm = MIN2(lw, lh);
    /* the larger dimension's bits above the square part (from the unswapped coordinates: a tall image took x's) */
    const uint64_t extra = (uint64_t)(lw > lh ? x >> lm : y >> lm) << (2 * lm);
-   /* the A8's order (9.69, g4pvk TRI=5: exact only so): y in the even bits; G4P_TWXY=1 the other way */
-   if (!g4p_opt(TWXY)) {
-      const uint32_t t = x;
-      x = y;
-      y = t;
-   }
+   /* the A8's order (9.69, g4pvk TRI=5: exact only so): y in the even bits */
+   SWAP(x, y);
    /* 2026-12-03: bit b of x at 2b, of y at 2b + 1 by spreading the low lm bits (was a loop per bit) */
    const uint32_t m = lm >= 16 ? 0xffffu : (1u << lm) - 1;
    return apple_spread16(x & m) | apple_spread16(y & m) << 1 | extra;
@@ -6121,7 +6117,7 @@ static uint64_t apple_texel(const struct pvr_transfer_cmd_surface *surf, uint32_
 /* 2026-12-02: 3D sources whose slices the CPU blit can address from the pointer apple_surface_ptr() gave */
 static bool apple_texel_z_ok(const struct pvr_transfer_cmd_surface *surf)
 {
-   return (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(3DSLICES)) ||
+   return surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED ||
           (surf->mem_layout == PVR_MEMLAYOUT_LINEAR && surf->apple_z_set && surf->apple_z_slices > 1);
 }
 
@@ -6165,7 +6161,7 @@ static uint8_t *apple_surface_ptr(struct pvr_winsys *ws, const struct pvr_transf
     * the whole surface must lie in the mapping (9.69: a surface larger than its buffer overwrote the heap next to a
     * mapping and zeroed the device's allocator under Zink)
     */
-   const bool t3m = t3 && !g4p_opt(3DSLICES); /* the measured 3D order: the whole level, apple_texel3() */
+   const bool t3m = t3; /* the measured 3D order: the whole level, apple_texel3() */
    const uint64_t extent = t3m ? apple_slice_texels(surf) * util_next_power_of_two(MAX2(surf->depth, 4)) * slot
                            : t3 ? apple_slice_texels(surf) * slot
                            : surf->mem_layout == PVR_MEMLAYOUT_TWIDDLED
@@ -6229,7 +6225,7 @@ static void apple_tex3d_probe(const struct pvr_transfer_cmd_surface *surf, uint8
       return;
    const uint64_t n = apple_slice_texels(surf);
    /* the measured order (apple_surface_ptr: the level's base): slice z's share of the indices at their own place */
-   const uint64_t at = g4p_opt(3DSLICES) ? 0 : (uint64_t)(uint32_t)surf->z_position * n;
+   const uint64_t at = (uint64_t)(uint32_t)surf->z_position * n;
    for (uint64_t i = 0; i < n; i++) {
       const uint32_t v = (uint32_t)((uint64_t)(uint32_t)surf->z_position * n + i);
       memcpy(dst + (at + i) * 4, &v, 4);
@@ -6301,7 +6297,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
  * power-of-two sizes and logarithms for both surfaces): linear and 2D-twiddled surfaces only (3D keeps apple_texel)
  */
 struct apple_addr {
-   bool tw, xy;
+   bool tw;
    uint32_t stride, m;
    unsigned lm, lw, lh;
 };
@@ -6323,7 +6319,6 @@ static bool apple_addr_init(struct apple_addr *a, const struct pvr_transfer_cmd_
    a->lh = util_logbase2(h);
    a->lm = MIN2(a->lw, a->lh);
    a->m = a->lm >= 16 ? 0xffffu : (1u << a->lm) - 1;
-   a->xy = g4p_opt(TWXY) != NULL;
    return true;
 }
 
@@ -6333,7 +6328,7 @@ static inline uint64_t apple_addr_row(const struct apple_addr *a, uint32_t y)
    if (!a->tw)
       return (uint64_t)y * a->stride;
    const uint64_t extra = a->lw > a->lh ? 0 : (uint64_t)(y >> a->lm) << (2 * a->lm);
-   return (a->xy ? apple_spread16(y & a->m) << 1 : apple_spread16(y & a->m)) | extra;
+   return apple_spread16(y & a->m) | extra;
 }
 
 static inline uint64_t apple_addr_col(const struct apple_addr *a, uint32_t x)
@@ -6341,7 +6336,7 @@ static inline uint64_t apple_addr_col(const struct apple_addr *a, uint32_t x)
    if (!a->tw)
       return x;
    const uint64_t extra = a->lw > a->lh ? (uint64_t)(x >> a->lm) << (2 * a->lm) : 0;
-   return (a->xy ? apple_spread16(x & a->m) : apple_spread16(x & a->m) << 1) | extra;
+   return apple_spread16(x & a->m) << 1 | extra;
 }
 
 static inline void apple_copy_texel(uint8_t *d, const uint8_t *s, unsigned n)
@@ -6372,22 +6367,12 @@ static void apple_tw4_rows(uint8_t *tw, uint8_t *lin, size_t lstride, unsigned T
 #if defined(__aarch64__)
          if (to_tw) {
             const uint32x4_t a = vld1q_u32((const uint32_t *)(l0 + i * 4)), b = vld1q_u32((const uint32_t *)(l1 + i * 4));
-            if (ta->xy) {
-               vst1q_u64((uint64_t *)qa, vzip1q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
-               vst1q_u64((uint64_t *)qb, vzip2q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
-            } else {
-               vst1q_u32((uint32_t *)qa, vzip1q_u32(a, b));
-               vst1q_u32((uint32_t *)qb, vzip2q_u32(a, b));
-            }
+            vst1q_u32((uint32_t *)qa, vzip1q_u32(a, b));
+            vst1q_u32((uint32_t *)qb, vzip2q_u32(a, b));
          } else {
             const uint32x4_t A = vld1q_u32((const uint32_t *)qa), B = vld1q_u32((const uint32_t *)qb);
-            if (ta->xy) {
-               vst1q_u64((uint64_t *)(l0 + i * 4), vuzp1q_u64(vreinterpretq_u64_u32(A), vreinterpretq_u64_u32(B)));
-               vst1q_u64((uint64_t *)(l1 + i * 4), vuzp2q_u64(vreinterpretq_u64_u32(A), vreinterpretq_u64_u32(B)));
-            } else {
-               vst1q_u32((uint32_t *)(l0 + i * 4), vuzp1q_u32(A, B));
-               vst1q_u32((uint32_t *)(l1 + i * 4), vuzp2q_u32(A, B));
-            }
+            vst1q_u32((uint32_t *)(l0 + i * 4), vuzp1q_u32(A, B));
+            vst1q_u32((uint32_t *)(l1 + i * 4), vuzp2q_u32(A, B));
          }
 #else
          uint32_t r0[4], r1[4], q[8];
@@ -6396,10 +6381,7 @@ static void apple_tw4_rows(uint8_t *tw, uint8_t *lin, size_t lstride, unsigned T
             memcpy(r1, l1 + i * 4, 16);
             for (unsigned k = 0; k < 2; k++) {
                uint32_t *d = q + 4 * k;
-               if (ta->xy)
-                  d[0] = r0[2 * k], d[1] = r0[2 * k + 1], d[2] = r1[2 * k], d[3] = r1[2 * k + 1];
-               else
-                  d[0] = r0[2 * k], d[1] = r1[2 * k], d[2] = r0[2 * k + 1], d[3] = r1[2 * k + 1];
+               d[0] = r0[2 * k], d[1] = r1[2 * k], d[2] = r0[2 * k + 1], d[3] = r1[2 * k + 1];
             }
             memcpy(qa, q, 16);
             memcpy(qb, q + 4, 16);
@@ -6408,10 +6390,7 @@ static void apple_tw4_rows(uint8_t *tw, uint8_t *lin, size_t lstride, unsigned T
             memcpy(q + 4, qb, 16);
             for (unsigned k = 0; k < 2; k++) {
                const uint32_t *d = q + 4 * k;
-               if (ta->xy)
-                  r0[2 * k] = d[0], r0[2 * k + 1] = d[1], r1[2 * k] = d[2], r1[2 * k + 1] = d[3];
-               else
-                  r0[2 * k] = d[0], r1[2 * k] = d[1], r0[2 * k + 1] = d[2], r1[2 * k + 1] = d[3];
+               r0[2 * k] = d[0], r1[2 * k] = d[1], r0[2 * k + 1] = d[2], r1[2 * k + 1] = d[3];
             }
             memcpy(l0 + i * 4, r0, 16);
             memcpy(l1 + i * 4, r1, 16);
@@ -6427,7 +6406,7 @@ static void apple_tw4_rows(uint8_t *tw, uint8_t *lin, size_t lstride, unsigned T
  * reorder time (1.9 ms per 1024 x 1024 against 1.23 ms for the bare loop)
  */
 static inline void apple_tw4_block8(uint8_t *tw, uint8_t *lin, size_t lstride, const uint32_t rb[4],
-                                    const uint32_t col[8], bool xy, bool to_tw)
+                                    const uint32_t col[8], bool to_tw)
 {
 #if defined(__aarch64__)
    for (unsigned j = 0; j < 4; j++) {
@@ -6436,22 +6415,12 @@ static inline void apple_tw4_block8(uint8_t *tw, uint8_t *lin, size_t lstride, c
          uint8_t *qa = tw + (size_t)(rb[j] | col[i]) * 4, *qb = tw + (size_t)(rb[j] | col[i + 2]) * 4;
          if (to_tw) {
             const uint32x4_t a = vld1q_u32((const uint32_t *)(l0 + i * 4)), b = vld1q_u32((const uint32_t *)(l1 + i * 4));
-            if (xy) {
-               vst1q_u64((uint64_t *)qa, vzip1q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
-               vst1q_u64((uint64_t *)qb, vzip2q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
-            } else {
-               vst1q_u32((uint32_t *)qa, vzip1q_u32(a, b));
-               vst1q_u32((uint32_t *)qb, vzip2q_u32(a, b));
-            }
+            vst1q_u32((uint32_t *)qa, vzip1q_u32(a, b));
+            vst1q_u32((uint32_t *)qb, vzip2q_u32(a, b));
          } else {
             const uint32x4_t A = vld1q_u32((const uint32_t *)qa), B = vld1q_u32((const uint32_t *)qb);
-            if (xy) {
-               vst1q_u64((uint64_t *)(l0 + i * 4), vuzp1q_u64(vreinterpretq_u64_u32(A), vreinterpretq_u64_u32(B)));
-               vst1q_u64((uint64_t *)(l1 + i * 4), vuzp2q_u64(vreinterpretq_u64_u32(A), vreinterpretq_u64_u32(B)));
-            } else {
-               vst1q_u32((uint32_t *)(l0 + i * 4), vuzp1q_u32(A, B));
-               vst1q_u32((uint32_t *)(l1 + i * 4), vuzp2q_u32(A, B));
-            }
+            vst1q_u32((uint32_t *)(l0 + i * 4), vuzp1q_u32(A, B));
+            vst1q_u32((uint32_t *)(l1 + i * 4), vuzp2q_u32(A, B));
          }
       }
    }
@@ -6462,7 +6431,7 @@ static inline void apple_tw4_block8(uint8_t *tw, uint8_t *lin, size_t lstride, c
             /* quad (i, 2j): texels (i + a, 2j + b) at 4 consecutive slots from rb[j] | col[i] */
             uint32_t *q = (uint32_t *)(tw + (size_t)(rb[j] | col[i]) * 4);
             uint32_t *r = (uint32_t *)(lin + (2 * j + k) * lstride) + i;
-            const unsigned s0 = xy ? 2 * k : k, s1 = xy ? 2 * k + 1 : k + 2;
+            const unsigned s0 = k, s1 = k + 2;
             if (to_tw)
                q[s0] = r[0], q[s1] = r[1];
             else
@@ -6475,10 +6444,10 @@ static inline void apple_tw4_block8(uint8_t *tw, uint8_t *lin, size_t lstride, c
 /*
  * 2026-12-21: linear -> one 8 x 8 twiddled block (4-byte texels) straight into the destination in memory order: the
  * 16 quads are built in registers and stored as one sequential 256-byte run, no staging copy (1024 x 1024 RAM -> GPU
- * buffer: 1.06 ms against 1.26 ms staged). In-block order: quad (qx, qy) at slot spread(qy) | spread(qx) << 1, or with
- * xy spread(qx) | spread(qy) << 1 (the tables below; the caller checks the surface's offsets are these).
+ * buffer: 1.06 ms against 1.26 ms staged). In-block order: quad (qx, qy) at slot spread(qy) | spread(qx) << 1
+ * (the tables below; the caller checks the surface's offsets are these).
  */
-static inline void apple_tw4_block8_seq(uint8_t *tw, const uint8_t *lin, size_t lstride, bool xy)
+static inline void apple_tw4_block8_seq(uint8_t *tw, const uint8_t *lin, size_t lstride)
 {
    static const uint8_t sx[16] = { 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3 };
    static const uint8_t sy[16] = { 0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3 };
@@ -6489,21 +6458,11 @@ static inline void apple_tw4_block8_seq(uint8_t *tw, const uint8_t *lin, size_t 
       B[r] = vld1q_u32((const uint32_t *)(lin + r * lstride + 16));
    }
    uint32_t *out = (uint32_t *)tw;
-   if (xy) {
 #pragma GCC unroll 16
-      for (unsigned q = 0; q < 16; q++) {
-         const unsigned x = sy[q], y = sx[q];
-         const uint64x2_t a = vreinterpretq_u64_u32(x < 2 ? A[2 * y] : B[2 * y]);
-         const uint64x2_t b = vreinterpretq_u64_u32(x < 2 ? A[2 * y + 1] : B[2 * y + 1]);
-         vst1q_u32(out + q * 4, vreinterpretq_u32_u64((x & 1) ? vzip2q_u64(a, b) : vzip1q_u64(a, b)));
-      }
-   } else {
-#pragma GCC unroll 16
-      for (unsigned q = 0; q < 16; q++) {
-         const unsigned x = sx[q], y = sy[q];
-         const uint32x4_t a = x < 2 ? A[2 * y] : B[2 * y], b = x < 2 ? A[2 * y + 1] : B[2 * y + 1];
-         vst1q_u32(out + q * 4, (x & 1) ? vzip2q_u32(a, b) : vzip1q_u32(a, b));
-      }
+   for (unsigned q = 0; q < 16; q++) {
+      const unsigned x = sx[q], y = sy[q];
+      const uint32x4_t a = x < 2 ? A[2 * y] : B[2 * y], b = x < 2 ? A[2 * y + 1] : B[2 * y + 1];
+      vst1q_u32(out + q * 4, (x & 1) ? vzip2q_u32(a, b) : vzip1q_u32(a, b));
    }
 }
 #endif
@@ -6633,14 +6592,14 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
          uint32_t sp = 0;
          for (unsigned b = 0; b < 3; b++)
             sp |= ((i >> b) & 1u) << (2 * b);
-         if (col8[i] != (ta->xy ? sp : sp << 1))
+         if (col8[i] != sp << 1)
             seq8 = false;
       }
       for (unsigned j = 0; j < 4; j++) {
          uint32_t sp = 0;
          for (unsigned b = 0; b < 3; b++)
             sp |= (((2 * j) >> b) & 1u) << (2 * b);
-         if (rb8[j] != (ta->xy ? sp << 1 : sp))
+         if (rb8[j] != sp)
             seq8 = false;
       }
    }
@@ -6657,8 +6616,7 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
             const int32_t ldx = bx - tox, ldy = by - toy; /* destination coordinates of the block */
 #if defined(__aarch64__)
             if (seq8) {
-               apple_tw4_block8_seq(tp, src + (apple_addr_row(la, ldy + loy) + (ldx + lox)) * 4, (size_t)la->stride * 4,
-                                    ta->xy);
+               apple_tw4_block8_seq(tp, src + (apple_addr_row(la, ldy + loy) + (ldx + lox)) * 4, (size_t)la->stride * 4);
                continue;
             }
 #endif
@@ -6667,7 +6625,7 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
                                    : dst + (apple_addr_row(la, ldy) + ldx) * 4;
                if (!tdst)
                   memcpy(tmp, tp, 64 * 4);
-               apple_tw4_block8(tmp, lin, (size_t)la->stride * 4, rb8, col8, ta->xy, tdst);
+               apple_tw4_block8(tmp, lin, (size_t)la->stride * 4, rb8, col8, tdst);
                if (tdst)
                   memcpy(tp, tmp, 64 * 4);
                continue;
@@ -6934,10 +6892,10 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
          for (unsigned i = 0; i < 4; i++)
             c[i] = cmd->clear_color[i].ui;
          util_format_pack_rgba(dpf, texel, c, 1);
-      } else if (util_format_is_scaled(dpf) && !g4p_opt(SCALEDCLEARF)) {
+      } else if (util_format_is_scaled(dpf)) {
          /*
           * 2026-12-02: USCALED / SSCALED clear values come as integers (the CTS gives them in uint32 / int32, its
-          * channel class for scaled is integer, and checks the stored integers); G4P_SCALEDCLEARF=1: as floats
+          * channel class for scaled is integer, and checks the stored integers)
           */
          const bool sgn = dd->channel[util_format_get_first_non_void_channel(dpf)].type == UTIL_FORMAT_TYPE_SIGNED;
          float c[4];
@@ -7399,8 +7357,8 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                    c->tile_buffer, c->offset_dw, c->addr, c->width, c->height, c->format, c->clear);
       const uint32_t bpp = vk_format_get_blocksize(c->format);
       const struct util_format_description *d = vk_format_description(c->format);
-      /* 2026-11-30: any whole-word format (16-bit channels are packed pairs in the registers, as in memory); G4P_TB32ONLY=1: 32-bit channels only */
-      if (!d || (g4p_opt(TB32ONLY) && d->block.bits / MAX2(d->nr_channels, 1) != 32) || bpp > 16 ||
+      /* 2026-11-30: any whole-word format (16-bit channels are packed pairs in the registers, as in memory) */
+      if (!d || bpp > 16 ||
           c->tile_buffer >= device->tile_buffer_state.buffer_count || c->offset_dw * 4 + bpp > 32) {
          mesa_logw_once("apple-g4p: tile-buffer target format %d not copied out", c->format);
          continue;

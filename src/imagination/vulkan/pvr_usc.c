@@ -126,10 +126,10 @@ static struct usc_front_key *usc_front_key(const pco_ctx *ctx, const void *in, u
    const struct {
       const void *ctx;
       unsigned temp_cut;
-      bool cf_borrow, tgbar_budget;
+      bool cf_borrow;
       uint8_t extras_off;
       bool vecspill_cs, tgbar_fallback;
-   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_tgbar_budget, pco_apple_extras_off,
+   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_extras_off,
             pco_apple_vecspill_cs, pvr_apple_tgbar_fallback };
    struct usc_front_key *k = calloc(1, sizeof(*k) + sizeof(sw) + size);
    if (!k)
@@ -198,10 +198,10 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    const struct {
       const void *ctx;
       unsigned temp_cut;
-      bool cf_borrow, tgbar_budget;
+      bool cf_borrow;
       uint8_t extras_off;
       bool vecspill_cs, tgbar_fallback;
-   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_tgbar_budget, pco_apple_extras_off,
+   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_extras_off,
             pco_apple_vecspill_cs, pvr_apple_tgbar_fallback };
    struct mesa_blake3 h;
    _mesa_blake3_init(&h);
@@ -1617,9 +1617,9 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
        * apple-g4p (2026-12-19): a multisampled load runs per sample (the winsys's full-rate background task) and
        * fetches the running sample, its index read from the hardware (pco_nir.c apple_persample): a load or partial
        * render's reload of a 4x target copied one sample into all four (GLES3.1 texture.multisample.*.sample_mask_*,
-       * 256 draws, tools/gl/g4pglsm). G4P_NOMSLOAD=1: as before.
+       * 256 draws, tools/gl/g4pglsm).
        */
-      if (msaa && pvr_apple_f16_outputs && !g4p_opt(NOMSLOAD))
+      if (msaa && pvr_apple_f16_outputs)
          data.fs.uses.apple_persample = true;
 
       shared_regs = ALIGN_POT(shared_regs, 4);
@@ -1751,7 +1751,7 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
              * 2026-12-23: 4x targets too, since their loads run this program per sample (12-19 above): without the
              * conversion a loaded integer 1 was stored as 0 (renderpasses *.self_dep_*_ms, 8 / 16-bit and 10-bit)
              */
-            if (pvr_apple_f16_outputs && (!msaa || !g4p_opt(NOMSLOAD)) &&
+            if (pvr_apple_f16_outputs &&
                 (raw_rg16 || lf == VK_FORMAT_A2B10G10R10_UINT_PACK32)) {
                nir_def *w = nir_channel(&b, &smp->def, 0);
                static const unsigned rg16[2] = { 16, 16 }, rgb10a2[4] = { 10, 10, 10, 2 };
@@ -1767,7 +1767,7 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
                for (unsigned i = nf; i < 4; i++) /* the store writes chans components */
                   ch[i] = nir_imm_int(&b, 0);
                smp_data = nir_vec(&b, ch, chans);
-            } else if (pvr_apple_f16_outputs && bits && (!msaa || !g4p_opt(NOMSLOAD))) {
+            } else if (pvr_apple_f16_outputs && bits) {
                const float scale = (float)((1u << bits) - 1);
                nir_def *u = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, smp_data, scale), 0.5f));
                if (sgn) {

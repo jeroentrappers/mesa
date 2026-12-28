@@ -179,7 +179,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * which write fewer channels; writing the constants cost the 2 robustness2 1d.frag programs at the register
     * limit their registers: vkf-68).
     */
-   if (apple_int_kind >= 7 || (apple_int_kind >= 5 && g4p_opt(NORG16SWZ))) {
+   if (apple_int_kind >= 7) {
       const uint8_t *fsw = vk_format_description(info->format)->swizzle;
       bool keep = info->swizzle[0] == fsw[0]; /* lane 0 carries the raw word */
       for (unsigned l = 0; l < 4 && keep; l++)
@@ -201,7 +201,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     */
 
    /* apple-g4p (9.69): 1D views as 2D of height 1 (linear rows; the shaders' 1D ops are made 2D, pco_nir.c) */
-   const bool apple_1d = device->ws->features.apple_usc && !g4p_opt(1D) &&
+   const bool apple_1d = device->ws->features.apple_usc &&
                          (info->type == VK_IMAGE_VIEW_TYPE_1D || info->type == VK_IMAGE_VIEW_TYPE_1D_ARRAY);
    if (info->type == VK_IMAGE_VIEW_TYPE_1D && !apple_1d &&
        info->mem_layout == PVR_MEMLAYOUT_LINEAR) {
@@ -317,7 +317,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 
       word0.smpcnt = util_logbase2(info->sample_count);
       /* 2026-12-10: RG16 integer as the raw word (kinds 5 / 6): lane 0 is the word, the shader applies the swizzle */
-      word0.swiz0 = (apple_int_kind == 5 || apple_int_kind == 6) && !g4p_opt(NORG16SWZ)
+      word0.swiz0 = (apple_int_kind == 5 || apple_int_kind == 6)
                        ? pvr_get_hw_swizzle(VK_COMPONENT_SWIZZLE_R, PIPE_SWIZZLE_X)
                        : pvr_get_hw_swizzle(VK_COMPONENT_SWIZZLE_R, info->swizzle[0]);
       word0.swiz1 =
@@ -485,7 +485,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
     * swizzle's red / green lanes, and bits 21 / 22 / 23 / 31 per lane say green (data lane) or one (other lane; the
     * format's missing alpha is one, blue zero) (pco_nir_tex.c apple_int_unorm_fixup)
     */
-   if ((apple_int_kind == 5 || apple_int_kind == 6) && !g4p_opt(NORG16SWZ)) {
+   if (apple_int_kind == 5 || apple_int_kind == 6) {
       static const unsigned hi_pos[4] = { 21, 22, 23, 31 };
       uint32_t m = state->meta[PCO_IMAGE_META_PCK_INFO] & ~(0xfu << 27);
       for (unsigned l = 0; l < 4; l++) {

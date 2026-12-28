@@ -1688,7 +1688,7 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
       return false;
    if (util_format_is_pure_integer(pf)) {
       util_format_pack_rgba(pf, &packed, color->uint32, 1);
-   } else if (util_format_is_scaled(pf) && !g4p_opt(SCALEDCLEARF)) {
+   } else if (util_format_is_scaled(pf)) {
       /* USCALED / SSCALED: integer clear values, as the CPU fill (pvr_arch_job_transfer.c apple_cpu_transfer) */
       const struct util_format_description *d = util_format_description(pf);
       const bool sgn = d->channel[util_format_get_first_non_void_channel(pf)].type == UTIL_FORMAT_TYPE_SIGNED;

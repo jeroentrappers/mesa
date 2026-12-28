@@ -12,8 +12,7 @@
  * SAMP_NUM special register), read as Apple's 4x end of tile reads it before
  * its multisample fetch: `0198 d 0119 0110 0154 0038` (re/MSAA-A8.md section 3;
  * Apple then forms sample << 16 with alu3.f0 #0, r, #0x10). The source words
- * are a guess from that one capture: G4P_SAMPIDSRC=w2:w3 (hex) tries others on
- * the phone. Not encodable (as before) without the switch.
+ * are from that one capture.
  */
 bool apple_is_samp_num(struct apple_enc *e, pco_ref ref)
 {
@@ -25,11 +24,7 @@ bool apple_is_samp_num(struct apple_enc *e, pco_ref ref)
 
 void apple_enc_samp_num(struct apple_enc *e, uint16_t dst)
 {
-   unsigned w2 = 0x0119, w3 = 0x0110;
-   const char *v = g4p_opt(SAMPIDSRC);
-   if (v)
-      sscanf(v, "%x:%x", &w2, &w3);
-   EMIT(e, 0x0198, dst, (uint16_t)w2, (uint16_t)w3, A8_MOV_TAIL);
+   EMIT(e, 0x0198, dst, 0x0119, 0x0110, A8_MOV_TAIL);
 }
 
 /* a shared-register vector's first register, ~0 if @ref is not one */
@@ -325,14 +320,13 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     * form without W1 bit 15; the plain 0188 drops the bias: GLES3
     * mipmap.2d.bias), default since 2026-12-16 (phone: GLES3
     * texture.mipmap.2d.bias.nearest_nearest Fail -> Pass, 136 texture /
-    * mipmap cases otherwise unchanged); G4P_NOSMPBIAS2D=1: the plain form. fragment 3D / cube textureGrad as 01f8
+    * mipmap cases otherwise unchanged). fragment 3D / cube textureGrad as 01f8
     * (captured), default. G4P_SMPGRAD2D=1: 2D as 01b8 (inferred, vector u,
     * v, dPdx.x, dPdy.x, dPdx.y, dPdy.y). Off: the gradients become a level
     * (pco_nir.c), as before.
     */
    const bool fs_stage = e->shader->stage == MESA_SHADER_FRAGMENT;
-   const bool xbias = fs_stage && lod == PCO_LOD_MODE_BIAS && !tao && !arr &&
-                      (cube || !g4p_opt(NOSMPBIAS2D));
+   const bool xbias = fs_stage && lod == PCO_LOD_MODE_BIAS && !tao && !arr;
    const bool xgrad = fs_stage && lod == PCO_LOD_MODE_GRADIENTS && !tao &&
                       !arr && (cube || g4p_opt(SMPGRAD2D));
    if (cube && ((e->shader->stage != MESA_SHADER_FRAGMENT &&
@@ -370,7 +364,7 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       e->max_temp = MAX2(e->max_temp, coords + 5);
    if (!apple_ref_const(instr->src[5], &k) || !k || k > 4 || tex == ~0U ||
        tex % 4 || tex > 0x7c || smp == ~0U || smp % 4 ||
-       smp > (g4p_opt(SMP44) ? 44u : 60u) || coords > APPLE_MAX_REG ||
+       smp > 60u || coords > APPLE_MAX_REG ||
        r + 4 > APPLE_MAX_REG + 1 ||
        (!pco_ref_is_null(apple_group_src(igrp, instr->src[4])) &&
         lod != PCO_LOD_MODE_BIAS) ||
@@ -449,30 +443,7 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     * and the address are copied together into scratch registers (GLES3
     * texture_functions.texture.*2darray*_vertex, isamplercube_vertex pass)
     */
-   /*
-    * opt-in (G4P_TAOINPLACE=1): the cases it encoded (robustness2
-    * null-descriptor 2d_array.comp) then sampled a null descriptor and lost
-    * the job, where refused they failed
-    */
-   if (vtx && tao && e->nscratch + 4 > APPLE_MAX_REG + 1 &&
-       e->shader->stage == MESA_SHADER_COMPUTE && g4p_opt(TAOINPLACE)) {
-      /*
-       * no four scratch registers (compute programs short of registers:
-       * Vulkan robustness2 2d_array.comp): the address moved down over the
-       * level in the coordinate vector itself (built for the sample, dead
-       * after)
-       */
-      apple_enc_alu2(e,
-                     apple_reg_word(e, coords + 2),
-                     coords + 3,
-                     coords + 3,
-                     ALU_OR);
-      apple_enc_alu2(e,
-                     apple_reg_word(e, coords + 3),
-                     coords + 4,
-                     coords + 4,
-                     ALU_OR);
-   } else if (vtx && tao && !vlod) {
+   if (vtx && tao && !vlod) {
       const unsigned sc = e->nscratch;
       if (sc + 4 > APPLE_MAX_REG + 1)
          SMP_FAIL();

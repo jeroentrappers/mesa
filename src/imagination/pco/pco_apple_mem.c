@@ -14,19 +14,19 @@
  * 2026-11-30, c30-a4-tgatomic: (U2 + 4 * (l & 3)) >> 1 into the address half;
  * xtra-cs-tgaddr: 2 * index + base), so ours touches twice the memory Apple's
  * does (the same words for every access of a program, so results agree while
- * the allocation holds). G4P_SHMX2=1: Apple's scale (index * 2); G4P_SHMDW=1:
- * the index itself (probe). 2026-12-02: Apple's scale is the default. The byte
+ * the allocation holds).
+ * 2026-12-02: Apple's scale is the default. The byte
  * scale ran past the allocation (the threadgroup memory the kick sizes from the
  * shared words, usc_common_size): on the phone a 32-word probe (t[l] = 5 l + 1;
  * barrier; o[l] = t[(l + 19) % 32]) read garbage for the words t[24..31] by
  * default, all 32 right with G4P_SHMX2=1, and memory_model write_after_read ...
  * payload_local.image.guard_nonlocal.workgroup hung by default, passed with it.
  * Every threadgroup access (load, store, the LL / SC atomics) takes its address
- * from here. G4P_SHMX4=1: the byte scale as before.
+ * from here.
  */
 unsigned apple_shm_doublings(void)
 {
-   return g4p_opt(SHMDW) ? 0 : g4p_opt(SHMX4) ? 2 : 1;
+   return 1;
 }
 
 /* whether a shader holds a shared-memory atomic group (pco's iadd32 / xchg /
@@ -352,75 +352,6 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
     * task run together */
    if (tasks == 1)
       return true;
-   if (g4p_opt(TGBARPROBE)) {
-      /*
-       * 2026-12-02: a probe that cannot hang (no loop, no sleep): lane 0 of
-       * each task makes one LL / SC arrival on the barrier word, then reads the
-       * word back (plain 1516 load, as Apple's msread kernel), and stores what
-       * it saw into the program's threadgroup memory at index lid (the LL
-       * value), lid + 1 (the value read right after the SC) and lid + 2 (read
-       * again after G4P_TGBARPROBE more reads: did the other task arrive
-       * meanwhile?), lid = its local index (32 x task). The shader reads them
-       * back after the "barrier" (cs-v3 bartrace.comp).
-       */
-      const unsigned pr = apple_new_scratch(e), ps = apple_new_scratch(e),
-                     pq = apple_new_scratch(e), px = apple_new_scratch(e),
-                     py = apple_new_scratch(e);
-      const unsigned a = form == 2 ? 4 : 0;
-      if (e->failed || py > APPLE_MAX_REG)
-         return false;
-      EMIT(e, A8_WAIT(0));
-      EMIT(e, 0x0182, 0x0101, 0x0120, 0x0121, 0x0110, 0xa1bd, 0x00b0);
-      EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d1);
-      EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pr), (uint16_t)(0x4000 | a));
-      EMIT(e, A8_WAIT(0));
-      apple_enc_alu2(e, REG(ps), pr, pr, ALU_OR);
-      EMIT(e,
-           0x1189,
-           (uint16_t)(0x0300 | 2 * pr),
-           (uint16_t)(0x0103 | pr << 10),
-           0x0120,
-           0x0ea1);
-      EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pr), (uint16_t)(0xc000 | a));
-      EMIT(e, A8_WAIT(0));
-      EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
-      EMIT(e, A8_WAIT(0));
-      apple_enc_alu2(e, REG(px), e->cs_lid, e->cs_lid, ALU_OR);
-      /* cs-v4: the shader's t[] starts after the reserved words
-       * (pco_nir_sync.c) */
-      apple_enc_mov_imm(e, REG(py), form == 2 ? 4 : 2);
-      apple_enc_alu2(e, REG(px), px, py, ALU_IADD);
-      for (unsigned k = 0; k < apple_shm_doublings(); k++)
-         apple_enc_alu2(e, REG(px), px, px, ALU_IADD);
-      EMIT(e,
-           0x1514,
-           (uint16_t)(0x0500 | 2 * ps),
-           (uint16_t)(0x8000 | 2 * px),
-           A8_WAIT(0));
-      apple_enc_mov_imm(e, REG(py), 1u << apple_shm_doublings());
-      apple_enc_alu2(e, REG(px), px, py, ALU_IADD);
-      EMIT(e,
-           0x1514,
-           (uint16_t)(0x0500 | 2 * pq),
-           (uint16_t)(0x8000 | 2 * px),
-           A8_WAIT(0));
-      /* then G4P_TGBARPROBE more plain reads in a row (no branch), the last one
-       * stored at lid + 2 */
-      const unsigned nrd = MIN2((unsigned)atoi(g4p_opt(TGBARPROBE)), 512);
-      for (unsigned k = 0; k < nrd; k++) {
-         EMIT(e, 0x1516, (uint16_t)(0x0100 | 2 * pq), (uint16_t)a);
-         EMIT(e, A8_WAIT(0));
-      }
-      apple_enc_alu2(e, REG(px), px, py, ALU_IADD);
-      EMIT(e,
-           0x1514,
-           (uint16_t)(0x0500 | 2 * pq),
-           (uint16_t)(0x8000 | 2 * px),
-           A8_WAIT(0));
-      EMIT(e, 0x21c8, REG(m), (uint16_t)(0x0100 | m << 2), 0x86d2);
-      e->kmask = 0;
-      return !e->failed;
-   }
    const unsigned rl = apple_new_scratch(e), tl = apple_new_scratch(e);
    if (e->failed || rl > APPLE_MAX_REG || tl > APPLE_MAX_REG)
       return false;

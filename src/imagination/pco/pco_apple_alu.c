@@ -25,19 +25,6 @@ void apple_enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    uint16_t w[8];
    unsigned n = 0;
 
-   if (g4p_opt(MOVALU) && (dst & 0xfe00) == 0 && (dst & 0xff) / 2 < 32) {
-      /* experiment (9.64): the immediate through ALU forms only: d = d ^ d; d =
-       * imm | d */
-      const unsigned r = (dst & 0xff) / 2;
-      EMIT(e,
-           A8_ALU2_W0(e->b1),
-           dst,
-           (uint16_t)(r << 2 | (0x01 | r << 2) << 8),
-           0x00c6);
-      apple_enc_alu_lit(e, dst, imm, r, 0x00ce, false);
-      return;
-   }
-
    w[n++] = 0x0198 | ((imm >> 9) & 1) << 13;
    w[n++] = dst;
    w[n++] = 0x0101 | (imm & 0x3f) << 1;
@@ -49,9 +36,6 @@ void apple_enc_mov_imm(struct apple_enc *e, uint16_t dst, uint32_t imm)
    }
    w[n++] = 0x0154;
    w[n++] = 0x0038;
-   /* experiment (9.64): a wait after each immediate move */
-   if (g4p_opt(MOVWAIT))
-      w[n++] = A8_WAIT(0);
    apple_emit(e, w, n);
 }
 
@@ -125,10 +109,9 @@ bool apple_enc_shared_move(struct apple_enc *e, uint16_t dst, unsigned n)
    /*
     * 256 shareds per program (9.69, measured: tools/vk shared-limit sweep,
     * re/A8-GPU-MODEL.md): a uniform buffer DMA'd anywhere past sh255 reads the
-    * register file's power-on pattern, every placement, no fault. G4P_SH512=1:
-    * the probe's n up to 511 (n >> 5 in bits 4:1), for re-measuring only.
+    * register file's power-on pattern, every placement, no fault.
     */
-   if (n >= (g4p_opt(SH512) ? 512u : 256u))
+   if (n >= 256u)
       return false;
    EMIT(e,
         0x0198,
@@ -188,12 +171,12 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
       return true;
    }
    /*
-    * 2026-12-02 (experiment, G4P_FACE=1): the facing (pco's sr44 FACE_ORIENT,
+    * 2026-12-02: the facing (pco's sr44 FACE_ORIENT,
     * read as "counter-clockwise" by lower_front_face). Apple's A9 reads two
     * specials with one move form, the shaded sample (index 12, our
     * apple_enc_samp_num words exactly) and the primitive's facing (index 24:
     * brkosebay g5p_usc_ms_own_sample's note, MIT): `0198 d 0131 0110 0154
-    * 0038`. Which facing is 1 is unknown: G4P_FACEINV=1 flips it (x ^ 1).
+    * 0038`.
     */
    if (e->fs && pco_ref_get_reg_class(src) == PCO_REG_CLASS_SPEC &&
        pco_ref_get_reg_index(src) == PCO_SR_FACE_ORIENT &&
@@ -204,22 +187,11 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
        * (`0918 (0100 | 2d) 0100 0080`, wait `004d`), then compares it with a
        * shared dword; special 24 gave a per-draw constant on Linux. The iterate
        * by default: Vulkan negative_viewport_height 32 / 32 pass on the phone
-       * (special 24: 8 / 32; G4P_FACEINV fails 24, so the value's sense is
-       * right as is). G4P_FACE=1: special 24;
+       * (special 24: 8 / 32; inverted it fails 24, so the value's sense is
+       * right as is)
        */
-      if (!g4p_opt(FACE) || g4p_opt(FACE)[0] != '1') {
-         EMIT(e, 0x0918, dst, 0x0100, 0x0080);
-         EMIT(e, A8_WAIT(0));
-      } else {
-         EMIT(e, 0x0198, dst, 0x0131, 0x0110, A8_MOV_TAIL);
-      }
-      if (g4p_opt(FACEINV)) {
-         const unsigned one = apple_new_scratch(e);
-         if (e->failed)
-            return false;
-         apple_enc_mov_imm(e, apple_reg_word(e, one), 1);
-         apple_enc_alu2(e, dst, (dst & 0xff) / 2, one, ALU_XOR);
-      }
+      EMIT(e, 0x0918, dst, 0x0100, 0x0080);
+      EMIT(e, A8_WAIT(0));
       return true;
    }
    if (r != ~0U) {
@@ -266,7 +238,7 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
          /* the dword count as the emit's (9.69: a fixed 211c loaded half of a
           * 4-dword RGBA32F pixel for blending) */
          EMIT(e,
-              e->emit_word && !g4p_opt(TILELD2)
+              e->emit_word
                  ? (uint16_t)((e->emit_word & 0xf000) | 0x11c)
                  : 0x211c,
               0x2900,
@@ -1177,7 +1149,7 @@ static bool enc_movc_group_inner(struct apple_enc *e, pco_igrp *igrp)
       EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | tt << 2), A8_MOV_TAIL);
       return true;
    }
-   if (e->fs || (!e->cs && g4p_opt(VSMASK))) {
+   if (e->fs) {
       /*
        * fragment: the predicated move does not take in fragment programs
        * (9.47); the mask does: t = second; compare; push (the predicate lanes);
@@ -1510,12 +1482,6 @@ bool apple_enc_pack(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       return false;
    /* halves: dest word 0x?3xx | 2d (+1 for the high half), the 16-bit index
     * of the 32-bit register d */
-   if (g4p_opt(PCKDELAY) && e->nscratch <= APPLE_MAX_REG) {
-      /* experiment (9.64): one unrelated instruction between the producer
-       * and the pack */
-      apple_enc_mov_imm(e, apple_reg_word(e, e->nscratch), 0);
-      e->max_temp = MAX2(e->max_temp, e->nscratch + 1);
-   }
    for (unsigned h = 0; h < nh; h++)
       EMIT(e,
            e->b1 ? 0x0189 : 0x1189,

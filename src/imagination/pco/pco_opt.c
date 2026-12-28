@@ -800,8 +800,6 @@ static bool apple_opt_fmad_imm(pco_shader *shader)
                apple_imm_room(&imms, pco_ref_get_imm(instr->src[i]));
       }
    }
-   if (shader->stage == MESA_SHADER_FRAGMENT && !g4p_fsfmalit())
-      return false;
    pco_foreach_func_in_shader (func, shader) {
       pco_instr **def = rzalloc_array_size(NULL, sizeof(*def), func->next_ssa);
       pco_foreach_instr_in_func (instr, func) {

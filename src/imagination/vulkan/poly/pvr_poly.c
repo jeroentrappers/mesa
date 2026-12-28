@@ -10,7 +10,7 @@
  *    compute shader whose arguments are push constants from 0, 64-bit ones 8-byte aligned;
  *  - the variants of a pipeline's VS / TCS / TES / GS: poly's lowering, the system values from a per-draw push
  *    constant block (pvr_poly.h) and a minimal shader-side vertex fetch for the VS as compute.
- * pvr_arch_pipeline.c compiles and A8-encodes them (G4P_POLYCHECK=1, G4P_POLYPIPE=1); nothing dispatches them yet.
+ * pvr_arch_pipeline.c compiles and A8-encodes them (G4P_POLYCHECK=1: all, logged).
  */
 
 #include "poly/pvr_poly.h"
@@ -1331,16 +1331,6 @@ void pvr_poly_lower_fs_primitive_id(nir_shader *fs, gl_varying_slot slot)
    nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
 }
 
-static bool pvr_poly_fs_layer_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *data)
-{
-   if (intr->intrinsic != nir_intrinsic_load_layer_id)
-      return false;
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def *v = nir_load_var(b, data);
-   nir_def_replace(&intr->def, intr->def.bit_size == 32 ? v : nir_u2uN(b, v, intr->def.bit_size));
-   return true;
-}
-
 /* the FS's gl_Layer as the render's layer (PVR_POLY_PC_LAYER of the FS's push constants) */
 static bool pvr_poly_fs_layer_pc(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -1355,10 +1345,9 @@ static bool pvr_poly_fs_layer_pc(nir_builder *b, nir_intrinsic_instr *intr, void
 /*
  * apple-g4p (2026-12-03): the FS's gl_Layer. The A8 has no render target arrays (pco's RENDER_TGT_ID special register
  * has no A8 form; pco_nir.c folds load_layer_id to 0), so a layered GS draws one layer a render (layered replay,
- * PVR_POLY_PC_LAYER). The rast VS (output variables, after pvr_poly_rast_store_to_var) stores its gl_Layer value
- * a second time to a free VAR slot as a flat int, and the FS (variables, before pco_preprocess_nir) reads that
- * input instead of the system value: linked and allocated as any flat varying (pvr_alloc_vs/fs_varyings). A rast VS
- * without a gl_Layer store leaves the FS's 0 (the spec's value then). Returns the slot, VARYING_SLOT_MAX if none.
+ * PVR_POLY_PC_LAYER): the FS reads that layer from its own push constants, rewritten before each replayed render as
+ * the rast VS's. Costs the FS the push constants up to PVR_POLY_PC_LAYER in shared registers. (2026-12-03..07 as a flat
+ * int varying from the rast VS: wrong in a pattern of 4x4 pixel blocks, not root-caused.)
  */
 static bool pvr_poly_reads_layer_id(nir_shader *fs)
 {
@@ -1372,80 +1361,15 @@ static bool pvr_poly_reads_layer_id(nir_shader *fs)
    return false;
 }
 
-gl_varying_slot pvr_poly_link_fs_layer(nir_shader *rast, nir_shader *fs)
+void pvr_poly_link_fs_layer(nir_shader *fs)
 {
    /* a scan, not nir_shader_gather_info: an FS without gl_Layer is left exactly as it was */
    if (!nir_find_variable_with_location(fs, nir_var_system_value, SYSTEM_VALUE_LAYER_ID) &&
        !BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_LAYER_ID) && !pvr_poly_reads_layer_id(fs))
-      return VARYING_SLOT_MAX;
-   const bool dbg = g4p_opt(LAYERDBG) != NULL;
-   /*
-    * 2026-12-07: the FS reads the render's layer from its own push constants (PVR_POLY_PC_LAYER, rewritten before
-    * each replayed render as the rast VS's): a layered GS draws one layer a render, so the FS's gl_Layer is that
-    * render's. The flat int varying (G4P_FSLAYERVAR=1, below) read wrong values in a pattern of 4x4 pixel blocks
-    * (st_pbo's layered uploads: wrong where y > x within a block or block row > block column, from the upload's
-    * origin), although the rast VS stored the exact layer; not root-caused (the flat int transport of this pipeline:
-    * a high / low float pair, apple_split_int_flat). Costs the FS the push constants up to PVR_POLY_PC_LAYER in
-    * shared registers.
-    */
-   if (!g4p_opt(FSLAYERVAR)) {
-      NIR_PASS(_, fs, nir_lower_system_values);
-      NIR_PASS(_, fs, nir_shader_intrinsics_pass, pvr_poly_fs_layer_pc, nir_metadata_control_flow, NULL);
-      nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
-      return VARYING_SLOT_MAX;
-   }
-
-   nir_function_impl *impl = nir_shader_get_entrypoint(rast);
-   nir_intrinsic_instr *store = NULL;
-   nir_foreach_block (block, impl) {
-      nir_foreach_instr (instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic != nir_intrinsic_store_deref)
-            continue;
-         nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
-         if (!var || var->data.mode != nir_var_shader_out || var->data.location != VARYING_SLOT_LAYER)
-            continue;
-         if (store || intr->src[1].ssa->num_components != 1 || !(nir_intrinsic_write_mask(intr) & 1)) {
-            if (dbg)
-               mesa_loge("g4p layers: FS gl_Layer not linked: rast VS layer store %s, %u components, mask %x",
-                         store ? "not the only one" : "first", intr->src[1].ssa->num_components,
-                         nir_intrinsic_write_mask(intr));
-            return VARYING_SLOT_MAX; /* not poly's single scalar store: the FS keeps 0 */
-         }
-         store = intr;
-      }
-   }
-   if (!store) {
-      if (dbg)
-         mesa_loge("g4p layers: FS gl_Layer not linked: no rast VS layer store");
-      return VARYING_SLOT_MAX;
-   }
-
-   const gl_varying_slot slot = pvr_poly_primitive_id_slot(rast->info.outputs_written | fs->info.inputs_read);
-   if (slot == VARYING_SLOT_MAX) {
-      if (dbg)
-         mesa_loge("g4p layers: FS gl_Layer not linked: no free varying slot");
-      return VARYING_SLOT_MAX;
-   }
-   if (dbg)
-      mesa_loge("g4p layers: FS gl_Layer linked at varying slot %u", slot);
-
-   nir_variable *out = nir_variable_create(rast, nir_var_shader_out, glsl_int_type(), "poly_layer");
-   out->data.location = slot;
-   out->data.interpolation = INTERP_MODE_FLAT;
-   nir_builder b = nir_builder_at(nir_after_instr(&store->instr));
-   nir_def *val = store->src[1].ssa;
-   nir_store_var(&b, out, val->bit_size == 32 ? val : nir_u2u32(&b, val), 1);
-   nir_shader_gather_info(rast, impl);
-
-   nir_variable *in = nir_create_variable_with_location(fs, nir_var_shader_in, slot, glsl_int_type());
-   in->data.interpolation = INTERP_MODE_FLAT;
+      return;
    NIR_PASS(_, fs, nir_lower_system_values);
-   NIR_PASS(_, fs, nir_shader_intrinsics_pass, pvr_poly_fs_layer_sysval, nir_metadata_control_flow, in);
+   NIR_PASS(_, fs, nir_shader_intrinsics_pass, pvr_poly_fs_layer_pc, nir_metadata_control_flow, NULL);
    nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
-   return slot;
 }
 
 /*
@@ -1581,7 +1505,7 @@ static bool pvr_poly_rast_store_to_var(nir_builder *b, nir_intrinsic_instr *intr
  * per-primitive value written alike for each vertex of a primitive (the provoking one's counts), so each vertex's own
  * value decides. The stores are poly's unconditional ones at the end of the program (store_output intrinsics).
  */
-static bool pvr_poly_cull_other(nir_shader *nir, gl_varying_slot slot, unsigned pc, bool remove_store)
+static bool pvr_poly_cull_other(nir_shader *nir, gl_varying_slot slot, unsigned pc)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_intrinsic_instr *layer = NULL, *pos[4] = { NULL };
@@ -1635,8 +1559,7 @@ static bool pvr_poly_cull_other(nir_shader *nir, gl_varying_slot slot, unsigned 
       b.cursor = nir_after_instr(&st->instr);
    }
    /* the A8's TA takes no viewport target from the vertex: the value only selects the primitives drawn */
-   if (remove_store)
-      nir_instr_remove(&layer->instr);
+   nir_instr_remove(&layer->instr);
    nir_progress(true, impl, nir_metadata_control_flow);
    return true;
 }
@@ -2061,8 +1984,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
       }
 
       if (count) {
-         if (!g4p_opt(GSKEEPWRITES))
-            pvr_poly_strip_user_writes(count);
+         pvr_poly_strip_user_writes(count);
          pvr_poly_make_compute(count, 1);
          pvr_poly_fold_static_state(count, &st);
          pvr_poly_finish(count);
@@ -2077,8 +1999,7 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
          const gl_varying_slot slot = pvr_poly_primitive_id_slot(rast->info.outputs_written);
          const bool writes_prim_id = (rast->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) && slot != VARYING_SLOT_MAX;
 
-         if (!g4p_opt(GSKEEPWRITES))
-            pvr_poly_strip_user_writes(rast);
+         pvr_poly_strip_user_writes(rast);
          pvr_poly_move_primitive_id_output(rast, slot);
          NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);
          pvr_poly_fold_static_state(rast, &st);
@@ -2088,11 +2009,10 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
             /*
              * 2026-12-26: the layer's own store goes too, as the viewport's below: with it only the draw's last
              * triangle came out (renderpasses multisample_resolve layers_3 / _6: layers past 0 empty). The FS has
-             * the layer from its push constants; only the varying form (G4P_FSLAYERVAR=1) copies the store.
+             * the layer from its push constants.
              */
-            const bool layered = pvr_poly_cull_other(rast, VARYING_SLOT_LAYER, PVR_POLY_PC_LAYER,
-                                                     !g4p_opt(FSLAYERVAR));
-            const bool viewport = pvr_poly_cull_other(rast, VARYING_SLOT_VIEWPORT, PVR_POLY_PC_VIEWPORT, true);
+            const bool layered = pvr_poly_cull_other(rast, VARYING_SLOT_LAYER, PVR_POLY_PC_LAYER);
+            const bool viewport = pvr_poly_cull_other(rast, VARYING_SLOT_VIEWPORT, PVR_POLY_PC_VIEWPORT);
             if (info) {
                info->rast_layered = layered;
                info->rast_viewport = viewport;

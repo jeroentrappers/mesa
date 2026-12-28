@@ -229,11 +229,11 @@ static unsigned grp_lo(struct apple_enc *e)
  * 2026-12-02: how many registers one group may borrow: 4 in compute (8 gave
  * a8diff mismatches there, 2026-11-28), 6 in vertex / fragment programs: a
  * multi-word load needs two pairs and its step (5; GLES3 texture.units.*.5 with
- * 30 temporaries: "scratch registers (35)"). G4P_BORROW4=1: 4 everywhere.
+ * 30 temporaries: "scratch registers (35)").
  */
 static unsigned borrow_max(struct apple_enc *e)
 {
-   return e->cs || g4p_opt(BORROW4) ? 4 : 6;
+   return e->cs ? 4 : 6;
 }
 
 /*
@@ -355,7 +355,7 @@ unsigned apple_reload_scratch(struct apple_enc *e)
        * (pack / select scratch called this directly, without
        * apple_new_scratch's check: they clobbered the store's address / data)
        */
-      if (cs_group_owns_low(e->cur_igrp) && !g4p_opt(CSLOWSCALL))
+      if (cs_group_owns_low(e->cur_igrp))
          return apple_borrow_scratch(e);
       /*
        * 2026-11-28: not r0 (r1..r4 only). tools/gl/g4pcsprobe on the phone:
@@ -363,10 +363,9 @@ unsigned apple_reload_scratch(struct apple_enc *e)
        * wrote garbage; without r0 every kernel computes right, and the
        * in-select exclusion does not help. r0 is the invocation index at entry
        * (copied to r5 by the prologue); a write to it later is not safe (cause
-       * unknown). G4P_CSLOWMASK=m: the registers of m's bits.
+       * unknown).
        */
-      const unsigned lowmask =
-         g4p_opt(CSLOWMASK) ? strtoul(g4p_opt(CSLOWMASK), NULL, 0) : 0x1e;
+      const unsigned lowmask = 0x1e;
       /*
        * 2026-12-02: nor a register the group itself reads or writes (Vulkan
        * ssbo.layout: a 16-word load into r0..r15 from r1:r2 was handed r1 as
@@ -532,13 +531,10 @@ uint16_t apple_dst_word(struct apple_enc *e, pco_ref ref)
       e->max_temp = MAX2(e->max_temp, r + 1);
       return apple_reg_word(e, r);
    }
-   /* G4P_POOFF=n (limit probe P4): pixel outputs n registers further up (the
-    * end of tile reads them via G4P_PB20) */
    if (pco_ref_is_reg(ref) &&
        pco_ref_get_reg_class(ref) == PCO_REG_CLASS_PIXOUT &&
        pco_ref_get_reg_index(ref) < 64)
-      return 0x0100 | 2 * (pco_ref_get_reg_index(ref) +
-                           (g4p_opt(POOFF) ? atoi(g4p_opt(POOFF)) : 0));
+      return 0x0100 | 2 * pco_ref_get_reg_index(ref);
    return 0;
 }
 

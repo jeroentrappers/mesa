@@ -129,12 +129,12 @@ write_image_sampler(const struct pvr_descriptor_set *set,
          image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
       /*
        * apple-g4p: a depth cube samples natively without compare (pco_nir.c apple_lower_tex_cube); a compare sampler
-       * takes the face layers (G4P_CUBESHADOWNATIVE=1: native too). The sampler's compare bit (meta RSVD0 bit 10), not
+       * takes the face layers. The sampler's compare bit (meta RSVD0 bit 10), not
        * its op: VK_COMPARE_OP_NEVER is also the op of a sampler without compare (a NEVER compare took the native state
        * under the face-layer program: 3D MMU read faults past the cube, GLES3 shadow cube *.never_*).
        */
       if (image_view->apple_has_cube_native &&
-          (!(sampler->descriptor.meta[PCO_SAMPLER_META_RSVD0] & (1u << 10)) || g4p_opt(CUBESHADOWNATIVE)))
+          !(sampler->descriptor.meta[PCO_SAMPLER_META_RSVD0] & (1u << 10)))
          image_sampler_desc.image = image_view->apple_cube_native;
 
       bool sampler_words_present = false;

@@ -59,15 +59,6 @@ void apple_unsupported(struct apple_enc *e, const char *what, unsigned arg)
       mesa_logd("pco/apple: internal shader: %s (%u) not encodable yet",
                 what,
                 arg);
-   /*
-    * G4P_FORMGATE=1: no recompile with fewer temporaries after a form refusal
-    * other than tst / ld. Off: a retry also fixes smp refusals
-    * (opaque_type_indexing uniform.compute.sampler2dshadow: smp, then encoded
-    * at 8 fewer).
-    */
-   if (!e->failed && strcmp(what, "tst") && strcmp(what, "ld") &&
-       g4p_opt(FORMGATE))
-      e->shader->data.common.apple_form_refusal = true;
    e->failed = true;
 }
 
@@ -493,12 +484,6 @@ static bool enc_move_group(struct apple_enc *e,
             apple_enc_alu2(e, REG(a), a, ir - 1, ALU_IADD);
          for (unsigned k = 0; k < apple_shm_doublings(); k++)
             apple_enc_alu2(e, REG(a), a, a, ALU_IADD);
-         unsigned aw = a;
-         /* experiment: the corpus words with the address in r4 */
-         if (g4p_opt(SHMR4)) {
-            apple_enc_alu2(e, REG(4), a, a, ALU_OR);
-            aw = 4;
-         }
          if (st) {
             const unsigned dv = apple_int_src(e, sr);
             if (dv == ~0U || dv > APPLE_MAX_REG) {
@@ -508,7 +493,7 @@ static bool enc_move_group(struct apple_enc *e,
             EMIT(e,
                  0x1514,
                  (uint16_t)(0x0500 | 2 * dv),
-                 (uint16_t)(0x8000 | 2 * aw | (g4p_opt(SHMHI) ? 1 : 0)),
+                 (uint16_t)(0x8000 | 2 * a),
                  A8_WAIT(0));
          } else {
             const unsigned d = apple_hw_reg(e, dr);
@@ -520,7 +505,7 @@ static bool enc_move_group(struct apple_enc *e,
             EMIT(e,
                  0x1515,
                  (uint16_t)(0x0500 | 2 * d),
-                 (uint16_t)(g4p_opt(SHMFMTL) ? (0x0001 | aw << 2) : (2 * aw)),
+                 (uint16_t)(2 * a),
                  A8_WAIT(1));
          }
          if (e->failed)
@@ -747,7 +732,7 @@ static bool enc_float_alu(struct apple_enc *e,
          }
       }
    }
-   if (instr->op == PCO_OP_FMAD && (!e->fs || g4p_fsfmalit())) {
+   if (instr->op == PCO_OP_FMAD) {
       /*
        * 2026-12-21: constant sources as literals, Apple's compute FMA form
        * (iOS capture var/gpu-cap/fma-1221, Metal `v = v * 0.9999 + 1e-4`):
@@ -1236,9 +1221,7 @@ void apple_enc_igrp_ops(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
          if (igrp->hdr.end && e->fs) {
             if (e->fs_noout && !e->tile_loaded) {
                EMIT(e,
-                    !g4p_opt(TILELD2)
-                       ? (uint16_t)((e->emit_word & 0xf000) | 0x11c)
-                       : 0x211c,
+                    (uint16_t)((e->emit_word & 0xf000) | 0x11c),
                     0x2900,
                     0x0200,
                     A8_WAIT(0));
@@ -1494,7 +1477,7 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
    /*
     * Colour targets: the end of tile takes up to four (the layouts below); a
     * shader whose targets it cannot take is not encoded (its pipeline is not
-    * created). G4P_MRT=1: try anyway.
+    * created).
     */
    unsigned ntargets = 0;
    /* the four colour attachments' slots only (later slots carry other data,
@@ -1557,7 +1540,7 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
             used |= BITFIELD_RANGE(start, regs);
       }
    }
-   if (ntargets > 1 && !mrt2 && !shader->is_internal && !g4p_opt(MRT)) {
+   if (ntargets > 1 && !mrt2 && !shader->is_internal) {
       for (unsigned i = FRAG_RESULT_DATA0; i < FRAG_RESULT_MAX; i++)
          if (shader->data.fs.outputs[i].count)
             mesa_loge(
@@ -1571,11 +1554,7 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
                 ntargets);
       e->failed = true;
    }
-   if (g4p_opt(EMIT2))
-      npo = 2;
-   /* G4P_FSEMITN=n (probe, 2026-12-18): the fragment emit's register count (iOS emits 3, 6, 7: cap1218 d18-mrt-*) */
-   if (g4p_opt(FSEMITN))
-      npo = (unsigned)atoi(g4p_opt(FSEMITN)) & 0xf;
+   /* the fragment emit's register count (iOS emits 3, 6, 7: cap1218 d18-mrt-*) */
    e->emit_word = (uint16_t)(npo << 12 | 0x11c);
 }
 
@@ -1754,8 +1733,6 @@ static void apple_fragment_layout(struct apple_enc *e, pco_shader *shader)
    if (apple_fs_pixout_read_regs(shader))
       fs_base = MAX2(fs_base, (unsigned)e->emit_word >> 12);
    fs_base = MIN2(fs_base, FS_TEMPS);
-   if (g4p_opt(FSBASE8))
-      fs_base = FS_TEMPS;
    e->nscratch = fs_base + (e->nscratch - e->nvtx);
    e->nvtx = fs_base;
    e->max_temp = fs_base;
@@ -1885,7 +1862,6 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
       e.nvtx = pco_apple_vin_keep;
    }
    apple_pixel_outputs(&e, shader);
-   e.home_skip = g4p_opt(HOMESKIP) ? atoi(g4p_opt(HOMESKIP)) : 0;
    /*
     * 2026-12-01: compute homes that do not fit the registers go to memory
     * (mapped again below, once the registers left above the scratch are known).
@@ -1900,8 +1876,8 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
    bool mem_homes = false;
    const bool mem_ok = e.cs && !g4p_opt(NOMEMHOMES) && !g4p_opt(NOHOMEREUSE);
    if (shader->data.common.spilled_temps && !g4p_opt(NOHOMEREUSE)) {
-      if (mem_ok && (force_mem || g4p_opt(MEMHOMECAP) || pco_apple_tgbar_budget))
-         mem_homes = true; /* 2026-12-18: the barrier's budget mode: every home in memory */
+      if (mem_ok && (force_mem || g4p_opt(MEMHOMECAP)))
+         mem_homes = true;
       else if (!apple_map_homes(&e, shader, PCO_APPLE_MAX_HOMES, false)) {
          if (mem_ok)
             mem_homes = true;
@@ -1939,16 +1915,6 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
       e.ring_base = e.nscratch;
       e.ring_blocks = MIN2(4, (APPLE_MAX_REG + 1 - 6 - e.nscratch) / 3);
       e.nscratch += 3 * e.ring_blocks;
-   }
-   /*
-    * 2026-12-18: in the barrier's budget mode the spill address takes the two registers after the RA's, below r32
-    * (the homes' place above r31 would cost the registers up to it)
-    */
-   const bool mem_low = e.cs && mem_homes && pco_apple_tgbar_budget;
-   if (mem_low) {
-      e.mem_base = e.nscratch;
-      e.nscratch += 2;
-      e.max_temp = MAX2(e.max_temp, e.nscratch);
    }
    /* scratch registers for constants: the first ones the shader does not use */
    const unsigned scratch = e.nscratch;
@@ -1989,11 +1955,9 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
        * r64+ is not addressable by the 0x80 bit of the destination byte
        * (Apple's corpus sets that bit on ~14% of its destinations, the
        * disassembler reads it as a flag) or the instance allocation is limited
-       * is open. G4P_MEMREGS=n: the register ceiling (128 = the 2026-12-01
-       * layout).
+       * is open.
        */
-      const unsigned regmax =
-         MIN2(g4p_opt(MEMREGS) ? (unsigned)atoi(g4p_opt(MEMREGS)) : 64u, 128u);
+      const unsigned regmax = 64u;
       e.mem_regmax = regmax;
       const pco_range *si = &shader->data.common.spill_info;
       unsigned cap = 32 + e.home_skip + 2 + 6 < regmax
@@ -2001,8 +1965,6 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
                         : 0;
       if (g4p_opt(MEMHOMECAP))
          cap = MIN2(cap, (unsigned)atoi(g4p_opt(MEMHOMECAP)));
-      if (mem_low)
-         cap = 0;
       if (si->count < 2 || si->start + 1 >= 256 ||
           !apple_map_homes(&e, shader, cap, true)) {
          mesa_loge(
@@ -2012,7 +1974,7 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
             si->start,
             si->count);
          e.failed = true;
-      } else if (e.mem_slots && !mem_low) {
+      } else if (e.mem_slots) {
          e.mem_base = 32 + e.home_skip + e.nhomes;
          e.nhomes += 2;
          e.max_temp = MAX2(e.max_temp, e.mem_base + 2);
@@ -2100,7 +2062,7 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
     */
    if (e.fs && apple_fs_pixout_read_regs(shader)) {
       EMIT(&e,
-           e.emit_word && !g4p_opt(TILELD2) ? (uint16_t)((e.emit_word & 0xf000) | 0x11c) : 0x211c,
+           e.emit_word ? (uint16_t)((e.emit_word & 0xf000) | 0x11c) : 0x211c,
            0x2900,
            0x0200,
            A8_WAIT(0));
@@ -2144,26 +2106,15 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
        * inputs and overlap those at r32+): upwards, input 12 went to vin_home =
        * r32 before input 32 was read there, so inputs 32.. read inputs 12..
        * (a8diff: GLES3 transform_feedback.* with 33+ input registers, o30 =
-       * vi12 instead of vi32). G4P_VINUP=1: upwards.
+       * vi12 instead of vi32).
        */
-      if (g4p_opt(VINUP)) {
-         for (unsigned i = pco_apple_vin_keep; e.vin_home && i < e.vin_total;
-              i++)
-            apple_enc_alu2_wide(
-               &e,
-               apple_reg_word(&e, e.vin_home + i - pco_apple_vin_keep),
-               i,
-               i,
-               ALU_OR);
-      } else {
-         for (unsigned i = e.vin_total; e.vin_home && i-- > pco_apple_vin_keep;)
-            apple_enc_alu2_wide(
-               &e,
-               apple_reg_word(&e, e.vin_home + i - pco_apple_vin_keep),
-               i,
-               i,
-               ALU_OR);
-      }
+      for (unsigned i = e.vin_total; e.vin_home && i-- > pco_apple_vin_keep;)
+         apple_enc_alu2_wide(
+            &e,
+            apple_reg_word(&e, e.vin_home + i - pco_apple_vin_keep),
+            i,
+            i,
+            ALU_OR);
       if (e.cs) {
          /*
           * r5 = r0 | r0: the local index. G4P_CSBANK1: the inputs stay in bank 3 (the kick's DOUTW, the group ID
@@ -2273,7 +2224,7 @@ stand_in:
     */
    if (e.cs && e.mem_slots && e.mem_regmax && e.max_temp > e.mem_regmax) {
       mesa_loge(
-         "pco/apple: compute with memory homes uses %u registers, over the ceiling of %u (G4P_MEMREGS)",
+         "pco/apple: compute with memory homes uses %u registers, over the ceiling of %u",
          e.max_temp,
          e.mem_regmax);
       e.failed = true;
@@ -2284,10 +2235,9 @@ stand_in:
     * once: tasks x registers per instance (in the kick's units of 4) <= 128. Measured on the phone with G4P_CSTEMPSMIN:
     * 4 tasks pass at 32 registers and hang (sleeping tasks wait for ones that never start) at 36; 2 tasks pass at 64,
     * hang at 68 (GLES3.1 inter_invocation ssbo_alias_overwrite: 56 registers, 4 tasks). Refused here; the pipeline
-    * is compiled again without the barrier (pvr_arch_pipeline.c). G4P_TGBARNOBUDGET=1: not checked.
+    * is compiled again without the barrier (pvr_arch_pipeline.c).
     */
-   if (e.cs && shader->data.cs.apple_tgbar_kick && shader->data.cs.apple_tgbar_tasks > 1 &&
-       !g4p_opt(TGBARNOBUDGET)) {
+   if (e.cs && shader->data.cs.apple_tgbar_kick && shader->data.cs.apple_tgbar_tasks > 1) {
       const unsigned regs = ALIGN_POT(MAX2(shader->data.common.temps, e.max_temp), 4);
       if (regs * shader->data.cs.apple_tgbar_tasks > 128) {
          mesa_logw("pco/apple: barrier workgroup of %u tasks with %u registers each, over the budget of 128",
@@ -2315,10 +2265,6 @@ stand_in:
    shader->data.common.temps = MAX2(shader->data.common.temps, e.max_temp);
    shader->data.common.apple_b1_regs = e.cs && e.b1 ? MAX2(e.max_temp, 8u) : 0;
    shader->data.common.apple_b3_regs = e.b3homes ? CS_B3HOME + e.nhomes : 0;
-   if (g4p_opt(MINTEMPS) && shader->stage == MESA_SHADER_FRAGMENT &&
-       !shader->is_internal) /* experiment: pad the allocation */
-      shader->data.common.temps =
-         MAX2(shader->data.common.temps, (unsigned)atoi(g4p_opt(MINTEMPS)));
    if (g4p_opt(REGDBG))
       mesa_loge("pco/apple: stage %d uses %u registers (highest home r%u)",
                 shader->stage,

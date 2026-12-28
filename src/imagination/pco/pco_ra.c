@@ -442,13 +442,7 @@ __thread bool pco_apple_wg3d_retry;
 __thread bool pco_apple_no_b1;
 __thread bool pco_apple_cf_borrow;
 __thread unsigned pco_apple_vin_keep = PCO_APPLE_VIN_KEEP;
-__thread bool pco_apple_tgbar_budget;
 
-/* the RA temporaries of a compute program in the barrier's budget mode (G4P_TGBARBUDGETTEMPS=n, default 12) */
-static unsigned apple_tgbar_budget_temps(void)
-{
-   return g4p_opt(TGBARBUDGETTEMPS) ? (unsigned)atoi(g4p_opt(TGBARBUDGETTEMPS)) : 12u;
-}
 __thread unsigned pco_apple_border_emitted;
 __thread uint8_t pco_apple_extras_used, pco_apple_extras_off;
 
@@ -1416,9 +1410,8 @@ static void spill_vec_home(unsigned vi, pco_func *func, pco_ra_ctx *ctx)
     * first source's definition on (GLES3 outerproduct.mediump_fragment.mat4: store data made early, stored at the
     * end). First each such source goes to a home after its definition and comes back right before the vec (no longer
     * coalesced; vector sources too since 2026-12-07, vspill_src_home); the vector itself is spilled when picked again.
-    * G4P_VECSPILL_NOSRC=1: the vector only;
     */
-   if (def->op == PCO_OP_VEC && !g4p_opt(VECSPILL_NOSRC)) {
+   if (def->op == PCO_OP_VEC) {
       unsigned nsrc = 0;
       pco_builder db = pco_builder_create(func, pco_cursor_before_instr(def));
       pco_foreach_instr_src_ssa (psrc, def) {
@@ -1923,7 +1916,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       const unsigned lowmax_hw = g4p_opt(LOWCLASSN) ? (unsigned)atoi(g4p_opt(LOWCLASSN)) : 20u;
       const unsigned lowmax = lowmax_hw > off ? lowmax_hw - off : 0u;
       if (sh->ctx->apple_usc && sh->stage == MESA_SHADER_COMPUTE && g4p_csbank1() && !pco_apple_no_b1 &&
-          !sh->data.cs.apple_tgbar_kick && !pco_apple_tgbar_budget && ctx->allocable_temps > lowmax + 4 &&
+          !sh->data.cs.apple_tgbar_kick && ctx->allocable_temps > lowmax + 4 &&
           lowmax >= 4 && !g4p_opt(NOLOWCLASS) && func->type != PCO_FUNC_TYPE_PREAMBLE) {
          needs_low = rzalloc_array_size(ra_regs, sizeof(*needs_low), num_vars);
 #define G4P_RA_IDX(r)                                                                                               \
@@ -2376,8 +2369,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           */
          if (func->parent_shader->stage == MESA_SHADER_COMPUTE)
             ctx->allocable_temps =
-               MIN2(ctx->allocable_temps, g4p_opt(CSTEMPS) ? (unsigned)atoi(g4p_opt(CSTEMPS)) :
-                                          pco_apple_tgbar_budget ? apple_tgbar_budget_temps() :
+               MIN2(ctx->allocable_temps,
                                           /*
                                            * 2026-12-21: a bank-1 program keeps 48 (G4P_CSB1SPILL), its homes in bank 3
                                            * (pco_apple.c b3homes; 16-chain FMA loop 138 -> 87 instructions, 43 -> 69
@@ -2451,9 +2443,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * apple-g4p (2026-12-02): past the homes the registers hold, the emulation's compute programs spill their vregs
        * first: each lives across loops and branches, where spilling SSA values instead took thousands of homes
        * (tess_tri: 2111, near the 1900 home indices; 273 so). Below that as before (vregs first from the start lost
-       * tess_isoline's encoding). G4P_VREGLAST=1: vregs only when nothing else is left.
+       * tess_isoline's encoding).
        */
-      if (!g4p_opt(VREGLAST) && ctx->spilled_temps >= PCO_APPLE_MAX_HOMES &&
+      if (ctx->spilled_temps >= PCO_APPLE_MAX_HOMES &&
           apple_try_spill_vreg(func, ctx, ra_graph, num_ssas, num_vregs, false, needs_low)) {
          ralloc_free(ra_regs);
          return false;
@@ -2532,15 +2524,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                    : (float)uses[u] * (apple_cost_scale ? apple_cost_scale[u] : 1.0f));
 
       unsigned spill_index = ra_get_best_spill_node(ra_graph);
-      /* G4P_FSGROW24: fragment programs at most 24 (glmark2 terrain then fails to allocate, 9.63) */
       /*
        * 2026-12-01: compute programs grow to 22 registers with the reload ones (r9 + 22, then the frame's mask
        * register at r31, pco_apple.c): past that the mask landed above r31, where its 5-bit field reads r0, and the
        * GPU hung (GLES3.1 precision outerproduct compute: 28 temporaries).
        */
       const unsigned apple_grow_max =
-         func->parent_shader->stage == MESA_SHADER_FRAGMENT && g4p_opt(FSGROW24) ? 24
-         : func->parent_shader->stage == MESA_SHADER_COMPUTE
+         func->parent_shader->stage == MESA_SHADER_COMPUTE
             ? 22 - MIN2(ctx->temp_alloc_offset, 22u)
             /*
              * 2026-12-07: the encoder's retry (pco_apple_temp_cut) lowers the ceiling as well: growth took every retry
@@ -2563,9 +2553,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
              * the encoder's retry (pco_apple_temp_cut): back to the budget before growth, the grown registers left
              * loads without room below r32 (texture.units.8_units.only_cube.5: ld dest r30 count 3) and every retry
              * grew back to the same allocation. The first compile keeps the grown budget (fewer homes).
-             * G4P_VECSPILL_NOGROW=1: the budget before growth on the first compile too.
              */
-            if (pco_apple_temp_cut || g4p_opt(VECSPILL_NOGROW)) {
+            if (pco_apple_temp_cut) {
                ctx->allocable_temps -= ctx->apple_grown;
                ctx->apple_grown = 0;
             }
@@ -2609,9 +2598,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          return false;
       }
       /*
-       * apple-g4p (2026-11-29): G4P_SPILLROUNDS=n: a shader that keeps spilling past n rounds gets the stand-in.
-       * Off by default: opaque_type_indexing compute spills ~1500 values in 670-900 rounds (the A8 reload registers
-       * keep the batches at 1-2 values), 60-80 s on the phone, and then encodes and passes.
+       * apple-g4p (2026-11-29): no limit on the rounds in general: opaque_type_indexing compute spills ~1500
+       * values in 670-900 rounds (the A8 reload registers keep the batches at 1-2 values), 60-80 s on the phone, and then encodes and passes.
        */
       /*
        * 2026-12-08: vertex / fragment programs have no memory homes, so more than 96 homes live at once is refused
@@ -2650,9 +2638,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (apple_wg3d_full)
          func->parent_shader->data.common.apple_wg3d_refused = true;
       if (apple_wg3d_full || apple_live_full || apple_b1_full ||
-          (pco_apple_spill_one && ctx->spill_rounds >= APPLE_SPILL1_ROUNDS) ||
-          (func->parent_shader->ctx->apple_usc && g4p_opt(SPILLROUNDS) &&
-           ctx->spill_rounds >= (unsigned)atoi(g4p_opt(SPILLROUNDS)))) {
+          (pco_apple_spill_one && ctx->spill_rounds >= APPLE_SPILL1_ROUNDS)) {
          mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
                    ctx->spilled_temps);
          if (!pco_apple_refusal[0])
@@ -2676,9 +2662,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * ranges over the whole program, so a large unrolled shader (Vulkan robustness2 unroll ... null_descriptor,
        * hundreds of spills) took more than 10 minutes to compile. One a round for 8 rounds (small shaders as
        * before), then twice as many every 8 rounds, up to 32. The SSA indices stay valid until one re-index at the
-       * end. G4P_SPILL1=1: one a round.
+       * end.
        */
-      const bool batch = apple_homes(func, ctx) && !g4p_opt(SPILL1) && !pco_apple_spill_one;
+      const bool batch = apple_homes(func, ctx) && !pco_apple_spill_one;
       unsigned nbatch = batch ? MIN2(1u << MIN2(ctx->spill_rounds / 8, 5u), 32u) : 1;
       const struct apple_ssa_instrs ix = apple_index_ssa_instrs(ra_regs, func, num_ssas);
       ctx->spill_rounds++;
@@ -3109,7 +3095,6 @@ bool pco_ra(pco_shader *shader)
                            shader->stage == MESA_SHADER_FRAGMENT ? (g4p_opt(FSTEMPS) ? atoi(g4p_opt(FSTEMPS)) : 22) : /* 22 (9.64): at 18 glmark2 terrain's noise came out wrong (19 homes; cause open), exact at 22 / 24; scratch below r32 then comes from the reload temporaries when short */
                            shader->stage == MESA_SHADER_VERTEX
                               ? MAX2(10, MIN2(24, 25 - MIN2(MIN2(nvi, PCO_APPLE_VIN_KEEP), 15)))
-                              : pco_apple_tgbar_budget ? apple_tgbar_budget_temps()
                               /* 2026-12-21: bank 1 (G4P_CSBANK1) addresses r32..r63 directly (pco_apple.c falls back
                                * to bank 3 when a form refuses; over 24 that refuses too and the retry cuts) */
                               : g4p_csbank1() && !pco_apple_no_b1 && !shader->data.cs.apple_tgbar_kick

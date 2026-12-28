@@ -49,75 +49,43 @@ struct pco_barrier_ctx {
  *    if (old == wg_size - 1) { shared[counter] = 0; shared[sequence] = seq + 1; }
  *    while (shared[sequence] == seq) ;
  * The last arrival's stores come before the spin in program order, so lanes of its task leave at once.
- * G4P_TGBARNOTAG=1: the untagged counter (relies on the PDS zeroing it, as Rogue does).
  * Opt-in, G4P_TGBARRIER=spin (=1 before 2026-12-02; =1 is now Apple's form, enc_tgbarrier): it hung the GPU on the phone (2026-12-01, image_load_store qualifiers coherent, tag or not);
  * default: pco's mutex barrier (refused by the A8 encoder, the stand-in) as before.
  */
 static void apple_barrier(nir_builder *b, unsigned wg_size, unsigned counter_offset, unsigned sequence_offset)
 {
-   /*
-    * cs-v7: G4P_TGBARSPINMAX=n bounds the arrival loop and the wait at n rounds each (a probe of this barrier that
-    * cannot hang: past the bound the program goes on, its results wrong); 0 / unset: unbounded as before
-    */
-   const unsigned cap = g4p_opt(TGBARSPINMAX) ? (unsigned)strtoul(g4p_opt(TGBARSPINMAX), NULL, 0) : 0;
    const enum gl_access_qualifier acc = ACCESS_COHERENT | ACCESS_VOLATILE;
    nir_def *cnt = nir_imm_int(b, counter_offset), *seqo = nir_imm_int(b, sequence_offset);
    nir_def *seq = nir_load_shared(b, 1, 32, seqo, .align_mul = 4, .access = acc);
-   if (g4p_opt(TGBARNOTAG)) {
-      nir_def *old = nir_shared_atomic(b, 32, cnt, nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
-      nir_push_if(b, nir_ieq_imm(b, old, wg_size - 1));
-      {
-         nir_store_shared(b, nir_imm_int(b, 0), cnt, .write_mask = 0x1, .align_mul = 4, .access = acc);
-         nir_store_shared(b, nir_iadd_imm(b, seq, 1), seqo, .write_mask = 0x1, .align_mul = 4, .access = acc);
-      }
-      nir_pop_if(b, NULL);
-   } else {
-      /*
-       * The counter word tagged with the workgroup (bits 16..31: 0x8000 | linear group ID & 0x7fff; bits 0..15: the
-       * arrivals): a word without this group's tag (threadgroup memory left by another program, not zeroed) counts
-       * as 0, so stale contents cannot keep the count from reaching the group size (a hang). The arrival is a
-       * compare-exchange loop (the encoder's LL / SC compare-exchange), the last arrival writes the tag alone.
-       */
-      nir_def *gid = nir_channel(b, nir_load_workgroup_id(b), 0);
-      nir_def *tag = nir_ior_imm(b, nir_ishl_imm(b, nir_iand_imm(b, gid, 0x7fff), 16), 0x80000000u);
-      nir_variable *casit = cap ? nir_local_variable_create(b->impl, glsl_uint_type(), "apple_bar_cas") : NULL;
-      if (cap)
-         nir_store_var(b, casit, nir_imm_int(b, 0), 0x1);
-      nir_push_loop(b);
-      {
-         if (cap) { /* cs-v7: bounded (G4P_TGBARSPINMAX): a probe run cannot hang */
-            nir_def *k = nir_load_var(b, casit);
-            nir_break_if(b, nir_uge_imm(b, k, cap));
-            nir_store_var(b, casit, nir_iadd_imm(b, k, 1), 0x1);
-         }
-         nir_def *w = nir_load_shared(b, 1, 32, cnt, .align_mul = 4, .access = acc);
-         nir_def *base = nir_bcsel(b, nir_ieq(b, nir_iand_imm(b, w, 0xffff0000u), tag), w, tag);
-         nir_def *r = nir_shared_atomic_swap(b, 32, cnt, w, nir_iadd_imm(b, base, 1),
-                                             .atomic_op = nir_atomic_op_cmpxchg);
-         nir_push_if(b, nir_ieq(b, r, w));
-         {
-            nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, base, 0xffff), wg_size - 1));
-            {
-               nir_store_shared(b, tag, cnt, .write_mask = 0x1, .align_mul = 4, .access = acc);
-               nir_store_shared(b, nir_iadd_imm(b, seq, 1), seqo, .write_mask = 0x1, .align_mul = 4, .access = acc);
-            }
-            nir_pop_if(b, NULL);
-            nir_jump(b, nir_jump_break);
-         }
-         nir_pop_if(b, NULL);
-      }
-      nir_pop_loop(b, NULL);
-   }
-   nir_variable *spinit = cap ? nir_local_variable_create(b->impl, glsl_uint_type(), "apple_bar_spin") : NULL;
-   if (cap)
-      nir_store_var(b, spinit, nir_imm_int(b, 0), 0x1);
+   /*
+    * The counter word tagged with the workgroup (bits 16..31: 0x8000 | linear group ID & 0x7fff; bits 0..15: the
+    * arrivals): a word without this group's tag (threadgroup memory left by another program, not zeroed) counts
+    * as 0, so stale contents cannot keep the count from reaching the group size (a hang). The arrival is a
+    * compare-exchange loop (the encoder's LL / SC compare-exchange), the last arrival writes the tag alone.
+    */
+   nir_def *gid = nir_channel(b, nir_load_workgroup_id(b), 0);
+   nir_def *tag = nir_ior_imm(b, nir_ishl_imm(b, nir_iand_imm(b, gid, 0x7fff), 16), 0x80000000u);
    nir_push_loop(b);
    {
-      if (cap) {
-         nir_def *k = nir_load_var(b, spinit);
-         nir_break_if(b, nir_uge_imm(b, k, cap));
-         nir_store_var(b, spinit, nir_iadd_imm(b, k, 1), 0x1);
+      nir_def *w = nir_load_shared(b, 1, 32, cnt, .align_mul = 4, .access = acc);
+      nir_def *base = nir_bcsel(b, nir_ieq(b, nir_iand_imm(b, w, 0xffff0000u), tag), w, tag);
+      nir_def *r = nir_shared_atomic_swap(b, 32, cnt, w, nir_iadd_imm(b, base, 1),
+                                          .atomic_op = nir_atomic_op_cmpxchg);
+      nir_push_if(b, nir_ieq(b, r, w));
+      {
+         nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, base, 0xffff), wg_size - 1));
+         {
+            nir_store_shared(b, tag, cnt, .write_mask = 0x1, .align_mul = 4, .access = acc);
+            nir_store_shared(b, nir_iadd_imm(b, seq, 1), seqo, .write_mask = 0x1, .align_mul = 4, .access = acc);
+         }
+         nir_pop_if(b, NULL);
+         nir_jump(b, nir_jump_break);
       }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, NULL);
+   nir_push_loop(b);
+   {
       nir_def *now = nir_load_shared(b, 1, 32, seqo, .align_mul = 4, .access = acc);
       nir_break_if(b, nir_ine(b, now, seq));
    }
@@ -172,7 +140,7 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        * cs-v7: not for the A8 spin barrier (ctx->apple): its counter is tagged and needs no clearing, and a clearing
        * loop (pco_nir.c apple_zero_shared_begin) racing with another task's arrival could lose it
        */
-      if (!ctx->apple || g4p_opt(TGBARSPINZERO))
+      if (!ctx->apple)
          info->zero_initialize_shared_memory = true;
    }
 
@@ -263,9 +231,7 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
       const unsigned wg = shader->info.workgroup_size[0] * shader->info.workgroup_size[1] *
                           shader->info.workgroup_size[2];
       data->cs.apple_tgbar_tasks = DIV_ROUND_UP(wg, ROGUE_MAX_INSTANCES_PER_TASK);
-      /* G4P_TGBARKICK=1 / 2: that form whatever the shader reads (1 with workgroup IDs: they read the zeroed word) */
-      const int force = g4p_opt(TGBARKICK) ? atoi(g4p_opt(TGBARKICK)) : 0;
-      data->cs.apple_tgbar_kick = force == 1 || force == 2 ? force : uses_wgid ? 2 : 1;
+      data->cs.apple_tgbar_kick = uses_wgid ? 2 : 1;
    }
 
    bool progress = nir_shader_intrinsics_pass(shader,
@@ -274,8 +240,6 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
                                               &ctx);
 
    data->common.uses.barriers |= progress;
-   if (progress && ctx.apple && g4p_opt(TGBARSPINMAX))
-      NIR_PASS(_, shader, nir_lower_vars_to_ssa); /* the bound counters (apple_barrier) */
    if (ctx.apple_hw && (!progress || data->cs.apple_tgbar_tasks <= 1))
       data->cs.apple_tgbar_kick = 0; /* no barrier past one task left: the usual kick */
    /*

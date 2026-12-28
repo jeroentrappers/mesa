@@ -24,9 +24,7 @@ static inline nir_def *pvr_apple_pack_11f11f10f(nir_builder *b, nir_def *rgb)
        * placed by an exact float multiply (at most 11 significant bits) and one conversion: the integer shift is k
        * doubling adds on the A8 (enc_shl), 33 per target for G and B
        */
-      nir_def *q = nir_f2u32(b, g4p_opt(PACK11FSHL) || !shift[c] ? f : nir_fmul_imm(b, f, (float)(1u << shift[c])));
-      if (g4p_opt(PACK11FSHL) && shift[c])
-         q = nir_imul_imm(b, q, 1u << shift[c]);
+      nir_def *q = nir_f2u32(b, !shift[c] ? f : nir_fmul_imm(b, f, (float)(1u << shift[c])));
       acc = nir_iadd(b, acc, q);
    }
    return acc;

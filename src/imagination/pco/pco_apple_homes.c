@@ -84,10 +84,6 @@ bool apple_enc_mem_home(struct apple_enc *e,
          e->kmask &= ~(1ull << v);
    }
    EMIT(e, A8_WAIT(0));
-   /* G4P_MHWAITALL=1 (experiment, 2026-12-05): every wait group after a memory
-    * home move (store ordering) */
-   for (unsigned g = 1; g < 8 && g4p_opt(MHWAITALL); g++)
-      EMIT(e, A8_WAIT(g));
    e->kmask &= ~7ull;
    e->max_temp = MAX2(e->max_temp, MAX2(e->mem_base + 2, v + 1));
    return !e->failed;

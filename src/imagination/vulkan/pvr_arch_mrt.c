@@ -361,7 +361,7 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
       const VkImageViewType view_type = rp_info->attachments[color_init->index]->vk.view_type;
       /* 2026-12-24: and a layered render's array view of one (the load of each layer's replay render) */
       if ((view_type == VK_IMAGE_VIEW_TYPE_2D ||
-           (device->ws->features.apple_usc && view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && !g4p_opt(NOTW3DLAYER))) &&
+           (device->ws->features.apple_usc && view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) &&
           image->vk.image_type == VK_IMAGE_TYPE_3D &&
           (!device->ws->features.apple_usc ||
            pvr_apple_load_3d_slice(device->ws->features.apple_usc, image, VK_IMAGE_VIEW_TYPE_2D))) {

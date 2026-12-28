@@ -525,9 +525,9 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
                           vk_format == VK_FORMAT_R32G32B32A32_UINT || vk_format == VK_FORMAT_R32G32B32A32_SINT);
       /*
        * 2026-12-10: no 96-bit render targets (Apple has no RGB32 pixel format; the winsys gave R32G32B32_SFLOAT the
-       * 8-bit target words: image_clearing r32g32b32_sfloat read back garbage). G4P_RGB32RT=1: offered again.
+       * 8-bit target words: image_clearing r32g32b32_sfloat read back garbage).
        */
-      const bool rgb32 = d->block.bits == 96 && !g4p_opt(RGB32RT);
+      const bool rgb32 = d->block.bits == 96;
       if ((vk_format_is_int(vk_format) && !int32) || snorm || norm16 || rgb32)
          flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
       else if (int32)
@@ -828,28 +828,6 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    }
 
    if (info->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) {
-      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
-      goto err_unsupported_format;
-   }
-
-   /*
-    * apple-g4p (9.69): rendering into 3D images was refused while the slice store / load of linear 3D images reached
-    * past the image (MMU fault, hung GPU: GLES3.1 copy_image ... texture3d). With the slice address, the render clip
-    * and 3D copies fixed, it is allowed for 8-bit RGBA / BGRA (the rgba8 copies into / out of 3D textures pass).
-    */
-   /*
-    * 9.69: all formats. The hangs ("an RG8 3D target hung at its second level-1 render") were renders into slices
-    * past the image: the slice was counted twice in the target address (pvr_arch_cmd_buffer.c pvr_setup_pbe_state),
-    * the overrun corrupted the next buffer (a VDM stream).
-    */
-   const bool apple_3drt_ok = (!g4p_opt(3DRT8) || info->format == VK_FORMAT_R8G8B8A8_UNORM ||
-                               info->format == VK_FORMAT_B8G8R8A8_UNORM || info->format == VK_FORMAT_R8G8B8A8_SRGB ||
-                               info->format == VK_FORMAT_B8G8R8A8_SRGB ||
-                               /* Zink's decoded ASTC / ETC 3D textures: RGBA8's layout */
-                               info->format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 ||
-                               info->format == VK_FORMAT_A8B8G8R8_SRGB_PACK32);
-   if (pdevice->ws->features.apple_usc && info->type == VK_IMAGE_TYPE_3D && !apple_3drt_ok &&
-       (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
    }

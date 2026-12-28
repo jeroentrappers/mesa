@@ -690,14 +690,14 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
       nir_def *rg[4] = { raw0, raw1, nir_imm_int(b, 0), nir_imm_int(b, 1) };
       static const unsigned hi_pos[4] = { 21, 22, 23, 31 };
       /*
-       * 2026-12-19: default (G4P_NORG16SWZ=1: off); counted with the border emulations, so a program refused for
+       * 2026-12-19: default; counted with the border emulations, so a program refused for
        * registers is compiled again without them too (pvr_arch_pipeline.c, pco_apple_extras_off): such a program reads
        * an RG16 view with a swizzle unswizzled, as before
        */
       /* at most 16 per program: Zink's dynamically indexed sampler arrays sample at dozens of sites (GLES3.1
        * opaque_type_indexing.sampler.*.compute.usampler2d compiled in 182 s instead of 114 s, over the run's limit; not in
        * compute either: 126 s with the cap) */
-      const bool rg16swz = !g4p_opt(NORG16SWZ) && !(pco_apple_extras_off & PCO_APPLE_EXTRA_RG16_SWIZZLE) &&
+      const bool rg16swz = !(pco_apple_extras_off & PCO_APPLE_EXTRA_RG16_SWIZZLE) &&
                            pco_apple_border_emitted < 16 && b->shader->info.stage != MESA_SHADER_COMPUTE;
       if (rg16swz) {
          pco_apple_border_emitted++;
@@ -1058,16 +1058,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    if (BITSET_TEST(tex_src_set, nir_tex_src_ms_index)) {
       params.ms_index = tex_srcs[nir_tex_src_ms_index];
-      /*
-       * apple-g4p (2026-12-01, experiment, G4P_MSPERM=hex): the stored 4x surface's sample order is not known
-       * (re/MSAA-A8.md section 3): sample s is fetched as nibble s of the value (read right to left: G4P_MSPERM=3210 is the identity, 0123 reverses), to find
-       * the order that matches the rasterizer's positions (GLES3.1 texture.multisample.samples_4.sample_position)
-       */
-      const char *perm = ctx->apple_usc ? g4p_opt(MSPERM) : NULL;
-      if (perm && params.ms_index->bit_size == 32) {
-         const uint32_t pv = (uint32_t)strtoul(perm, NULL, 16);
-         params.ms_index = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, pv), nir_ishl_imm(b, nir_iand_imm(b, params.ms_index, 7), 2)), 15);
-      }
       BITSET_CLEAR(tex_src_set, nir_tex_src_ms_index);
    }
 
@@ -2124,15 +2114,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * Crash). Not the stores: the loop body's time (below).
     */
    /*
-    * 2026-12-22: formatless images in compute loops take the memory paths too (G4P_NOFMTLESSCSLOOP=1: not). The
+    * 2026-12-22: formatless images in compute loops take the memory paths too. The
     * hangs of 12-02 (robustness2 dontunroll 1D / 3D) were 2101 iterations of a 12.9 KB body past the kernel's 1 s,
     * gone with the compute if skips (pco_apple_cf.c enc_if)
     */
-   const bool apple_cs_loop = b->shader->info.stage == MESA_SHADER_COMPUTE && apple_instr_in_loop(&intr->instr) &&
-                              g4p_opt(NOFMTLESSCSLOOP);
    const bool apple_fmtless_mem =
       ctx->apple_usc && !msaa && write_data &&
-      !apple_cs_loop &&
       format == PIPE_FORMAT_NONE &&
       (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
        image_dim == GLSL_SAMPLER_DIM_BUF || (image_dim == GLSL_SAMPLER_DIM_1D));
@@ -2140,15 +2127,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * and a formatless load of a 1D image (its sample is refused on the A8), and since 2026-12-23 every vertex / compute
     * one: the sample encoded in most programs but read wrong texels (Vulkan image.load_store.without_format 2d / 3d /
     * cube, any format). Fragment programs too since 2026-12-26 (image_robustness
-    * no_fmt_qual 2d_array: the sample read wrong texels there as well). G4P_NOFMTLESSLDFS=1: they keep the sample.
+    * no_fmt_qual 2d_array: the sample read wrong texels there as well).
     */
    const bool apple_fmtless_ld =
-      ctx->apple_usc && !msaa && !apple_cs_loop &&
+      ctx->apple_usc && !msaa &&
       intr->intrinsic == nir_intrinsic_image_deref_load && format == PIPE_FORMAT_NONE &&
-      ((image_dim == GLSL_SAMPLER_DIM_1D) ||
-       ((b->shader->info.stage != MESA_SHADER_FRAGMENT || !g4p_opt(NOFMTLESSLDFS)) &&
-        (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
-         image_dim == GLSL_SAMPLER_DIM_BUF)));
+      (image_dim == GLSL_SAMPLER_DIM_1D || image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D ||
+       image_dim == GLSL_SAMPLER_DIM_CUBE || image_dim == GLSL_SAMPLER_DIM_BUF);
 
    if (write_data) {
       assert(intr->num_components == 4);

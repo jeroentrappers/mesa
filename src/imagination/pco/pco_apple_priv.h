@@ -76,7 +76,7 @@ struct apple_enc {
    /* encoding the body of an if that also breaks (apple_enc_cf_list): its cndsm
     * is the break after */
    bool skip_cndsm;
-   /* G4P_CFBORROW: the borrowed pair of a control-flow compare
+   /* the borrowed pair of a control-flow compare
     * (fs_cmp_scratch), 0 = none */
    unsigned cf_borrow;
    unsigned cf_home; /* its first home (the saved values) */
@@ -106,7 +106,7 @@ struct apple_enc {
    /* 2026-12-02: memory homes: the program's registers stay below this (0: no
     * ceiling) */
    unsigned mem_regmax;
-   /* experiment: homes start this far above r32 (G4P_HOMESKIP) */
+   /* homes start this far above r32 (scratch past r31) */
    unsigned home_skip;
    /* vertex: the shader's input registers when some are relocated above r31,
     * else 0 */

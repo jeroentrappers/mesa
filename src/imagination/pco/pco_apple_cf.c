@@ -407,7 +407,7 @@ enc_if(struct apple_enc *e, pco_if *pif, unsigned scratch, unsigned depth)
 /* fragment: a scratch pair (constant zero, compare result) at the ring /
  * scratch start */
 /*
- * 2026-12-02 (experiment, G4P_CFBORROW=1): no pair left below r32 (Vulkan
+ * 2026-12-02: no pair left below r32 (Vulkan
  * robustness2 fragment programs, graphicsfuzz: "fragment control-flow scratch
  * (31 / 32)"): a pair the program holds values in, saved above the homes, used
  * for the compare, and restored right after it, before the mask op (which reads
@@ -441,7 +441,7 @@ static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
    e->cf_borrow = 0;
    if (sc + 2 > APPLE_MAX_REG + 1) {
       /* 2026-12-20: also the pipeline's last retry of a fragment program (pvr_arch_pipeline.c) */
-      if (g4p_opt(CFBORROW) || (pco_apple_cf_borrow && e->shader->stage == MESA_SHADER_FRAGMENT)) {
+      if (pco_apple_cf_borrow && e->shader->stage == MESA_SHADER_FRAGMENT) {
          for (unsigned r = APPLE_MAX_REG - 1; r >= 1; r--) {
             bool skip = false;
             for (unsigned q = r; q <= r + 1 && !skip; q++)
@@ -470,8 +470,7 @@ static unsigned fs_cmp_scratch(struct apple_enc *e)
    return fs_cmp_scratch_c(e, ~0U);
 }
 
-/* after the compare, before the mask op: the borrowed pair back (G4P_CFBORROW)
- */
+/* after the compare, before the mask op: the borrowed pair back */
 static void fs_cmp_restore(struct apple_enc *e)
 {
    if (!e->cf_borrow)
@@ -1134,8 +1133,7 @@ void apple_enc_cf_list(struct apple_enc *e,
          e->kmask = 0; /* known constants hold within a block only */
          e->kvirt = 0;
          /*
-          * G4P_SH512 (limit probe only: shareds past 255 hold nothing,
-          * apple_enc_shared_move()): pco reaches them through an index register
+          * shareds (none past 255, apple_enc_shared_move()): pco reaches them through an index register
           * loaded with a constant (bbyp0bm_imm32 idx0 = k; sh<o>[idx0]); the
           * source becomes sh<o + k>, the index load nothing
           */
@@ -1183,8 +1181,7 @@ void apple_enc_cf_list(struct apple_enc *e,
                    (r.reg_class == PCO_REG_CLASS_SHARED ||
                     r.reg_class == PCO_REG_CLASS_COEFF) &&
                    r.idx_reg.num < 2 && idxv[r.idx_reg.num] &&
-                   (g4p_opt(SH512) ||
-                    r.idx_reg.offset + idxk[r.idx_reg.num] < 256)) {
+                   r.idx_reg.offset + idxk[r.idx_reg.num] < 256) {
                   pco_ref d =
                      pco_ref_hwreg(r.idx_reg.offset + idxk[r.idx_reg.num],
                                    r.reg_class);
