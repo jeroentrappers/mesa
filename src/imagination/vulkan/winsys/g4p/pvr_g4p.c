@@ -41,6 +41,8 @@
 #include "pvr_types.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
+#include "util/list.h"
+#include "util/rb_tree.h"
 #include "util/simple_mtx.h"
 #include "util/macros.h"
 #include "util/u_math.h"
@@ -103,14 +105,11 @@
 #define ST_T0 0x1100       /*   DMA table of the end of tile */
 #define ST_T40 0x1180      /*   DMA table of the target program */
 
-#define G4P_MAX_MAPS 4096
-
 struct g4p_winsys {
    struct pvr_winsys base;
    /* 9.23: GPU VA -> buffer, to read Mesa's PDS data (the pixel-event emit words) on the CPU */
    pthread_mutex_t maps_lock;
-   struct pvr_winsys_vma *maps[G4P_MAX_MAPS];
-   unsigned nmaps;
+   struct rb_tree maps; /* struct g4p_vma by address; every mapping, without a limit (g4p_maps_add) */
    struct pvr_device_info dev_info;
    struct pvr_winsys_heap general_heap, pds_heap, usc_heap, transfer_frag_heap, vis_test_heap;
    uint32_t static_handle;
@@ -144,11 +143,14 @@ struct g4p_bo {
    int dmabuf_fd;           /* imported buffers: the dma-buf, for export (-1: none) */
    uint32_t display_handle; /* display buffers: the dumb buffer's handle on display_fd, kept open (0: none) */
    int display_fd;
+   struct list_head vmas;   /* struct g4p_vma: its mappings (maps_lock) */
    void *apple_map; /* 9.69: the CPU transfer / query path's own mapping (pbo->map is the application's) */
 };
 
 struct g4p_vma {
    struct pvr_winsys_vma base;
+   struct rb_node node;      /* in g4p_winsys::maps while mapped */
+   struct list_head bo_link; /* in g4p_bo::vmas while mapped */
 };
 
 struct g4p_free_list {
@@ -268,6 +270,7 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
    bo = vk_zalloc(ws->alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!bo)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+   list_inithead(&bo->vmas);
    bo->dmabuf_fd = -1;
 
    if (type == PVR_WINSYS_BO_TYPE_DISPLAY && ws->display_fd >= 0) {
@@ -355,6 +358,7 @@ static VkResult g4p_buffer_create_from_fd(struct pvr_winsys *ws, int fd, struct 
       g4p_gem_close(to_g4p_ws(ws), im.handle);
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+   list_inithead(&bo->vmas);
    bo->base.ws = ws;
    bo->base.size = size;
    bo->base.is_imported = true;
@@ -362,6 +366,51 @@ static VkResult g4p_buffer_create_from_fd(struct pvr_winsys *ws, int fd, struct 
    bo->dmabuf_fd = os_dupfd_cloexec(fd);
    *bo_out = &bo->base;
    return VK_SUCCESS;
+}
+
+/*
+ * GPU address -> mapping, maps_lock held. 2026-12-28: this was an array of 4096 mappings, and the ones over that were
+ * left out without a word: the GPU used the buffer, but the driver no longer found its own streams and programs in it
+ * (KHR-GLES3 copy_tex_image_conversions: wrong pixels in every copy from then on, or a lost device).
+ */
+/* (rb_tree: negative when the second argument is the smaller one) */
+static int g4p_maps_insert_cmp(const struct rb_node *n, const struct rb_node *add)
+{
+   const uint64_t a = rb_node_data(struct g4p_vma, n, node)->base.dev_addr.addr;
+   const uint64_t b = rb_node_data(struct g4p_vma, add, node)->base.dev_addr.addr;
+
+   return b < a ? -1 : b > a;
+}
+
+static int g4p_maps_find_cmp(const struct rb_node *n, const void *key)
+{
+   const struct g4p_vma *v = rb_node_data(struct g4p_vma, n, node);
+   const uint64_t va = *(const uint64_t *)key;
+
+   return va < v->base.dev_addr.addr ? -1 : va >= v->base.dev_addr.addr + v->base.mapped_size ? 1 : 0;
+}
+
+static void g4p_maps_remove(struct g4p_winsys *g, struct g4p_vma *v)
+{
+   if (!v->bo_link.next)
+      return;
+   rb_tree_remove(&g->maps, &v->node);
+   list_del(&v->bo_link);
+   v->bo_link.next = NULL;
+}
+
+static void g4p_maps_add(struct g4p_winsys *g, struct g4p_bo *bo, struct g4p_vma *v)
+{
+   g4p_maps_remove(g, v);
+   rb_tree_insert(&g->maps, &v->node, g4p_maps_insert_cmp);
+   list_addtail(&v->bo_link, &bo->vmas);
+}
+
+static struct pvr_winsys_vma *g4p_maps_find(struct g4p_winsys *g, uint64_t va)
+{
+   struct rb_node *n = rb_tree_search(&g->maps, &va, g4p_maps_find_cmp);
+
+   return n ? &rb_node_data(struct g4p_vma, n, node)->base : NULL;
 }
 
 static void g4p_buffer_destroy(struct pvr_winsys_bo *pbo)
@@ -377,18 +426,14 @@ static void g4p_buffer_destroy(struct pvr_winsys_bo *pbo)
     * DestroyImage): unmap what is still mapped while the handle exists, the later vma_unmap is then a no-op
     */
    pthread_mutex_lock(&g->maps_lock);
-   for (unsigned i = 0; i < g->nmaps;) {
-      struct pvr_winsys_vma *vma = g->maps[i];
-      if (vma->bo != pbo) {
-         i++;
-         continue;
-      }
+   list_for_each_entry_safe(struct g4p_vma, v, &bo->vmas, bo_link) {
+      struct pvr_winsys_vma *vma = &v->base;
       struct drm_apple_g4p_vm_bind b = { .handle = bo->handle, .op = APPLE_G4P_VM_BIND_UNMAP,
                                          .gpu_va = vma->dev_addr.addr };
       g4p_ioctl(pbo->ws->render_fd, DRM_IOCTL_APPLE_G4P_VM_BIND, &b, VK_ERROR_UNKNOWN);
+      g4p_maps_remove(g, v);
       vma->bo = NULL;
       vma->mapped_size = 0;
-      g->maps[i] = g->maps[--g->nmaps];
    }
    pthread_mutex_unlock(&g->maps_lock);
 
@@ -538,8 +583,7 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
    {
       struct g4p_winsys *g = to_g4p_ws(pbo->ws);
       pthread_mutex_lock(&g->maps_lock);
-      if (g->nmaps < G4P_MAX_MAPS)
-         g->maps[g->nmaps++] = vma;
+      g4p_maps_add(g, bo, container_of(vma, struct g4p_vma, base));
       pthread_mutex_unlock(&g->maps_lock);
    }
    if (dev_addr_out)
@@ -604,11 +648,7 @@ static void g4p_vma_unmap(struct pvr_winsys_vma *vma)
    {
       struct g4p_winsys *g = to_g4p_ws(vma->bo->ws);
       pthread_mutex_lock(&g->maps_lock);
-      for (unsigned i = 0; i < g->nmaps; i++)
-         if (g->maps[i] == vma) {
-            g->maps[i] = g->maps[--g->nmaps];
-            break;
-         }
+      g4p_maps_remove(g, container_of(vma, struct g4p_vma, base));
       pthread_mutex_unlock(&g->maps_lock);
    }
    g4p_forget_patched_returns(vma->dev_addr.addr, vma->dev_addr.addr + vma->mapped_size);
@@ -936,8 +976,8 @@ static void *g4p_cpu_ptr(struct g4p_winsys *g, uint64_t va)
    void *p = NULL;
 
    pthread_mutex_lock(&g->maps_lock);
-   for (unsigned i = 0; i < g->nmaps && !p; i++) {
-      struct pvr_winsys_vma *v = g->maps[i];
+   struct pvr_winsys_vma *v = g4p_maps_find(g, va);
+   if (v) {
       const uint64_t virt = v->bo_offset & (v->heap->page_size - 1);
       const uint64_t start = v->dev_addr.addr + virt;
 
@@ -3000,8 +3040,8 @@ static void *g4p_apple_cpu_ptr(struct pvr_winsys *ws, uint64_t va, uint64_t *ava
    uint64_t off = 0, left = 0;
 
    pthread_mutex_lock(&g->maps_lock);
-   for (unsigned i = 0; i < g->nmaps && !bo; i++) {
-      struct pvr_winsys_vma *v = g->maps[i];
+   struct pvr_winsys_vma *v = g4p_maps_find(g, va);
+   if (v) {
       const uint64_t virt = v->bo_offset & (v->heap->page_size - 1);
       const uint64_t start = v->dev_addr.addr + virt;
 
@@ -3269,6 +3309,7 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
    g->base.ops = &g4p_winsys_ops;
    pthread_mutex_init(&g->maps_lock, NULL);
+   rb_tree_init(&g->maps);
    pthread_mutex_init(&g->scr_lock, NULL);
    pthread_mutex_init(&g->rlock, NULL);
    g->base.render_fd = render_fd;
