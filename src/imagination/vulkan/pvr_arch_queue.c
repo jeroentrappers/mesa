@@ -1191,7 +1191,11 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
             pvr_arch_apple_tess_heap_reset(device);
             tess_reset = false;
          }
+         pvr_apple_job_lock(device);
          result = pvr_process_compute_cmd(device, queue, &sub_cmd->compute);
+         pvr_apple_job_unlock(device);
+         if (sub_cmd->compute.apple_tess)
+            pvr_arch_apple_tess_heap_check(device);
          /* a failed pre-pass (geometry / tessellation emulation) never reaches its render: dump now */
          if (result != VK_SUCCESS)
             pvr_apple_poly_dump_after_submit();

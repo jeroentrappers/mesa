@@ -124,6 +124,8 @@ pvr_poly_prefix_sum_tess(global struct poly_tess_params *p,
     */
    uint64_t need_B = (uint64_t)total * 12 + 16 + (uint64_t)p->nr_patches * 48;
    if ((uint64_t)p->heap->bottom + need_B > p->heap->size) {
+      /* the word after the poly_heap: the driver reports it (pvr_arch_apple_tess_heap_check()) */
+      *(global uint32_t *)(p->heap + 1) = (uint32_t)min((p->heap->bottom + need_B) >> 10, (uint64_t)UINT32_MAX);
       for (uint i = 0; i < p->nr_patches; ++i) {
          p->tcs_buffer[i * p->tcs_stride_el] = 0.0f;
          p->counts[i] = 0;

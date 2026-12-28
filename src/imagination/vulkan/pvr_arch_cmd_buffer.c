@@ -11654,6 +11654,7 @@ static struct pvr_suballoc_bo *pvr_apple_tess_heap(struct pvr_device *device, ui
       if (bo) {
          const uint32_t size = (uint32_t)bytes - 64;
          const struct poly_heap h = { .base = bo->dev_addr.addr, .bottom = 0, .size = size };
+         memset((uint8_t *)pvr_bo_suballoc_get_map_addr(bo) + size, 0, 64);
          memcpy((uint8_t *)pvr_bo_suballoc_get_map_addr(bo) + size, &h, sizeof(h));
          device->apple_tess_heap_B = size;
          device->apple_tess_heap_bo = bo;
@@ -11666,6 +11667,20 @@ static struct pvr_suballoc_bo *pvr_apple_tess_heap(struct pvr_device *device, ui
    }
    simple_mtx_unlock(&device->apple_tess_mtx);
    return bo;
+}
+
+/* after a pre-pass: draws the heap could not hold were dropped (pvr_poly_prefix_sum_tess()) */
+void PVR_PER_ARCH(apple_tess_heap_check)(struct pvr_device *device)
+{
+   if (!device->apple_tess_heap_bo)
+      return;
+   uint8_t *h = (uint8_t *)pvr_bo_suballoc_get_map_addr(device->apple_tess_heap_bo) + device->apple_tess_heap_B;
+   volatile uint32_t *need_KiB = (volatile uint32_t *)(h + sizeof(struct poly_heap));
+   if (!*need_KiB)
+      return;
+   mesa_loge("apple-g4p: tessellated draw dropped: the tessellation heap is %u KiB, up to %u needed (G4P_TESSHEAPMB)",
+             (device->apple_tess_heap_B + 64) >> 10, *need_KiB);
+   *need_KiB = 0;
 }
 
 /* the heap emptied: no job that reads what is in it may be left (pvr_arch_queue.c) */
@@ -12456,8 +12471,8 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
          continue;
       const struct pvr_vertex_binding *vb = &state->vertex_bindings[b];
       POLY_PC64(PVR_POLY_PC_VBO + 8 * (p->vbo_slot[b] - 1),
-                vb->buffer ? vb->buffer->dev_addr.addr + vb->offset : ro_sink);
-      POLY_PC32(PVR_POLY_PC_VBO_STRIDE + 4 * (p->vbo_slot[b] - 1), dyn->vi_binding_strides[b]);
+                (vb->buffer ? vb->buffer->dev_addr.addr + vb->offset : ro_sink) | (uint64_t)dyn->vi_binding_strides[b] << 40);
+      POLY_PC32(PVR_POLY_PC_VBO_SIZE + 4 * (p->vbo_slot[b] - 1), vb->buffer ? MIN2(vb->size, UINT32_MAX) : 0);
    }
 #undef POLY_PC64
 #undef POLY_PC32
@@ -13068,8 +13083,8 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
          continue;
       const struct pvr_vertex_binding *vb = &state->vertex_bindings[b];
       POLY_PC64(PVR_POLY_PC_VBO + 8 * (p->vbo_slot[b] - 1),
-                vb->buffer ? vb->buffer->dev_addr.addr + vb->offset : ro_sink);
-      POLY_PC32(PVR_POLY_PC_VBO_STRIDE + 4 * (p->vbo_slot[b] - 1), dyn->vi_binding_strides[b]);
+                (vb->buffer ? vb->buffer->dev_addr.addr + vb->offset : ro_sink) | (uint64_t)dyn->vi_binding_strides[b] << 40);
+      POLY_PC32(PVR_POLY_PC_VBO_SIZE + 4 * (p->vbo_slot[b] - 1), vb->buffer ? MIN2(vb->size, UINT32_MAX) : 0);
    }
 #undef POLY_PC64
 #undef POLY_PC32

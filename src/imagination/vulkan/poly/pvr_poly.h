@@ -36,16 +36,16 @@ struct vk_graphics_pipeline_state;
 #define PVR_POLY_PC_FIRST_VERTEX (PVR_POLY_PC_OFFSET + 52)
 #define PVR_POLY_PC_BASE_INSTANCE (PVR_POLY_PC_OFFSET + 56)
 #define PVR_POLY_PC_DRAW_ID (PVR_POLY_PC_OFFSET + 60)
-#define PVR_POLY_PC_VBO (PVR_POLY_PC_OFFSET + 64) /* 64-bit vertex buffer addresses, the used bindings in order */
+#define PVR_POLY_PC_VBO (PVR_POLY_PC_OFFSET + 64) /* the used bindings in order: 40-bit address, 24-bit stride */
 /* apple-g4p (2026-12-02, M4): the framebuffer layer this render draws (layered GS output: the rast VS culls the rest) */
 #define PVR_POLY_PC_LAYER (PVR_POLY_PC_VBO + 8 * PVR_MAX_VERTEX_INPUT_BINDINGS)
 /* apple-g4p (2026-12-05): the viewport this rast draw draws (a GS writing gl_ViewportIndex: one draw per viewport) */
 #define PVR_POLY_PC_VIEWPORT (PVR_POLY_PC_LAYER + 4)
 /*
- * apple-g4p (2026-12-03): the vertex buffer strides, 32 bits per used binding in the PVR_POLY_PC_VBO order: the
+ * the bindings' sizes in bytes, 32 bits each in the PVR_POLY_PC_VBO order (0: nothing bound); the strides there are the
  * draw's (Zink sets them as dynamic state, so the pipeline's are 0)
  */
-#define PVR_POLY_PC_VBO_STRIDE (PVR_POLY_PC_LAYER + 8)
+#define PVR_POLY_PC_VBO_SIZE (PVR_POLY_PC_LAYER + 8)
 #define PVR_POLY_PC_END (PVR_POLY_PC_OFFSET + PVR_APPLE_POLY_PC_SIZE)
 
 #define PVR_POLY_MAX_VARIANTS 8

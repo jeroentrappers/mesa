@@ -344,10 +344,12 @@ const struct pvr_compute_pipeline *PVR_PER_ARCH(apple_poly_kernel)(struct pvr_de
                                                                    struct pvr_poly_kernel_info *info);
 void PVR_PER_ARCH(apple_poly_kernels_finish)(struct pvr_device *device);
 void PVR_PER_ARCH(apple_tess_heap_reset)(struct pvr_device *device);
+void PVR_PER_ARCH(apple_tess_heap_check)(struct pvr_device *device);
 
 #   define pvr_arch_apple_poly_kernel PVR_PER_ARCH(apple_poly_kernel)
 #   define pvr_arch_apple_poly_kernels_finish PVR_PER_ARCH(apple_poly_kernels_finish)
 #   define pvr_arch_apple_tess_heap_reset PVR_PER_ARCH(apple_tess_heap_reset)
+#   define pvr_arch_apple_tess_heap_check PVR_PER_ARCH(apple_tess_heap_check)
 
 #endif /* PVR_PER_ARCH */
 

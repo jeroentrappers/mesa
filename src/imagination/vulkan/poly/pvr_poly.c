@@ -670,14 +670,19 @@ static nir_def *pvr_poly_fetch_format(nir_builder *b, nir_def *addr, enum pipe_f
    nir_def *packed;
 
    if (desc->block.bits < 32) {
-      /* 8 / 16 / 24-bit formats, any byte alignment: the two dwords around the attribute, shifted down (32-bit
-       * channels are 4-byte aligned by the API: whole dwords, fewer registers) */
+      /* 8 / 16 / 24-bit formats, any byte alignment: the dwords of its first and last byte (often the same one: the
+       * next may be past the buffer's memory), shifted down; one channel is aligned to its size: one dword */
       nir_def *lo32 = nir_unpack_64_2x32_split_x(b, addr);
       nir_def *sh = nir_imul_imm(b, nir_iand_imm(b, lo32, 3), 8);
       nir_def *base = nir_iand_imm(b, addr, ~3ull);
-      nir_def *w = nir_load_global(b, 2, 32, base, .align_mul = 4);
-      nir_def *q = nir_ushr(b, nir_pack_64_2x32(b, w), sh);
-      packed = nir_unpack_64_2x32_split_x(b, q);
+      nir_def *w = nir_load_global(b, 1, 32, base, .align_mul = 4);
+      if (desc->nr_channels == 1) {
+         packed = nir_ushr(b, w, sh);
+      } else {
+         nir_def *last = nir_iand_imm(b, nir_iadd_imm(b, addr, desc->block.bits / 8 - 1), ~3ull);
+         nir_def *w1 = nir_load_global(b, 1, 32, last, .align_mul = 4);
+         packed = nir_unpack_64_2x32_split_x(b, nir_ushr(b, nir_pack_64_2x32_split(b, w, w1), sh));
+      }
    } else {
       packed = nir_load_global(b, desc->block.bits / 32, 32, addr, .align_mul = 4);
    }
@@ -708,11 +713,13 @@ static bool pvr_poly_lower_vs_input(nir_builder *b, nir_intrinsic_instr *intr, v
       s->slot[binding] = ++s->slots;
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *base = pvr_poly_load_pc(b, 64, PVR_POLY_PC_VBO + 8 * (s->slot[binding] - 1));
+   nir_def *lo = pvr_poly_load_pc(b, 32, PVR_POLY_PC_VBO + 8 * (s->slot[binding] - 1));
+   nir_def *hi = pvr_poly_load_pc(b, 32, PVR_POLY_PC_VBO + 8 * (s->slot[binding] - 1) + 4);
    /* apple-g4p (2026-12-02, M3): instance-rate attributes by the instance index (+ firstInstance) */
    nir_def *idx = per_instance ? nir_iadd(b, nir_load_instance_id(b), nir_load_base_instance(b)) : nir_load_vertex_id(b);
    (void)stride; /* the draw's stride, not the pipeline's (0 when dynamic) */
-   nir_def *stride_pc = pvr_poly_load_pc(b, 32, PVR_POLY_PC_VBO_STRIDE + 4 * (s->slot[binding] - 1));
+   nir_def *stride_pc = nir_ushr_imm(b, hi, 8);
+   nir_def *size = pvr_poly_load_pc(b, 32, PVR_POLY_PC_VBO_SIZE + 4 * (s->slot[binding] - 1));
    const unsigned comp = nir_intrinsic_component(intr);
    const unsigned nc = intr->def.num_components;
    const bool plain = fmt != PIPE_FORMAT_NONE && !g4p_opt(POLY_RAWVBO) &&
@@ -721,13 +728,18 @@ static bool pvr_poly_lower_vs_input(nir_builder *b, nir_intrinsic_instr *intr, v
                       comp + nc <= 4;
    nir_def *v;
 
+   /* an attribute not wholly in the binding (or of an unbound one, size 0) is read from the zero sink */
+   const unsigned attr_B = plain ? util_format_get_blocksize(fmt) : 4 * nc;
+   nir_def *byte = nir_iadd_imm(b, nir_imul(b, idx, stride_pc), offset + (plain ? 0 : 4 * comp));
+   nir_def *inside = nir_ult(b, byte, nir_usub_sat(b, size, nir_imm_int(b, attr_B - 1)));
+   nir_def *base = nir_bcsel(b, inside, nir_pack_64_2x32_split(b, lo, nir_iand_imm(b, hi, 0xff)),
+                             pvr_poly_load_pc(b, 64, PVR_POLY_PC_RO_SINK));
+   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_bcsel(b, inside, byte, nir_imm_int(b, 0))));
    if (plain) {
-      nir_def *byte = nir_iadd_imm(b, nir_imul(b, idx, stride_pc), offset);
-      nir_def *rgba = pvr_poly_fetch_format(b, nir_iadd(b, base, nir_u2u64(b, byte)), fmt);
+      nir_def *rgba = pvr_poly_fetch_format(b, addr, fmt);
       v = nir_channels(b, rgba, BITFIELD_RANGE(comp, nc));
    } else {
-      nir_def *byte = nir_iadd_imm(b, nir_imul(b, idx, stride_pc), offset + 4 * comp);
-      v = nir_load_global(b, nc, 32, nir_iadd(b, base, nir_u2u64(b, byte)), .align_mul = 4);
+      v = nir_load_global(b, nc, 32, addr, .align_mul = 4);
    }
    if (intr->def.bit_size == 16 && nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) == nir_type_float)
       v = nir_f2f16(b, v);
