@@ -51,7 +51,7 @@ static inline bool pvr_apple_mrt_pack8_fmt(enum pipe_format f)
    /* every 32-bit normalised / packed-float target the shader can pack itself (sRGB: the shader encodes on the A8) */
    return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_R8G8B8A8_SRGB ||
           f == PIPE_FORMAT_B8G8R8A8_SRGB || f == PIPE_FORMAT_R10G10B10A2_UNORM ||
-          (f == PIPE_FORMAT_R11G11B10_FLOAT && !g4p_opt(NOPACK11F)); /* 2026-12-11: common/pvr_apple_pack.h */
+          f == PIPE_FORMAT_R11G11B10_FLOAT; /* 2026-12-11: common/pvr_apple_pack.h */
 }
 
 static inline bool pvr_apple_mrt_pack8(const enum pipe_format *f, unsigned n)

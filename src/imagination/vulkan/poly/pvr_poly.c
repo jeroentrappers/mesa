@@ -722,7 +722,7 @@ static bool pvr_poly_lower_vs_input(nir_builder *b, nir_intrinsic_instr *intr, v
    nir_def *size = pvr_poly_load_pc(b, 32, PVR_POLY_PC_VBO_SIZE + 4 * (s->slot[binding] - 1));
    const unsigned comp = nir_intrinsic_component(intr);
    const unsigned nc = intr->def.num_components;
-   const bool plain = fmt != PIPE_FORMAT_NONE && !g4p_opt(POLY_RAWVBO) &&
+   const bool plain = fmt != PIPE_FORMAT_NONE &&
                       (util_format_description(fmt)->layout == UTIL_FORMAT_LAYOUT_PLAIN ||
                        fmt == PIPE_FORMAT_R11G11B10_FLOAT || fmt == PIPE_FORMAT_R9G9B9E5_FLOAT) &&
                       comp + nc <= 4;
@@ -1097,7 +1097,7 @@ static unsigned pvr_poly_pass_atomic_results(nir_shader *nir)
             n++;
       }
    }
-   if (!n || g4p_opt(GSATOMUNDEF))
+   if (!n)
       return 0;
    const unsigned per = MIN2(n * (loops ? 8 : 1) * MAX2(nir->info.gs.invocations, 1u), 256u);
 
@@ -2089,10 +2089,9 @@ unsigned pvr_poly_build_variants(nir_shader *stages[MESA_SHADER_STAGES],
              * 2026-12-26: the layer's own store goes too, as the viewport's below: with it only the draw's last
              * triangle came out (renderpasses multisample_resolve layers_3 / _6: layers past 0 empty). The FS has
              * the layer from its push constants; only the varying form (G4P_FSLAYERVAR=1) copies the store.
-             * G4P_LAYERSTORE=1: kept (old).
              */
             const bool layered = pvr_poly_cull_other(rast, VARYING_SLOT_LAYER, PVR_POLY_PC_LAYER,
-                                                     !g4p_opt(LAYERSTORE) && !g4p_opt(FSLAYERVAR));
+                                                     !g4p_opt(FSLAYERVAR));
             const bool viewport = pvr_poly_cull_other(rast, VARYING_SLOT_VIEWPORT, PVR_POLY_PC_VIEWPORT, true);
             if (info) {
                info->rast_layered = layered;

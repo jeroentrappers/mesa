@@ -255,7 +255,7 @@ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
 static inline bool pvr_apple_load_3d_slice(bool apple_usc, const struct pvr_image *image, VkImageViewType view_type)
 {
    return apple_usc && image->vk.image_type == VK_IMAGE_TYPE_3D &&
-          image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(NOTW3DSLICE) &&
+          image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED &&
           (view_type == VK_IMAGE_VIEW_TYPE_2D || view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
 }
 

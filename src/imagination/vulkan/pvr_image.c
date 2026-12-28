@@ -58,11 +58,9 @@ static void pvr_image_init_memlayout(struct pvr_image *image)
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       /*
        * apple-g4p (2026-11-30): multisampled images linear: their samples are measured there (each pixel's next to
-       * each other, pvr_arch_job_transfer.c apple_texel), which the transfer resolve reads. G4P_MSTWIDDLE=1:
-       * twiddled.
+       * each other, pvr_arch_job_transfer.c apple_texel), which the transfer resolve reads.
        */
-      else if (image->vk.samples > 1 && vk_to_pvr_device(image->vk.base.device)->ws->features.apple_usc &&
-               !g4p_opt(MSTWIDDLE))
+      else if (image->vk.samples > 1 && vk_to_pvr_device(image->vk.base.device)->ws->features.apple_usc)
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
          image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;

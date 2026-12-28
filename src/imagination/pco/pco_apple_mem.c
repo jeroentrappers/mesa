@@ -598,9 +598,8 @@ bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     * word's bank 4 (0x4000 | 2 a; 6 and 8 did not operate: tools/gl/g4pvsat
     * VA_FS=ssbo). Inside the stores' coverage guard: a task's helper / invalid
     * lanes ran it too (+3 on a 1x1 quad, +2w on a w x w strip's diagonal).
-    * G4P_NOFSATOM=1: refused (old).
     */
-   if (e->fs && !g4p_opt(NOFSATOM) && aop != PCO_ATOM_OP_CMPXCHG &&
+   if (e->fs && aop != PCO_ATOM_OP_CMPXCHG &&
        aop <= PCO_ATOM_OP_XOR && d <= APPLE_MAX_REG &&
        lo + 2 <= APPLE_MAX_REG && !apple_ref_has_mods(ad)) {
       const unsigned a3 = e->nscratch;
@@ -640,7 +639,7 @@ bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       return true;
    }
    /*
-    * 2026-12-02, default since 2026-12-19 (G4P_NOVSATOM=1: refused): vertex programs (the
+    * 2026-12-02, default since 2026-12-19: vertex programs (the
     * TES as VS / GS rast VS of the geometry / tessellation emulation,
     * application SSBO atomics). Vertex loads and stores take the compute
     * words (W0 2510, destination 0x0500 | 2 d, bank 3), so the compute
@@ -648,7 +647,7 @@ bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     * named by the address field (0x6000 | 2 a, as the fragment probe above):
     * r0..r2 are not the encoder's in vertex programs.
     */
-   if (e->shader->stage == MESA_SHADER_VERTEX && !g4p_opt(NOVSATOM) &&
+   if (e->shader->stage == MESA_SHADER_VERTEX &&
        aop != PCO_ATOM_OP_CMPXCHG && aop <= PCO_ATOM_OP_XOR &&
        d <= APPLE_MAX_REG && lo + 2 <= APPLE_MAX_REG &&
        !apple_ref_has_mods(ad)) {
@@ -659,7 +658,7 @@ bool apple_enc_atomic(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * operand by chance. r2 belongs to the register allocator in vertex programs: saved to a3 + 3 around the
        * atomic unless it is the destination.
        */
-      const bool r2op = !g4p_opt(VSATOMNOR2) && lo + 2 != 2;
+      const bool r2op = lo + 2 != 2;
       const bool save = r2op && d != 2;
       if (a3 + 3 + save > APPLE_MAX_REG + 1)
          return false;
@@ -795,7 +794,7 @@ bool apple_enc_store(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                  (uint16_t)((e->b1 ? 0x0100 : 0x0500) | 2 * data),
                  (uint16_t)(0x8100 | 2 * p),
                  0x4020);
-         if (e->fs && !g4p_opt(FSSTNOWAIT))
+         if (e->fs)
             /* the store done before anything else (a 3D job hung without,
              * 2026-11-28) */
             EMIT(e, A8_WAIT(0));
@@ -869,7 +868,7 @@ bool apple_enc_store(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
                  (uint16_t)((e->b1 ? 0x0100 : 0x0500) | 2 * data),
                  (uint16_t)(0x8100 | 2 * a),
                  0x4020);
-         if (e->fs && !g4p_opt(FSSTNOWAIT))
+         if (e->fs)
             EMIT(e, A8_WAIT(0));
          apple_fsst_guard_end(e, guard);
       }

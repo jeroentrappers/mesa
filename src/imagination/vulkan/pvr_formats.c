@@ -330,20 +330,20 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
 
    /*
     * apple-g4p: D32F, and since 2026-12-26 D16 (Vulkan requires it; the clear depth is a float for it too,
-    * pvr_arch_job_render.c). G4P_NOD16=1: not offered. D24 is not offered (9.58)
+    * pvr_arch_job_render.c). D24 is not offered (9.58)
     */
    if (pdevice->ws->features.apple_usc && vk_format_has_depth(vk_format) && vk_format != VK_FORMAT_D32_SFLOAT &&
-       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT && !(vk_format == VK_FORMAT_D16_UNORM && !g4p_opt(NOD16)))
+       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT && vk_format != VK_FORMAT_D16_UNORM)
       return 0;
    /*
     * apple-g4p: no 3-byte texel formats (the image state has none; GL falls back to RGBA8 with alpha 1, 9.59), and
     * no 6-byte ones (2026-12-26: R16G16B16 integers sampled as white, texture.swizzle *.r16g16b16_uint / _sint):
-    * transfers only, on the CPU (pvr_apple_xfer_only_format), GL takes RGBA16. G4P_RGB16TEX=1: sampled (old).
+    * transfers only, on the CPU (pvr_apple_xfer_only_format), GL takes RGBA16.
     */
    const uint32_t texel_bytes = vk_format_get_blocksize(vk_format);
    if (pdevice->ws->features.apple_usc && !vk_format_is_depth_or_stencil(vk_format) &&
        !vk_format_get_ycbcr_info(vk_format) && !vk_format_is_compressed(vk_format) &&
-       ((texel_bytes % 2 && texel_bytes > 1) || (texel_bytes == 6 && !g4p_opt(RGB16TEX))))
+       ((texel_bytes % 2 && texel_bytes > 1) || texel_bytes == 6))
       return 0;
 
    assert(pvr_format->bind != 0);

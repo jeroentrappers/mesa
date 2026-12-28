@@ -6513,14 +6513,14 @@ static inline void apple_tw4_block8_seq(uint8_t *tw, const uint8_t *lin, size_t 
  * a row of the twiddled order, so it moves as one burst (memcpy of 64 texels) and the reorder happens in a cached
  * buffer on the stack, where the per-texel loop read / wrote the uncached mapping a texel at a time in a scattered
  * order (readback / upload through Zink). Partial blocks at the rectangle's edges: per texel. False: not this case
- * (the caller's loop). G4P_NOTWBLOCKS=1: off.
+ * (the caller's loop).
  */
 static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_surface *dsurf, const uint8_t *src,
                                  const struct pvr_transfer_cmd_surface *ssurf, int32_t dx0, int32_t dy0, int32_t dx1,
                                  int32_t dy1, int32_t ox, int32_t oy, unsigned bpp)
 {
    struct apple_addr da, sa;
-   if (g4p_opt(NOTWBLOCKS) || bpp > 16 || !apple_addr_init(&da, dsurf) || !apple_addr_init(&sa, ssurf) ||
+   if (bpp > 16 || !apple_addr_init(&da, dsurf) || !apple_addr_init(&sa, ssurf) ||
        dx0 >= dx1 || dy0 >= dy1)
       return false;
    if (da.tw && sa.tw) {
@@ -6715,7 +6715,7 @@ static bool apple_surf_direct_ok(const struct pvr_transfer_cmd_surface *s)
 
 static bool apple_cpu_transfer_direct(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
-   if (g4p_opt(NODIRECTXFER) || g4p_opt(NOTWBLOCKS) || g4p_opt(XFERTIME) || cmd->source_count != 1 ||
+   if (g4p_opt(NODIRECTXFER) || g4p_opt(XFERTIME) || cmd->source_count != 1 ||
        (cmd->flags & (PVR_TRANSFER_CMD_FLAGS_FILL | PVR_TRANSFER_CMD_FLAGS_DSMERGE | PVR_TRANSFER_CMD_FLAGS_PICKD)))
       return false;
    const struct pvr_transfer_cmd_source *src = &cmd->sources[0];
@@ -7408,14 +7408,14 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
       /*
        * 2026-11-30: 8 / 16-bit normalised targets (not 16F, not the 16-bit packed 565 / 5551 / 4444) are f16 pairs in
        * the output registers (pco_nir_pvfio.c): one dword for one or two channels, two for more, in channel order;
-       * sRGB already encoded by the shader. Converted here instead of copied. G4P_TBRAW=1: copied raw.
+       * sRGB already encoded by the shader. Converted here instead of copied.
        */
       const enum pipe_format pf = vk_format_to_pipe_format(c->format);
       const struct util_format_description *pd = util_format_description(pf);
       const int fc = util_format_get_first_non_void_channel(pf);
       /* 2026-12-24: R11G11B10_FLOAT too (three f16 channels; copied raw it came out as noise, tools/gl/g4pglmrt) */
       const bool f16pairs =
-         !g4p_opt(TBRAW) && pd &&
+         pd &&
          (pf == PIPE_FORMAT_R11G11B10_FLOAT ||
           (fc >= 0 && !util_format_is_pure_integer(pf) && pd->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
            pd->channel[fc].size <= 16 && pd->channel[fc].type != UTIL_FORMAT_TYPE_FLOAT &&

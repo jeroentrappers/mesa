@@ -606,10 +606,10 @@ static bool lower_pfo_load(nir_builder *b,
        * 2026-12-18: a pack8 target of a multi-target render (lower_pfo_store: one raw register in the format's
        * layout) read back for blending or a colour mask (nir_lower_blend keeps masked channels from it): unpacked
        * here. Read as f16 pairs it took two registers, the second another target's (GLES3 draw_buffers_indexed
-       * random.max_required_draw_buffers.12: RGBA8 with mask (0, 1, 1, 0), masked channels 0). G4P_NOPACK8LOAD=1: off.
+       * random.max_required_draw_buffers.12: RGBA8 with mask (0, 1, 1, 0), masked channels 0).
        */
       const bool apple_pack8 =
-         state->fs->apple && !g4p_opt(NOPACK8LOAD) && ofmt != PIPE_FORMAT_NONE &&
+         state->fs->apple && ofmt != PIPE_FORMAT_NONE &&
          (ia ? state->fs->ia_packed & BITFIELD_BIT(base)
              : location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + 4 &&
                   (state->fs->output_packed & BITFIELD_BIT(location - FRAG_RESULT_DATA0)));
@@ -694,13 +694,13 @@ static bool lower_pfo_load(nir_builder *b,
           * 2026-12-16: the f16 registers hold what the previous draw's blend computed, unclamped (nir_lower_blend
           * clamps its inputs; the PBE clamps only the store to memory): a unorm / snorm target read back (blending's
           * dst, an input attachment) is clamped to its range here, as the stored value would be (GLES3 fragment_ops
-          * interaction.basic_shader.* / random.*: a 1.15 alpha blended again). G4P_NODSTCLAMP=1: off.
+          * interaction.basic_shader.* / random.*: a 1.15 alpha blended again).
           */
-         if (!g4p_opt(NODSTCLAMP) && util_format_is_unorm(format)) {
+         if (util_format_is_unorm(format)) {
             for (unsigned u = 0; u < nc; ++u)
                if (desc->swizzle[u] <= PIPE_SWIZZLE_W)
                   l[desc->swizzle[u]] = nir_fsat(b, l[desc->swizzle[u]]);
-         } else if (!g4p_opt(NODSTCLAMP) && util_format_is_snorm(format)) {
+         } else if (util_format_is_snorm(format)) {
             for (unsigned u = 0; u < nc; ++u)
                if (desc->swizzle[u] <= PIPE_SWIZZLE_W)
                   l[desc->swizzle[u]] = nir_fclamp(b, l[desc->swizzle[u]], nir_imm_float(b, -1.0f), nir_imm_float(b, 1.0f));
@@ -842,9 +842,9 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
     * apple-g4p (2026-12-11): Rogue feeds the interpolated depth back for programs with side effects; the A8 encoder
     * has no depth feedback in a program that also discards (pco_apple_frag.c apple_enc_depthf_group), which refused
     * every discarding program that writes memory (Vulkan terminate_invocation, frag_side_effects): the discard
-    * feedback alone there. G4P_DISCDEPTHF=1: the depth too (refused, as before).
+    * feedback alone there.
     */
-   const bool apple_disc_only = state->fs->apple && shader_demotes(shader) && !g4p_opt(DISCDEPTHF);
+   const bool apple_disc_only = state->fs->apple && shader_demotes(shader);
    if (((shader->info.writes_memory && !apple_disc_only) || state->fs->z_replicate != ~0u) &&
        !state->depth_feedback_src) {
       nir_variable *var_pos = nir_get_variable_with_location(shader,
@@ -930,13 +930,13 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
     * compare mode passes, ALWAYS and a disabled depth test included (measured). Limit: it counts as a failed depth
     * test, so a stencil depth-fail operation runs for it. Coverage drops (alpha to coverage, gl_SampleMask, the
     * pipeline sample mask) of all four samples too (2026-12-26: multisample.a2c_with_a2one *_export_frag_depth);
-    * partial ones are not applied, as in any program that writes depth. G4P_NODISCNAN=1: off (refused).
+    * partial ones are not applied, as in any program that writes depth.
     */
-   if (state->fs->apple && mask_drop && state->depth_feedback_src && !g4p_opt(NODISCNAN)) {
+   if (state->fs->apple && mask_drop && state->depth_feedback_src) {
       nir_def *all = nir_ieq_imm(b, nir_iand_imm(b, mask_drop, 0xf), 0xf);
       killed = killed ? nir_ior(b, killed, all) : all;
    }
-   if (state->fs->apple && killed && state->depth_feedback_src && !g4p_opt(NODISCNAN)) {
+   if (state->fs->apple && killed && state->depth_feedback_src) {
       state->depth_feedback_src =
          nir_bcsel(b, killed, nir_imm_int(b, 0x7fc00000), state->depth_feedback_src);
       discard_cond = NULL;
@@ -1261,12 +1261,12 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /*
     * apple-g4p (2026-12-19): and programs that write memory without early_fragment_tests, as Rogue: their depth test
     * after the program (the interpolated depth fed back), or the hardware's early test skipped fragments whose side
-    * effects GL / Vulkan require (GLES3.1 no_early_fragment_tests_depth: 496 of 1024 ran). G4P_NOMEMDEPTHF=1: old.
+    * effects GL / Vulkan require (GLES3.1 no_early_fragment_tests_depth: 496 of 1024 ran).
     */
    if (!shader->info.internal &&
        (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader)) ||
         (state.depth_feedback_src) ||
-        (shader->info.writes_memory && !shader->info.fs.early_fragment_tests && !g4p_opt(NOMEMDEPTHF)) ||
+        (shader->info.writes_memory && !shader->info.fs.early_fragment_tests) ||
         (!g4p_opt(NOCOVMASK) && (state.apple_drop || fs->uses.apple_sample_mask))))
       progress |= lower_isp_fb(&b, &state);
 
@@ -2096,9 +2096,9 @@ bool pco_nir_link_multiview(nir_shader *producer,
    /*
     * apple-g4p (2026-12-15): a flat float (exact for view indices): the A8 link splits flat integers into halves, and
     * the input attachment layer load added after linking read the slot's raw half, 0 (multiview input_attachments:
-    * every view read layer 0). G4P_MVINTVIEW=1: a flat integer as before.
+    * every view read layer 0).
     */
-   const bool vi_float = apple && !g4p_opt(MVINTVIEW);
+   const bool vi_float = apple;
    consumer_data->fs.view_index_float = vi_float;
    const struct glsl_type *vi_type = vi_float ? glsl_float_type() : glsl_uint_type();
 

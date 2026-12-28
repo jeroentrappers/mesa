@@ -428,9 +428,9 @@ static unsigned fs_cmp_scratch_c(struct apple_enc *e, unsigned c)
     * scratch, but it is skipped anyway. Vulkan spirv_assembly
     * float_controls2.fp64 / robustness2 / descriptorset_random frag: scratch
     * from r29, the previous group had taken up to r31: "fragment control-flow
-    * scratch (32)". G4P_CFSCRATCHOLD=1: as before.
+    * scratch (32)".
     */
-   if (!e->ring_blocks && !e->cs && !g4p_opt(CFSCRATCHOLD)) {
+   if (!e->ring_blocks && !e->cs) {
       unsigned b = e->grp_scratch;
       while (c != ~0U && (b == c || b + 1 == c))
          b++;
@@ -582,7 +582,7 @@ static bool enc_break_fused_x(struct apple_enc *e, unsigned c, bool dry)
          r = e->brk_a;
       else
          return false;
-      if (k >= 0x10000 || g4p_opt(NOEQBRK))
+      if (k >= 0x10000)
          return false;
       if (dry)
          return brk_reg_direct(e, r);

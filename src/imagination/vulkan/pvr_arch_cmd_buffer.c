@@ -2184,8 +2184,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                    sizeof(job->view_state.view[view_idx].apple_pbe_cs_words[k]));
       }
       job->view_state.apple_pbe_cs_per_view =
-         cmd_buffer->device->ws->features.frag_stream_pbe_state_tail && util_bitcount(hw_render->view_mask) > 1 &&
-         !g4p_opt(MVLASTPBE);
+         cmd_buffer->device->ws->features.frag_stream_pbe_state_tail && util_bitcount(hw_render->view_mask) > 1;
 
       job->z_only_render = !hw_render->eot_surface_count &&
                            !sub_cmd->frag_has_side_effects &&
@@ -2768,7 +2767,7 @@ pvr_compute_generate_idfwdf(struct pvr_cmd_buffer *cmd_buffer,
     * ran it as garbage at every compute barrier, and each run leaked something until a firmware reboot: the ~70th hung
     * ("compute job did not finish", CTS image.load_store *_single_layer). The fence after it orders the dispatches.
     */
-   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(CSROGUEFLUSH))
+   if (cmd_buffer->device->ws->features.apple_usc)
       return;
 
    if (PVR_NEED_SW_COMPUTE_PDS_BARRIER(&pdevice->dev_info) &&
@@ -7472,9 +7471,8 @@ static void pvr_compute_update_kernel_apple(
        * 2026-12-02: barrier kernels with iOS's sequential-dependency type, NONE (pipeline +0x6a4's low bits, 0 in
        * every captured kernel, with shareds or not): a USC sequential dependency is the prime suspect for the
        * barrier hang (if it serializes the tasks of a workgroup, a waiting task never lets the next start).
-       * G4P_TGBARSD=1: USC as for the other kernels.
        */
-      .sd_type = cs_data->common.shareds && !(cs_data->cs.apple_tgbar_kick && !g4p_opt(TGBARSD)) &&
+      .sd_type = cs_data->common.shareds && !cs_data->cs.apple_tgbar_kick &&
                        !g4p_opt(CSSDNONE)	/* 2026-12-06 probe: does SD USC serialize the clusters? */
                     ? ROGUE_CDMCTRL_SD_TYPE_USC
                     : ROGUE_CDMCTRL_SD_TYPE_NONE,
@@ -8270,7 +8268,7 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    }
 
    struct pvr_winsys *ws = cmd_buffer->device->ws;
-   if (ws->features.apple_usc && ws->ops->apple_cpu_ptr && !g4p_opt(INDIRECT)) {
+   if (ws->features.apple_usc && ws->ops->apple_cpu_ptr) {
       /* apple-g4p (9.69): the group count at record time (CmdDrawIndirect's note) */
       uint64_t avail = 0;
       const uint32_t *g = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset, &avail);
@@ -11336,7 +11334,7 @@ static void pvr_apple_poly_dispatch_patched(struct pvr_cmd_buffer *cmd_buffer,
       /* the record's KERNEL0..5, 8 in the stream's current buffer: skipped when the grid is empty */
       const struct pvr_csb *csb = &pre->compute.control_stream;
       const uint32_t *k3 = gp.kernel3;
-      if (!g4p_opt(NOEMPTYGRID) && csb->pvr_bo && (const uint8_t *)(k3 - 3) >= (const uint8_t *)csb->start &&
+      if (csb->pvr_bo && (const uint8_t *)(k3 - 3) >= (const uint8_t *)csb->start &&
           (const uint8_t *)(k3 + 4) <= (const uint8_t *)csb->next && (k3[-3] >> 30) == 0) {
          gp.k01[0] = k3[-3];
          gp.k01[1] = k3[-2];
@@ -13092,7 +13090,7 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
          pvr_apple_poly_dispatch(cmd_buffer, pre, p->gs_count, &pc, gs_grid);
       pvr_apple_poly_gsxfb(cmd_buffer, p, pvr_bo_suballoc_get_map_addr(gp_bo), counts, gp.input_primitives);
    }
-   if (state->xfb_state.apple_gen_pool && !g4p_opt(NOGSGEN))
+   if (state->xfb_state.apple_gen_pool)
       pvr_apple_poly_count_gen(cmd_buffer, p, &gp, draw_count, instances);
 
    /* the rasterisation draw: poly's shape, the rast VS (the pipeline's vertex shader) */
@@ -13269,9 +13267,9 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    /*
     * apple-g4p (2026-12-10): a draw of no instances draws nothing; the VDM header leaves the instance count out for
-    * fewer than two, so it drew one instance (Vulkan draw multi_draw *.no_instances.*). G4P_DRAW0INST=1: as before.
+    * fewer than two, so it drew one instance (Vulkan draw multi_draw *.no_instances.*).
     */
-   if (!instanceCount && cmd_buffer->device->ws->features.apple_usc && !g4p_opt(DRAW0INST))
+   if (!instanceCount && cmd_buffer->device->ws->features.apple_usc)
       return;
    {
       /* the part that fits the transform feedback buffers, then the rest (to scratch) */
@@ -13375,7 +13373,7 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    /* apple-g4p (2026-12-10): no instances, nothing drawn (as CmdDraw) */
-   if (!instanceCount && cmd_buffer->device->ws->features.apple_usc && !g4p_opt(DRAW0INST))
+   if (!instanceCount && cmd_buffer->device->ws->features.apple_usc)
       return;
    apple_count_prims(cmd_buffer, indexCount, instanceCount);
    if (apple_skip_stub_draw(cmd_buffer))
@@ -13413,13 +13411,13 @@ end_cmd_draw_indexed:
 /*
  * apple-g4p (9.69): indirect draws / dispatches were never brought up on the A8 (they hung the GPU under the CTS):
  * the parameters are read at record time through the winsys's CPU mapping and the direct call is made (wrong only
- * when the GPU writes them later in the same command buffer). G4P_INDIRECT=1 keeps the hardware path.
+ * when the GPU writes them later in the same command buffer).
  */
 static const uint32_t *apple_indirect_params(struct pvr_cmd_buffer *cmd_buffer, struct pvr_buffer *buffer,
                                              VkDeviceSize offset)
 {
    struct pvr_winsys *ws = cmd_buffer->device->ws;
-   if (!ws->features.apple_usc || !ws->ops->apple_cpu_ptr || g4p_opt(INDIRECT))
+   if (!ws->features.apple_usc || !ws->ops->apple_cpu_ptr)
       return NULL;
    uint64_t avail = 0;
    const uint32_t *p = ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset, &avail);
@@ -14846,7 +14844,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
     * compute). Emulated geometry work runs in pre-passes in order (pvr_apple_poly_draw_src); the renders that must be
     * stored and loaded again are split above.
     */
-   if (is_barrier_needed && cmd_buffer->device->ws->features.apple_usc && !g4p_opt(BARRIERSPLIT) &&
+   if (is_barrier_needed && cmd_buffer->device->ws->features.apple_usc &&
        (render_pass || state->apple_ri.valid) && state->current_sub_cmd &&
        state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
       is_barrier_needed = false;
@@ -14863,9 +14861,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    /*
     * apple-g4p (2026-12-11): no store / reload split on the A8: its barrier store and load run Rogue's SPM end-of-tile
     * and background programs, which faulted at 0x1000 (renderpass1 formats.d32_sfloat_s8_uint.input *self_dep*: 18
-    * device losses). G4P_STENCILSPM=1: split anyway.
+    * device losses).
     */
-   if (is_stencil_store_load_needed && cmd_buffer->device->ws->features.apple_usc && !g4p_opt(STENCILSPM))
+   if (is_stencil_store_load_needed && cmd_buffer->device->ws->features.apple_usc)
       is_stencil_store_load_needed = false;
 
    if (is_stencil_store_load_needed) {

@@ -123,7 +123,7 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
        * the three hangs of 2026-12-01. Inside an if, the program's mask
        * (nested), below r32 only.
        */
-      if (e->fs_depth == 0 && !g4p_opt(FSSTGUARDOLDMASK)) {
+      if (e->fs_depth == 0) {
          e->fsst_mask = c + 1;
          EMIT(e,
               0x01c8,
@@ -132,7 +132,7 @@ bool apple_fsst_guard_begin(struct apple_enc *e)
               0x0120,
               0x46d1);
       } else {
-         if (e->fs_mask > APPLE_MAX_REG && !g4p_opt(FSSTGUARDOLDMASK)) {
+         if (e->fs_mask > APPLE_MAX_REG) {
             apple_unsupported(e, "fragment store in an if with its mask register past r31", e->fs_mask);
             return false;
          }
@@ -325,10 +325,10 @@ bool apple_enc_depthf_group(struct apple_enc *e, pco_igrp *igrp)
     * 2026-12-07: a constant depth (`s0 = sc64`: gl_FragDepth = 1.0 / 0.0,
     * Vulkan depth.out_of_range and the renderpass depth / stencil resolve
     * passes, GLES3 fragdepth write.const / compare.const): into a scratch
-    * register first. G4P_NODEPTHFCONST=1: refused as before.
+    * register first.
     */
    uint32_t kv;
-   if (r == ~0U && !g4p_opt(NODEPTHFCONST)) {
+   if (r == ~0U) {
       const pco_ref ks = pco_ref_is_reg(apple_group_src(igrp, be->src[1]))
                             ? apple_group_src(igrp, be->src[1])
                             : igrp->srcs.s[0];

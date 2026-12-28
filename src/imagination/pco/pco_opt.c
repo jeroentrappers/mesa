@@ -800,7 +800,7 @@ static bool apple_opt_fmad_imm(pco_shader *shader)
                apple_imm_room(&imms, pco_ref_get_imm(instr->src[i]));
       }
    }
-   if ((shader->stage == MESA_SHADER_FRAGMENT && !g4p_fsfmalit()) || g4p_opt(NOFMALIT) || g4p_opt(NOFMAIMM))
+   if (shader->stage == MESA_SHADER_FRAGMENT && !g4p_fsfmalit())
       return false;
    pco_foreach_func_in_shader (func, shader) {
       pco_instr **def = rzalloc_array_size(NULL, sizeof(*def), func->next_ssa);
@@ -858,7 +858,7 @@ static bool apple_opt_fmad_imm(pco_shader *shader)
             nuse[pif->cond.val] += 0x10000;
       }
       pco_foreach_instr_in_func (instr, func) {
-         if (shader->stage != MESA_SHADER_COMPUTE || g4p_opt(NOCMPFUSE) || instr->op != PCO_OP_BCMP ||
+         if (shader->stage != MESA_SHADER_COMPUTE || instr->op != PCO_OP_BCMP ||
              !pco_ref_is_ssa(instr->dest[0]) || nuse[instr->dest[0].val] != 0x10000)
             continue;
          const unsigned ty = pco_instr_get_mod(instr, PCO_OP_MOD_TST_TYPE_MAIN);

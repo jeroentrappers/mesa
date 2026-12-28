@@ -528,7 +528,7 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
 
    precomp_data = (pco_precomp_data *)pco_usclib_common[VS_PASSTHROUGH_COMMON];
    unsigned apple_vs_temps = 0;
-   if (device->ws->features.apple_usc && !g4p_opt(PRECOMPVS)) {
+   if (device->ws->features.apple_usc) {
       /* apple-g4p (9.69): encoded for the A8 at run time (the precompiled passthrough is Rogue code: clears
        * drawn as geometry hung the GPU) */
       pco_shader *vs = pvr_uscgen_vs_passthrough(device->pdevice->pco_ctx);

@@ -483,11 +483,11 @@ static pco_ref fs_is_single_sampled(trans_ctx *tctx)
  * apple-g4p (2026-12-19): the A8's perspective iterate takes W from coefficient set 0 (pco_apple_tex.c enc_iterate),
  * so with both Z and W the A8 puts W first and Z in set 1 (the coefficient program in pvr_arch_pipeline.c the same):
  * with Z first, every program reading gl_FragCoord.z (or the late depth of pco_nir_pvfio.c) with a perspective varying
- * was refused. G4P_ZWORDER=1: Z first (old).
+ * was refused.
  */
 static inline bool pco_apple_w_first(const pco_fs_data *fs_data)
 {
-   return fs_data->apple && fs_data->uses.z && fs_data->uses.w && !g4p_opt(ZWORDER);
+   return fs_data->apple && fs_data->uses.z && fs_data->uses.w;
 }
 
 static inline unsigned pco_fs_z_set(const pco_fs_data *fs_data)
@@ -1270,10 +1270,8 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
     * mov_offset legalises to `mbyp idx0, offset` + sh<n>[idx0]: Vulkan descriptorset_random.sets4.unifindexed /
     * dynindexed with inline uniform blocks, graphicsfuzz cov-read-matrix-push-constant: "mbyp form"). Each word
     * starts as the range's first and takes word i where offset == i. Ranges past 64 words keep mov_offset.
-    * G4P_NOSHSEL=1: off.
     */
-   if (tctx->pco_ctx->apple_usc && !coeffs && range->count <= 64 && range->count >= chans &&
-       !g4p_opt(NOSHSEL)) {
+   if (tctx->pco_ctx->apple_usc && !coeffs && range->count <= 64 && range->count >= chans) {
       const unsigned n = range->count - chans + 1; /* possible offsets 0 .. n - 1 */
       pco_ref cmp[64];
       for (unsigned i = 1; i < n; i++) {
@@ -1618,9 +1616,9 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
        * apple-g4p (2026-12-07): an inline uniform block in a set kept in memory (pvr_setup_descriptors: the shareds
        * would pass 256): its words loaded from the set's address, as the set's descriptors (apple_desc_ref /
        * apple_dyn_word) instead of moves from the virtual range (Vulkan descriptorset_random.sets4.*.iublimitlow.*:
-       * sh1036.. through idx0, "mbyp form"). G4P_NOIUBMEM=1: off.
+       * sh1036.. through idx0, "mbyp form").
        */
-      if (tctx->pco_ctx->apple_usc && sh_index >= PCO_APPLE_DESC_VIRT_BASE && !g4p_opt(NOIUBMEM)) {
+      if (tctx->pco_ctx->apple_usc && sh_index >= PCO_APPLE_DESC_VIRT_BASE) {
          const unsigned ds = (sh_index - PCO_APPLE_DESC_VIRT_BASE) / PCO_APPLE_DESC_VIRT_SPAN;
          assert(ds < ARRAY_SIZE(common->desc_sets));
          const pco_descriptor_set_data *d = &common->desc_sets[ds];
@@ -2894,10 +2892,9 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
     * apple-g4p (2026-12-21): a buffer descriptor (struct pvr_buffer_descriptor: address, size, offset) is null when
     * its size is 0: a written one has a range > 0 (32 bits: no buffer here reaches 4 GiB), a null one is all zeros.
     * One test instead of four (Zink enables nullDescriptor: every SSBO access of every GL shader is guarded).
-    * G4P_NULLDESCALL=1: every dword, as before.
     */
    unsigned u_first = 0, u_end = num_dwords;
-   if (!is_img_smp && num_dwords == 4 && !g4p_opt(NULLDESCALL))
+   if (!is_img_smp && num_dwords == 4)
       u_first = 2, u_end = 3;
    pco_ref all_dwords_zero;
    for (unsigned u = u_first; u < u_end; ++u) {

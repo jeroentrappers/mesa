@@ -180,10 +180,10 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
    /*
     * 2026-12-19: the lane index (pco's INST_NUM: usclib's lane-serialised atomics, subgroup invocation IDs) is
     * special 16, read as the facing's special 24 below: the iOS corpus kernel mem.atomic_cas loops i over 0..31 and
-    * runs the lanes where `1181 0d21 0110 a1bd 0070` (i == special 16) holds. G4P_NOLANEID=1: refused (old).
+    * runs the lanes where `1181 0d21 0110 a1bd 0070` (i == special 16) holds.
     */
    if (pco_ref_get_reg_class(src) == PCO_REG_CLASS_SPEC && pco_ref_get_reg_index(src) == PCO_SR_INST_NUM &&
-       !g4p_opt(NOLANEID) && (dst & 0xff) / 2 <= APPLE_MAX_REG) {
+       (dst & 0xff) / 2 <= APPLE_MAX_REG) {
       EMIT(e, 0x0198, dst, 0x0121, 0x0110, A8_MOV_TAIL);
       return true;
    }
@@ -297,7 +297,7 @@ static void enc_shl(struct apple_enc *e, unsigned d, unsigned s, unsigned k)
     * 2026-12-22: from 3 up, a multiply by 2^k (the constant move and the 32 x 32 multiply's low word, 00a2) instead
     * of k doublings (a shift by 16 was 16 instructions)
     */
-   if (k >= 3 && !g4p_opt(SHLADD)) {
+   if (k >= 3) {
       const unsigned t = d != s ? d : apple_new_scratch(e);
       apple_enc_mov_imm(e, REG(t), 1u << k);
       apple_enc_alu2(e, REG(d), t, s, ALU_IMUL);
@@ -323,7 +323,7 @@ static void enc_shl(struct apple_enc *e, unsigned d, unsigned s, unsigned k)
  */
 static bool apple_iadd_lit_ok(struct apple_enc *e, uint32_t k)
 {
-   return !e->fs && k < 0x10000 && !g4p_opt(NOFMALIT) && !g4p_opt(NOIADDLIT);
+   return !e->fs && k < 0x10000;
 }
 
 static bool apple_enc_iadd_lit(struct apple_enc *e, uint16_t dst, unsigned r, uint32_t k)
@@ -536,7 +536,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
        * / x, both consumed)
        */
       const unsigned d0r = apple_hw_reg(e, igrp->dests.w[0]);
-      if (d0r != hi && d0r <= APPLE_MAX_REG && !g4p_opt(ADD64SC)) {
+      if (d0r != hi && d0r <= APPLE_MAX_REG) {
          apple_enc_alu2(e, d0, lo, x, ALU_IADD);
          apple_enc_alu2(e, d1, hi, hi, ALU_OR);
          return !e->failed;

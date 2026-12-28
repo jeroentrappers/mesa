@@ -247,7 +247,7 @@ static bool apple_plain_reg(pco_ref r)
  */
 static bool apple_spill_fma_triple(struct apple_enc *e, pco_igrp *g1)
 {
-   if (!e->b1 || !e->cs || g4p_opt(NOFMALIT) || g4p_opt(NOSPILLFUSE))
+   if (!e->b1 || !e->cs || g4p_opt(NOSPILLFUSE))
       return false;
    const pco_instr *m1 = apple_lone_instr(g1, PCO_OP_MBYP);
    if (!m1)
@@ -322,7 +322,7 @@ void apple_enc_igrp(struct apple_enc *e, pco_igrp *igrp, unsigned scratch)
    {
       const pco_instr *q0 = igrp->instrs[PCO_OP_PHASE_0];
       const unsigned qr = apple_hw_reg(e, igrp->dests.w[0]);
-      if (!e->fs && !g4p_opt(NOFMALIT) && !g4p_opt(NOKVIRT) && q0 && q0->op == PCO_OP_BBYP0BM_IMM32 &&
+      if (!e->fs && q0 && q0->op == PCO_OP_BBYP0BM_IMM32 &&
           !igrp->instrs[PCO_OP_PHASE_2] && !igrp->instrs[PCO_OP_PHASE_1] && qr < 32 &&
           apple_ref_const(q0->src[1], &k) && apple_movk_only_literals(e, igrp, qr)) {
          e->kmask |= 1ull << qr;
@@ -747,7 +747,7 @@ static bool enc_float_alu(struct apple_enc *e,
          }
       }
    }
-   if (instr->op == PCO_OP_FMAD && (!e->fs || g4p_fsfmalit()) && !g4p_opt(NOFMALIT)) {
+   if (instr->op == PCO_OP_FMAD && (!e->fs || g4p_fsfmalit())) {
       /*
        * 2026-12-21: constant sources as literals, Apple's compute FMA form
        * (iOS capture var/gpu-cap/fma-1221, Metal `v = v * 0.9999 + 1e-4`):
@@ -2101,9 +2101,9 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
     * random.max_implementation_draw_buffers.12; g4pglmrt MRT_VARY=1 MRT_MASK=3:0010 MRT_NONE=1). Now first, as in
     * iOS's blend programs, but after the position / coverage reads: before them it lost 9 Vulkan renderpass
     * self_dep_* cases (a write to r0 right after the load spoils output 0: keeping r0 in a spare register around a
-    * late load did the same). G4P_TILELDLATE=1: at the first read (old).
+    * late load did the same).
     */
-   if (e.fs && !g4p_opt(TILELDLATE) && apple_fs_pixout_read_regs(shader)) {
+   if (e.fs && apple_fs_pixout_read_regs(shader)) {
       EMIT(&e,
            e.emit_word && !g4p_opt(TILELD2) ? (uint16_t)((e.emit_word & 0xf000) | 0x11c) : 0x211c,
            0x2900,

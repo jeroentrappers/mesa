@@ -1747,7 +1747,7 @@ static VkResult pvr_compute_pipeline_compile(
       /*
        * G4P_TGBARBUDGETMODE=1 (experiment): first fewer registers, the spills in memory (pco_apple_tgbar_budget).
        * It fits the budget (inter_invocation *_alias_overwrite: 28-32 registers) but still hangs the GPU on the phone
-       * (2026-12-18; not the register count, not the shared-register load (G4P_TGBARSD=1)): memory homes with the
+       * (2026-12-18; not the register count, not the shared-register load): memory homes with the
        * barrier kick are suspect
        */
       ralloc_free(shader_mem_ctx);
@@ -1761,7 +1761,7 @@ static VkResult pvr_compute_pipeline_compile(
    if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
        pco_shader_data(cs)->common.apple_tgbar_budget_refusal && !pvr_apple_tgbar_fallback) {
       ralloc_free(shader_mem_ctx);
-      if (!pvr_apple_cs_part && !g4p_opt(NOCSSPLIT) &&
+      if (!pvr_apple_cs_part &&
           pvr_apple_cs_split(device, cache, pCreateInfo, allocator, compute_pipeline))
          return VK_SUCCESS;
       pvr_apple_tgbar_fallback = true;
@@ -2279,8 +2279,8 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
    unsigned fpu = 0;
    unsigned dest = 0;
 
-   /* apple-g4p (2026-12-19): W first when both (pco_trans_nir.c pco_apple_w_first; G4P_ZWORDER=1: Z first) */
-   const bool w_first = fs_data->apple && fs_data->uses.z && fs_data->uses.w && !g4p_opt(ZWORDER);
+   /* apple-g4p (2026-12-19): W first when both (pco_trans_nir.c pco_apple_w_first) */
+   const bool w_first = fs_data->apple && fs_data->uses.z && fs_data->uses.w;
    frag_coeff_program->z_iterator = ~0u;
    for (unsigned zw = 0; zw < 2; zw++) {
       if ((zw == 0) != w_first) {
@@ -2790,11 +2790,11 @@ static void pvr_alloc_fs_varyings(pco_data *data, nir_shader *nir)
     * apple-g4p (9.59): a single coefficient set is iterated as a pair, which reads the next set: one set of room
     * past the last one. Not only for odd component counts: flat values are iterated one by one, and gl_FragCoord.z
     * + W + two flat values fill the 16-dword allocation unit exactly (the last value came out as garbage; Vulkan
-    * rasterization_order_attachment_access.format_*: endless loops). G4P_NOCFPAD=1: odd counts only (old).
+    * rasterization_order_attachment_access.format_*: endless loops).
     */
    nir_foreach_variable_with_modes (v, nir, nir_var_shader_in) {
       if (glsl_get_components(v->type) % 2 ||
-          (data->fs.apple && !g4p_opt(NOCFPAD) && v->data.location >= VARYING_SLOT_VAR0)) {
+          (data->fs.apple && v->data.location >= VARYING_SLOT_VAR0)) {
          data->common.coeffs += ROGUE_USC_COEFFICIENT_SET_SIZE;
          break;
       }
@@ -3763,12 +3763,11 @@ pvr_preprocess_shader_data(pco_data *data,
           * depth: the replicated value is the fragment's z, read here (gl_FragCoord.z) while the varyings and
           * system values are still to be allocated (pco_nir_pvfio.c z_replicate runs after that and had no source:
           * "z replicate without a depth source", Vulkan renderpass*.formats.*depth* / rasterization_order_attachment_
-          * access). Not a depth write: no late Z, per-sample depth kept. G4P_NOZREPFC=1: off.
+          * access). Not a depth write: no late Z, per-sample depth kept.
           */
          if (pvr_apple_f16_outputs && data->fs.z_replicate != ~0u &&
              !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) &&
-             !nir_find_variable_with_location(nir, nir_var_shader_out, data->fs.z_replicate) &&
-             !g4p_opt(NOZREPFC)) {
+             !nir_find_variable_with_location(nir, nir_var_shader_out, data->fs.z_replicate)) {
             nir_function_impl *impl = nir_shader_get_entrypoint(nir);
             nir_builder b = nir_builder_at(nir_after_impl(impl));
             nir_variable *v =
@@ -4175,9 +4174,9 @@ static void pvr_early_init_shader_data(pco_data *data,
       /*
        * 2026-12-26: storage images bounds-checked without robustImageAccess for GL, where an access past the level does
        * nothing / gives zero (pco_nir.c); for Vulkan applications it is undefined, and the checks cost registers
-       * (robustness2 ...storage_image.no_fmt_qual.null_descriptor.*.frag refused). G4P_NOIMGOOB=1: never (old).
+       * (robustness2 ...storage_image.no_fmt_qual.null_descriptor.*.frag refused).
        */
-      data->common.apple_image_oob = zink && !g4p_opt(NOIMGOOB);
+      data->common.apple_image_oob = zink;
    }
 
    data->common.image_2d_view_of_3d =
@@ -5983,11 +5982,11 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       /*
        * apple-g4p (2026-12-20): a fragment program still short of the control-flow compare pair below r32 borrows one
        * (pco_apple_cf.c: saved above the homes around the compare). Verified on the A8 with graphicsfuzz
-       * cov-loop-struct-array-field-set-value-self-dependency (Pass). G4P_NOCFBORROWRETRY=1: off.
+       * cov-loop-struct-array-field-set-value-self-dependency (Pass).
        */
       if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
           apple_cf_seen && stage == MESA_SHADER_FRAGMENT &&
-          pvr_apple_retry_ok() && !g4p_opt(NOCFBORROWRETRY)) {
+          pvr_apple_retry_ok()) {
          pco_apple_cf_borrow = true;
          ralloc_free(*pco);
          *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
@@ -6006,11 +6005,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       /*
        * apple-g4p (2026-12-22): a vertex program short of low registers for its control flow: every vertex input moved
        * above r31 at the start (else only those past the twelfth), first with the whole temporary budget. GLES31
-       * opaque_type_indexing.sampler.dynamically_uniform.vertex.* (9 inputs + 26 temporaries). G4P_NOVINRETRY=1: off.
+       * opaque_type_indexing.sampler.dynamically_uniform.vertex.* (9 inputs + 26 temporaries).
        */
       for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
-                             apple_cf_seen && stage == MESA_SHADER_VERTEX && cut <= 8u && pvr_apple_retry_ok() &&
-                             !g4p_opt(NOVINRETRY);
+                             apple_cf_seen && stage == MESA_SHADER_VERTEX && cut <= 8u && pvr_apple_retry_ok();
            cut += 4) {
          pco_apple_temp_cut = cut;
          const unsigned vin_keep = pco_apple_vin_keep;
@@ -6031,9 +6029,9 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                    pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
       }
       /* apple-g4p (2026-12-23): still refused: the descriptor words moved again at each use (pco_nir_apple_remat_desc),
-       * the temporary budgets from the start. G4P_NODESCREMAT=1: off. */
+       * the temporary budgets from the start. */
       if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub && pvr_apple_retry_ok() &&
-          !g4p_opt(NODESCREMAT) && (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) &&
+          (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) &&
           pco_nir_apple_remat_desc(nir_shaders[stage])) {
          for (unsigned cut = 0; cut <= 8u && pco_shader_data(*pco)->common.apple_stub; cut += 4) {
             pco_apple_temp_cut = cut;
@@ -6052,10 +6050,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                       cut, pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
          }
       }
-      /* apple-g4p (2026-12-27): still refused: vectors spilled before scalars (pco_ra.c). G4P_NOVECFIRST=1: off. */
+      /* apple-g4p (2026-12-27): still refused: vectors spilled before scalars (pco_ra.c). */
       for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
                              (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) && cut <= 8u &&
-                             pvr_apple_retry_ok() && !g4p_opt(NOVECFIRST);
+                             pvr_apple_retry_ok();
            cut += 4) {
          pco_apple_temp_cut = cut;
          pco_apple_vec_first = true;
@@ -6076,11 +6074,11 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       }
       /*
        * apple-g4p (2026-12-27): still refused: one spill a round (pco_ra.c), giving up one register at a time, as more
-       * registers for scratch are more homes. G4P_NOSPILLONE=1: off.
+       * registers for scratch are more homes.
        */
       for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
                              (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) && cut <= 3u &&
-                             pvr_apple_retry_ok() && !g4p_opt(NOSPILLONE);
+                             pvr_apple_retry_ok();
            cut++) {
          pco_apple_temp_cut = cut;
          pco_apple_spill_one = true;

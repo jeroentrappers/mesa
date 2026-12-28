@@ -155,10 +155,10 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
     * 2026-12-16: a 2D view of a twiddled 3D image (a GL layer attachment) is a 3D state of the whole volume (the
     * packer makes 3DTWIDDLED states 3D): its slices are interleaved, so base_array_layer x layer_size (whole
     * volumes) pointed past the image (the render-pass load: MMU fault, GLES3 fbo.color.tex3d.*: 12 crashes). The
-    * slice is the load's z (pvr_setup_texture_state_words). G4P_NOTW3DSLICE=1: off.
+    * slice is the load's z (pvr_setup_texture_state_words).
     */
    if (device->ws->features.apple_usc && image->vk.image_type == VK_IMAGE_TYPE_3D &&
-       image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED && !g4p_opt(NOTW3DSLICE) &&
+       image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED &&
        (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D || iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) {
       info.offset = 0;
       info.z_slice = iview->vk.base_array_layer;
@@ -325,11 +325,11 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
     * apple-g4p (2026-12-16): depth cube views sample as the faces' 2D array (shadow samples take the face-layer path,
     * pvr_arch_tex_state.c), so a plain (no compare) sample, which is native, read that state as a cube (GLES3
     * texture.format.sized.cube.depth_component32f_pot): the native state too, chosen per combined image sampler at
-    * descriptor write (pvr_arch_descriptor_set.c). G4P_NODCNATIVE=1: off.
+    * descriptor write (pvr_arch_descriptor_set.c).
     */
    if (device->ws->features.apple_usc && info.tex_state_type == PVR_TEXTURE_STATE_SAMPLE &&
        iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE && image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
-       vk_format_has_depth(info.format) && !g4p_opt(NODCNATIVE)) {
+       vk_format_has_depth(info.format)) {
       struct pvr_texture_state_info ninfo = info;
       ninfo.apple_depth_cube_native = true;
       result = pvr_arch_pack_tex_state(device, &ninfo, &iview->apple_cube_native);

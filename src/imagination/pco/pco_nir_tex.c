@@ -110,11 +110,9 @@ static bool lower_tex_query_basic(nir_builder *b,
       /*
        * apple-g4p (2026-12-10): a twiddled cube-array view is a 2D-array state of its faces (pvr_arch_tex_state.c:
        * its depth counts faces) without a valid meta word (linear views have one, and tex.cl divides by 6 there):
-       * textureSize returned the face count (Vulkan query.texturesize *cubearray*: 8 Fail). G4P_NOCUBEARRAYTXS=1: as
-       * before.
+       * textureSize returned the face count (Vulkan query.texturesize *cubearray*: 8 Fail).
        */
-      if (apple && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && tex->is_array && tex->def.num_components == 3 &&
-          !g4p_opt(NOCUBEARRAYTXS)) {
+      if (apple && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && tex->is_array && tex->def.num_components == 3) {
          nir_def *meta = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
          nir_def *valid = nir_ine_imm(b, nir_iand_imm(b, meta, 0x80000000), 0);
          nir_def *z = nir_channel(b, new_def, 2);
@@ -817,7 +815,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                               * texel-centre samples); a tg4 left raw (cube shadow) takes the normal words: the gather
                               * words hold a border colour there (pco_data.h), not sampler state
                               */
-                             .flags = tex->op == nir_texop_tg4 && !(ctx->apple_usc));
+                             .flags = tex->op == nir_texop_tg4 && !ctx->apple_usc);
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
@@ -954,9 +952,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * apple-g4p (2026-12-20): not on the A8: the forced 0 bias selects the per-pixel bias form (pco_apple_tex.c 0998 /
     * 09d8), which runs at half the rate; the slice coordinate is constant, so the implicit level is the same. With
     * image_2d_view_of_3d on (Zink) every 2D sample came here: glperf's textured draws halved when the bias form became
-    * the default (c22, 12-16: 3069 -> 1454 /s at 1024 x 1024). G4P_KEEPBIAS0=1: forced (old).
+    * the default (c22, 12-16: 3069 -> 1454 /s at 1024 x 1024).
     */
-   if (!lod_set && is_2d_view_of_3d && !(ctx->apple_usc && !g4p_opt(KEEPBIAS0))) {
+   if (!lod_set && is_2d_view_of_3d && !ctx->apple_usc) {
       params.lod_bias = nir_imm_int(b, 0);
       lod_set = true;
    }
@@ -1154,7 +1152,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     */
    const nir_alu_type bbase = nir_alu_type_get_base_type(tex->dest_type);
    nir_def *bfac = NULL;
-   if (ctx->apple_usc && !g4p_opt(NOBORDEREMU) && !(pco_apple_extras_off & PCO_APPLE_EXTRA_BORDER) && !tex->is_shadow &&
+   if (ctx->apple_usc && !(pco_apple_extras_off & PCO_APPLE_EXTRA_BORDER) && !tex->is_shadow &&
        !(tex->backend_flags & (APPLE_GATHER | APPLE_BUF2D | APPLE_CUBEFACE)) && smp_desc_set != ~0u &&
        (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl ||
         tex->op == nir_texop_txd) &&
@@ -1342,10 +1340,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          /*
           * not for a gather's texel-centre samples (APPLE_GATHER): a gather does not filter. 2026-12-22: also the 2D
           * samples taken as 3D at the view's slice (image_2d_view_of_3d, which Zink enables): every GL 2D shadow
-          * sample, so the PCF never ran there (GLES3 texture.shadow.2d.* Warn, 0 / 1 results only). G4P_PCF2DONLY=1:
-          * not (old).
+          * sample, so the PCF never ran there (GLES3 texture.shadow.2d.* Warn, 0 / 1 results only).
           */
-         if ((tex->sampler_dim == GLSL_SAMPLER_DIM_2D || (is_2d_view_of_3d && !g4p_opt(PCF2DONLY))) &&
+         if ((tex->sampler_dim == GLSL_SAMPLER_DIM_2D || is_2d_view_of_3d) &&
              !use_int_coords &&
              !(tex->backend_flags & APPLE_GATHER) &&
              (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
@@ -1382,7 +1379,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                   if (tex->op == nir_texop_txb && params.lod_bias)
                      lam = nir_fadd(b, lam, params.lod_bias);
                }
-               if (lam && !g4p_opt(PCFLEVEL0)) {
+               if (lam) {
                   /* 2026-12-22: lambda clamped to the sampler's [minLod, maxLod] (meta RSVD1 / RSVD2), as the filter
                    * choice and the level use it */
                   nir_def *minl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
@@ -1402,10 +1399,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
              * 2026-12-22: the level(s) of the clamped lambda (implicit-LOD fragment samples took level 0, txl the
              * nearest level): MIPMAP_NEAREST level ceil(lambda + 1/2) - 1, MIPMAP_LINEAR (meta RSVD0 bit 9) the PCF at
              * floor(lambda) and the next level blended by the fraction; both clamped to the view's last level.
-             * G4P_PCFLEVEL0=1: old (level 0 / txl rounded).
              */
             nir_def *lvl[2], *lvl_w = NULL;
-            if (pcf_lam && !g4p_opt(PCFLEVEL0)) {
+            if (pcf_lam) {
                nir_def *nlev = usclib_tex_state_levels_m(b, tex_state,
                                                           nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
                data->common.uses.usclib = true;
@@ -1446,8 +1442,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                   nir_def *u = nir_fdiv(b, nir_fadd_imm(b, i0, (k & 1) + 0.5f), w);
                   nir_def *v = nir_fdiv(b, nir_fadd_imm(b, j0, (k >> 1) + 0.5f), h);
                   p.coords = nir_vector_insert_imm(b, nir_vector_insert_imm(b, params.coords, u, 0), v, 1);
-                  if ((tex->backend_flags & APPLE_CUBEFACE) && apple_layer && params.addr_lo &&
-                      !g4p_opt(NOCUBESEAMPCF)) {
+                  if ((tex->backend_flags & APPLE_CUBEFACE) && apple_layer && params.addr_lo) {
                      nir_def *dface;
                      p.coords = apple_cube_seam_texel(b, p.coords, apple_layer, w, h, &dface);
                      nir_def *a64 = nir_iadd(b, nir_pack_64_2x32_split(b, params.addr_lo, params.addr_hi),
@@ -1492,7 +1487,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * mipmap). As the shadow PCF above: the level(s) of lambda (the explicit level pco_nir.c apple_lower_tex_cube made,
     * clamped to the sampler's [minLod, maxLod]), the mag / min filter of lambda, four texel-centre samples per level,
     * moved to the neighbour face off the edges (apple_cube_seam_texel), blended by the bilinear weights (0 / 1:
-    * nearest), two levels blended for a linear mip filter. G4P_NOCUBESEAMCOLOR=1: the hardware's sample (old).
+    * nearest), two levels blended for a linear mip filter.
     */
    /*
     * fragment shaders only (the level of the derivatives; vertex samples at a level take the hardware's): a vertex
@@ -1502,7 +1497,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    if ((tex->backend_flags & APPLE_CUBEFACE) && !(tex->backend_flags & APPLE_GATHER) && !tex->is_shadow && apple_layer && params.addr_lo &&
        b->shader->info.stage == MESA_SHADER_FRAGMENT && !use_int_coords && params.coords->bit_size == 32 && smp_desc_set != ~0u &&
        (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
-       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float && !g4p_opt(NOCUBESEAMCOLOR) &&
+       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
        !(pco_apple_extras_off & PCO_APPLE_EXTRA_CUBE_SEAMS)) {
       /* counted with the clamp-to-border emulations: a stage refused with them is compiled again without
        * (pvr_arch_pipeline.c, pco_apple_extras_off; the hardware's per-face sample there) */
@@ -2146,14 +2141,14 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    /*
     * and a formatless load of a 1D image (its sample is refused on the A8), and since 2026-12-23 every vertex / compute
     * one: the sample encoded in most programs but read wrong texels (Vulkan image.load_store.without_format 2d / 3d /
-    * cube, any format). G4P_NOFMTLESSLDMEM=1: 1D only. Fragment programs too since 2026-12-26 (image_robustness
+    * cube, any format). Fragment programs too since 2026-12-26 (image_robustness
     * no_fmt_qual 2d_array: the sample read wrong texels there as well). G4P_NOFMTLESSLDFS=1: they keep the sample.
     */
    const bool apple_fmtless_ld =
       ctx->apple_usc && !msaa && !apple_cs_loop &&
       intr->intrinsic == nir_intrinsic_image_deref_load && format == PIPE_FORMAT_NONE &&
       ((image_dim == GLSL_SAMPLER_DIM_1D) ||
-       ((b->shader->info.stage != MESA_SHADER_FRAGMENT || !g4p_opt(NOFMTLESSLDFS)) && !g4p_opt(NOFMTLESSLDMEM) &&
+       ((b->shader->info.stage != MESA_SHADER_FRAGMENT || !g4p_opt(NOFMTLESSLDFS)) &&
         (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D || image_dim == GLSL_SAMPLER_DIM_CUBE ||
          image_dim == GLSL_SAMPLER_DIM_BUF)));
 
@@ -2357,9 +2352,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        * outside the image (GLES3.1 image_load_store.{2d_array,cube,3d}.atomic.*: wrong results, 3D faults).
        * 2026-12-19: plain 2D images too: they are linear as well, and Rogue's twiddled offset put each atomic at
        * another pixel (GLES3.1 image_load_store.2d.atomic.*_result: pixel (1, 0) held pixel (0, 1)'s sum; the
-       * return values passed). G4P_ATOM2DTWIDDLE=1: the twiddle path (old).
+       * return values passed).
        */
-      const bool plain2d = image_dim == GLSL_SAMPLER_DIM_2D && !is_array && !g4p_opt(ATOM2DTWIDDLE);
+      const bool plain2d = image_dim == GLSL_SAMPLER_DIM_2D && !is_array;
       if (ctx->apple_usc && (is_array || image_dim == GLSL_SAMPLER_DIM_3D || plain2d)) {
          nir_def *tm = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
                                              .binding = binding);

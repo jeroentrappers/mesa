@@ -152,7 +152,6 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        * sunk (pco_nir.c apple_sink_buffer_loads, which then drops it): without it a shared-memory flag was read after
        * the buffer data it guards (memory_model.message_passing *.guard_nonlocal.workgroup.comp), or one buffer
        * after another.
-       * G4P_NOKEEPACQ=1: dropped here (old).
        */
       if (((struct pco_barrier_ctx *)cb_data)->keep_acquire &&
           (wg_size > ROGUE_MAX_INSTANCES_PER_TASK || nir_intrinsic_memory_scope(intr) > SCOPE_WORKGROUP) &&
@@ -234,7 +233,7 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
    const bool tgb_spin = tgb && !strcmp(tgb, "spin");
    ctx.apple_hw = apple && !tgb_off && !tgb_spin && shader->info.stage == MESA_SHADER_COMPUTE;
    ctx.apple = apple && tgb_spin;
-   ctx.keep_acquire = apple && !g4p_opt(NOKEEPACQ);
+   ctx.keep_acquire = apple;
    /*
     * 2026-12-02 (cs-v4): the barrier word is threadgroup memory, not a separate store: the phone probe (cs-v3
     * bartrace*) read and wrote the shader's own t[0] through `1516 .. 4000` and t[2] through `.. 4004` (16-bit units,
@@ -353,12 +352,12 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    const struct apple_atomic_ctx *actx = cb_data;
    bool *uses_usclib = actx->uses_usclib;
    /*
-    * apple-g4p (2026-12-19): the A8's lane loop (usclib sync.cl); G4P_CASMUTEX=1: pco's mutex form (old). 2026-12-22:
+    * apple-g4p (2026-12-19): the A8's lane loop (usclib sync.cl); 2026-12-22:
     * inside Apple's device mutex `000e` .. `040e` (pco_apple.c: the ATOMIC_EMU mutex), as its own CAS: without it the
     * tasks raced (glperf probe cas_once: 16 winners of 4096, cas_inc64: 32 of 64 increments; with it 1 and 64).
     * G4P_NOCASLOCK=1: without.
     */
-   const bool nolock = actx->apple && !g4p_opt(CASMUTEX);
+   const bool nolock = actx->apple;
 
    b->cursor = nir_before_instr(&intr->instr);
 

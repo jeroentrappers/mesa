@@ -584,10 +584,10 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     * the sample index of a multisample fetch: the same two bits in the vertex form, 05ad (2026-12-26, measured: each of
     * the 4 samples read on its own; without them every index read one sample, KHR-GLES31 texture_storage_multisample
     * verify_sample_masking_for_non_integer). The fragment form gave garbage in a vertex program. Not the vertex form
-    * with an address override (2D multisample arrays): its copied vector has no sample word [M]. G4P_NOMSVTX=1: old.
+    * with an address override (2D multisample arrays): its copied vector has no sample word [M].
     */
    const bool sno = pco_instr_get_mod(instr, PCO_OP_MOD_SNO) &&
-                    (!vtx || (!tao && !g4p_opt(NOMSVTX)));
+                    (!vtx || !tao);
    EMIT(e,
         (uint16_t)((vtx ? 0x3d1a : 0x391a) | (slot & 3) << 14),
         (uint16_t)((arrbits ? 0xc100 : 0x4100) | 2 * sd),

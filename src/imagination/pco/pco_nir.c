@@ -279,10 +279,10 @@ static bool gather_fs_data_pass(struct nir_builder *b,
     * loads the tile: a framebuffer fetch, so the draw is not opaque (pass type from uses.fbfetch). On-chip input
     * attachments did not count (their load_output has no fb_fetch_output semantic): as opaque, hidden surface
     * removal dropped a vkCmdClearAttachments under the draw, which then read the value from before the clear
-    * (Vulkan renderpasses *.input.*.self_dep_clear_draw*). G4P_NOIAFBFETCH=1: as before.
+    * (Vulkan renderpasses *.input.*.self_dep_clear_draw*).
     */
    case nir_intrinsic_load_output:
-      if (data->fs.apple && !g4p_opt(NOIAFBFETCH))
+      if (data->fs.apple)
          b->shader->info.fs.uses_fbfetch_output = true;
       break;
 
@@ -338,9 +338,8 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
     * apple-g4p (2026-12-11): a colour target the draw does not write (write mask 0: nir_lower_blend drops the store)
     * keeps what is under the draw, so the draw is not opaque: as opaque, hidden surface removal dropped the earlier
     * draws' colour and the tile kept the clear (renderpass1 low_resolution_z.blend.color_masked_after_color_depth).
-    * G4P_MASK0OPAQUE=1: as before.
     */
-   if (data->fs.apple && !g4p_opt(MASK0OPAQUE)) {
+   if (data->fs.apple) {
       for (unsigned u = 0; u < ARRAY_SIZE(data->fs.blend_opts.rt); u++)
          if (data->fs.blend_opts.rt[u].format != PIPE_FORMAT_NONE && !data->fs.blend_opts.rt[u].colormask)
             data->fs.uses.fbfetch = true;
@@ -1360,7 +1359,7 @@ static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *da
  * mis-encoded: lanes that broke come back at the inner if's pop. The encoder handles a break whose if sits in the
  * loop body itself, so a nested break becomes flag = true, the rest of every enclosing if body runs under
  * if (!flag), and if (flag) break; follows the outermost if. Runs on variables (before nir_lower_vars_to_ssa), as
- * nir_lower_returns does. G4P_NOBRKFLAG=1: off.
+ * nir_lower_returns does.
  */
 struct apple_brk_state {
    nir_builder b;
@@ -1500,7 +1499,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_lower_returns);
    }
 
-   if (ctx->apple_usc && !g4p_opt(NOBRKFLAG))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, apple_lower_nested_breaks);
 
    NIR_PASS(_, nir, nir_lower_system_values);
@@ -1811,7 +1810,6 @@ static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void 
  * sampler.uniform.fragment.sampler2d: 4 RGBA32UI outputs, 16 words live across the other samples, "fragment
  * control-flow scratch" at every cut). Only stores in top-level blocks, moved (with a single-use ALU source) to just
  * after the latest top-level definition they read; programs reading outputs back are left alone.
- * G4P_FSOUTLATE=1: off.
  */
 static bool apple_top_level(nir_block *blk)
 {
@@ -2724,9 +2722,9 @@ static inline bool should_spill_shmem(const pco_ctx *ctx, unsigned shared_size)
     * apple-g4p (2026-12-26): the global form needs cluster_num, which the A8 encoder does not have: every program over
     * 12 KB was refused. The hardware holds 16384 bytes, measured: the words past them read back wrong
     * (max_workgroup_memory with the barrier's 8 reserved bytes: index 4094). So a program with a barrier between
-    * tasks has 16376 (or 16368) bytes and is still refused past them. G4P_SHMSPILL=1: past the threshold global (old).
+    * tasks has 16376 (or 16368) bytes and is still refused past them.
     */
-   if (ctx->apple_usc && !g4p_opt(SHMSPILL) && shared_size <= APPLE_SHM_BYTES)
+   if (ctx->apple_usc && shared_size <= APPLE_SHM_BYTES)
       return false;
 
    const unsigned max_shmem_regs =
@@ -3540,12 +3538,12 @@ static bool apple_lower_txd_cube_cb(const nir_tex_instr *tex, UNUSED const void 
 /*
  * whether a cube / 3D sample takes the vertex form of the native sample (pco_apple_tex.c): vertex programs and, 2026-12-25,
  * compute (compute shaders, and tessellation control / geometry shaders run as compute), there for the images that have
- * a native state (apple_split_native_cs). G4P_NOCSNATIVE=1: never in compute (old).
+ * a native state (apple_split_native_cs).
  */
 static bool apple_vtx_native(const nir_builder *b, const nir_tex_instr *tex)
 {
    return b->shader->info.stage == MESA_SHADER_VERTEX ||
-          (b->shader->info.stage == MESA_SHADER_COMPUTE && !g4p_opt(NOCSNATIVE) &&
+          (b->shader->info.stage == MESA_SHADER_COMPUTE &&
            !(tex->backend_flags & APPLE_FACEPATH));
 }
 
@@ -3848,14 +3846,14 @@ static bool apple_lower_tex_offset(nir_builder *b, nir_instr *instr, UNUSED void
  * apple-g4p (2026-12-10): a size query at a texture instruction's own level. nir_build_texture_query's include_lod
  * adds a level-0 source, not the instruction's: texel fetches at level 1..n were normalized by the level-0 size
  * (Vulkan glsl.texture_functions.texelfetch 1D / 2D / arrays at a level > 0: 20 of 40 failed, read at half the
- * coordinates). The level source copied in (a float level rounded to the nearest). G4P_TXSLOD0=1: level 0 as before.
+ * coordinates). The level source copied in (a float level rounded to the nearest).
  * Not used by apple_lower_tex_3d: its layers are the base level's slices (its query stays at level 0).
  */
 static nir_def *apple_txs_at_level(nir_builder *b, nir_tex_instr *tex, unsigned components)
 {
    nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, components, nir_type_int32, false, true);
    const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   if (li < 0 || g4p_opt(TXSLOD0))
+   if (li < 0)
       return size;
    nir_tex_instr *q = nir_instr_as_tex(nir_def_instr(size));
    const int qi = nir_tex_instr_src_index(q, nir_tex_src_lod);
@@ -4515,7 +4513,7 @@ static uint32_t apple_fs_stored_targets(nir_shader *nir)
  * the tile's value (g4pglmrt MRT_MASK=0:0000 rg16ui r32ui rgba8: 0 0 for 5 5). Its value is read back and stored
  * again, as a partly masked target's masked channels are. Only while another target is still stored (otherwise
  * nothing is emitted), and whether or not the program writes that target itself: also the attachments dynamic
- * rendering maps to no output location (pvr_init_fs_blend). G4P_NOMASK0KEEP=1: off.
+ * rendering maps to no output location (pvr_init_fs_blend).
  */
 static bool apple_keep_masked_targets(nir_shader *nir, const nir_lower_blend_options *opts)
 {
@@ -4645,7 +4643,6 @@ static nir_def *apple_texbuf_fetch(nir_builder *b, nir_tex_instr *tex, int ci, n
  * fetched and the result replaced by (0, 0, 0, 1) (robustness texel replacement, the formats without alpha).
  * 2026-12-20: (0, 0, 0, 0) for a format with alpha and for a null descriptor, as robustness2 requires: the view says
  * which (a second size query, APPLE_TXSALPHA): robustness2 ...rgba32f...uniform_texel_buffer...null_descriptor.
- * G4P_TEXBUFALPHA1=1: always alpha 1 (old).
  * 2026-12-22: the view also says whether it is a 96-bit one (APPLE_TXS_RGB32): the A8 has no such texel, the state is
  * R32 with three texels an element (pvr_arch_image.c CreateBufferView) and the fetch becomes three.
  */
@@ -4682,11 +4679,11 @@ static bool apple_bound_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED vo
    nir_def_init(&q->instr, &q->def, 1, 32);
    nir_builder_instr_insert(b, &q->instr);
    nir_def *no_alpha = NULL, *rgb32 = NULL;
-   if ((tex->def.num_components == 4 && !g4p_opt(TEXBUFALPHA1)) || !g4p_opt(NORGB32BUF)) {
+   if (tex->def.num_components == 4 || !g4p_opt(NORGB32BUF)) {
       nir_tex_instr *qa = nir_instr_as_tex(nir_instr_clone(b->shader, &q->instr));
       qa->backend_flags |= APPLE_TXSALPHA;
       nir_builder_instr_insert(b, &qa->instr);
-      if (tex->def.num_components == 4 && !g4p_opt(TEXBUFALPHA1))
+      if (tex->def.num_components == 4)
          no_alpha = nir_ine_imm(b, &qa->def, 0);
       if (!g4p_opt(NORGB32BUF))
          rgb32 = nir_ieq_imm(b, &qa->def, APPLE_TXS_RGB32);
@@ -5159,7 +5156,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * refused); G4P_GATHERBORDERALL=1: every shader
        * 2026-12-27: up to 16 (KHR gpu_shader5.texture_gather_offset_color_clamp_to_*: six); past two they count as
        * emulations, so a program refused with them is compiled again without (pvr_arch_pipeline.c,
-       * pco_apple_extras_off). G4P_GATHERBORDER2=1: two (old).
+       * pco_apple_extras_off).
        */
       /*
        * 2026-12-10: textureGatherOffsets (explicit tg4 offsets, Vulkan ConstOffsets) split into four gathers first, so
@@ -5170,7 +5167,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_tg4_offsets = true });
       const unsigned gathers = apple_count_tg4_2d(nir);
       bool border_emul = gathers <= 2 || g4p_opt(GATHERBORDERALL) ||
-                         (gathers <= 16 && !(pco_apple_extras_off & PCO_APPLE_EXTRA_GATHER_BORDER) && !g4p_opt(GATHERBORDER2));
+                         (gathers <= 16 && !(pco_apple_extras_off & PCO_APPLE_EXTRA_GATHER_BORDER));
       if (border_emul && gathers > 2) {
          pco_apple_border_emitted++;
          pco_apple_extras_used |= PCO_APPLE_EXTRA_GATHER_BORDER;
@@ -5180,9 +5177,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       /*
        * 2026-12-26: the gathers of several channels at one place sample the same four texels: merged here, before each
        * sample gets its format fix-ups (KHR-GLES31 gpu_shader5.texture_gather_offset_color_*: 32 samples, refused for
-       * registers). G4P_NOTG4CSE=1: not merged (old).
+       * registers).
        */
-      if (several && !g4p_opt(NOTG4CSE)) {
+      if (several) {
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
@@ -5193,7 +5190,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       bool cube = false;
       NIR_PASS(cube, nir, nir_shader_instructions_pass, apple_lower_tg4_cube, nir_metadata_control_flow, NULL);
       /* the gathers of several channels at one place: the same four samples, as above */
-      if (cube && !g4p_opt(NOTG4CSE)) {
+      if (cube) {
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
@@ -5206,7 +5203,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     */
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txp = ~0u });
-   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE && !g4p_opt(NOCSNATIVE))
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_split_native_cs, nir_metadata_none, NULL);
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tex_cube, nir_metadata_control_flow, NULL);
@@ -5247,7 +5244,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_alpha_to_one, nir_metadata_control_flow, NULL);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
-      if (ctx->apple_usc && !internal && !g4p_opt(NOMASK0KEEP))
+      if (ctx->apple_usc && !internal)
          NIR_PASS(_, nir, apple_keep_masked_targets, &data->fs.blend_opts);
 
       nir_opt_peephole_select_options peep_opts = {
@@ -5264,7 +5261,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       /*
        * 2026-12-16: on by default for programs that read a multisampled input attachment (subpassLoad of the running
        * sample: renderpass formats.*.input.*.store.self_dep_*_ms read sample 0 for every sample); the global switch
-       * lost 7 GLES3.1 cases on 12-02. G4P_NOMSIAPS=1: not for those either.
+       * lost 7 GLES3.1 cases on 12-02.
        */
       /*
        * 2026-12-18: on by default for every such program (G4P_NOPERSAMPLE=1: only the input-attachment ones): with
@@ -5274,7 +5271,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       /* 2026-12-19: also an internal program that asks for it (pvr_usc.c: a multisampled render-pass load) */
       const bool apple_persample = (ctx->apple_usc && internal && data->fs.uses.apple_persample) ||
                                    (ctx->apple_usc && !internal &&
-                                    (!g4p_opt(NOPERSAMPLE) || (!g4p_opt(NOMSIAPS) && apple_ms_ia)) &&
+                                    (!g4p_opt(NOPERSAMPLE) || apple_ms_ia) &&
                                     (nir->info.fs.uses_sample_shading ||
                                      nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK) ||
                                      apple_ms_ia));
@@ -5391,7 +5388,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    pco_nir_opt(ctx, nir, data, true);
 
-   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT && !g4p_opt(FSOUTLATE))
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, apple_hoist_fs_outputs);
 
    if (pco_should_print_nir(nir)) {
@@ -5584,7 +5581,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
       NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
    /* apple-g4p (2026-12-21): counted compute loops exit on an equality (Apple's `1181 .. a1bd`) */
-   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE && !g4p_opt(NOEQBRK)) {
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE) {
       bool eqb = false;
       NIR_PASS(eqb, nir, apple_eqbrk);
       if (eqb)
@@ -5597,7 +5594,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
 
-   if (ctx->apple_usc && !g4p_opt(UNPCK))
+   if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_unpack, nir_metadata_control_flow, NULL);
    /* apple-g4p: again, for what the late passes made (umul_high from divisions by constants) */
    if (ctx->apple_usc)
@@ -5649,8 +5646,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
    }
 
-   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE && data->cs.apple_tgbar_kick &&
-       !g4p_opt(NOREMATADDR)) {
+   if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE && data->cs.apple_tgbar_kick) {
       bool remat = false;
       NIR_PASS(remat, nir, nir_shader_instructions_pass, apple_remat_iadd_instr, nir_metadata_control_flow, NULL);
       if (remat)

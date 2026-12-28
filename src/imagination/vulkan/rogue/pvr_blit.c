@@ -2165,7 +2165,7 @@ unsigned pvr_apple_f16_clear_color(VkFormat vkf, VkClearColorValue v, uint32_t o
 unsigned pvr_apple_loadop_clear_words(const struct pvr_load_op *load_op, uint32_t rt, VkClearColorValue v,
                                       uint32_t out[4])
 {
-   if (!pvr_apple_f16_outputs || g4p_opt(NOLOADCLRF16) || !load_op->clears_loads_state.mrt_setup ||
+   if (!pvr_apple_f16_outputs || !load_op->clears_loads_state.mrt_setup ||
        (load_op->is_hw_object && !load_op->clears_loads_state.rt_load_mask))
       return 0;
    const struct usc_mrt_resource *r = &load_op->clears_loads_state.mrt_setup->mrt_resources[rt];
@@ -2325,7 +2325,7 @@ static VkResult pvr_clear_color_attachment_static(
 
    /* apple-g4p (2026-12-26): the program stores the other targets back, each sample's own value (pvr_usc.c) */
    bool per_sample = false;
-   if (device->ws->features.apple_usc && !g4p_opt(NOCLEARKEEP)) {
+   if (device->ws->features.apple_usc) {
       const struct pvr_renderpass_hwsetup_render *hw_render =
          pvr_arch_pass_info_get_hw_render(&cmd_buffer->state.render_pass_info,
                                           cmd_buffer->state.current_sub_cmd->gfx.hw_render_idx);
@@ -3100,7 +3100,7 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
    bool any_color = false;
    for (uint32_t k = 0; k < attachmentCount; k++)
       any_color |= !!(pAttachments[k].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT);
-   if ((!ls || !ls->load_op_count) && (any_color || g4p_opt(NODSLOADOPCLEAR)))
+   if ((!ls || !ls->load_op_count) && any_color)
       return false;
    /*
     * 2026-12-02: depth / stencil aspects too (render-pass objects): with no depth / stencil attachment in the render
@@ -3452,20 +3452,20 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
       return;
    /*
     * apple-g4p (9.69): no layered rendering on the A8 yet (clears of layers > 0 hung the GPU under the CTS): layer 0
-    * only, other layers skipped with a warning. G4P_LAYERS=1 keeps them.
+    * only, other layers skipped with a warning.
     */
    VkClearRect apple_rects[16], apple_layers[16];
    /*
     * 2026-12-26: a clear of some layers of a framebuffer whose draws may go to every layer (one render per layer): the
     * rectangles are drawn in the stream, each in its layers' renders (struct pvr_apple_clear_patch), and the deferred
     * transfers of the layers past 0 are dropped then. A secondary does not know the framebuffer: any clear.
-    * (geometry.layered secondary_cmd_buffer*.) G4P_NOLAYERCLEARDROP=1: late transfers only (old).
+    * (geometry.layered secondary_cmd_buffer*.)
     */
    bool apple_partial = false;
    const struct pvr_render_pass_info *const rpi = &state->render_pass_info;
    const bool multiview = rpi->pass ? rpi->pass->multiview_enabled
                                     : rpi->dr_info && rpi->dr_info->hw_render.multiview_enabled;
-   if (cmd_buffer->device->ws->features.apple_usc && !multiview && !g4p_opt(LAYERS) && !g4p_opt(NOLAYERCLEARDROP) &&
+   if (cmd_buffer->device->ws->features.apple_usc && !multiview &&
        rectCount <= ARRAY_SIZE(apple_rects)) {
       const struct pvr_render_state *rstate = state->render_pass_info.rstate;
       for (uint32_t i = 0; i < rectCount; i++) {
@@ -3474,7 +3474,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
          apple_layers[i] = pRects[i];
       }
    }
-   if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(LAYERS)) {
+   if (cmd_buffer->device->ws->features.apple_usc) {
       /* 2026-11-30: a clear of layers past 0 goes by render split, every layer filled by transfer */
       bool layered = false;
       for (uint32_t i = 0; i < rectCount; i++)
@@ -3486,15 +3486,15 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
        * render (the A8 renders layer 0 only, so nothing draws them in between); layer 0 continues below
        * 2026-12-26: a render replayed for every layer does draw them: a clear of all layers is then dropped here and
        * left to layer 0's, which every replay runs (it wiped the layers past 0: renderpasses multisample_resolve
-       * layers_*), a clear of some to apple_partial's rectangles. G4P_NOLAYERCLEARDROP=1: kept (old).
+       * layers_*), a clear of some to apple_partial's rectangles.
        */
       /*
        * 2026-12-20: dynamic rendering too, when the split does not apply (a resumed render, a secondary buffer's
        * clear replayed in the primary): its layer clears were dropped (renderpasses dynamic_rendering random.seed0,
-       * a one-layer vkCmdClearAttachments of layer 1..3). G4P_NODRLAYERDEFER=1: dropped (old).
+       * a one-layer vkCmdClearAttachments of layer 1..3).
        */
       const bool dr = state->current_sub_cmd->is_dynamic_render && state->render_pass_info.dr_info &&
-                      state->render_pass_info.attachments && !g4p_opt(NODRLAYERDEFER);
+                      state->render_pass_info.attachments;
       if (layered && ((!state->current_sub_cmd->is_dynamic_render && state->render_pass_info.pass) || dr)) {
          const struct pvr_render_pass_info *pi = &state->render_pass_info;
          const struct pvr_render_subpass *sp = NULL;
@@ -3525,7 +3525,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                const uint32_t before_unbound = sub_cmd->unbound_deferred_clears.size;
                VkResult r = pvr_add_deferred_rta_clear(cmd_buffer, ca, &pRects[i], false);
                if (apple_partial || (!pRects[i].baseArrayLayer && pi->rstate &&
-                                     pRects[i].layerCount >= pi->rstate->layers && !g4p_opt(NOLAYERCLEARDROP))) {
+                                     pRects[i].layerCount >= pi->rstate->layers)) {
                   uint32_t k = 0;
                   list_for_each_entry (struct pvr_transfer_cmd, t, &cmd_buffer->deferred_clears, link)
                      if (k++ >= before)
@@ -3550,7 +3550,7 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
          apple_rects[i].layerCount = 1;
       }
       pRects = apple_rects;
-   } else if (cmd_buffer->device->ws->features.apple_usc && !g4p_opt(LAYERS)) {
+   } else if (cmd_buffer->device->ws->features.apple_usc) {
       uint32_t n = 0;
       bool dropped = false;
       for (uint32_t i = 0; i < rectCount; i++) {

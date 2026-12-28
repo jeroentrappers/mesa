@@ -373,12 +373,11 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
        * the slices after it): its load samples the volume at the slice (rt_2d_view_3d_mask); the layer's address
        * override made it a form the A8 encoder refuses (unnormalised, address override), so the load ran the
        * stand-in program and a partial render into the slice stored garbage around it (GLES3.1 copy_image
-       * ..._to_texture3d between formats). G4P_NOTW3DNATIVE=1: as before.
+       * ..._to_texture3d between formats).
        */
       if (dr_info->hw_render.view_mask == 1 &&
           rp_info->attachments[color_init->index]->vk.layer_count > 1 &&
-          !(device->ws->features.apple_usc && (load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(i)) &&
-            !g4p_opt(NOTW3DNATIVE))) {
+          !(device->ws->features.apple_usc && (load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(i)))) {
          load_op->clears_loads_state.rta_load_clear = true;
       }
 

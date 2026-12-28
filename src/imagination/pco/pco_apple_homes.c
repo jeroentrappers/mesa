@@ -133,7 +133,7 @@ static bool apple_iter_start(const pco_block *blk, const pco_cf_node *l, const p
    *pif = NULL;
    if (p == l)
       return blk->cf_node.flag == PCO_CF_NODE_FLAG_BODY;
-   if (gfx && !g4p_opt(HOMEIFNOT) && p && p->type == PCO_CF_NODE_TYPE_IF && blk->cf_node.flag == PCO_CF_NODE_FLAG_IF_THEN &&
+   if (gfx && p && p->type == PCO_CF_NODE_TYPE_IF && blk->cf_node.flag == PCO_CF_NODE_FLAG_IF_THEN &&
        p->parent == l && p->flag == PCO_CF_NODE_FLAG_BODY) {
       *pif = p;
       return true;

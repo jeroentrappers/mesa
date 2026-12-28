@@ -505,9 +505,9 @@ static bool apple_dst_after_srcs(const pco_instr *instr)
    /*
     * 2026-12-24: FMAD too (pco_apple.c enc_float_alu: one fused instruction, or the product in a scratch register and
     * an add): three spilled sources and a spilled result found no fourth register, and the shader was refused (GLES31
-    * separate_shader.random.64, fragment). G4P_NOFMADREUSE=1: as before.
+    * separate_shader.random.64, fragment).
     */
-   if (instr->op == PCO_OP_FMAD && !g4p_opt(NOFMADREUSE))
+   if (instr->op == PCO_OP_FMAD)
       return true;
    /*
     * A select group (pco_apple.c enc_movc_group) reads its values into its own scratch and writes the destination
@@ -515,9 +515,9 @@ static bool apple_dst_after_srcs(const pco_instr *instr)
     * select's definition may take a source's reload register. 2026-12-09, default: without it soft-fp64's three-way
     * selects (a spilled condition, two spilled values and a spilled result) found no fourth reload register, and
     * spill_home handed r0 out twice: the condition overwrote a value (float_controls fp64 rounding_rte_sub: the sign
-    * came out 0xffffffff, phone and emulator alike). G4P_NOSELREUSE=1: as before.
+    * came out 0xffffffff, phone and emulator alike).
     */
-   return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) && !g4p_opt(NOSELREUSE) &&
+   return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) &&
           instr->parent_func->parent_shader->stage != MESA_SHADER_FRAGMENT;
 }
 
@@ -644,12 +644,11 @@ static void apple_reload_overflow(pco_func *func, unsigned spill_index, const pc
  * (no memory homes; more than PCO_APPLE_MAX_HOMES live is refused), whatever index they have before compaction. Soft-fp64's
  * fragment selects (a spilled condition, two spilled values and a spilled result, where the fragment pair form writes
  * the destination first so the result cannot share a source's reload register) were refused for want of a fourth.
- * G4P_NOSELHOME=1: refused as before.
  */
 static bool apple_sel_reads_home(const pco_func *func, const pco_instr *instr)
 {
    return (instr->op == PCO_OP_BCSEL || instr->op == PCO_OP_CSEL) &&
-          func->parent_shader->stage != MESA_SHADER_COMPUTE && !g4p_opt(NOSELHOME);
+          func->parent_shader->stage != MESA_SHADER_COMPUTE;
 }
 
 /*
@@ -895,7 +894,7 @@ static bool apple_iter_start(const pco_block *blk, const pco_cf_node *l, const p
    *pif = NULL;
    if (p == l)
       return blk->cf_node.flag == PCO_CF_NODE_FLAG_BODY;
-   if (gfx && !g4p_opt(HOMEIFNOT) && p && p->type == PCO_CF_NODE_TYPE_IF && blk->cf_node.flag == PCO_CF_NODE_FLAG_IF_THEN &&
+   if (gfx && p && p->type == PCO_CF_NODE_TYPE_IF && blk->cf_node.flag == PCO_CF_NODE_FLAG_IF_THEN &&
        p->parent == l && p->flag == PCO_CF_NODE_FLAG_BODY) {
       *pif = p;
       return true;
@@ -1137,7 +1136,7 @@ static unsigned apple_live_homes_peak(pco_func *func)
 static unsigned apple_compact_homes(pco_func *func, unsigned nidx)
 {
    const unsigned gap = 2;
-   if (nidx > PCO_APPLE_HOME_INDICES) /* G4P_NOHOMECAP=1: references past the table are not followed */
+   if (nidx > PCO_APPLE_HOME_INDICES) /* references past the table are not followed */
       return nidx;
    unsigned *first = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 3);
    if (!first)
@@ -1208,10 +1207,9 @@ static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_grap
     * live homes (refused by the encoder), and one took 118 s instead of 14 s to be refused (613 rounds, 1912 homes).
     * 2026-12-20: the default, with the loop-local home rules (apple_home_ranges_in_loops) and the bounds below:
     * robustness2 ...sampled_image...null_descriptor...cube_array.frag encodes and passes on the A8.
-    * G4P_NOVREGSPILLGFX=1: off.
     */
    if (!apple_homes(func, ctx) || !apple_cs_spills(failed) ||
-       (func->parent_shader->stage != MESA_SHADER_COMPUTE && (!failed || g4p_opt(NOVREGSPILLGFX))) ||
+       (func->parent_shader->stage != MESA_SHADER_COMPUTE && !failed) ||
        !num_vregs)
       return false;
    /*
@@ -1223,7 +1221,7 @@ static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_grap
       const char *mx = g4p_opt(VREGSPILLGFXMAX);
       if (ctx->spill_rounds >= (mx ? (unsigned)atoi(mx) : 160u))
          return false;
-      if (ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !g4p_opt(NOLIVEHOMECAP) &&
+      if (ctx->spilled_temps > PCO_APPLE_MAX_HOMES &&
           apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES)
          return false;
    }
@@ -2420,14 +2418,14 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       /*
        * 2026-12-08: the home index table full: compact it first (apple_compact_homes), and refuse below only if
        * that frees less than a quarter of it. 64 indices early: a round adds up to 32 scalar homes or a 16-wide vector.
-       * G4P_NOHOMECOMPACT=1: refuse at once. G4P_HOMECOMPACT_AT=n (test): compact from n indices on, every round
+       * G4P_HOMECOMPACT_AT=n (test): compact from n indices on, every round
        * (tools: the same programs emulated with and without it).
        * 2026-12-27: before every kind of spill: the vector and vreg ones returned ahead of it and went on past the
        * table (2778 indices: the next compaction wrote behind its arrays).
        */
       const unsigned compact_at = g4p_opt(HOMECOMPACT_AT) ? (unsigned)atoi(g4p_opt(HOMECOMPACT_AT)) : 0;
       if (apple_homes(func, ctx) &&
-          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at)) && !g4p_opt(NOHOMECOMPACT)) {
+          (ctx->spilled_temps + 64 >= PCO_APPLE_HOME_INDICES || (compact_at && ctx->spilled_temps >= compact_at))) {
          const unsigned before = ctx->spilled_temps;
          const unsigned after = apple_compact_homes(func, before);
          if (g4p_opt(RADBG))
@@ -2439,11 +2437,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * 2026-12-08: past the home index table every further home is refused by the encoder (legalised through idx0,
        * "mbyp form"), so allocation stops there instead of spilling on: robustness2 ...unroll...null_descriptor...comp
        * spilled 5997 values in 28 minutes and was refused at the end (a timeout in the shim runs).
-       * G4P_NOHOMECAP=1: spill on.
        */
       const bool apple_homes_full = apple_homes(func, ctx) &&
-                                    ctx->spilled_temps >= PCO_APPLE_HOME_INDICES &&
-                                    !g4p_opt(NOHOMECAP);
+                                    ctx->spilled_temps >= PCO_APPLE_HOME_INDICES;
       if (apple_homes_full) {
          mesa_loge("pco/apple: register allocation gave up after %u spill rounds (%u spilled)", ctx->spill_rounds,
                    ctx->spilled_temps);
@@ -2625,36 +2621,35 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * 2026-12-08: vertex / fragment programs have no memory homes, so more than 96 homes live at once is refused
        * by the encoder ("home reuse failed"), and further spills only add homes: stop at the first round that gets
        * there (robustness2 ...unroll...sampled_image...frag: 159 rounds, 1911 homes, 78 s before the refusal).
-       * G4P_NOLIVEHOMECAP=1: spill on.
        * 2026-12-27: not in the last compile (vectors first) for 300 rounds: the encoder's reuse of homes takes programs
        * this count does not (a home is live here from its first instruction to its last).
        */
       const bool apple_live_full = apple_homes(func, ctx) &&
                                    func->parent_shader->stage != MESA_SHADER_COMPUTE &&
-                                   ctx->spilled_temps > PCO_APPLE_MAX_HOMES && !g4p_opt(NOLIVEHOMECAP) &&
+                                   ctx->spilled_temps > PCO_APPLE_MAX_HOMES &&
                                    !(pco_apple_vec_first && ctx->spill_rounds < 300) &&
                                    apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES;
       /*
        * 2026-12-23: a bank-1 compute program with more homes live at once than bank 3 holds is refused by the encoder
        * (b3homes) after the whole allocation, then compiled again for bank 3: stop here, further spills only add
        * homes (GLES3.1 opaque_type_indexing tessellation samplercubeshadow: 572 rounds, then 612 for bank 3).
-       * Checked every 8 rounds. G4P_NOB1HOMECAP=1: allocate to the end.
+       * Checked every 8 rounds.
        */
       const bool apple_b1_full = apple_homes(func, ctx) && func->parent_shader->stage == MESA_SHADER_COMPUTE &&
                                  g4p_csbank1() && g4p_csb3homes() && !pco_apple_no_b1 &&
                                  ctx->spilled_temps > PCO_APPLE_B3HOMES_MAX && !(ctx->spill_rounds % 8) &&
-                                 !g4p_opt(NOB1HOMECAP) && apple_live_homes_peak(func) > PCO_APPLE_B3HOMES_MAX;
+                                 apple_live_homes_peak(func) > PCO_APPLE_B3HOMES_MAX;
       /*
        * 2026-12-27: a compute program with the 3-D group ID that ends with homes in memory is refused by the encoder and
        * compiled again with the linear grid (apple_wg3d_refused), after the whole allocation (precision_double
        * normalize.compute.vec3: 475 rounds, then 476). One that spills this long with this many homes live is
        * expected to: compiled again now. A wrong guess costs the 3-D grid, no more; small
-       * programs (opaque_type_indexing samplercubeshadow: 78 rounds, 0.3 s, fits) have nothing to save. G4P_NOWG3DGUESS=1: off.
+       * programs (opaque_type_indexing samplercubeshadow: 78 rounds, 0.3 s, fits) have nothing to save.
        */
       const bool apple_wg3d_full = apple_homes(func, ctx) && func->parent_shader->stage == MESA_SHADER_COMPUTE &&
                                    func->parent_shader->data.cs.apple_wg3d && pco_apple_wg3d_retry &&
                                    !(g4p_csbank1() && !pco_apple_no_b1) && ctx->spill_rounds >= 64 && num_ssas > 10000 &&
-                                   !(ctx->spill_rounds % 16) && !g4p_opt(NOWG3DGUESS) &&
+                                   !(ctx->spill_rounds % 16) &&
                                    apple_live_homes_peak(func) >= 50;
       if (apple_wg3d_full)
          func->parent_shader->data.common.apple_wg3d_refused = true;

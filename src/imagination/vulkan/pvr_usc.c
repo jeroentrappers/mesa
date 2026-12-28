@@ -1328,14 +1328,14 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
 /*
  * apple-g4p (2026-12-23): the output registers of a subpass's targets its load program does not write. It is drawn
  * over live pixels and the A8's emit sends every register, so these are kept (read and written back): the load of a
- * render pass's depth copy left the fragment's position in the colour target. G4P_NOLOADKEEP=1: not kept (old).
+ * render pass's depth copy left the fragment's position in the colour target.
  */
 static uint32_t apple_loadop_keep(const struct pvr_load_op *load_op)
 {
    const struct usc_mrt_setup *setup = load_op->clears_loads_state.mrt_setup;
    const uint32_t written = load_op->clears_loads_state.rt_clear_mask | load_op->clears_loads_state.rt_load_mask;
    uint32_t keep = 0;
-   if (!pvr_apple_f16_outputs || load_op->is_hw_object || !setup || g4p_opt(NOLOADKEEP))
+   if (!pvr_apple_f16_outputs || load_op->is_hw_object || !setup)
       return 0;
    for (uint32_t i = 0; i < setup->num_render_targets && i < 32; i++) {
       const struct usc_mrt_resource *r = &setup->mrt_resources[i];
@@ -1716,9 +1716,9 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
              * 2026-12-18: on the A8 the three-coordinate sample is the native form (pco_nir_tex.c apple_cube): without
              * it the encoder emitted the 2D form, which read the 3D-twiddled volume at (x, y) only: a partial render
              * into a slice reloaded garbage around it (GLES3.1 copy_image ..._to_texture3d between formats, Zink's
-             * copy by rendering; tools/gl/g4pgl3drt). G4P_NOTW3DNATIVE=1: as before.
+             * copy by rendering; tools/gl/g4pgl3drt).
              */
-            if (pvr_apple_f16_outputs && !g4p_opt(NOTW3DNATIVE))
+            if (pvr_apple_f16_outputs)
                params.apple_native = true;
          }
 
@@ -1745,14 +1745,13 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
              * 2026-12-18: RG16UI / RG16I and RGB10A2UI are sampled as their raw 32-bit word (pvr_arch_tex_state.c
              * kinds 5..7): split into the channels here. As channel 0 alone, a load kept red only (green 0: GLES3
              * draw_buffers_indexed random.max_implementation_draw_buffers.12, a masked RG16UI target after a load).
-             * G4P_NORAWLOAD=1: as before.
              */
             const bool raw_rg16 = lf == VK_FORMAT_R16G16_UINT || lf == VK_FORMAT_R16G16_SINT;
             /*
              * 2026-12-23: 4x targets too, since their loads run this program per sample (12-19 above): without the
              * conversion a loaded integer 1 was stored as 0 (renderpasses *.self_dep_*_ms, 8 / 16-bit and 10-bit)
              */
-            if (pvr_apple_f16_outputs && (!msaa || !g4p_opt(NOMSLOAD)) && !g4p_opt(NORAWLOAD) &&
+            if (pvr_apple_f16_outputs && (!msaa || !g4p_opt(NOMSLOAD)) &&
                 (raw_rg16 || lf == VK_FORMAT_A2B10G10R10_UINT_PACK32)) {
                nir_def *w = nir_channel(&b, &smp->def, 0);
                static const unsigned rg16[2] = { 16, 16 }, rgb10a2[4] = { 10, 10, 10, 2 };
@@ -1860,7 +1859,7 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
    /* apple-g4p (2026-12-20): output registers up to 8 (rogue/pvr_clear.c) */
    assert(props->dword_count + props->offset <= 8);
 
-   if (props->uses_tile_buffer && pvr_apple_f16_outputs && !g4p_opt(NOTBCLEAR)) {
+   if (props->uses_tile_buffer && pvr_apple_f16_outputs) {
       /*
        * apple-g4p (2026-12-27): tile buffers are plain memory on the A8, written as a draw's program writes them
        * (pco_trans_nir.c). The tiled store below was refused: its stand-in cleared nothing and emitted two registers
@@ -1946,9 +1945,9 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
        * apple-g4p (2026-12-26): the pixel emit stores registers 0 .. n - 1 (n: 1, 2, 4..8, pco_apple.c), so a clear of
        * a target that does not start at register 0 also stored what the program left in the others: of four targets
        * cleared one after the other only the last came out right (renderpasses multisample_resolve *.samples_4: the
-       * samples the mask drops showed it). Their tile values are read and stored back. G4P_NOCLEARKEEP=1: off.
+       * samples the mask drops showed it). Their tile values are read and stored back.
        */
-      if (pvr_apple_f16_outputs && !g4p_opt(NOCLEARKEEP)) {
+      if (pvr_apple_f16_outputs) {
          const unsigned end = props->offset + props->dword_count;
          const unsigned emit = end == 3 ? 4 : end;
          for (unsigned r = 0; r < emit; r++) {

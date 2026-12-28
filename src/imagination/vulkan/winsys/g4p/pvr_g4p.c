@@ -1475,9 +1475,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    const uint32_t mesa_poc = pixel_output_ctrl;
    /*
     * 2026-12-20: the render's outputs pass register 3 (Mesa's USC_PIXEL_OUTPUT_CTRL width 8REGISTERS = 2, from every
-    * colour output of the render, stored or not). G4P_NOPOC8=1: ignored (old).
+    * colour output of the render, stored or not).
     */
-   const bool mesa_poc8 = (pixel_output_ctrl & 3) == 2 && !g4p_opt(NOPOC8);
+   const bool mesa_poc8 = (pixel_output_ctrl & 3) == 2;
    bgobjdepth = rd32(&c);
    bgobjvals = rd32(&c);
    const uint32_t isp_aa = rd32(&c); /* ISP_AA: mode = log2(samples) */
@@ -1790,9 +1790,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       /*
        * 2026-12-27: one stored target of a render with more outputs (the others not stored) too, when its registers do
        * not start at 0 or the render's pass register 3: the one-target form stored and loaded register 0
-       * (suballocation.attachment_allocation.shrink.12, 13, 53, 55, 56). G4P_NOMRT1=1: the one-target form (old).
+       * (suballocation.attachment_allocation.shrink.12, 13, 53, 55, 56).
        */
-      const bool mrt1 = !nextra && (pbe_flags & 0x80) && ((pbe_flags & 0x64) || mesa_poc8 || pbe_packed) && !g4p_opt(NOMRT1);
+      const bool mrt1 = !nextra && (pbe_flags & 0x80) && ((pbe_flags & 0x64) || mesa_poc8 || pbe_packed);
       bool mrtn = nextra || mrt1;
       unsigned mt_regs = 0;
       for (unsigned k = 0; mrtn && k < nt; k++) {
@@ -1991,7 +1991,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
           * load constants' image meta word 2 (PCO_IMAGE_META_Z_SLICE, after the 4 state dwords) is the slice's
           * normalised z then, 0 for every other load (pvr_arch_cmd_buffer.c pvr_setup_texture_state_words).
           */
-         if (col && !zero_bg && !g4p_opt(NOTW3DSLICE) && col[4 + 2])
+         if (col && !zero_bg && col[4 + 2])
             mesa_load_fmt = true;
          /*
           * 2026-12-19: a 4x target: Mesa's program, per sample (pvr_usc.c: it fetches the running sample; below: the
@@ -2336,7 +2336,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * 2026-12-11: not for a packed target 0 (pack8: the shader's raw word, its bytes already in the format's memory
        * order; swapped again, output_location array b8g8r8a8 came out red for blue)
        */
-      const bool bgra = (pbe_flags & 1) && !(mrtn && t0_packed && !g4p_opt(PACK8SWAP));
+      const bool bgra = (pbe_flags & 1) && !(mrtn && t0_packed);
       /*
        * 9.67: the 3D PBE slot word is the channel selectors (3 bits each from bit 20: R G B A, 4 = one, 5 = zero);
        * the pack follows the number of output registers emitted (fmt_regs: 1 for R / RG targets, iOS clearfmt-r8 /
@@ -2345,9 +2345,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       /*
        * 2026-12-11: a packed 32-bit target 0 (pack8) stores the shader's raw word: all four bytes (B10G11R11's RGB1
        * selectors made its top byte the integer one, output_location array b10g11r11 vec3). Smaller packed targets
-       * keep their format's selectors. G4P_PACK8SLOT=1: the format's for every packed target.
+       * keep their format's selectors.
        */
-      const bool t0_rgba = mrtn && t0_packed && vk_format_get_blocksize(fmt0) == 4 && !g4p_opt(PACK8SLOT);
+      const bool t0_rgba = mrtn && t0_packed && vk_format_get_blocksize(fmt0) == 4;
       uint32_t slot = tf0.slot && !t0_rgba ? tf0.slot : bgra ? G4P_SLOT_BGRA : G4P_SLOT_RGBA;
       if (g4p_opt(SLOTWORD))
          slot = (uint32_t)strtoul(g4p_opt(SLOTWORD), NULL, 16);

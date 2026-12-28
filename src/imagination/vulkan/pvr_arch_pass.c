@@ -645,7 +645,7 @@ pvr_apple_split_setup(struct pvr_device *device,
                       uint32_t hw_render_idx,
                       const struct pvr_per_view_attachment_first_use_info *first_use_info)
 {
-   if (!device->ws->features.apple_usc || g4p_opt(NOPASSSPLIT) || hw_render->subpass_count != 1 ||
+   if (!device->ws->features.apple_usc || hw_render->subpass_count != 1 ||
        pass->multiview_enabled || hw_render->tile_buffers_count ||
        hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED || hw_render->depth_resolve_mode ||
        hw_render->stencil_resolve_mode)
