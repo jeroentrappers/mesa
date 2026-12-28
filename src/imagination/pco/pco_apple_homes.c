@@ -367,8 +367,7 @@ bool apple_map_homes(struct apple_enc *e,
          }
       }
    }
-   if (!g4p_opt(HOMELOOPWIDE))
-      apple_homes_in_loops(shader, first, last);
+   apple_homes_in_loops(shader, first, last);
    /* linear scan in order of first use */
    unsigned busy_until[PCO_APPLE_MAX_HOMES], owner[PCO_APPLE_MAX_HOMES];
    bool used[PCO_APPLE_MAX_HOMES] = { false };

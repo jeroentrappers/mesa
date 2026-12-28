@@ -50,12 +50,12 @@ static inline bool pvr_apple_wide_pipe(enum pipe_format f)
 /*
  * apple-g4p (2026-12-23): 1- and 2-byte texels (R8, RG8, R16) as storage images in their packed layout: a load picks the
  * texel out of its 32-bit word, a store clears its bits with an atomic and, then sets them with an atomic or (the
- * neighbours' texels in the word stay whole). G4P_NONARROWIMG=1: not offered.
+ * neighbours' texels in the word stay whole).
  */
 static inline bool pvr_apple_narrow_pipe(enum pipe_format f)
 {
    const struct util_format_description *d = f == PIPE_FORMAT_NONE ? NULL : util_format_description(f);
-   if (!d || g4p_opt(NONARROWIMG) || d->layout != UTIL_FORMAT_LAYOUT_PLAIN || d->is_mixed ||
+   if (!d || d->layout != UTIL_FORMAT_LAYOUT_PLAIN || d->is_mixed ||
        d->colorspace != UTIL_FORMAT_COLORSPACE_RGB || (d->block.bits != 8 && d->block.bits != 16))
       return false;
    for (unsigned c = 0; c < d->nr_channels; c++)

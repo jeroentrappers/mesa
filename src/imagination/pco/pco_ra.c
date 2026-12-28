@@ -246,10 +246,9 @@ static bool preproc_vecs(pco_func *func)
             /*
              * 2026-12-24: the live ranges compare indices: a copy numbered past the end started its vector's range at
              * the vec, where the vec's other sources end, so the vector took one of their registers and the copy
-             * overwrote it (GLES3.1 draw_indirect.compute_interop.*.drawarrays_compute_data). G4P_NOVECREINDEX=1: old.
+             * overwrote it (GLES3.1 draw_indirect.compute_interop.*.drawarrays_compute_data).
              */
-            if (!g4p_opt(NOVECREINDEX))
-               needs_reindex = true;
+            needs_reindex = true;
          } else {
             assert(use->instr->op == PCO_OP_VEC && producer->op == PCO_OP_VEC);
 
@@ -869,7 +868,7 @@ static unsigned apple_ref_home(pco_ref ref)
  * inside L and none after it. Such a home lives from that write to its last reference (to the end of any loop
  * inside L that references it), not over the whole outermost loop: graphicsfuzz cov-loop-struct-array-field-set-
  * value-self-dependency's in-iteration temporaries counted as live across both loops, "more than 96 homes live"
- * (167 with the cap off). Shared rule with the encoder (pco_apple_homes.c). G4P_HOMELOOPWIDE=1: off.
+ * (167 with the cap off). Shared rule with the encoder (pco_apple_homes.c).
  */
 struct apple_hl {
    const pco_cf_node *loop;
@@ -1088,8 +1087,7 @@ static unsigned apple_home_ranges(pco_func *func, unsigned *first, unsigned *las
          n++;
       }
    }
-   if (!g4p_opt(HOMELOOPWIDE))
-      apple_home_ranges_in_loops(func, first, last);
+   apple_home_ranges_in_loops(func, first, last);
    return total;
 }
 
@@ -1355,12 +1353,10 @@ static pco_ref vspill_src_home(pco_builder *b, pco_ra_ctx *ctx, pco_func *func, 
  * apple-g4p (2026-12-27): vecs nothing reads any more, left where vspill_src_home rebuilt a nested one next to its use:
  * their sources still counted as sharing their registers (overrides), so those were never spilled and stayed live up
  * to the dead vec (KHR gpu_shader5.texture_gather_offset_color_*: nine dead vec4, 36 values pinned, "nothing left to
- * spill"). A vec of such a vec dies with it. G4P_KEEPDEADVEC=1: old.
+ * spill"). A vec of such a vec dies with it.
  */
 static void vspill_delete_dead_vecs(pco_func *func, pco_ra_ctx *ctx)
 {
-   if (g4p_opt(KEEPDEADVEC))
-      return;
    bool *used = malloc(func->next_ssa * sizeof(*used));
    bool progress = used != NULL;
    while (progress) {
@@ -2549,9 +2545,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             /*
              * 2026-12-07: the encoder's retry (pco_apple_temp_cut) lowers the ceiling as well: growth took every retry
              * back to the same allocation (Vulkan fragment programs refused "fragment control-flow scratch": the
-             * scratch start past r30 at 22 temporaries on each compile). G4P_NOGROWCUT=1: 26 on retries too.
+             * scratch start past r30 at 22 temporaries on each compile).
              */
-            : 26 - (g4p_opt(NOGROWCUT) ? 0u : MIN2(pco_apple_temp_cut, 8u));
+            : 26 - MIN2(pco_apple_temp_cut, 8u);
       if (spill_index == ~0 && apple_homes(func, ctx) &&
           (ctx->vspill_done || ctx->allocable_temps >= apple_grow_max) && !g4p_opt(NOVECSPILL) &&
           /* vertex / fragment only (verified there); G4P_VECSPILL_CS=1 or pco_apple_vecspill_cs: compute too */

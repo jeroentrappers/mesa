@@ -4018,7 +4018,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
        * 2026-12-27: the descriptor PDS program takes PVR_APPLE_PDS_MAX_DMAS DMAs, not 64. Where that is short, two
        * states eight dwords apart in a set come with one DMA of twelve, the four between them in a slot of their own
        * (descriptorset_random.sets4.noarray *.outimgtexlow: 22 and 23 images, 43 and 45 DMAs, device lost). The
-       * number is an estimate from above, the uniform buffers' copies are only known later. G4P_NOIMGJOIN=1: off.
+       * number is an estimate from above, the uniform buffers' copies are only known later.
        */
       unsigned dmas = data->common.apple_smp_count + data->common.apple_img_count + 5;
       for (unsigned ds = 0; ds < layout->set_count; ds++) {
@@ -4031,7 +4031,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                 sl->bindings[b].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
                dmas += sl->bindings[b].descriptor_count;
       }
-      unsigned join = dmas > PVR_APPLE_PDS_MAX_DMAS && !g4p_opt(NOIMGJOIN) ? dmas - PVR_APPLE_PDS_MAX_DMAS : 0;
+      unsigned join = dmas > PVR_APPLE_PDS_MAX_DMAS ? dmas - PVR_APPLE_PDS_MAX_DMAS : 0;
       join = MIN2(join, slot + data->common.apple_img_count < 32 ? 32 - slot - data->common.apple_img_count : 0);
       unsigned first = 0; /* the state whose DMA the last one came with */
       for (unsigned u = 0; u < data->common.apple_img_count; u++) {
@@ -4153,9 +4153,7 @@ static void pvr_early_init_shader_data(pco_data *data,
             robust |= b[i] == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT
                          ? dflt
                          : b[i] != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
-         data->common.robust_buffer_access = robust && !g4p_opt(NOPIPEROBUST);
-         if (g4p_opt(NOPIPEROBUST))	/* the old behaviour: the device feature decides */
-            data->common.robust_buffer_access = dflt;
+         data->common.robust_buffer_access = robust;
          if (rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT)
             data->common.robust_image_access = rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
       }

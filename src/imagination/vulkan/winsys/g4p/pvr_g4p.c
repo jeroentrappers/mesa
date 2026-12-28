@@ -1633,13 +1633,12 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(ta, 0x3c8, 0x22000);
    w64(ta, 0x44c, scr + SCR_38);
    /*
-    * the +0x038 area's span (above); never below the 0x8000 every render had before (G4P_SPAN8000=1: always
-    * 0x8000, the old value)
+    * the +0x038 area's span (above); never below the 0x8000 every render had before
     */
    {
       const uint32_t span = 8 * (g4p_tile_morton(tx - 1, ty - 1) + 1);
       assert(span <= SCR_38_SIZE);
-      w32(ta, 0x454, g4p_opt(SPAN8000) ? 0x8000 : MAX2(0x8000u, ALIGN_POT(span, 0x1000)));
+      w32(ta, 0x454, MAX2(0x8000u, ALIGN_POT(span, 0x1000)));
    }
    w32(ta, 0x460, 0xc0);
    w64(ta, 0x470, scr + SCR_50);
@@ -1898,10 +1897,8 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
           * 2026-12-18: bits 8..9 are the target's index (tools/gl/g4pglmrt, every value of the field for the last
           * target of ten layouts: only k stored right in each; the 0x100 below was k for the usual second target). A
           * wrong one stores the first register or 16 bits only (r32ui r32ui rgba32ui: 3001 0 0 1.0), or nothing.
-          * G4P_PBW100OLD=1: 0x100 for two-register targets, as before.
           */
-         pb[20 + 4 * k] = mt[k].word | mt[k].reg << 4 |
-                          (g4p_opt(PBW100OLD) ? (mt[k].regs == 2 ? 0x100 : 0) : k << 8);
+         pb[20 + 4 * k] = mt[k].word | mt[k].reg << 4 | k << 8;
          /* G4P_PBX1=bits, G4P_PBXK=k (probe, 2026-12-18): bits XOR-ed into target k's (1) format word */
          if (g4p_opt(PBX1) && k == (g4p_opt(PBXK) ? (unsigned)atoi(g4p_opt(PBXK)) : 1))
             pb[20 + 4 * k] ^= (uint32_t)strtoul(g4p_opt(PBX1), NULL, 0);
@@ -2249,23 +2246,23 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
                 * size each (pvr_arch_cmd_buffer.c, pvr_get_hw_clear_color): RG32 2, RGBA32 4, RGBA8 1. Read as one
                 * word per target, every target after a wide one got the wrong words (g4pglmrt MRT_CLEAR=1 rgba8ui
                 * rg16ui rg32ui rg32i, GLES3 draw_buffers_indexed). A target with as many words as output registers
-                * takes them as they are (32-bit channels, 16-bit pairs). G4P_MRTCLEAR1=1: one word each, as before.
+                * takes them as they are (32-bit channels, 16-bit pairs).
                 */
                unsigned cw = 0;
                for (unsigned k = 0; k < nt; k++) {
                   const unsigned words =
-                     g4p_opt(MRTCLEAR1) ? 1 : MAX2(1, DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(mt[k].fmt), 4));
+                     MAX2(1, DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(mt[k].fmt), 4));
                   const uint32_t v = col[cw];
                   const uint16_t o = (uint16_t)(0x0100 | 2 * mt[k].reg);
                   const unsigned first = cw;
                   cw += words;
                   uint32_t rv[4];
-                  const unsigned nr = g4p_opt(MRTCLEAR1) ? 0 : g4p_mrt_clear_regs(&mt[k], &col[first], words, rv);
+                  const unsigned nr = g4p_mrt_clear_regs(&mt[k], &col[first], words, rv);
                   for (unsigned r = 0; r < nr; r++)
                      n += g4p_mov_imm(prog + n, (uint16_t)(o + 2 * r), rv[r]);
                   if (nr)
                      continue;
-                  /* formats g4p_mrt_clear_regs() does not take (and G4P_MRTCLEAR1): the 9.69 forms */
+                  /* formats g4p_mrt_clear_regs() does not take: the 9.69 forms */
                   if (words > 1 && words == mt[k].regs) {
                      for (unsigned r = 0; r < words; r++)
                         n += g4p_mov_imm(prog + n, (uint16_t)(o + 2 * r), col[first + r]);
@@ -2360,9 +2357,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * 2026-12-20: the selector words replace REG_WORD0's low half, which holds the render area's min x clip (bits
        * 6..19, Mesa's pvr_pbe_pack_state): it was dropped, so a render area at x > 0 stored its rows from x = 0 (the
        * pixels left of it with the tile's clear / don't-care contents: renderpasses ...attachment.1.0 / 1.75, render
-       * area (3, 17)). Kept now. G4P_NOMINCLIPX=1: dropped (old).
+       * area (3, 17)). Kept now.
        */
-      const uint32_t mcx_mask = g4p_opt(NOMINCLIPX) ? 0 : 0x3fffu << 6;
+      const uint32_t mcx_mask = 0x3fffu << 6;
       for (unsigned sl = 0; sl < 3; sl++) {
          static const unsigned slots[3] = { 0x118, 0x4c0, 0x540 };
          w32(td, slots[sl], (!rgba8 ? 0x96800000 : slot) | ((uint32_t)pbe[0][0] & mcx_mask));
@@ -2382,9 +2379,9 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
        * 2026-12-23: a tile holds every output register of the render, stored or not (Mesa's width, code 1 = four): a
        * render pass that keeps a copy of the depth beside one RG32 target emits four, and with the target's two each
        * pixel's third and fourth ran into its neighbour's colour (Vulkan rasterization_order_attachment_access
-       * depth / stencil multi_draw_barriers). G4P_NOTILEREGS=1: the stored targets' only (old).
+       * depth / stencil multi_draw_barriers).
        */
-      const unsigned tile_regs = (mesa_poc & 3) == 1 && fmt_regs <= 2 && !g4p_opt(NOTILEREGS) ? 4 : fmt_regs;
+      const unsigned tile_regs = (mesa_poc & 3) == 1 && fmt_regs <= 2 ? 4 : fmt_regs;
       pixel_output_ctrl = rgba8 ? tile_regs : 2;
       /*
        * 2026-12-18: over four output registers as iOS (cap1218 d18-mrt-mix4-*, 6 / 7 registers): +0x6a0 = 8 (4 below),
@@ -3340,10 +3337,9 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
    /*
     * 2026-11-30: no render target arrays on the A8 (layer 0 only): GX6250's gs_rta_support sent multi-layer clears
     * through the layered geometry clear (TA did not finish: CTS image_clearing multiple_layers / cube_layers hung).
-    * Without it Mesa's non-RTA paths apply (deferred transfer clears of the other layers). G4P_RTA=1: keep it.
+    * Without it Mesa's non-RTA paths apply (deferred transfer clears of the other layers).
     */
-   if (!g4p_opt(RTA))
-      g->dev_info.features.has_gs_rta_support = false;
+   g->dev_info.features.has_gs_rta_support = false;
    /*
     * 2026-12-09: the A8's float ALUs round to nearest even, not toward zero as GX6250's (no RNE feature) would say:
     * on the phone every fp32 RTZ float_controls / opfma case where the two modes differ (add, sub, mul, fma, dot,

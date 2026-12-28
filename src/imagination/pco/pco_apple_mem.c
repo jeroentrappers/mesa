@@ -388,10 +388,8 @@ bool apple_enc_tgbarrier(struct apple_enc *e)
       apple_enc_alu2(e, REG(px), e->cs_lid, e->cs_lid, ALU_OR);
       /* cs-v4: the shader's t[] starts after the reserved words
        * (pco_nir_sync.c) */
-      if (!g4p_opt(TGBARNORESV)) {
-         apple_enc_mov_imm(e, REG(py), form == 2 ? 4 : 2);
-         apple_enc_alu2(e, REG(px), px, py, ALU_IADD);
-      }
+      apple_enc_mov_imm(e, REG(py), form == 2 ? 4 : 2);
+      apple_enc_alu2(e, REG(px), px, py, ALU_IADD);
       for (unsigned k = 0; k < apple_shm_doublings(); k++)
          apple_enc_alu2(e, REG(px), px, px, ALU_IADD);
       EMIT(e,

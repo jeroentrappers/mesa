@@ -272,11 +272,10 @@ bool apple_enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
     * in r0 (probed on the phone at 4x: r0 = 1 / 2 / 4 / 8 one sample each, 3 / 5 two, f all, 0 none), so r0 =
     * ~cond: the condition is a drop mask (pco_nir_pvfio.c lower_isp_fb: ~0 when discarded, plus the samples the
     * sample masks and alpha to coverage drop). cond ^ 1 kept only sample 0 of a kept 4x pixel and samples 1..3 of a
-    * discarded one. G4P_NOCOVMASK=1: as before.
+    * discarded one.
     */
-   const uint32_t flip = g4p_opt(NOCOVMASK) ? 1u : ~0u;
    if (e->disc_src != ~0U) {
-      apple_enc_mov_imm(e, apple_reg_word(e, sc + 1), flip);
+      apple_enc_mov_imm(e, apple_reg_word(e, sc + 1), ~0u);
       apple_enc_alu2(e,
                      apple_reg_word(e, 0),
                      e->disc_src == 0 ? sc : e->disc_src,
@@ -284,9 +283,9 @@ bool apple_enc_discard_group(struct apple_enc *e, pco_igrp *igrp)
                      ALU_XOR);
    } else if (e->disc_const_ok) {
       /* a constant condition: the same rule, folded */
-      apple_enc_mov_imm(e, apple_reg_word(e, 0), e->disc_const ^ flip);
+      apple_enc_mov_imm(e, apple_reg_word(e, 0), ~e->disc_const);
    } else {
-      apple_enc_mov_imm(e, apple_reg_word(e, 0), flip);
+      apple_enc_mov_imm(e, apple_reg_word(e, 0), ~0u);
    }
    EMIT(e, 0x6004);
    EMIT(e,

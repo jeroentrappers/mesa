@@ -126,11 +126,11 @@ static VkFormat pvr_apple_int_as_unorm(VkFormat f, uint32_t *kind)
    case VK_FORMAT_R8_SINT: *kind = 2; return VK_FORMAT_R8_UNORM;
    /*
     * 2026-12-18: stencil-only images too (GLES3.1 stencil_texturing.format.stencil_index8_*: usampler reads returned
-    * 1 / 255's float bits for stencil 1); D24S8 / D32S8 stencil views read right already. G4P_S8NATIVE=1: as before.
+    * 1 / 255's float bits for stencil 1); D24S8 / D32S8 stencil views read right already.
     */
    case VK_FORMAT_S8_UINT:
-      *kind = g4p_opt(S8NATIVE) ? 0 : 1;
-      return *kind ? VK_FORMAT_R8_UNORM : f;
+      *kind = 1;
+      return VK_FORMAT_R8_UNORM;
    case VK_FORMAT_R8G8_UINT: *kind = 1; return VK_FORMAT_R8G8_UNORM;
    case VK_FORMAT_R8G8_SINT: *kind = 2; return VK_FORMAT_R8G8_UNORM;
    case VK_FORMAT_A8B8G8R8_UINT_PACK32: /* the same bytes (2026-12-22: sampled as fractions before) */

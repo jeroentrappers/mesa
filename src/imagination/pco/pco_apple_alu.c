@@ -454,7 +454,7 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
       }
       const unsigned rd =
          apple_hw_reg(e, apple_group_src(igrp, igrp->dests.w[0]));
-      if (!g4p_opt(IMADDCHAIN) && rd <= APPLE_MAX_REG && rd != ra && rd != c) {
+      if (rd <= APPLE_MAX_REG && rd != ra && rd != c) {
          /* no scratch: the constant into the destination (a different register
           * from both sources) */
          apple_enc_mov_imm(e, REG(rd), m);
@@ -462,36 +462,17 @@ bool apple_enc_int(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
          apple_enc_alu2(e, REG(rd), rd, c, ALU_IADD);
          return !e->failed;
       }
-      if (!g4p_opt(IMADDCHAIN)) {
-         /*
-          * the constant into one scratch register and the full 32 x 32 multiply
-          * (00a2, A8-GPU-MODEL 11: the low 32 bits), then the add: one scratch
-          * register instead of the shift / add chain's two (fragment programs
-          * with few registers left: GLES3.1 separate_shader.random refused for
-          * scratch past r31 in imadd32)
-          */
-         const unsigned t = apple_new_scratch(e);
-         apple_enc_mov_imm(e, REG(t), m);
-         apple_enc_alu2(e, REG(t), t, ra, ALU_IMUL);
-         apple_enc_alu2(e, dst, t, c, ALU_IADD);
-         return !e->failed;
-      }
-      const unsigned pw = apple_new_scratch(e), acc = apple_new_scratch(e);
-      bool have = false;
-      apple_enc_alu2(e, REG(pw), ra, ra, ALU_OR);
-      for (unsigned bit = 0; bit < 32 && (m >> bit); bit++) {
-         if ((m >> bit) & 1) {
-            apple_enc_alu2(e,
-                           REG(acc),
-                           have ? acc : pw,
-                           pw,
-                           have ? ALU_IADD : ALU_OR);
-            have = true;
-         }
-         if (m >> (bit + 1))
-            apple_enc_alu2(e, REG(pw), pw, pw, ALU_IADD);
-      }
-      apple_enc_alu2(e, dst, acc, c, ALU_IADD);
+      /*
+       * the constant into one scratch register and the full 32 x 32 multiply
+       * (00a2, A8-GPU-MODEL 11: the low 32 bits), then the add: one scratch
+       * register, where a shift / add chain took two (fragment programs
+       * with few registers left: GLES3.1 separate_shader.random refused for
+       * scratch past r31 in imadd32)
+       */
+      const unsigned t = apple_new_scratch(e);
+      apple_enc_mov_imm(e, REG(t), m);
+      apple_enc_alu2(e, REG(t), t, ra, ALU_IMUL);
+      apple_enc_alu2(e, dst, t, c, ALU_IADD);
       return !e->failed;
    }
    case PCO_OP_ADD64_32: {

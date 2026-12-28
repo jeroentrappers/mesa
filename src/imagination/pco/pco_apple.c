@@ -1476,21 +1476,19 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
     * 2026-12-23: the tile load takes the emit's register count: every output register the program reads, and for a
     * program without colour writes (it stores the tile back) every register of the render's targets. Was two: the
     * third and fourth R32 target read as input attachments gave wrong values (Vulkan dynamic_rendering local_read
-    * depth_mapping_stencil_not). G4P_NOLDCOUNT=1: two (old).
+    * depth_mapping_stencil_not).
     */
-   if (!g4p_opt(NOLDCOUNT)) {
-      unsigned need = apple_fs_pixout_read_regs(shader);
-      if (e->fs_noout && !shader->is_internal) {
-         const enum pipe_format *of = &shader->data.fs.output_formats[FRAG_RESULT_DATA0];
-         unsigned regs = 0;
-         for (unsigned i = 0; i < 4; i++)
-            if (of[i] != PIPE_FORMAT_NONE && !(shader->data.fs.output_tile_buffers & BITFIELD_BIT(i)))
-               regs += shader->data.fs.output_packed & BITFIELD_BIT(i) ? 1 : pvr_apple_mrt_regs_pipe(of[i]);
-         need = MAX2(need, regs);
-      }
-      if (need > 2 && need <= pvr_apple_out_regs_max())
-         npo = MAX2(npo, need);
+   unsigned need = apple_fs_pixout_read_regs(shader);
+   if (e->fs_noout && !shader->is_internal) {
+      const enum pipe_format *of = &shader->data.fs.output_formats[FRAG_RESULT_DATA0];
+      unsigned regs = 0;
+      for (unsigned i = 0; i < 4; i++)
+         if (of[i] != PIPE_FORMAT_NONE && !(shader->data.fs.output_tile_buffers & BITFIELD_BIT(i)))
+            regs += shader->data.fs.output_packed & BITFIELD_BIT(i) ? 1 : pvr_apple_mrt_regs_pipe(of[i]);
+      need = MAX2(need, regs);
    }
+   if (need > 2 && need <= pvr_apple_out_regs_max())
+      npo = MAX2(npo, need);
    /* 2026-12-18: past four the emit covers every register written (iOS: out.6 / out.7, cap1218 d18-mrt-mix4-*) */
    npo = !npo || npo == 2 ? 2 : npo == 1 ? 1 : npo <= 4 ? 4 : npo;
    /*
@@ -1678,10 +1676,8 @@ static void apple_compute_layout(struct apple_enc *e, pco_shader *shader)
       e->max_temp = MAX2(e->max_temp, e->nscratch);
       /* 2026-12-22: a loop counter in r9's bank: the temporaries one further up (below) */
       unsigned banks[4] = { 0 };
-      if (!g4p_opt(NOMASKBANK)) {
-         pco_foreach_func_in_shader (f, shader) {
-            apple_loop_counter_banks(e, &f->body, banks);
-         }
+      pco_foreach_func_in_shader (f, shader) {
+         apple_loop_counter_banks(e, &f->body, banks);
       }
       if (banks[CS_TEMPS % 4] && !banks[(CS_TEMPS + 3) % 4]) {
          e->nvtx++;
@@ -1702,9 +1698,9 @@ static void apple_compute_layout(struct apple_enc *e, pco_shader *shader)
     * 2026-12-22: the mask register (the frame's pop ends every loop iteration, right after the counter's add and
     * compare) out of the loop counter's bank: a register of the same bank one or two instructions back costs ~2% each
     * (A8-GPU-MODEL). One register of hole, below r31, not past 32 registers. fma 1 chain: the counter r10 and the mask
-    * r22 (both bank 2) 56.5 GFLOPS, c39h's r11 / r22 60.3. G4P_NOMASKBANK: off.
+    * r22 (both bank 2) 56.5 GFLOPS, c39h's r11 / r22 60.3.
     */
-   if (e->cs_frame && e->cs_mask == e->cs_scratch - 1 && !g4p_opt(NOMASKBANK)) {
+   if (e->cs_frame && e->cs_mask == e->cs_scratch - 1) {
       unsigned banks[4] = { 0 };
       pco_foreach_func_in_shader (f, shader) {
          apple_loop_counter_banks(e, &f->body, banks);
@@ -1755,7 +1751,7 @@ static void apple_fragment_layout(struct apple_enc *e, pco_shader *shader)
     * 2026-12-23: and after those the tile load fills for a program that reads them (they are the same registers r0..:
     * temporaries overwrote the third and fourth target's values, read as input attachments)
     */
-   if (!g4p_opt(NOLDCOUNT) && apple_fs_pixout_read_regs(shader))
+   if (apple_fs_pixout_read_regs(shader))
       fs_base = MAX2(fs_base, (unsigned)e->emit_word >> 12);
    fs_base = MIN2(fs_base, FS_TEMPS);
    if (g4p_opt(FSBASE8))
@@ -1845,13 +1841,12 @@ void pco_encode_ir_apple(pco_ctx *ctx, pco_shader *shader)
        * 2026-12-23: the homes fitted below r127, a register borrowed for a group and saved above them did not (86 homes
        * from r42: r128; GLES3.1 opaque_type_indexing tessellation_control.sampler2darrayshadow). Known only once
        * encoded: a compute program is then encoded again with the homes past the ceiling in memory.
-       * G4P_NOMEMRETRY=1: refused.
        */
       const pco_data saved = shader->data;
       char refusal[sizeof(pco_apple_refusal)];
       memcpy(refusal, pco_apple_refusal, sizeof(refusal));
       bool past_regs = false;
-      if (encode_ir_apple(ctx, shader, false, false, g4p_opt(NOMEMRETRY) ? NULL : &past_regs) && past_regs) {
+      if (encode_ir_apple(ctx, shader, false, false, &past_regs) && past_regs) {
          shader->data = saved;
          memcpy(pco_apple_refusal, refusal, sizeof(refusal));
          util_dynarray_clear(&shader->binary);

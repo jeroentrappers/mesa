@@ -200,7 +200,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_clamp_zero_one = true,
-      .EXT_depth_clip_control = g4p_opt(NODEPTHCLIPCTL) == NULL,
+      .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_memory_report = true,
       .EXT_display_control = PVR_USE_WSI_PLATFORM_DISPLAY,
@@ -213,7 +213,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
-      .EXT_image_robustness = pvr_apple_image_robustness(),
+      .EXT_image_robustness = true,
       .EXT_image_sliced_view_of_3d = true,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
@@ -438,7 +438,7 @@ static void pvr_physical_device_get_supported_features(
       .pipelineRobustness = true,
 
       /* Vulkan 1.3 / VK_EXT_image_robustness */
-      .robustImageAccess = pvr_apple_image_robustness(),
+      .robustImageAccess = true,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = false,
@@ -605,7 +605,7 @@ static void pvr_physical_device_get_supported_features(
       .customBorderColors = true,
 
       /* VK_EXT_depth_clip_control */
-      .depthClipControl = g4p_opt(NODEPTHCLIPCTL) == NULL,
+      .depthClipControl = true,
 
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,

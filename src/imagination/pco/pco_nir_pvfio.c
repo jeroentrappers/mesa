@@ -469,8 +469,7 @@ static bool lower_pfo_store(nir_builder *b,
              * 2026-12-11: the single-target path hands the PBE f16 pairs, so a target rendered alone rounds from the
              * f16 value; quantised here too, multi-target renders match it bit for bit (output_location arrays highp)
              */
-            if (!g4p_opt(PACK8F32))
-               ch = nir_channel(b, nir_unpack_half_2x16(b, nir_pack_half_2x16(b, nir_vec2(b, ch, nir_imm_float(b, 0.0f)))), 0);
+            ch = nir_channel(b, nir_unpack_half_2x16(b, nir_pack_half_2x16(b, nir_vec2(b, ch, nir_imm_float(b, 0.0f)))), 0);
             const unsigned bits = pdesc->channel[i].size;
             const float max = (float)((1u << bits) - 1);
             nir_def *q = nir_f2u32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, ch), max), 0.5f)));
@@ -592,11 +591,10 @@ static bool lower_pfo_load(nir_builder *b,
        * 2026-12-07: an on-chip input attachment (FRAG_RESULT_COLOR, its format in ia_formats) is the render target a
        * previous subpass stored, so a 16-bit packed one is read the same way (Vulkan renderpass*.formats.
        * r5g6b5_unorm_pack16.input.*: the f16 path read two registers of a one-register target, refused).
-       * G4P_NOIAPACKED16=1: as before.
        */
       const bool ia = location == FRAG_RESULT_COLOR;
       const enum pipe_format ofmt =
-         ia ? (g4p_opt(NOIAPACKED16) ? PIPE_FORMAT_NONE : state->fs->ia_formats[base])
+         ia ? state->fs->ia_formats[base]
             : state->fs->output_formats[location];
       const struct util_format_description *odesc = util_format_description(ofmt);
       const bool apple_packed16 = state->fs->apple && (location >= FRAG_RESULT_DATA0 || ia) && odesc &&
@@ -744,9 +742,9 @@ static bool lower_pfo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       /*
        * apple-g4p (2026-12-15): gl_SampleMask: the samples it clears are dropped through the coverage feedback (the
        * A8's 6004 keeps the samples set in r0, probed on the phone); stores are in the last block
-       * (nir_lower_io_to_temporaries). G4P_NOCOVMASK=1: ignored as before.
+       * (nir_lower_io_to_temporaries).
        */
-      if (sem.location == FRAG_RESULT_SAMPLE_MASK && state->fs->apple && !g4p_opt(NOCOVMASK) &&
+      if (sem.location == FRAG_RESULT_SAMPLE_MASK && state->fs->apple &&
           intr->instr.block == nir_impl_last_block(b->impl)) {
          nir_def *drop = nir_inot(b, nir_u2u32(b, intr->src[0].ssa));
          state->apple_drop = state->apple_drop ? nir_ior(b, state->apple_drop, drop) : drop;
@@ -892,7 +890,7 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
     * its condition is a 32-bit drop mask here: all samples when discarded, plus those gl_SampleMask, alpha to
     * coverage or the pipeline sample mask (fs meta) drop.
     */
-   if (state->fs->apple && !g4p_opt(NOCOVMASK)) {
+   if (state->fs->apple) {
       nir_def *drop = state->apple_drop;
       if (discard_cond) {
          nir_def *all = nir_bcsel(b, discard_cond, nir_imm_int(b, ~0), nir_imm_int(b, 0));
@@ -1267,7 +1265,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
        (!fs->apple || (!state.depth_feedback_src && shader_demotes(shader)) ||
         (state.depth_feedback_src) ||
         (shader->info.writes_memory && !shader->info.fs.early_fragment_tests) ||
-        (!g4p_opt(NOCOVMASK) && (state.apple_drop || fs->uses.apple_sample_mask))))
+        state.apple_drop || fs->uses.apple_sample_mask))
       progress |= lower_isp_fb(&b, &state);
 
    if (shader->info.fs.early_fragment_tests)
@@ -1588,19 +1586,17 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * Apple A8 (9.48): single sample, no vertex-mask read yet: every invocation is covered. 2026-12-19: on a
     * multisampled draw (the fragment meta word's sample-shading bit, set for programs reading the mask, pco_nir.c)
     * the samples the sample mask state lets through (GLES3.1 sample_mask_in.sample_mask.*: no bit outside
-    * SAMPLE_MASK); G4P_NOMASKINMETA=1: 1 always.
+    * SAMPLE_MASK).
     */
    if (apple && intr->intrinsic == nir_intrinsic_load_sample_mask_in) {
       nir_def *r = nir_imm_int(b, 1);
-      if (!g4p_opt(NOMASKINMETA)) {
-         nir_def *meta = nir_load_fs_meta_pco(b);
-         nir_def *ms = nir_ubitfield_extract_imm(b, meta, PVR_FS_META_SAMPLE_SHADING, PVR_FS_META_SAMPLE_SHADING_LENGTH);
-         nir_def *mask = nir_iand_imm(b,
-                                      nir_ubitfield_extract_imm(b, meta, PVR_FS_META_SAMPLE_MASK_OFFSET,
-                                                                PVR_FS_META_SAMPLE_MASK_LENGTH),
-                                      0xf);
-         r = nir_bcsel(b, nir_i2b(b, ms), mask, r);
-      }
+      nir_def *meta = nir_load_fs_meta_pco(b);
+      nir_def *ms = nir_ubitfield_extract_imm(b, meta, PVR_FS_META_SAMPLE_SHADING, PVR_FS_META_SAMPLE_SHADING_LENGTH);
+      nir_def *mask = nir_iand_imm(b,
+                                   nir_ubitfield_extract_imm(b, meta, PVR_FS_META_SAMPLE_MASK_OFFSET,
+                                                             PVR_FS_META_SAMPLE_MASK_LENGTH),
+                                   0xf);
+      r = nir_bcsel(b, nir_i2b(b, ms), mask, r);
       nir_def_rewrite_uses(&intr->def, r);
       nir_instr_remove(&intr->instr);
       return true;

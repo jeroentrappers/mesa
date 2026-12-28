@@ -280,11 +280,11 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data, bool apple)
       data->cs.apple_tgbar_kick = 0; /* no barrier past one task left: the usual kick */
    /*
     * the reserved words (cs-v4): kick form 1 zeroes dwords 0..1 (the barrier word is dword 0), form 2 writes the
-    * workgroup ID into dword 0 and zeroes dwords 2..3 (the barrier word is dword 2). G4P_TGBARNORESV=1: none (cs-v3)
+    * workgroup ID into dword 0 and zeroes dwords 2..3 (the barrier word is dword 2).
     */
    if (data->cs.apple_wg3d && data->cs.apple_tgbar_kick) /* apple_wg3d_ok missed a barrier: the kicks would clash */
       mesa_loge("pco/apple: a barrier kick with the 3-D group ID (common dwords 0..3 both)");
-   if (ctx.apple_hw && data->cs.apple_tgbar_kick && !g4p_opt(TGBARNORESV))
+   if (ctx.apple_hw && data->cs.apple_tgbar_kick)
       shader->info.shared_size += data->cs.apple_tgbar_kick == 2 ? 16 : 8;
 
    return progress;
@@ -306,14 +306,12 @@ struct apple_atomic_ctx {
 static nir_def *apple_cas_lane_loop(nir_builder *b, nir_def *buffer, nir_def *offset, nir_def *addr, nir_def *cmp,
                                    nir_def *data)
 {
-   const bool lock = !g4p_opt(NOCASLOCK);
    nir_variable *old = nir_local_variable_create(b->impl, glsl_uint_type(), "apple_cas_old");
    nir_variable *it = nir_local_variable_create(b->impl, glsl_uint_type(), "apple_cas_lane");
    nir_store_var(b, old, nir_imm_int(b, 0), 0x1);
    nir_store_var(b, it, nir_imm_int(b, 0), 0x1);
    nir_def *lane = nir_load_instance_num_pco(b);
-   if (lock)
-      nir_mutex_pco(b, .mutex_id_pco = PCO_MUTEX_ID_ATOMIC_EMU, .mutex_op_pco = PCO_MUTEX_OP_LOCK);
+   nir_mutex_pco(b, .mutex_id_pco = PCO_MUTEX_ID_ATOMIC_EMU, .mutex_op_pco = PCO_MUTEX_OP_LOCK);
    nir_loop *loop = nir_push_loop(b);
    loop->control = nir_loop_control_dont_unroll;
    {
@@ -337,8 +335,7 @@ static nir_def *apple_cas_lane_loop(nir_builder *b, nir_def *buffer, nir_def *of
       nir_store_var(b, it, nir_iadd_imm(b, i, 1), 0x1);
    }
    nir_pop_loop(b, loop);
-   if (lock)
-      nir_mutex_pco(b, .mutex_id_pco = PCO_MUTEX_ID_ATOMIC_EMU, .mutex_op_pco = PCO_MUTEX_OP_RELEASE);
+   nir_mutex_pco(b, .mutex_id_pco = PCO_MUTEX_ID_ATOMIC_EMU, .mutex_op_pco = PCO_MUTEX_OP_RELEASE);
    return nir_load_var(b, old);
 }
 
@@ -355,7 +352,6 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * apple-g4p (2026-12-19): the A8's lane loop (usclib sync.cl); 2026-12-22:
     * inside Apple's device mutex `000e` .. `040e` (pco_apple.c: the ATOMIC_EMU mutex), as its own CAS: without it the
     * tasks raced (glperf probe cas_once: 16 winners of 4096, cas_inc64: 32 of 64 increments; with it 1 and 64).
-    * G4P_NOCASLOCK=1: without.
     */
    const bool nolock = actx->apple;
 

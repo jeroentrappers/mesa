@@ -647,8 +647,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
        * component side by side, all their values live at once (spirv_assembly.type.vec4.i64.rem_vert: past the 96
        * registers above r31).
        */
-      if (!g4p_opt(NODIV64SPLIT))
-         APPLE_OPT_PASS(nir_lower_alu_to_scalar, apple_div64_filter, NULL);
+      APPLE_OPT_PASS(nir_lower_alu_to_scalar, apple_div64_filter, NULL);
       APPLE_OPT_PASS(nir_lower_int64);
       APPLE_OPT_PASS(nir_shader_alu_pass, apple_lower_f16_conv, nir_metadata_control_flow, NULL);
 
@@ -1740,42 +1739,18 @@ static nir_def *apple_dyn_ladder(nir_builder *b, nir_instr *instr, nir_src *dsrc
 }
 
 /*
- * apple-g4p: image / texture ops on a descriptor array at a dynamic index: an if-ladder over the elements, each at a
+ * apple-g4p: image ops on a descriptor array at a dynamic index: an if-ladder over the elements, each at a
  * constant index (Vulkan binding_model.descriptorset_random *.unifindexed.*.frag refused in imadd32 to idx0)
  */
 static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
-   nir_src *dsrc = NULL;
-   if (instr->type == nir_instr_type_intrinsic) {
-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      const char *nm = nir_intrinsic_infos[intr->intrinsic].name;
-      if (strncmp(nm, "image_deref_", 12))
-         return false;
-      dsrc = &intr->src[0];
-   } else if (instr->type == nir_instr_type_tex) {
-      nir_tex_instr *tex = nir_instr_as_tex(instr);
-      /* 2026-12-19: laddered after the texture lowering instead (apple_lower_dyn_smp) */
-      if (!g4p_opt(TEXDYNEARLY))
-         return false;
-      /*
-       * the texture's index first; 2026-11-28: then a separate sampler's (binding_model descriptorset_random
-       * dynindexed: sampler arrays at a dynamic index could not move to the low slots, refused past sh60).
-       */
-      for (unsigned pass = 0; pass < 2 && !dsrc; pass++) {
-         const nir_tex_src_type want = pass ? nir_tex_src_sampler_deref : nir_tex_src_texture_deref;
-         for (unsigned i = 0; i < tex->num_srcs && !dsrc; i++) {
-            if (tex->src[i].src_type != want)
-               continue;
-            nir_deref_instr *d = nir_src_as_deref(tex->src[i].src);
-            if (d && d->deref_type == nir_deref_type_array && !nir_src_is_const(d->arr.index))
-               dsrc = &tex->src[i].src;
-         }
-      }
-      if (!dsrc)
-         return false;
-   } else {
+   /* textures: after the texture lowering (apple_lower_dyn_smp) */
+   if (instr->type != nir_instr_type_intrinsic)
       return false;
-   }
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (strncmp(nir_intrinsic_infos[intr->intrinsic].name, "image_deref_", 12))
+      return false;
+   nir_src *dsrc = &intr->src[0];
    nir_deref_instr *arr = nir_src_as_deref(*dsrc);
    if (!arr || arr->deref_type != nir_deref_type_array || nir_src_is_const(arr->arr.index))
       return false;
@@ -1792,13 +1767,8 @@ static bool apple_lower_dyn_deref(nir_builder *b, nir_instr *instr, UNUSED void 
       return false;
    b->cursor = nir_before_instr(instr);
    nir_def *res = apple_dyn_ladder(b, instr, dsrc, arr, arr->arr.index.ssa, 0, n);
-   nir_def *odef = instr->type == nir_instr_type_intrinsic
-                      ? (nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].has_dest
-                            ? &nir_instr_as_intrinsic(instr)->def
-                            : NULL)
-                      : &nir_instr_as_tex(instr)->def;
-   if (odef && res)
-      nir_def_rewrite_uses(odef, res);
+   if (nir_intrinsic_infos[intr->intrinsic].has_dest && res)
+      nir_def_rewrite_uses(&intr->def, res);
    nir_instr_remove(instr);
    return true;
 }
@@ -1895,7 +1865,7 @@ static bool apple_hoist_fs_outputs(nir_shader *nir)
  * and only the hardware sample is laddered over the elements (its states must sit at constant shared slots); state /
  * meta words read as data at a dynamic element become a select chain of constant-element reads. Before, the whole
  * texture op was cloned per element (apple_lower_dyn_deref): GLES3.1 opaque_type_indexing.sampler.* vertex programs
- * of 4 x 8 samples spilled 431..1095 values and were refused. G4P_TEXDYNEARLY=1: old.
+ * of 4 x 8 samples spilled 431..1095 values and were refused.
  */
 static bool apple_is_state_load(nir_intrinsic_instr *intr)
 {
@@ -3044,10 +3014,10 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * 2026-12-22: floor of a denormal as of a signed zero, as the A8's comparisons see it: trunc is lowered to
     * x < 0 ? ceil : floor before this pass (pco_nir_algebraic.py), and the compare flushes -denorm to 0, so
     * floor(-denorm) = -1 came out (GLES3 builtin_functions.precision trunc.highp_fragment.vec3 QualityWarning).
-    * Integer ops, no select. Once: a floor of a flush (an iand) is left alone. G4P_NOFLRDENORM=1: not (old).
+    * Integer ops, no select. Once: a floor of a flush (an iand) is left alone.
     */
    case nir_op_ffloor: {
-      if (g4p_opt(NOFLRDENORM) || (nir_def_is_alu(a) && nir_def_as_alu(a)->op == nir_op_iand))
+      if (nir_def_is_alu(a) && nir_def_as_alu(a)->op == nir_op_iand)
          return false;
       r = nir_ffloor(b, apple_flush_denorm(b, a));
       break;
@@ -3058,8 +3028,7 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
        * with x's sign bit */
       /* the negation / absolute value as integer bit operations: floor with pco's source modifiers folded in came
        * out wrong on the A8 (trunc.vec4 compute, emulator-identical) */
-      if (!g4p_opt(NOFLRDENORM))
-         a = apple_flush_denorm(b, a);
+      a = apple_flush_denorm(b, a);
       r = alu->op == nir_op_fceil
              ? nir_ixor(b, nir_ffloor(b, nir_ixor(b, a, nir_imm_int(b, 0x80000000))), nir_imm_int(b, 0x80000000))
              : nir_ior(b, nir_ffloor(b, nir_iand_imm(b, a, 0x7fffffff)), nir_iand_imm(b, a, 0x80000000));
@@ -3114,12 +3083,12 @@ static bool apple_lower_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *dat
     * (x >= 0 as s32) ? sat(x * inf) : -1, and on the A8 0 * inf = NaN survives the saturate: sign(0) was NaN (dEQP precision.sign,
     * and acos / asinh through NIR's asin / vtn's asinh, which multiply by sign(x): the one NaN at input 0).
     * 2026-12-11: zero and NaN give the input's sign bit (+-0): sign(NaN) is -1, -0, +0 or +1 (float_controls2
-    * sign_testedWithout_NotNaN_*_res_signNan returned NaN); G4P_FSIGNNAN=1: the input itself (old).
+    * sign_testedWithout_NotNaN_*_res_signNan returned NaN).
     */
    case nir_op_fsign: {
       r = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), a), nir_imm_float(b, 1.0f),
                     nir_bcsel(b, nir_flt(b, a, nir_imm_float(b, 0.0f)), nir_imm_float(b, -1.0f),
-                              g4p_opt(FSIGNNAN) ? a : nir_iand_imm(b, a, 1ull << (a->bit_size - 1))));
+                              nir_iand_imm(b, a, 1ull << (a->bit_size - 1))));
       break;
    }
    /*
@@ -4363,14 +4332,9 @@ static nir_def *apple_sample_pos_4x(nir_builder *b, nir_def *s)
 /*
  * 2026-12-19: interpolateAtSample at that sample's offset in pixel-rate programs too (it fixes the sample index, the
  * program needs no per-sample run): it took the pixel centre (GLES3.1 multisample_interpolation.interpolate_at_sample.*
- * found 2 shades of n + 1). G4P_NOATSAMPLE=1: the pixel centre again.
+ * found 2 shades of n + 1). True when a program needs the fragment meta word's sample-shading bit (multisampled draw)
+ * for that or for gl_SampleMaskIn.
  */
-static bool apple_at_sample_ok(void)
-{
-   return !g4p_opt(NOATSAMPLE);
-}
-
-/* interpolateAtSample / gl_SampleMaskIn: read the fragment meta word's sample-shading bit (multisampled draw) */
 static bool apple_reads_at_sample(nir_shader *nir)
 {
    nir_foreach_function_impl (impl, nir) {
@@ -4379,8 +4343,7 @@ static bool apple_reads_at_sample(nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-            if ((op == nir_intrinsic_load_barycentric_at_sample && apple_at_sample_ok()) ||
-                (op == nir_intrinsic_load_sample_mask_in && !g4p_opt(NOMASKINMETA)))
+            if (op == nir_intrinsic_load_barycentric_at_sample || op == nir_intrinsic_load_sample_mask_in)
                return true;
          }
       }
@@ -4424,7 +4387,7 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
       nir_intrinsic_instr *bi = nir_instr_as_intrinsic(nir_def_instr(bary));
       nir_def *off;
       if (bary->bit_size == 32 && ((persample && bi->intrinsic == nir_intrinsic_load_barycentric_sample) ||
-                                   (apple_at_sample_ok() && bi->intrinsic == nir_intrinsic_load_barycentric_at_sample))) {
+                                   bi->intrinsic == nir_intrinsic_load_barycentric_at_sample)) {
          /* per sample: interpolateAtSample / sample-qualified inputs as the offset of that sample from the centre */
          nir_def *s = bi->intrinsic == nir_intrinsic_load_barycentric_at_sample ? bi->src[0].ssa : nir_load_sample_id(b);
          off = nir_fadd_imm(b, apple_sample_pos_4x(b, s), -0.5f);
@@ -4443,7 +4406,7 @@ static bool apple_lower_sample_sysvals(nir_builder *b, nir_intrinsic_instr *intr
    }
    /* interpolation at a sample / the centroid of a single-sampled pixel: at the pixel centre */
    case nir_intrinsic_load_barycentric_at_sample:
-      if (apple_at_sample_ok() && intr->def.bit_size == 32)
+      if (intr->def.bit_size == 32)
          return false; /* its loads were rewritten above */
       FALLTHROUGH;
    case nir_intrinsic_load_barycentric_sample:
@@ -4951,7 +4914,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (apple_zero_bound[2]) {
          assert(apple_zero_bound[2]->value[0].u32 == APPLE_SHM_ZERO_PLACEHOLDER - 1);
          apple_zero_bound[2]->value[0].u32 =
-            data->cs.apple_tgbar_kick && !g4p_opt(TGBARNORESV) ? (data->cs.apple_tgbar_kick == 2 ? 16 : 8) : 0;
+            data->cs.apple_tgbar_kick ? (data->cs.apple_tgbar_kick == 2 ? 16 : 8) : 0;
       }
    }
    if (ctx->apple_usc && !g4p_opt(NOSINKBUF))
@@ -5161,10 +5124,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       /*
        * 2026-12-10: textureGatherOffsets (explicit tg4 offsets, Vulkan ConstOffsets) split into four gathers first, so
        * the emulation below takes them; split after it (nir_lower_tex below) they reached the A8 as plain gathers and
-       * read nothing (Vulkan glsl.texture_gather offsets.*: all black). G4P_NOTG4OFFSPLIT=1: as before.
+       * read nothing (Vulkan glsl.texture_gather offsets.*: all black).
        */
-      if (!g4p_opt(NOTG4OFFSPLIT))
-         NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_tg4_offsets = true });
+      NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_tg4_offsets = true });
       const unsigned gathers = apple_count_tg4_2d(nir);
       bool border_emul = gathers <= 2 || g4p_opt(GATHERBORDERALL) ||
                          (gathers <= 16 && !(pco_apple_extras_off & PCO_APPLE_EXTRA_GATHER_BORDER));
@@ -5229,7 +5191,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                .lower_tg4_offsets = true,
             });
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
-   if (ctx->apple_usc && !g4p_opt(TEXDYNEARLY)) {
+   if (ctx->apple_usc) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_smp, nir_metadata_none, data);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_dyn_state_load, nir_metadata_control_flow, data);
    }
@@ -5238,7 +5200,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->fs.apple = ctx->apple_usc;
       if (!internal && !ctx->apple_usc)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
-      if (!internal && ctx->apple_usc && data->fs.uses.alpha_to_coverage && !g4p_opt(NOCOVMASK))
+      if (!internal && ctx->apple_usc && data->fs.uses.alpha_to_coverage)
          NIR_PASS(_, nir, apple_lower_alpha_to_coverage);
       if (!internal && ctx->apple_usc && data->fs.uses.apple_alpha_to_one)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_lower_alpha_to_one, nir_metadata_control_flow, NULL);
@@ -5689,10 +5651,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * 2026-12-20: and usub_sat (apple_lower_usub_sat, pco_lower_nir): vertex and fragment programs still had it
        * here (an SSBO's runtime array length after a header: 0xfffffff0 / stride for a null buffer; every Vulkan
        * robustness2 storage_buffer* null_descriptor .vert / .frag case failed, compute passed).
-       * G4P_NOLATEUSUBSAT=1: off.
        */
-      if (!g4p_opt(NOLATEUSUBSAT))
-         NIR_PASS(late, nir, nir_shader_alu_pass, apple_lower_usub_sat, nir_metadata_control_flow, NULL);
+      NIR_PASS(late, nir, nir_shader_alu_pass, apple_lower_usub_sat, nir_metadata_control_flow, NULL);
       if (late) { /* no nir_opt_algebraic: it could rebuild the forms just lowered */
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_dce);

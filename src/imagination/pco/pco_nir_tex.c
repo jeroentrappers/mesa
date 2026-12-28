@@ -1353,48 +1353,46 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
             /*
              * 2026-12-18: the filter of the level of detail: magnified (<= 0) the mag filter (bit 0), else the min
              * filter (bit 1), as the 3D slices below. Either linear filtered every pixel (GLES3 shadow.2d_array
-             * nearest_mipmap_nearest.*: min nearest, mag linear). G4P_SHADOWPCFANY=1: either (old).
+             * nearest_mipmap_nearest.*: min nearest, mag linear).
              */
             nir_def *pcf_lam = NULL;
-            if (!g4p_opt(SHADOWPCFANY)) {
-               nir_def *lam = NULL;
-               if (tex->op == nir_texop_txl && params.lod_replace) {
-                  lam = params.lod_replace;
-               } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
-                  nir_def *size0 = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                                           nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
-                                                           nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
-                                                           nir_imm_bool(b, false), nir_imm_bool(b, false), nir_imm_int(b, 0));
-                  data->common.uses.usclib = true;
-                  nir_def *dxc[2], *dyc[2];
-                  for (unsigned a = 0; a < 2; a++) {
-                     nir_def *n = nir_u2f32(b, nir_umax(b, nir_channel(b, size0, a), nir_imm_int(b, 1)));
-                     nir_def *c = nir_channel(b, params.coords, a);
-                     dxc[a] = nir_fmul(b, nir_ddx(b, c), n);
-                     dyc[a] = nir_fmul(b, nir_ddy(b, c), n);
-                  }
-                  nir_def *dx = nir_vec(b, dxc, 2), *dy = nir_vec(b, dyc, 2);
-                  nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
-                  lam = nir_fmax(b, nir_fmul_imm(b, nir_flog2(b, rho2), 0.5f), nir_imm_float(b, -1000.0f));
-                  if (tex->op == nir_texop_txb && params.lod_bias)
-                     lam = nir_fadd(b, lam, params.lod_bias);
+            nir_def *lam = NULL;
+            if (tex->op == nir_texop_txl && params.lod_replace) {
+               lam = params.lod_replace;
+            } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+               nir_def *size0 = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                                                        nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
+                                                        nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
+                                                        nir_imm_bool(b, false), nir_imm_bool(b, false), nir_imm_int(b, 0));
+               data->common.uses.usclib = true;
+               nir_def *dxc[2], *dyc[2];
+               for (unsigned a = 0; a < 2; a++) {
+                  nir_def *n = nir_u2f32(b, nir_umax(b, nir_channel(b, size0, a), nir_imm_int(b, 1)));
+                  nir_def *c = nir_channel(b, params.coords, a);
+                  dxc[a] = nir_fmul(b, nir_ddx(b, c), n);
+                  dyc[a] = nir_fmul(b, nir_ddy(b, c), n);
                }
-               if (lam) {
-                  /* 2026-12-22: lambda clamped to the sampler's [minLod, maxLod] (meta RSVD1 / RSVD2), as the filter
-                   * choice and the level use it */
-                  nir_def *minl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
-                                                        .binding = smp_binding, .component = PCO_SAMPLER_META_RSVD1);
-                  nir_def *maxl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
-                                                        .binding = smp_binding, .component = PCO_SAMPLER_META_RSVD2);
-                  lam = nir_fadd(b, lam, pco_apple_smp_lod_bias(b, nir_channel(b, smp_state, 0)));
-                  lam = nir_fmin(b, nir_fmax(b, lam, minl), maxl);
-               }
-               if (lam) {
-                  nir_def *bit = nir_bcsel(b, nir_fle_imm(b, lam, 0.0f), nir_imm_int(b, 1), nir_imm_int(b, 2));
-                  linear = nir_ine_imm(b, nir_iand(b, fmeta, bit), 0);
-               }
-               pcf_lam = lam;
+               nir_def *dx = nir_vec(b, dxc, 2), *dy = nir_vec(b, dyc, 2);
+               nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
+               lam = nir_fmax(b, nir_fmul_imm(b, nir_flog2(b, rho2), 0.5f), nir_imm_float(b, -1000.0f));
+               if (tex->op == nir_texop_txb && params.lod_bias)
+                  lam = nir_fadd(b, lam, params.lod_bias);
             }
+            if (lam) {
+               /* 2026-12-22: lambda clamped to the sampler's [minLod, maxLod] (meta RSVD1 / RSVD2), as the filter
+                * choice and the level use it */
+               nir_def *minl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
+                                                     .binding = smp_binding, .component = PCO_SAMPLER_META_RSVD1);
+               nir_def *maxl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set,
+                                                     .binding = smp_binding, .component = PCO_SAMPLER_META_RSVD2);
+               lam = nir_fadd(b, lam, pco_apple_smp_lod_bias(b, nir_channel(b, smp_state, 0)));
+               lam = nir_fmin(b, nir_fmax(b, lam, minl), maxl);
+            }
+            if (lam) {
+               nir_def *bit = nir_bcsel(b, nir_fle_imm(b, lam, 0.0f), nir_imm_int(b, 1), nir_imm_int(b, 2));
+               linear = nir_ine_imm(b, nir_iand(b, fmeta, bit), 0);
+            }
+            pcf_lam = lam;
             /*
              * 2026-12-22: the level(s) of the clamped lambda (implicit-LOD fragment samples took level 0, txl the
              * nearest level): MIPMAP_NEAREST level ceil(lambda + 1/2) - 1, MIPMAP_LINEAR (meta RSVD0 bit 9) the PCF at
@@ -2709,12 +2707,10 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                               nir_imul(b, layer, layer_bytes));
       nir_def *base = usclib_tex_state_address(b, tex_state);
       data->common.uses.usclib = true;
-      const bool narrow = !g4p_opt(NONARROWIMG);
       if (apple_fmtless_ld) {
          /* a 1- / 2-byte texel's word and bit (shift 0 for the others) */
-         nir_def *shift = NULL;
-         if (narrow)
-            off = apple_narrow_word(b, off, &shift);
+         nir_def *shift;
+         off = apple_narrow_word(b, off, &shift);
          /*
           * one word load each, a word past the texel's reading word 0 again; no memory form (and a null descriptor,
           * whose meta is zero: Zink has no null guard for images): no load, zeros
@@ -2729,8 +2725,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
             w[k] = nir_load_global_2x32(b, 1, 32, nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1), o),
                                         .align_mul = 4);
          }
-         if (shift)
-            w[0] = nir_ushr(b, w[0], shift);
+         w[0] = nir_ushr(b, w[0], shift);
          nir_def *v = apple_image_unpack_rt(b, info, nir_vec(b, w, 4), nir_alu_type_get_base_type(type));
          nir_pop_if(b, nif);
          v = nir_if_phi(b, v, zero4);
@@ -2739,7 +2734,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          return true;
       }
       nir_def *words = apple_image_pack_rt(b, info, intr->src[3].ssa, nir_alu_type_get_base_type(type));
-      nir_if *wif = nir_push_if(b, narrow ? nir_uge_imm(b, bpp, 4) : nir_ine_imm(b, bpp, 0));
+      nir_if *wif = nir_push_if(b, nir_uge_imm(b, bpp, 4));
       {
          /* bpp / 4 words; a word past the texel's stores word 0 again at the texel (no control flow per word) */
          nir_def *nw = nir_ushr_imm(b, bpp, 2);
@@ -2752,17 +2747,15 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
             nir_store_global_2x32(b, d, addr, .write_mask = 0x1, .align_mul = 4);
          }
       }
-      if (narrow) {
-         /* a 1- / 2-byte texel: all of it in here (live values before the branch cost the other formats spills) */
-         nir_push_else(b, wif);
-         nir_push_if(b, nir_ine_imm(b, bpp, 0));
-         nir_def *shift;
-         nir_def *word = apple_narrow_word(b, off, &shift);
-         nir_def *addr = nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1), word);
-         nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), nir_ishl_imm(b, bpp, 3)), -1);
-         apple_narrow_store(b, addr, shift, nir_iand(b, nir_channel(b, words, 0), mask), mask);
-         nir_pop_if(b, NULL);
-      }
+      /* a 1- / 2-byte texel: all of it in here (live values before the branch cost the other formats spills) */
+      nir_push_else(b, wif);
+      nir_push_if(b, nir_ine_imm(b, bpp, 0));
+      nir_def *shift;
+      nir_def *word = apple_narrow_word(b, off, &shift);
+      nir_def *addr = nir_uadd64_32(b, nir_channel(b, base, 0), nir_channel(b, base, 1), word);
+      nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), nir_ishl_imm(b, bpp, 3)), -1);
+      apple_narrow_store(b, addr, shift, nir_iand(b, nir_channel(b, words, 0), mask), mask);
+      nir_pop_if(b, NULL);
       nir_pop_if(b, wif);
       nir_instr_remove(&intr->instr);
       return true;

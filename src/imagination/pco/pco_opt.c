@@ -562,11 +562,11 @@ static bool apple_vreg_prop_op_ok(const pco_instr *instr)
    case PCO_OP_FMAD:
    case PCO_OP_MBYP:
       return true;
-   /* 2026-12-21: a loop counter (`i++; if (i >= n) break`: three copies per iteration; G4P_NOIVPROP: as before) */
+   /* 2026-12-21: a loop counter (`i++; if (i >= n) break`: three copies per iteration) */
    case PCO_OP_IADD32:
    case PCO_OP_IMADD32:
    case PCO_OP_BCMP:
-      return !g4p_opt(NOIVPROP);
+      return true;
    default:
       return false;
    }

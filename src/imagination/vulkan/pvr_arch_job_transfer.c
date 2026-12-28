@@ -6911,7 +6911,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
             const uint8_t s8 = cmd->clear_color[1].ui;
             for (int32_t y = y0; y < y1; y++)
                for (int32_t x = x0; x < x1; x++)
-                  for (unsigned smp = 0; smp < (g4p_opt(FILLSAMPLE0) ? 1 : MAX2(cmd->dst.sample_count, 1)); smp++) {
+                  for (unsigned smp = 0; smp < MAX2(cmd->dst.sample_count, 1); smp++) {
                      uint8_t *t = dst + (apple_texel(&cmd->dst, x, y) + smp) * dslot;
                      if (wz)
                         memcpy(t, &cmd->clear_color[0].f, 4);
@@ -6955,7 +6955,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
        * samples next to each other; only sample 0 was filled (Vulkan image_clearing clear_color_attachment
        * multiple_layers *_sample_count_4: the deferred fills of layers past 0 resolved to a quarter of the colour)
        */
-      const unsigned fill_samples = g4p_opt(FILLSAMPLE0) ? 1 : MAX2(cmd->dst.sample_count, 1);
+      const unsigned fill_samples = MAX2(cmd->dst.sample_count, 1);
       for (int32_t y = y0; y < y1; y++)
          for (int32_t x = x0; x < x1; x++)
             for (unsigned smp = 0; smp < fill_samples; smp++)

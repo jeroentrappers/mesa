@@ -38,10 +38,7 @@
    X(FSTEMPS, TUNE, "fragment programs' register budget (default 22)")                                               \
    X(TEMPS, TUNE, "every stage's register budget")                                                                   \
    X(HOMECOMPACT_AT, TOOL, "compact the home indices from n indices on, every round (emulator checks)")              \
-   X(NOGROWCUT, OFF, "the encoder's retry with fewer registers does not lower the growth ceiling")                   \
-   X(NOIMGROBUST, OFF, "robustImageAccess is not offered (old)")                                                     \
    X(MS4PART7, OFF, "4x with four output registers: seven partitions as at 1x (old)")                                 \
-   X(NOTILEREGS, OFF, "the tile is sized for the stored targets only, not every output register (old)")              \
    X(NOREMAT, OFF, "spilled constants go to homes instead of being made again before each use")                      \
    X(NOVECSPILL, OFF, "no vector spilling")                                                                          \
    X(POLY_NOVECSPILL, OFF, "no vector spilling in the geometry / tessellation emulation's compute programs")         \
@@ -60,26 +57,16 @@
    X(DYNDESCFS, EXP, "dynamically indexed descriptors: the select ladder in fragment programs only")                 \
    X(FLATFLOATALL, EXP, "split every flat float varying")                                                            \
    X(NOFMTLESSCSLOOP, OFF, "formatless images in compute loops keep pck.prog / the sample (refused)")                \
-   X(NONARROWIMG, OFF, "no R8 / RG8 / R16 storage images (atomic and + or stores)")                                   \
    X(NOFMTLESSLDFS, OFF, "fragment formatless image loads keep the sample (wrong texels; old)")  \
    X(NOTG4CUBEARRAY, OFF, "cube array gathers not taken (refused; old)")            \
    X(GATHERBORDERALL, EXP, "the border-aware gather in every shader")                                                \
-   X(NODEPTHCLIPCTL, OFF, "no VK_EXT_depth_clip_control (old)")                                                      \
    X(GPUXFER_NULLGUARD, DEBUG, "null-descriptor guards in the transfer programs too")                                \
    X(MEMVEC16, TUNE, "memory accesses of up to 16 words instead of 4")                                               \
    X(MSPERM, EXP, "the 4x surface's sample order to try (hex)")                                                      \
-   X(NOIAPACKED16, OFF, "16-bit packed input attachments are not loaded packed")                                     \
    X(CUBESHADOWNATIVE, OFF, "shadow cube samples native, compared after the hardware filter (old, 12-18..12-22)")                        \
    X(NOTW3DLAYER, OFF, "a layered render's load of a 3D image: one slice, whole volumes apart (old)")                \
-   X(S8NATIVE, OFF, "stencil-only (S8) images sampled with their own state (old: unorm values in usamplers)")      \
-   X(NOCOVMASK, OFF, "discard drops sample 0 only (r0 = cond ^ 1), no sample mask / alpha to coverage feedback")     \
-   X(NOBGRACLR, OFF, "a BGRA8 geometry clear keeps its constants in memory order")                                   \
-   X(FILLSAMPLE0, OFF, "a CPU fill of a multisampled surface writes sample 0 only")                                  \
    X(RGB32RT, EXP, "R32G32B32 formats offered as render targets")                                                    \
-   X(FSIGNNAN, OFF, "sign(NaN) returns the NaN (old)")                                                               \
-   X(PACK8F32, OFF, "multi-target RGBA8 / BGRA8 packs round from the 32-bit float, not the f16 value (old)")         \
    X(PACK11FSHL, OFF, "packed B10G11R11 channels placed by integer shifts (doubling adds) (old)")                    \
-   X(NOTG4OFFSPLIT, OFF, "textureGatherOffsets split after the A8 gather emulation")                                 \
    X(NOSINKBUF, OFF, "buffer loads are not sunk to their uses")                                                      \
    X(NOPIPECACHE, OFF, "compiled pipelines are neither kept nor looked up (pvr_compile_cache.c)")                    \
    X(PIPECACHEVERIFY, DEBUG, "a cached pipeline is compiled again and compared")                                     \
@@ -98,7 +85,6 @@
    X(TGBARBUDGETMODE, EXP, "over the barrier budget: retry with the spills in memory first (hangs, open)")           \
    X(TGBARBUDGETTEMPS, TUNE, "RA temporaries of barrier programs compiled for the register budget (12)")             \
    X(TGBARNOBUDGET, EXP, "no register budget check for barrier workgroups (hangs past it)")                          \
-   X(TGBARNORESV, EXP, "no reserved words for the barrier")                                                          \
    X(TGBARNOTAG, EXP, "the untagged barrier counter")                                                                \
    X(TGBARPROBE, EXP, "extra reads of the barrier word (probe)")                                                     \
    X(TGBARRIER, OFF, "workgroup barrier: Apple's form by default; 0: none (refused), spin: the software barrier")    \
@@ -119,19 +105,13 @@
    X(FACEINV, EXP, "invert the facing")                                                                              \
    X(FORMGATE, TUNE, "no retry with fewer registers after a form refusal other than tst / ld")                       \
    X(NORG16SWZ, OFF, "RG16 integer views with a swizzle sampled unswizzled (old; the swizzle in the shader now)")    \
-   X(TEXDYNEARLY, OFF, "texture ops at a dynamic array index cloned per element before lowering (old)")              \
    X(DYNSTATECHAIN, OFF, "dynamic-element state reads as a compare chain, not a bit tree (old)")                     \
-   X(HOMELOOPWIDE, OFF, "every home referenced in a loop live over the whole outermost loop (old)")                  \
    X(VREGSPILLGFXMAX, TUNE,"spill rounds after which vertex / fragment vreg spilling stops (160)")                   \
-   X(NOMINCLIPX, OFF, "end of tile: drop the render area's min x clip from the PBE word (old)")                      \
    X(NORESUMELOAD, OFF, "dynamic rendering: keep the load / store ops of suspended / resumed renders (old)")         \
-   X(NOCLEAROUT8, OFF, "attachment clears: precompiled programs for output registers 0..3 only (old)")               \
-   X(SPAN8000, OFF, "TA +0x454: always 0x8000, not the render's tile span (old, before 12-22)")                             \
    X(NORGB32BUF, OFF, "no 96-bit (RGB32) uniform texel buffers (three R32 fetches), so no GL_OES_texture_buffer")          \
    X(NOBATCHFILL, OFF, "compute: spill rounds past the 256th not filled from unreached nodes (old)")          \
    X(NOTESSPRESPLIT, OFF, "tessellated draws in many instance chunks: one compute job for all (old; over 10 s)")             \
    X(POLYSCRATCHOWN, OFF, "emulation kernels: scratch memory of its own per dispatch (old)")                              \
-   X(NOLDCOUNT, OFF, "tile load of two registers in programs without colour writes (old)")                            \
    X(NORENDERCLIP, OFF, "the scissor not clipped to the render area (old)") \
    X(NODYNA2C, OFF, "dynamic alpha to coverage, alpha to one and one-sample dynamic sample masks not compiled in (old)") \
    X(NOUSCCACHE, OFF, "internal USC programs: compile every time (no cache; old)")                                           \
@@ -140,13 +120,10 @@
    X(NOTWQUADS, OFF, "CPU twiddle reorder per texel (not 2 x 2 quads, NEON zip / unzip of two rows)")                        \
    X(NOTWSEQ, OFF, "upload 8x8 twiddle blocks through a stack buffer instead of straight in memory order")                   \
    X(ASYNCRENDER, OFF, "renders return after the kick (kernel fence; the next GPU or CPU job waits for it)")                 \
-   X(NOMASKBANK, OFF, "the compute frame mask at the top register whatever its bank (default: out of the loop tail's bank)") \
    X(NOWG3D, OFF, "the group ID's y / z divided out of a linear grid (default: from the kick, iOS's grid kick)") \
-   X(NOPIPEROBUST, OFF, "VkPipelineRobustnessCreateInfo ignored: bounds checks whenever robustBufferAccess is on")  \
    X(CSBANK1, OFF, "0: compute temporaries in bank 3 (default bank 1, as iOS; falls back where a form refuses)")      \
    X(NOSPILLFUSE, OFF, "bank-1 compute: a spilled FMA keeps its home read / store (not one FMA on the home)")      \
    X(NOLOWMASK, OFF, "bank-1 compute: the frame mask register after the temporaries (refused above r31)")       \
-   X(NOVECREINDEX, OFF, "vector source copies keep an index past the end (old: wrong live ranges)")             \
    X(CSB1TEMPS, OFF, "bank-1 compute: the register allocator's budget (default 52)")                             \
    X(LOWMASKALL, OFF, "bank-1 compute: the frame mask register always r9 (temporaries from r10)")            \
    X(CSB1SPILL, TUNE, "bank-1 compute that spills keeps n temporaries (default 48; homes in bank 3)")              \
@@ -156,20 +133,15 @@
    X(RABANK, OFF, "compute: registers of nearby scalars in different banks (r mod 4)")  \
    X(FSFMALIT, OFF, "0: fragment programs keep FMA constants in moves (default: literals, compute's form)")  \
    X(LOWCLASSN, TUNE, "bank-1 compute low register class: n temporaries from the first (default 20: r10..r29)")  \
-   X(NOFLRDENORM, OFF, "trunc / ceil without flushing denormal inputs (old: trunc(-denorm) = -1)")                \
    X(NOCSSKIP, OFF, "compute if / else bodies without the skip when no lane takes them")                             \
-   X(NOCASLOCK, OFF, "device compare-and-swap: the lane loop without the 000e / 040e mutex (tasks race)")  \
-   X(NOIVPROP, OFF, "loop variables: no copy folding into integer adds / compares (old)")                          \
    X(NOBLITFAST, OFF, "CPU transfers: 8-bit filtered blits address every tap (old)")                                         \
    X(NOBLITHALF, OFF, "exact 2x 8-bit linear blits through the float filter (not the integer (a+b+c+d+2)>>2)")               \
    X(NODIRECTXFER, OFF, "CPU transfers: stage 1:1 twiddle-block copies in cached memory (old)")                              \
    X(NOHIC, OFF, "VK_EXT_host_image_copy not advertised (Zink uploads through staging buffers; old)")                        \
-   X(NOLATEUSUBSAT, OFF, "no second usub_sat lowering at the end of the NIR passes (old)")                           \
    X(FSBASE8, EXP, "fragment registers from r8")                                                                     \
    X(FSSTGUARD, EXP, "the fragment store guard variant (default 5, 0: none)")                                        \
    X(HOMESKIP, EXP, "homes start n registers above r32")                                                             \
    X(IFDEPTH, EXP, "the deepest if nesting to encode")                                                               \
-   X(IMADDCHAIN, OFF, "integer multiply-adds are not chained in place")                                              \
    X(MEMHOMECAP, TOOL, "memory homes past n home registers in every compute shader (emulator checks)")               \
    X(MEMHOMES, TOOL, "memory homes for every compute shader with more homes than registers")                         \
    X(MEMREGS, TUNE, "the register ceiling of programs with memory homes")                                            \
@@ -181,9 +153,6 @@
    X(NOBORROW, OFF, "no register borrowing")                                                                         \
    X(NOHOMEREUSE, OFF, "no home register reuse by lifetime")                                                         \
    X(NOMEMHOMES, OFF, "no memory homes: compute programs past the home registers are refused")                       \
-   X(NODIV64SPLIT, OFF, "64-bit vector divisions not split by component")                                                 \
-   X(KEEPDEADVEC, OFF, "vector spilling leaves dead vecs behind (old)")                                                   \
-   X(NOMEMRETRY, OFF, "compute programs past r127 by a borrowed register: refused, not encoded again with memory homes")   \
    X(PCKDELAY, EXP, "delay the pack's conversion")                                                                   \
    X(POOFF, EXP, "pixel outputs n registers further up")                                                             \
    X(REGDBG, DEBUG, "register layout of each program")                                                               \
@@ -202,9 +171,6 @@
    X(TAOINPLACE, EXP, "the texture address override in place")                                                       \
    X(TAP, DEBUG, "replace the outputs with hardware register n as f16")                                              \
    X(TILELD2, EXP, "the 211c tile load form")                                                                        \
-   X(SHADOWPCFANY, OFF, "shadow PCF when the mag or the min filter is linear, whatever the level of detail (old)")   \
-   X(NOATSAMPLE, OFF, "interpolateAtSample in pixel-rate programs at the pixel centre (old)")                        \
-   X(NOMASKINMETA, OFF, "gl_SampleMaskIn of pixel-rate programs 1 always, not the sample mask state (old)")          \
    X(NOMSLOAD, OFF, "4x loads with Apple's 2D load program once per pixel (old: one sample into all four)")          \
    X(INDIRECTREC, OFF, "indirect draw / dispatch parameters read at record time (old)")                              \
    X(VINUP, EXP, "relocate vertex inputs upwards")                                                                   \
@@ -213,7 +179,6 @@
    X(DESCMEM, TOOL, "every used descriptor set in memory")                                                           \
    X(DESCRESV, TUNE, "a flat shared-register reserve for descriptors")                                               \
    X(IMG16, TUNE, "at most 16 copied image states")                                                                  \
-   X(NOIMGJOIN, OFF, "image states: one DMA each, however many (old)")                                               \
    X(INDBG, DEBUG, "the stages' inputs")                                                                             \
    X(NOF64, OFF, "no shaderFloat64")                                                                                 \
    X(NOINT64, OFF, "no shaderInt64")                                                                                 \
@@ -234,7 +199,6 @@
    X(FMTDBG, DEBUG, "which image shapes are refused")                                                                \
    X(INT16, EXP, "shaderInt16 (16-bit integers in 32 bits)")                                                         \
    X(MRT, EXP, "any number of colour targets (bring-up)")                                                            \
-   X(MRTCLEAR1, EXP, "multi-target clears read one clear word per target (old)")                                     \
    X(NOMSAA, OFF, "one sample only")                                                                                 \
    X(NOPOLYGS, OFF, "no geometry shaders through the poly emulation")                                                \
    X(NOPOLYTESS, OFF, "no tessellation through the poly emulation")                                                  \
@@ -261,7 +225,6 @@
    X(LAYERMAX, DEBUG, "render only the first n layers")                                                              \
    X(PBEDBG, DEBUG, "each target's subresource and address")                                                         \
    X(PBERESOLVE2, EXP, "the second PBE emit for resolves")                                                           \
-   X(OUTREGS4, OFF, "multi-target renders in four output registers (old), not eight")                                \
    X(NOPERSAMPLE, OFF, "no per-sample shading (except multisampled input attachments)")                            \
    X(POLYCHECK, TOOL, "check the poly kernels against the prebuilt ones")                                            \
    X(POLYCHECK_ONLY, TOOL, "check only the named poly kernel")                                                       \
@@ -318,13 +281,11 @@
    X(LCY, EXP, "the line centre's y (float)")                                                                        \
    X(PB20, EXP, "the first target's first output register in the format word")                                       \
    X(PB21, EXP, "the format word's bit 21")                                                                          \
-   X(PBW100OLD, EXP, "end-of-tile format word bit 8 for two-register targets, not bits 8..9 = the index")            \
    X(PBXK, EXP, "probe: the target G4P_PBX1 applies to")                                                             \
    X(PBX1, EXP, "probe: bits XOR-ed into target G4P_PBXK's (1) end-of-tile format word")                             \
    X(POC, EXP, "the pixel output control word")                                                                      \
    X(RENDER_TIMEOUT, TUNE, "a render's timeout in ms (the kernel's default: 2 s)")                                   \
    X(RGB10A2UI0E, EXP, "the RGB10A2UI pack mode 0x0e")                                                               \
-   X(RTA, EXP, "keep render target arrays")                                                                          \
    X(SLOTWORD, EXP, "the slot word to try")                                                                          \
    X(TDDUMP, DEBUG, "append each render's command words to FILE")                                                    \
    X(INVDUMP, DEBUG, "the N most common words of each invalidated mapped range (readbacks)")                         \

@@ -16,11 +16,11 @@
  */
 /*
  * 2026-12-18: the output registers a pixel's targets may take: 8 (probe P5: the end of tile stores from r4+ once the
- * fragment and end-of-tile emits cover them; iOS emits up to 7, cap1218 d18-mrt-*). G4P_OUTREGS4=1: 4, as before.
+ * fragment and end-of-tile emits cover them; iOS emits up to 7, cap1218 d18-mrt-*).
  */
 static inline unsigned pvr_apple_out_regs_max(void)
 {
-   return g4p_opt(OUTREGS4) ? 4u : 8u;
+   return 8u;
 }
 
 static inline unsigned pvr_apple_mrt_regs_pipe(enum pipe_format f)
