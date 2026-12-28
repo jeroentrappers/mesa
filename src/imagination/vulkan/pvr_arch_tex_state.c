@@ -32,7 +32,7 @@
 #include "pvr_formats.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
-#include "common/pvr_apple_wide.h"
+#include "common/pvr_apple_texel.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/u_math.h"
@@ -497,7 +497,7 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
       }
       state->meta[PCO_IMAGE_META_PCK_INFO] = m;
    }
-   /* apple-g4p (2026-12-01): the memory form for formatless stores (common/pvr_apple_wide.h), bits 9..20 */
+   /* apple-g4p (2026-12-01): the memory form for formatless stores (common/pvr_apple_texel.h), bits 9..20 */
    if (device->ws->features.apple_usc && !ycbcr)
       state->meta[PCO_IMAGE_META_PCK_INFO] |= pvr_apple_fmtless_info(vk_format_to_pipe_format(info->format));
    if (g4p_opt(TEXDBG)) /* the state words as the iOS captures print them (tools/g4pisa/texcap.py) */

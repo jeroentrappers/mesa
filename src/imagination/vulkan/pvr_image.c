@@ -22,7 +22,6 @@
  */
 
 #include "pvr_image.h"
-#include "common/pvr_apple_wide.h"
 
 #include <assert.h>
 #include <stdbool.h>
@@ -152,7 +151,7 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
 
    const uint32_t extent_alignment =
       image->vk.image_type == VK_IMAGE_TYPE_3D ? 4 : 1;
-   const unsigned int cpp = pvr_apple_texel_bytes(vk_format_to_pipe_format(plane_format), image->apple_wide);
+   const unsigned int cpp = vk_format_get_blocksize(plane_format);
    VkExtent3D extent =
       vk_image_extent_to_elements(&image->vk, plane->physical_extent);
 
@@ -241,7 +240,7 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
        vk_format_is_color(image->vk.format) && !vk_format_is_compressed(image->vk.format) &&
        !image->vk.external_handle_types && image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const struct pvr_mip_level *ml = &image->planes[0].mip_levels[0];
-      const uint32_t cpp = pvr_apple_texel_bytes(vk_format_to_pipe_format(image->vk.format), image->apple_wide);
+      const uint32_t cpp = vk_format_get_blocksize(image->vk.format);
       image->total_size += (uint64_t)ml->pitch * 32 + (uint64_t)cpp * 32;
    }
 }
@@ -377,10 +376,6 @@ void pvr_image_init(struct pvr_device *device,
                               !(image->vk.usage & twiddle_refuse);
    if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format) && !apple_twiddle)
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
-   /* 2026-11-29 (common/pvr_apple_wide.h): optimal R8 / R16 storage images: a 32-bit slot per texel */
-   image->apple_wide = device->ws->features.apple_usc && image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
-                       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) && image->vk.samples == 1 &&
-                       image->plane_count == 1 && pvr_apple_wide_pipe(vk_format_to_pipe_format(image->vk.format));
    if (apple_twiddle && g4p_opt(WSIDBG))
       mesa_loge("g4p: twiddled image %ux%u format %d", image->vk.extent.width, image->vk.extent.height, image->vk.format);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);

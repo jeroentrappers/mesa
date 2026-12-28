@@ -73,8 +73,6 @@ struct pvr_transfer_cmd_surface {
 
    VkFormat vk_format;
 
-   /* apple-g4p (common/pvr_apple_wide.h): bytes a texel takes in memory (a wide image's 4); 0: the format's size */
-   uint8_t apple_slot;
 
    enum pvr_memlayout mem_layout;
 

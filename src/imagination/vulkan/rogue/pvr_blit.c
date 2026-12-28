@@ -222,9 +222,7 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    surface->height = height;
    surface->depth = depth;
 
-   /* 2026-11-29: a wide image (common/pvr_apple_wide.h): each texel in a 32-bit slot */
-   surface->apple_slot = image->apple_wide && vk_format_get_blocksize(format) < 4 ? 4 : 0;
-   const uint32_t texel_bytes = surface->apple_slot ? surface->apple_slot : vk_format_get_blocksize(format);
+   const uint32_t texel_bytes = vk_format_get_blocksize(format);
    assert(info.rowPitch % texel_bytes == 0);
    surface->stride = info.rowPitch / texel_bytes;
 

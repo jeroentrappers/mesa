@@ -266,8 +266,6 @@ static const char *g4p_meta_image_refusal(const struct pvr_image *image)
    if (image->plane_count != 1 || vk_format_is_compressed(image->vk.format) ||
        vk_format_is_depth_or_stencil(image->vk.format) || !vk_format_is_color(image->vk.format))
       return "not a single-plane uncompressed colour format";
-   if (image->apple_wide)
-      return "wide (32-bit slot) storage image";
    if (image->memlayout != PVR_MEMLAYOUT_TWIDDLED && image->memlayout != PVR_MEMLAYOUT_LINEAR)
       return "memory layout";
    if (image->planes[0].level_major)

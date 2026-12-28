@@ -143,7 +143,6 @@ struct pvr_render_job {
    bool has_pbe_cs_words0;
    bool pbe_swap_rb0; /* apple-g4p: first emit is a BGRA format */
    VkFormat pbe_format0; /* apple-g4p: first emit's format (stream tail flags bits 8..31, 9.67) */
-   bool pbe_wide0; /* apple-g4p: its image is wide (common/pvr_apple_wide.h): stream tail flags bit 4 */
    /* apple-g4p (9.69): emits 1..3 (several colour targets), the stream's tail records "G4P" | 4 + (k - 1) */
    uint32_t pbe_emit_count;
    /*
@@ -171,7 +170,6 @@ struct pvr_render_job {
    uint32_t pbe_cs_wordsn[3][ROGUE_NUM_PBESTATE_STATE_WORDS];
    bool pbe_swap_rbn[3];
    VkFormat pbe_formatn[3];
-   bool pbe_widen[3];
    /* apple-g4p (2026-12-02): every emit's first output register in the render's layout, ~0: none (flags bits 5..7) */
    uint32_t pbe_out_reg[4];
    uint32_t pbe_packed; /* apple-g4p: bit per target: the shader's packed raw word (usc_mrt_resource::apple_packed) */

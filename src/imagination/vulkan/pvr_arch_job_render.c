@@ -1292,7 +1292,6 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
     * swapped)} after the stream
     */
    /* flags bit 1: a render-pass load follows: {USC address low, high, shared count, temporaries} */
-   /* flags bit 4 (2026-11-29): the target's image is wide (common/pvr_apple_wide.h): 32-bit pixels */
    /*
     * flags bit 7 (2026-12-02, every record): bits 5..6 are the target's first output register in the render's layout
     * (unused colour slots between targets, common/pvr_apple_mrt.h); not with
@@ -1307,7 +1306,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
       *stream_ptr++ = cs0[0];
       *stream_ptr++ = cs0[1];
       *stream_ptr++ = (job->pbe_swap_rb0 ? 1U : 0U) | (job->apple_load_usc ? 2U : 0U) |
-                      (job->pbe_wide0 ? 0x10U : 0U) | pvr_apple_out_reg_flags(job->pbe_out_reg[0]) |
+                      pvr_apple_out_reg_flags(job->pbe_out_reg[0]) |
                       ((uint32_t)job->pbe_format0 & 0xffffffU) << 8;
       if (job->apple_load_usc) {
          *stream_ptr++ = (uint32_t)job->apple_load_usc;
@@ -1323,7 +1322,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          const uint32_t *csk = per_view ? view_cs[k] : job->pbe_cs_wordsn[k - 1];
          *stream_ptr++ = csk[0];
          *stream_ptr++ = csk[1];
-         *stream_ptr++ = (job->pbe_swap_rbn[k - 1] ? 1U : 0U) | (job->pbe_widen[k - 1] ? 0x10U : 0U) |
+         *stream_ptr++ = (job->pbe_swap_rbn[k - 1] ? 1U : 0U) |
                          pvr_apple_out_reg_flags(job->pbe_out_reg[k]) |
                          ((uint32_t)job->pbe_formatn[k - 1] & 0xffffffU) << 8;
       }

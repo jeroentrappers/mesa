@@ -80,8 +80,6 @@ struct pvr_image {
    pvr_dev_addr_t dev_addr;
 
    enum pvr_memlayout memlayout;
-   /* apple-g4p (common/pvr_apple_wide.h): an R8 / R16 storage image with each texel in a 32-bit slot */
-   bool apple_wide;
 
    VkDeviceSize alignment;
    VkDeviceSize total_size;

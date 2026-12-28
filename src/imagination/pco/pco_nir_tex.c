@@ -10,7 +10,7 @@
  * \brief PCO NIR texture/image/sampler lowering passes.
  */
 
-#include "common/pvr_apple_wide.h"
+#include "common/pvr_apple_texel.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -1787,7 +1787,7 @@ static nir_def *apple_image_pack(nir_builder *b, enum pipe_format f, nir_def *v,
    const unsigned bits[4] = { size, size, size, size };
    nir_def *c = nir_trim_vector(b, v, n);
    nir_def *words[4];
-   *nwords = MAX2(d->block.bits / 32, 1); /* a wide R8 / R16 texel: its 32-bit slot (common/pvr_apple_wide.h) */
+   *nwords = MAX2(d->block.bits / 32, 1);
    if (size == 32) {
       for (unsigned i = 0; i < n; i++)
          words[i] = nir_channel(b, c, i);
@@ -1812,7 +1812,7 @@ static nir_def *apple_image_pack(nir_builder *b, enum pipe_format f, nir_def *v,
 
 /*
  * apple-g4p (2026-12-01): apple_image_pack() for a formatless store: the format's memory form from the descriptor
- * (@info: the meta PCK_INFO word >> PVR_APPLE_FMTLESS_SHIFT, common/pvr_apple_wide.h), the data type from the shader
+ * (@info: the meta PCK_INFO word >> PVR_APPLE_FMTLESS_SHIFT, common/pvr_apple_texel.h), the data type from the shader
  * (@base). Every candidate packing is computed and the descriptor's is selected: no control flow. Returns 4 words
  * (those past the texel's are not stored).
  */
@@ -2618,14 +2618,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
     * synchronization *_read_image_vertex).
     */
    const enum pipe_format apple_fmt = nir_intrinsic_format(intr);
-   /* 2026-11-29: R8 / R16 images too, as 32-bit slots (common/pvr_apple_wide.h, pvr_image.c apple_wide) */
-   const bool apple_wide = pvr_apple_wide_pipe(apple_fmt);
-   const bool apple_narrow = !apple_wide && pvr_apple_narrow_pipe(apple_fmt);
-   if (ctx->apple_usc && !msaa && (apple_image_format_ok(apple_fmt) || apple_narrow || apple_wide) &&
+   const bool apple_narrow = pvr_apple_narrow_pipe(apple_fmt);
+   if (ctx->apple_usc && !msaa && (apple_image_format_ok(apple_fmt) || apple_narrow) &&
        (intr->intrinsic == nir_intrinsic_image_deref_store || intr->intrinsic == nir_intrinsic_image_deref_load) &&
        (image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D ||
         (image_dim == GLSL_SAMPLER_DIM_1D))) {
-      const unsigned bpp = pvr_apple_texel_bytes(apple_fmt, apple_wide);
+      const unsigned bpp = util_format_get_blocksize(apple_fmt);
       nir_def *tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set,
                                                 .binding = binding);
       nir_def *ic = int_coords;
@@ -2668,7 +2666,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    /*
     * apple-g4p (2026-12-01): a formatless store as the memory store above, packed at run time from the format's
-    * memory form in the descriptor (apple_image_pack_rt(), common/pvr_apple_wide.h); dropped for formats without one
+    * memory form in the descriptor (apple_image_pack_rt(), common/pvr_apple_texel.h); dropped for formats without one
     * (and for null descriptors: their meta is zero).prog, refused).
     */
    if (apple_fmtless_mem || apple_fmtless_ld) {

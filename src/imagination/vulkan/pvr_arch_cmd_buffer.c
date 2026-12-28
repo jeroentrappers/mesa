@@ -22,7 +22,6 @@
  */
 
 #include "pvr_g4p_meta.h"
-#include "pvr_apple_wide.h"
 #include "pvr_cmd_buffer.h"
 
 #include <assert.h>
@@ -1699,7 +1698,6 @@ struct pvr_emit_state {
    /* apple-g4p (9.69): every emit's (the multi-target end of tile) */
    bool swap_rbn[PVR_MAX_COLOR_ATTACHMENTS];
    VkFormat formatn[PVR_MAX_COLOR_ATTACHMENTS];
-   bool widen[PVR_MAX_COLOR_ATTACHMENTS]; /* apple-g4p: a wide image's target (common/pvr_apple_wide.h) */
    uint32_t out_reg[PVR_MAX_COLOR_ATTACHMENTS]; /* apple-g4p: its first output register, ~0: in a tile buffer */
    uint32_t apple_packed; /* apple-g4p: bit per emit, usc_mrt_resource::apple_packed */
 
@@ -1843,7 +1841,7 @@ pvr_setup_emit_state(struct pvr_cmd_buffer *cmd_buffer,
             /* rows or a base the end of tile cannot store (MMU fault, hung GPU): into a buffer, copied after the render */
             if (cmd_buffer->device->ws->features.apple_usc && img->memlayout == PVR_MEMLAYOUT_LINEAR &&
                 (ml->pitch % 16 || a % 64) && emit_state->apple_tbcopy_count < PVR_MAX_COLOR_ATTACHMENTS) {
-               const uint32_t cpp = pvr_apple_texel_bytes(vk_format_to_pipe_format(iview->vk.format), img->apple_wide);
+               const uint32_t cpp = vk_format_get_blocksize(iview->vk.format);
                const uint32_t bounce_pitch = cpp * align(iview->vk.extent.width, 32);
                struct pvr_suballoc_bo *bo;
                const VkResult result =
@@ -1867,7 +1865,6 @@ pvr_setup_emit_state(struct pvr_cmd_buffer *cmd_buffer,
             }
          }
          emit_state->formatn[emit_state->emit_count] = iview->vk.format;
-         emit_state->widen[emit_state->emit_count] = pvr_image_view_get_image(iview)->apple_wide;
          emit_state->out_reg[emit_state->emit_count] =
             mrt_resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG ? mrt_resource->reg.output_reg : ~0U;
          if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG && mrt_resource->apple_packed)
@@ -2186,7 +2183,6 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->has_pbe_cs_words0 = emit_state.emit_count > 0;
       job->pbe_swap_rb0 = emit_state.swap_rb0;
       job->pbe_format0 = emit_state.format0;
-      job->pbe_wide0 = emit_state.emit_count && emit_state.widen[0];
       if (job->has_pbe_cs_words0)
          memcpy(job->pbe_cs_words0,
                 emit_state.pbe_cs_words[0],
@@ -2202,7 +2198,6 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       for (unsigned k = 1; k < MIN2(emit_state.emit_count, 4); k++) {
          job->pbe_swap_rbn[k - 1] = emit_state.swap_rbn[k];
          job->pbe_formatn[k - 1] = emit_state.formatn[k];
-         job->pbe_widen[k - 1] = emit_state.widen[k];
          memcpy(job->pbe_cs_wordsn[k - 1], emit_state.pbe_cs_words[k], sizeof(job->pbe_cs_wordsn[k - 1]));
       }
    }

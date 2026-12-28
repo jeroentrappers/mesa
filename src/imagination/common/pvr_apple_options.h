@@ -175,7 +175,6 @@
    X(XFERTIME, DEBUG, "phase times of the CPU transfers")                                                            \
    X(ZSDBG, DEBUG, "depth / stencil transfers logged")                                                               \
    /* --- winsys (winsys/g4p) --- */                                                                                  \
-   X(BGCLAMP, DEBUG, "the background program loads at most n shared registers")                                      \
    X(BGDBG, DEBUG, "renders without a background logged")                                                            \
    X(BOTRACE, DEBUG, "buffer objects traced")                                                                        \
    X(CDMMAX, TUNE, "the compute control stream's size")                                                              \

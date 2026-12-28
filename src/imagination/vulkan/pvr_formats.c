@@ -30,7 +30,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "hwdef/rogue_hw_utils.h"
 
-#include "common/pvr_apple_wide.h"
+#include "common/pvr_apple_texel.h"
 #include "pvr_common.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
@@ -442,7 +442,7 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
    /*
     * apple-g4p (2026-12-01): storage images only in the formats whose image load / store the A8 compiler emits
     * (pco_nir_tex.c apple_image_format_ok(): whole 32-bit words, channels of one size, 8 / 16 / 32 bits; or the
-    * opt-in wide R8 / R16 slots, common/pvr_apple_wide.h). The others (R8, R16, RG8, 10-10-10-2, 11-11-10...) were
+    * 1- and 2-byte texels of pvr_apple_narrow_pipe()). The others (R8, R16, RG8, 10-10-10-2, 11-11-10...) were
     * offered and every shader using them was refused ("smp / pck.prog not encodable"): CTS synchronization* r8_unorm /
     * r16_uint image cases failed instead of being unsupported. None of them is a required storage format.
     */
@@ -457,7 +457,7 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
          ok = d->channel[c].size == d->channel[c0].size && d->channel[c].type == d->channel[c0].type &&
               d->channel[c].normalized == d->channel[c0].normalized;
       ok = ok && (d->channel[c0].size == 8 || d->channel[c0].size == 16 || d->channel[c0].size == 32);
-      if (!ok && !pvr_apple_narrow_pipe(pf) && !(vk_tiling == VK_IMAGE_TILING_OPTIMAL && pvr_apple_wide_pipe(pf)))
+      if (!ok && !pvr_apple_narrow_pipe(pf))
          flags &= ~(VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT);
    }
 
