@@ -12265,6 +12265,16 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
                 result == VK_SUCCESS ? "" : " (not drawn)");
 }
 
+/*
+ * apple-g4p: whether the emulation can run a draw of @vertices vertices and @prims input primitives (all instances), of
+ * up to @max_indices indices each: one workgroup per vertex and per primitive (the linear grid's count has 32 bits), and
+ * poly's sizes and offsets are 32-bit
+ */
+static bool pvr_apple_poly_fits(uint64_t vertices, uint64_t prims, uint32_t max_indices)
+{
+   return vertices <= 1u << 24 && prims <= 1u << 24 && prims * MAX2(max_indices, 1) <= UINT32_MAX;
+}
+
 static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_apple_poly_pipeline *p,
                                      bool indexed, uint32_t count, uint32_t instances, uint32_t first,
                                      int32_t vertex_offset, uint32_t first_instance)
@@ -12312,7 +12322,7 @@ static bool pvr_apple_poly_tess_draw(struct pvr_cmd_buffer *cmd_buffer, const st
       state->apple_tess_chunk_vb = 0;
       return ok;
    }
-   if ((uint64_t)count * instances > 65535 || unrolled > 65535) {
+   if (!pvr_apple_poly_fits((uint64_t)count * instances, unrolled, 1)) {
       mesa_loge("apple-g4p: tessellation draw dropped: %u vertices x %u instances (%" PRIu64 " patches)", count,
                 instances, unrolled);
       return true;
@@ -12686,10 +12696,9 @@ static void pvr_apple_gsind_fixup_fn(const struct pvr_apple_gsind_fixup *f)
    const enum mesa_prim prim = (enum mesa_prim)f->prim;
    const enum poly_gs_shape shape = (enum poly_gs_shape)f->shape;
 
-   if ((uint64_t)count * instances > 65535 ||
-       (uint64_t)u_decomposed_prims_for_vertices(prim, count) * instances > 65535) {
-      mesa_loge("apple-g4p: indirect geometry shader draw dropped: %u vertices x %u instances is past 65535 workgroups",
-                count, instances);
+   const uint64_t inputs = (uint64_t)u_decomposed_prims_for_vertices(prim, count) * instances;
+   if (!pvr_apple_poly_fits((uint64_t)count * instances, inputs, f->max_indices) || inputs > f->max_inputs) {
+      mesa_loge("apple-g4p: indirect geometry shader draw dropped: %u vertices x %u instances", count, instances);
       count = 0;
    }
    if (!instances || !u_decomposed_prims_for_vertices(prim, count))
@@ -12817,13 +12826,8 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
 
    if (!prims && !src)
       return true;
-   /*
-    * the variants run one invocation per workgroup and the A8 dispatch is linear (pvr_compute_update_kernel_apple):
-    * grids of more groups than the record-time dispatch path takes (CmdDispatchIndirect) are dropped for now
-    */
-   if ((uint64_t)count * instances > 65535 || (uint64_t)prims * instances > 65535) {
-      mesa_loge("apple-g4p: geometry shader draw dropped: %u vertices x %u instances is past 65535 workgroups", count,
-                instances);
+   if (!pvr_apple_poly_fits((uint64_t)count * instances, (uint64_t)prims * instances, p->gs_max_indices)) {
+      mesa_loge("apple-g4p: geometry shader draw dropped: %u vertices x %u instances", count, instances);
       return true;
    }
 
@@ -13106,6 +13110,8 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
       late.prim = prim;
       late.shape = shape;
       late.max_indices = p->gs_max_indices;
+      /* the count buffer and the atomic results are sized at record time (@max_inputs above) */
+      late.max_inputs = p->gs_count_words || p->gs_atomic_results ? PVR_APPLE_POLY_ATOMIC_TESS_INVOCATIONS : UINT32_MAX;
       if (late_ok)
          util_dynarray_append(&pre->compute.apple_gsind_fixups, late);
    }

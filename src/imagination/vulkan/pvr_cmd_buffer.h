@@ -214,6 +214,7 @@ struct pvr_apple_gsind_fixup {
    uint64_t index_base; /* the bound index buffer, @index_range indices of @index_size bytes */
    uint32_t index_range, index_size;
    uint32_t prim, shape, max_indices;
+   uint32_t max_inputs; /* input primitives the draw's buffers hold */
    uint32_t *pc[PVR_APPLE_GSIND_MAX_PC]; /* the uploaded push constants (first vertex, base instance) */
    uint32_t pc_count;
 };
