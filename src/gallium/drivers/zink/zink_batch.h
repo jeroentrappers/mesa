@@ -50,6 +50,10 @@ zink_batch_reset_all(struct zink_context *ctx);
 void
 zink_batch_reset_completed(struct zink_context *ctx);
 
+/* all of zink_batch_state_destroy() but the memory of @bs, which buffers may still name as their last user */
+void
+zink_batch_state_deinit(struct zink_screen *screen, struct zink_batch_state *bs);
+
 void
 zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs);
 

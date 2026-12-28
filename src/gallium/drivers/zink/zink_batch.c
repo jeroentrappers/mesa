@@ -231,11 +231,8 @@ zink_batch_reset_all(struct zink_context *ctx)
 
 /* called only on context destruction */
 void
-zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs)
+zink_batch_state_deinit(struct zink_screen *screen, struct zink_batch_state *bs)
 {
-   if (!bs)
-      return;
-
    reset_batch_state_internal(screen, bs);
 
    util_queue_fence_destroy(&bs->flush_completed);
@@ -282,6 +279,15 @@ zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs
    }
    util_dynarray_fini(&bs->fence.mfences);
    zink_batch_descriptor_deinit(screen, bs);
+}
+
+void
+zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs)
+{
+   if (!bs)
+      return;
+
+   zink_batch_state_deinit(screen, bs);
    ralloc_free(bs);
 }
 

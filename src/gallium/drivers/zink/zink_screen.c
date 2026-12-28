@@ -1703,17 +1703,20 @@ zink_destroy_screen(struct pipe_screen *pscreen)
    if (screen->copy_context)
       screen->copy_context->base.destroy(&screen->copy_context->base);
 
-   struct zink_batch_state *bs = screen->free_batch_states;
-   while (bs) {
-      struct zink_batch_state *bs_next = bs->next;
-      zink_batch_state_destroy(screen, bs);
-      bs = bs_next;
-   }
-   bs = screen->active_batch_states;
-   while (bs) {
-      struct zink_batch_state *bs_next = bs->next;
-      zink_batch_state_destroy(screen, bs);
-      bs = bs_next;
+   /* releasing a buffer lets the allocator look at the last users of others: the batch states' memory goes after
+    * the last buffer
+    */
+   struct zink_batch_state *dead_batch_states = NULL;
+   struct zink_batch_state *batch_lists[] = {screen->free_batch_states, screen->active_batch_states};
+   for (unsigned i = 0; i < ARRAY_SIZE(batch_lists); i++) {
+      struct zink_batch_state *bs = batch_lists[i];
+      while (bs) {
+         struct zink_batch_state *bs_next = bs->next;
+         zink_batch_state_deinit(screen, bs);
+         bs->next = dead_batch_states;
+         dead_batch_states = bs;
+         bs = bs_next;
+      }
    }
 
    if (VK_NULL_HANDLE != screen->debugUtilsCallbackHandle) {
@@ -1746,6 +1749,11 @@ zink_destroy_screen(struct pipe_screen *pscreen)
 
    zink_resource_object_cache_release(screen);
    zink_bo_deinit(screen);
+   while (dead_batch_states) {
+      struct zink_batch_state *bs_next = dead_batch_states->next;
+      ralloc_free(dead_batch_states);
+      dead_batch_states = bs_next;
+   }
    util_live_shader_cache_deinit(&screen->shaders);
 
    zink_descriptor_layouts_deinit(screen);
