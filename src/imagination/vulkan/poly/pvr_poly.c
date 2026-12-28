@@ -41,40 +41,15 @@
 struct pvr_poly_kernel {
    const char *name;
    unsigned num_args;
-   uint8_t arg_bits[12];
+   uint8_t arg_bits[4];
    void (*build)(nir_builder *b, nir_def **a);
    /* or: a function of pvr_poly_tess.cl, from SPIR-V at run time with its private arrays as scratch */
    const char *spirv_fn;
 };
 
-static void build_gs_setup_indirect(nir_builder *b, nir_def **a)
-{
-   pvr_poly_gs_setup_indirect(b, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
-}
-
-static void build_unroll_restart(nir_builder *b, nir_def **a)
-{
-   pvr_poly_unroll_restart(b, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
-}
-
-static void build_increment_ia(nir_builder *b, nir_def **a)
-{
-   pvr_poly_increment_ia(b, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
-}
-
-static void build_prefix_sum_geom(nir_builder *b, nir_def **a)
-{
-   pvr_poly_prefix_sum_geom(b, a[0]);
-}
-
 static void build_prefix_sum_tess(nir_builder *b, nir_def **a)
 {
    pvr_poly_prefix_sum_tess(b, a[0], a[1], a[2], a[3]);
-}
-
-static void build_tess_setup_indirect(nir_builder *b, nir_def **a)
-{
-   pvr_poly_tess_setup_indirect(b, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
 }
 
 static void build_tess_isoline(nir_builder *b, nir_def **a)
@@ -84,12 +59,7 @@ static void build_tess_isoline(nir_builder *b, nir_def **a)
 
 /* argument bit sizes in pvr_poly.cl's order */
 static const struct pvr_poly_kernel pvr_poly_kernels[] = {
-   { "gs_setup_indirect", 12, { 64, 64, 64, 64, 32, 32, 64, 64, 32, 32, 32, 32 }, build_gs_setup_indirect },
-   { "unroll_restart", 9, { 64, 64, 64, 64, 32, 32, 32, 32, 32 }, build_unroll_restart },
-   { "increment_ia", 8, { 64, 64, 64, 64, 64, 64, 32, 32 }, build_increment_ia },
-   { "prefix_sum_geom", 1, { 64 }, build_prefix_sum_geom },
    { "prefix_sum_tess", 4, { 64, 64, 64, 32 }, build_prefix_sum_tess },
-   { "tess_setup_indirect", 9, { 64, 64, 64, 64, 64, 32, 32, 64, 64 }, build_tess_setup_indirect },
    { "tess_isoline", 2, { 64, 32 }, build_tess_isoline },
    { "tess_tri", 2, { 64, 32 }, NULL, "pvr_poly_tess_tri" },
    { "tess_quad", 2, { 64, 32 }, NULL, "pvr_poly_tess_quad" },
@@ -444,7 +414,7 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const struct pvr_poly_kernel_s
                                   struct pvr_poly_kernel_info *info)
 {
    const struct pvr_poly_kernel *k = &pvr_poly_kernels[index];
-   const bool tess = !strncmp(k->name, "tess_", 5) && strcmp(k->name, "tess_setup_indirect");
+   const bool tess = !strncmp(k->name, "tess_", 5);
 
    if (!tess)
       spec = NULL;
@@ -455,7 +425,7 @@ nir_shader *pvr_poly_build_kernel(unsigned index, const struct pvr_poly_kernel_s
    if (!k->build && !k->spirv_fn)
       return NULL;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, pco_nir_options(), "pvr_poly_%s", k->name);
-   nir_def *args[12];
+   nir_def *args[4];
    unsigned offset = 0;
 
    b.shader->info.internal = false;
