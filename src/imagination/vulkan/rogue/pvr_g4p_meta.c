@@ -268,8 +268,6 @@ static const char *g4p_meta_image_refusal(const struct pvr_image *image)
       return "not a single-plane uncompressed colour format";
    if (image->memlayout != PVR_MEMLAYOUT_TWIDDLED && image->memlayout != PVR_MEMLAYOUT_LINEAR)
       return "memory layout";
-   if (image->planes[0].level_major)
-      return "level-major array";
    /* phone (2026-12-03): 96-bit texels (R32G32B32: no A8 target; mipmap blits and clears failed) */
    if (!util_is_power_of_two_nonzero(vk_format_get_blocksize(image->vk.format)))
       return "texel size not a power of two";

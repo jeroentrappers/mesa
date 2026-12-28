@@ -201,16 +201,6 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    if (image->vk.array_layers > 1)
       plane->layer_size = align64(plane->layer_size, image->alignment);
 
-   /*
-    * apple-g4p (9.69): A8 linear colour arrays are level-major (each level holds all its layers): the layers of a
-    * level are sampled as one tall 2D image (pvr_arch_tex_state.c, pco_nir_tex.c: the A8's sample has no array form),
-    * which needs them a whole number of that level's rows apart and within the state's 16384 rows (a layer-major
-    * stride of a whole chain was too many rows at the small levels). A level's layer size is a multiple of its row
-    * pitch and of 64 bytes (a layer rendered to needs a 64-byte base). Levels past a view's
-    * first are then not the hardware chain of a layer: such views sample their first level.
-    */
-   plane->level_major = false;
-
    plane->size = plane->layer_size * image->vk.array_layers;
 }
 
@@ -495,7 +485,7 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
                     pvr_image_layer_offset(plane, subresource->mipLevel, subresource->arrayLayer);
    layout->rowPitch = mip_level->pitch;
    layout->depthPitch = mip_level->pitch * mip_level->height_pitch;
-   layout->arrayPitch = pvr_image_layer_stride(plane, subresource->mipLevel);
+   layout->arrayPitch = plane->layer_size;
    layout->size = mip_level->size;
 }
 

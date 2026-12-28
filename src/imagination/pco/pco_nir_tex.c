@@ -97,7 +97,6 @@ static bool lower_tex_query_basic(nir_builder *b,
       nir_def *size_comps = usclib_tex_state_size_m(b,
                                                     tex_state,
                                                     nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                                    nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
                                                     num_comps,
                                                     dim,
                                                     is_array,
@@ -961,14 +960,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    /*
     * apple-g4p (9.69): array layers (and the cube faces / 3D slices lowered to them) by texture address override, as
-    * iOS samples arrays (re/A8-GPU-MODEL.md P1); with
+    * iOS samples arrays (re/A8-GPU-MODEL.md P1) and as Rogue's path below: state base + layer x layer size (bytes)
     */
-   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc &&
-       !use_int_coords && tex->op != nir_texop_txd) {
-      /*
-       * apple-g4p (9.69, probe P1): the layer by texture address override, as iOS samples arrays and as Rogue's
-       * path below: address = state base + layer x layer size (bytes; no tall state). Default;
-       */
+   if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc) {
       nir_def *array_max =
          usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
       /* a 3D sample (APPLE_TEX3D): the slice coordinate is unfloored, the nearest slice is floor(r x depth), wrapped */
@@ -992,25 +986,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *addr = nir_uadd64_32(b, nir_channel(b, base_addr, 0), nir_channel(b, base_addr, 1), offset);
       params.addr_lo = nir_channel(b, addr, 0);
       params.addr_hi = nir_channel(b, addr, 1);
-      data->common.uses.usclib = true;
-   } else if (tex->is_array && tex->op != nir_texop_lod && ctx->apple_usc) {
-      nir_def *array_max =
-         usclib_tex_state_array_max_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS));
-      nir_def *layer = nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
-      if (is_cube_array)
-         layer = nir_imul_imm(b, layer, 6);
-      nir_def *layer_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
-      nir_def *elems_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
-      nir_def *c = params.coords;
-      if (use_int_coords) {
-         nir_def *rows = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0),
-                                   nir_iand_imm(b, layer_meta, 0x7fffffff), nir_imm_int(b, 0));
-         nir_def *y = nir_iadd(b, nir_channel(b, c, 1), nir_imul(b, layer, rows));
-         params.coords = nir_vector_insert_imm(b, c, y, 1);
-      } else {
-         nir_def *v = usclib_apple_tall_v(b, tex_state, layer_meta, elems_meta, nir_channel(b, c, 1), layer);
-         params.coords = nir_vector_insert_imm(b, c, v, 1);
-      }
       data->common.uses.usclib = true;
    } else if (tex->is_array && tex->op != nir_texop_lod) {
       if (hw_array_support) {
@@ -1103,7 +1078,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       const unsigned nd = cube ? 2 : nsp;
       data->common.uses.usclib = true;
       nir_def *size_comps = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                                    nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
                                                     nir_imm_int(b, MAX2(nd, 2)), nir_imm_int(b, tex->sampler_dim),
                                                     nir_imm_bool(b, false), nir_imm_bool(b, false), nir_imm_int(b, 0));
       nir_def *size = nir_i2f32(b, nir_imax(b, nir_trim_vector(b, size_comps, nd), nir_imm_int(b, 1)));
@@ -1160,7 +1134,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       const bool is3d = orig_dim == GLSL_SAMPLER_DIM_3D;
       const unsigned nax = orig_dim == GLSL_SAMPLER_DIM_1D ? 1 : is3d ? 3 : 2;
       nir_def *size0 = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                               nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
                                                nir_imm_int(b, is3d ? 3 : 2),
                                                nir_imm_int(b, is3d ? GLSL_SAMPLER_DIM_3D : GLSL_SAMPLER_DIM_2D),
                                                nir_imm_bool(b, false), nir_imm_bool(b, false), nir_imm_int(b, 0));
@@ -1351,7 +1324,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                lam = params.lod_replace;
             } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
                nir_def *size0 = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                                        nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
                                                         nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
                                                         nir_imm_bool(b, false), nir_imm_bool(b, false), nir_imm_int(b, 0));
                data->common.uses.usclib = true;
@@ -1414,7 +1386,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
             for (unsigned li = 0; li < 2 && lvl[li]; li++) {
                nir_def *level = lvl[li];
                nir_def *size = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                                       nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
                                                        nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
                                                        nir_imm_bool(b, false), nir_imm_bool(b, false), level);
                data->common.uses.usclib = true;
@@ -1523,7 +1494,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *off = nir_imm_false(b);
       for (unsigned li = 0; li < 2; li++) {
          nir_def *size = usclib_tex_state_size_m(b, tex_state, nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                                 nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
                                                  nir_imm_int(b, 2), nir_imm_int(b, GLSL_SAMPLER_DIM_2D),
                                                  nir_imm_bool(b, false), nir_imm_bool(b, false), lvl[li]);
          w[li] = nir_u2f32(b, nir_umax(b, nir_channel(b, size, 0), nir_imm_int(b, 1)));
@@ -1744,7 +1714,7 @@ image_desc_has_nonatomic_io(nir_shader *shader, unsigned desc_set, unsigned bind
 /*
  * apple-g4p (9.69): the A8's image loads / stores as memory accesses: its images are linear (stride states), and no
  * A8 image write form is known (the sample with write data is not encoded). The texel's address is the state's base
- * + (y stride + x) bpp + layer * the layer stride (a tall state's R rows, else the meta byte stride); the data are
+ * + (y stride + x) bpp + layer * the layer stride (bytes, the meta word); the data are
  * packed / unpacked per format in whole 32-bit words: formats of 4, 8 or 16 bytes a texel with channels of one size.
  */
 static bool apple_image_format_ok(enum pipe_format f)
@@ -2016,7 +1986,6 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          size_comps = usclib_tex_state_size_m(b,
                                               tex_state,
                                               nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
-                                              nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE),
                                               num_comps,
                                               dim,
                                               is_array_,
@@ -2330,9 +2299,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       /*
        * apple-g4p (2026-12-01): A8 storage images are linear (pvr_image.c: STORAGE is never twiddled), so the
        * atomics of layered / 3D images take the address the A8 image loads / stores use (below, apple_image_pack()):
-       * (y * stride + x) * 4 + layer * layer bytes, the layer size from the meta word (bit 31: the A8's "tall" layer
-       * count in rows). Rogue's twiddled offset plus the raw meta word as a byte stride put every layer past 0 far
-       * outside the image (GLES3.1 image_load_store.{2d_array,cube,3d}.atomic.*: wrong results, 3D faults).
+       * (y * stride + x) * 4 + layer * layer bytes, the layer size from the meta word. Rogue's twiddled offset put
+       * every layer past 0 far outside the image (GLES3.1 image_load_store.{2d_array,cube,3d}.atomic.*: wrong results, 3D faults).
        * 2026-12-19: plain 2D images too: they are linear as well, and Rogue's twiddled offset put each atomic at
        * another pixel (GLES3.1 image_load_store.2d.atomic.*_result: pixel (1, 0) held pixel (0, 1)'s sum; the
        * return values passed).
@@ -2351,7 +2319,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          nir_def *y = one_d ? nir_imm_int(b, 0) : nir_channel(b, coords, 1);
          nir_def *layer = plain2d ? nir_imm_int(b, 0) : nir_channel(b, coords, one_d ? 1 : 2);
          /*
-          * the last layer from the meta word (usclib_tex_state_array_max_m, as the A8 samples): the A8's tall stride
+          * the last layer from the meta word (usclib_tex_state_array_max_m, as the A8 samples): the A8's stride
           * state has no depth field, so Rogue's array_max read 0 there and clamped every layer to 0 (phone,
           * 2026-12-01: 3D atomics passed, 2D-array / cube atomics still failed).diff v1.
           */
@@ -2360,11 +2328,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                usclib_tex_state_array_max_m(b, tex_state,
                                                                  nir_channel(b, tm, PCO_IMAGE_META_BUFFER_ELEMS)));
          nir_def *stride = usclib_apple_tex_state_stride(b, tex_state); /* pixels */
-         nir_def *layer_meta = nir_channel(b, tm, PCO_IMAGE_META_LAYER_SIZE);
-         nir_def *tall = nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0);
-         nir_def *layer_bytes = nir_bcsel(b, tall, nir_imul(b, nir_iand_imm(b, layer_meta, 0x7fffffff),
-                                                             nir_imul_imm(b, stride, 4)),
-                                          layer_meta);
+         nir_def *layer_bytes = nir_channel(b, tm, PCO_IMAGE_META_LAYER_SIZE);
          twiddled_offset = nir_iadd(b, nir_imul_imm(b, nir_iadd(b, nir_imul(b, y, stride), x), 4),
                                     nir_imul(b, layer, layer_bytes));
          is_array = false; /* the layer is in the offset */
@@ -2632,11 +2596,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                        : image_dim == GLSL_SAMPLER_DIM_3D && ic->num_components > 2 ? nir_channel(b, ic, 2)
                                                                                      : nir_imm_int(b, 0);
       nir_def *stride = usclib_apple_tex_state_stride(b, tex_state); /* pixels */
-      nir_def *layer_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
-      nir_def *tall = nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0);
-      nir_def *layer_bytes = nir_bcsel(b, tall, nir_imul(b, nir_iand_imm(b, layer_meta, 0x7fffffff),
-                                                          nir_imul_imm(b, stride, bpp)),
-                                       layer_meta);
+      nir_def *layer_bytes = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
       nir_def *off = nir_iadd(b, nir_imul_imm(b, nir_iadd(b, nir_imul(b, y, stride), x), bpp),
                               nir_imul(b, layer, layer_bytes));
       nir_def *shift = NULL;
@@ -2681,11 +2641,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                        : image_dim == GLSL_SAMPLER_DIM_3D && ic->num_components > 2 ? nir_channel(b, ic, 2)
                                                                                      : nir_imm_int(b, 0);
       nir_def *stride = usclib_apple_tex_state_stride(b, tex_state); /* pixels */
-      nir_def *layer_meta = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
-      nir_def *tall = nir_ine_imm(b, nir_iand_imm(b, layer_meta, 0x80000000), 0);
-      nir_def *layer_bytes = nir_bcsel(b, tall, nir_imul(b, nir_iand_imm(b, layer_meta, 0x7fffffff),
-                                                          nir_imul(b, stride, bpp)),
-                                       layer_meta);
+      nir_def *layer_bytes = nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
       nir_def *off = nir_iadd(b, nir_imul(b, nir_iadd(b, nir_imul(b, y, stride), x), bpp),
                               nir_imul(b, layer, layer_bytes));
       nir_def *base = usclib_tex_state_address(b, tex_state);

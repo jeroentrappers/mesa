@@ -127,11 +127,6 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
    info.format = pCreateInfo->format;
    info.layer_size = plane->layer_size;
-   /* apple-g4p (9.69): level-major arrays (pvr_image.c): the base level's layer, its layer stride */
-   if (plane->level_major) {
-      info.offset = pvr_image_layer_offset(plane, iview->vk.base_mip_level, iview->vk.base_array_layer);
-      info.layer_size = pvr_image_layer_stride(plane, iview->vk.base_mip_level);
-   }
 
    if (image->vk.create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) {
       info.offset = 0;
@@ -192,8 +187,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    if (device->ws->features.apple_usc && image->memlayout == PVR_MEMLAYOUT_LINEAR && info.base_level &&
        !vk_format_is_compressed(image->vk.format)) {
       const struct pvr_mip_level *ml = &plane->mip_levels[info.base_level];
-      if (!plane->level_major) /* level-major: the offset is the level's already */
-         info.offset += ml->offset;
+      info.offset += ml->offset;
       info.extent.width = u_minify(info.extent.width, info.base_level);
       info.extent.height = u_minify(info.extent.height, info.base_level);
       info.extent.depth = u_minify(info.extent.depth, info.base_level);

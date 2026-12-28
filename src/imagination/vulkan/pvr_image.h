@@ -48,26 +48,14 @@ struct pvr_image_plane {
    VkDeviceSize size;
    VkDeviceSize offset;
 
-   /*
-    * apple-g4p (9.69): level-major layout (A8 linear colour arrays): each level holds all layers, mip_levels[].offset
-    * is the level's start in the plane and a layer is mip_levels[].size further (pvr_image_layer_offset())
-    */
-   bool level_major;
-
    struct pvr_mip_level mip_levels[14];
 };
 
-/* a layer of a level, from the plane's start (both layouts) */
+/* a layer of a level, from the plane's start */
 static inline uint64_t pvr_image_layer_offset(const struct pvr_image_plane *plane, uint32_t level, uint32_t layer)
 {
    return plane->mip_levels[level].offset +
-          (uint64_t)layer * (plane->level_major ? plane->mip_levels[level].size : plane->layer_size);
-}
-
-/* the distance between two layers of a level */
-static inline uint64_t pvr_image_layer_stride(const struct pvr_image_plane *plane, uint32_t level)
-{
-   return plane->level_major ? plane->mip_levels[level].size : plane->layer_size;
+          (uint64_t)layer * plane->layer_size;
 }
 
 struct pvr_image {
@@ -99,7 +87,7 @@ static inline uint64_t pvr_image_subresource_stride(const struct pvr_image *imag
 {
    if (image->vk.image_type == VK_IMAGE_TYPE_3D)
       return (uint64_t)plane->mip_levels[level].pitch * plane->mip_levels[level].height_pitch;
-   return pvr_image_layer_stride(plane, level);
+   return plane->layer_size;
 }
 
 static inline uint64_t pvr_image_subresource_offset(const struct pvr_image *image,

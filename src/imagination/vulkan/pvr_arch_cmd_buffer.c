@@ -758,7 +758,7 @@ static VkResult pvr_setup_texture_state_words(
     * volume times view_index read past the image (a layered replay render's load: GLES3 texsubimage3d_pbo.*_3d kept
     * garbage around the upload).
     */
-   uint64_t view_stride = pvr_image_layer_stride(plane, image_view->vk.base_mip_level);
+   uint64_t view_stride = plane->layer_size;
    if (device->ws->features.apple_usc && image->vk.image_type == VK_IMAGE_TYPE_3D)
       view_stride = slice_3d ? 0 : pvr_image_subresource_stride(image, plane, image_view->vk.base_mip_level);
 
@@ -1767,7 +1767,7 @@ pvr_setup_emit_state(struct pvr_cmd_buffer *cmd_buffer,
              */
             const struct pvr_image_plane *plane = pvr_view_plane_const(image, iview->vk.aspects);
 
-            emit_state->layer_size[emit_state->emit_count] = pvr_image_layer_stride(plane, iview->vk.base_mip_level);
+            emit_state->layer_size[emit_state->emit_count] = plane->layer_size;
          }
 
          if (surface->need_resolve) {
