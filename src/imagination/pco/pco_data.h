@@ -191,6 +191,7 @@ typedef struct _pco_cs_data {
    unsigned apple_tgbar_kick;
    unsigned apple_tgbar_tasks; /** tasks of 32 invocations per workgroup */
    bool apple_wg3d; /** apple-g4p: the group ID's y / z from the kick (a 3-D grid), not divided out of a linear index */
+   bool apple_dispatch_base; /** apple-g4p: the group ID counts from vkCmdDispatchBase's (PVR_APPLE_BASE_WG_OFFSET) */
 } pco_cs_data;
 
 /** PCO image descriptor metadata. */

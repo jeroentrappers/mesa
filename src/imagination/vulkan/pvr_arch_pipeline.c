@@ -1629,6 +1629,8 @@ static VkResult pvr_compute_pipeline_compile(
    pvr_lower_fp64(nir); /* apple-g4p (2026-12-06): shaderFloat64 in software */
 
    pvr_early_init_shader_data(&shader_data, nir, pCreateInfo, device);
+   shader_data.cs.apple_dispatch_base = device->ws->features.apple_usc &&
+                                        (compute_pipeline->base.pipeline_flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT);
    pco_preprocess_nir(pco_ctx, nir, &shader_data);
    if (pvr_apple_cs_part) {
       pvr_apple_cs_parts = pvr_apple_cs_phase(nir, pvr_apple_cs_part - 1);
@@ -3386,6 +3388,14 @@ static bool pvr_apple_set_texstate_low(const pco_data *data, const struct pvr_de
    return true;
 }
 
+/* apple-g4p: the dwords after the API's push constants a compute program reads: the group count, then the base */
+static unsigned pvr_apple_wg_dwords(const pco_data *data, mesa_shader_stage stage)
+{
+   if (stage != MESA_SHADER_COMPUTE || !data->common.apple_num_wgs)
+      return 0;
+   return data->cs.apple_dispatch_base ? 6 : 3;
+}
+
 static void pvr_setup_descriptors(pco_data *data,
                                   nir_shader *nir,
                                   struct vk_pipeline_layout *layout)
@@ -3439,8 +3449,8 @@ static void pvr_setup_descriptors(pco_data *data,
           */
          if (data->common.push_consts.used != ~0U)
             pc = MAX2(pc, data->common.push_consts.used * 4);
-         /* compute: the workgroup count, three dwords (the dwords before it are skipped: apple_pc_skip) */
-         need += pc / 4 + (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs ? 3 : 0);
+         /* compute: the workgroup count and base (the dwords before it are skipped: apple_pc_skip) */
+         need += pc / 4 + pvr_apple_wg_dwords(data, stage);
       }
       while (need > 256 || g4p_opt(DESCMEM)) {
          /*
@@ -3627,15 +3637,16 @@ static void pvr_setup_descriptors(pco_data *data,
          assert(!(count % 4));
          count = count / 4;
          /* apple-g4p: the workgroup count after the API's push constants (9.69) */
-         if (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs) {
+         if (pvr_apple_wg_dwords(data, stage)) {
             /*
-             * 2026-11-28: no API push constants: only the count's three dwords are DMA'd and allocated, the range
+             * 2026-11-28: no API push constants: only these dwords are DMA'd and allocated, the range
              * starting where the skipped ones would be (GLES3.1 opaque_type_indexing compute: 274 shareds, 242)
              */
-            count = PVR_APPLE_NUM_WGS_OFFSET / 4 + 3;
+            count = PVR_APPLE_NUM_WGS_OFFSET / 4 + pvr_apple_wg_dwords(data, stage);
          }
       }
-      if (stage == MESA_SHADER_COMPUTE && data->common.apple_num_wgs && count == PVR_APPLE_NUM_WGS_OFFSET / 4 + 3 &&
+      if (pvr_apple_wg_dwords(data, stage) &&
+          count == PVR_APPLE_NUM_WGS_OFFSET / 4 + pvr_apple_wg_dwords(data, stage) &&
           data->common.shareds >= PVR_APPLE_NUM_WGS_OFFSET / 4) {
          unsigned api = 0;
          for (unsigned u = 0; u < layout->push_range_count; ++u)

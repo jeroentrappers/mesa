@@ -1003,6 +1003,16 @@ static bool apple_wg3d_ok(nir_shader *nir)
    return true;
 }
 
+/* the group ID within the API's grid: from the hardware's, counted from 0, and the dispatch's base */
+static nir_def *apple_add_base_wg(nir_builder *b, const pco_data *data, nir_def *id)
+{
+   if (!data->cs.apple_dispatch_base)
+      return id;
+   return nir_iadd(b, id,
+                   nir_load_push_constant(b, 3, 32, nir_imm_int(b, PVR_APPLE_BASE_WG_OFFSET), .base = 0,
+                                          .range = PVR_APPLE_BASE_WG_OFFSET + 12));
+}
+
 static nir_def *apple_build_wg_ids(nir_shader *nir, pco_data *data, nir_def **hw_load)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -1019,7 +1029,7 @@ static nir_def *apple_build_wg_ids(nir_shader *nir, pco_data *data, nir_def **hw
     */
    data->cs.apple_wg3d = apple_wg3d_ok(nir);
    if (data->cs.apple_wg3d)
-      return *hw_load;
+      return apple_add_base_wg(&b, data, *hw_load);
    nir_if *nif = nir_push_if(&b, nir_ieq_imm(&b, nir_imul(&b, ny, nz), 1));
    /* kept a branch: a 1-D dispatch must not run the divisions (peephole select would flatten them) */
    nif->control = nir_selection_control_dont_flatten;
@@ -1033,7 +1043,7 @@ static nir_def *apple_build_wg_ids(nir_shader *nir, pco_data *data, nir_def **hw
    nir_def *q = nir_udiv(&b, l, nx);
    nir_def *v2 = nir_vec3(&b, nir_isub(&b, l, nir_imul(&b, q, nx)), nir_umod(&b, q, ny), nir_udiv(&b, q, ny));
    nir_pop_if(&b, NULL);
-   return nir_if_phi(&b, v1, v2);
+   return apple_add_base_wg(&b, data, nir_if_phi(&b, v1, v2));
 }
 
 static bool apple_uses_wg_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)

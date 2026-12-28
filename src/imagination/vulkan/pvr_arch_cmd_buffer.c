@@ -8028,9 +8028,9 @@ static VkResult pvr_cmd_upload_push_consts(struct pvr_cmd_buffer *cmd_buffer,
    push_consts->apple_map = pvr_bo_suballoc_get_map_addr(suballoc_bo);
    push_consts->dirty = false;
    if (g4p_opt(XFBDBG) && stage == PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY)
-      mesa_loge("g4p: vs push constants uploaded: %u bytes at %#" PRIx64 ", dwords 36/37 %08x %08x",
-                push_consts->bytes_updated, suballoc_bo->dev_addr.addr, ((uint32_t *)push_consts->data)[36],
-                ((uint32_t *)push_consts->data)[37]);
+      mesa_loge("g4p: vs push constants uploaded: %u bytes at %#" PRIx64 ", record base 0 %08x %08x",
+                push_consts->bytes_updated, suballoc_bo->dev_addr.addr, ((uint32_t *)push_consts->data)[PVR_APPLE_XFB_OFFSET / 4],
+                ((uint32_t *)push_consts->data)[PVR_APPLE_XFB_OFFSET / 4 + 1]);
 
    return VK_SUCCESS;
 }
@@ -8068,6 +8068,9 @@ static void pvr_cmd_dispatch_into(
           */
          update_push_constants(pc, PVR_APPLE_NUM_WGS_OFFSET, 12, workgroup_size);
       }
+      if (cs_data->cs.apple_dispatch_base && (memcmp(&pc->data[PVR_APPLE_BASE_WG_OFFSET], base_group, 12) ||
+                                              pc->bytes_updated < PVR_APPLE_BASE_WG_OFFSET + 12))
+         update_push_constants(pc, PVR_APPLE_BASE_WG_OFFSET, 12, base_group);
    }
 
    if (state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE].dirty) {

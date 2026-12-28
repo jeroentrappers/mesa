@@ -41,13 +41,15 @@
 #define PVR_MAX_PUSH_CONSTANTS_SIZE 128U
 /* apple-g4p (9.69): gl_NumWorkGroups as three dwords after the API's push constants (filled at dispatch) */
 #define PVR_APPLE_NUM_WGS_OFFSET PVR_MAX_PUSH_CONSTANTS_SIZE
+/* apple-g4p: vkCmdDispatchBase's first group, three dwords (pipelines created with DISPATCH_BASE read them) */
+#define PVR_APPLE_BASE_WG_OFFSET (PVR_APPLE_NUM_WGS_OFFSET + 12)
 /* apple-g4p (2026-12-01): the largest compute spill buffer a dispatch gets (the user range is 448 MiB) */
 #define PVR_APPLE_SPILL_MAX_BYTES (64u << 20)
 /*
  * apple-g4p: the transform feedback block of a capturing vertex shader (pco_nir.c apple_lower_xfb_sysvals): four
  * 64-bit record base addresses, then the draw's vertex count
  */
-#define PVR_APPLE_XFB_OFFSET (PVR_MAX_PUSH_CONSTANTS_SIZE + 16)
+#define PVR_APPLE_XFB_OFFSET (PVR_APPLE_BASE_WG_OFFSET + 12)
 #define PVR_APPLE_XFB_SIZE 48 /* 4 record bases, vertex count, vertex index limit, strip mode, first vertex (dwords) */
 /*
  * apple-g4p (2026-12-02): the per-draw block of geometry shader emulation (vulkan/poly/pvr_poly.h PVR_POLY_PC_*) after
