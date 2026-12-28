@@ -137,35 +137,4 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,
                                VkRenderPass,
                                VK_OBJECT_TYPE_RENDER_PASS)
 
-/*
- * apple-g4p (9.69): the A8's multi-target end of tile (winsys pvr_g4p.c, Apple's mrt2 program shape): up to four
- * targets of 8-bit RGBA / BGRA UNORM (two output registers each) and R32 float / integer (one), at most four
- * registers, cleared or drawn (two RGBA8: g4pvk MRT=1); loads of several targets are not done yet.
- * G4P_MRT=1: any count (bring-up),
- */
-static inline unsigned pvr_apple_mrt_regs(VkFormat f)
-{
-   return pvr_apple_mrt_regs_pipe(vk_format_to_pipe_format(f));
-}
-
-static inline bool pvr_apple_mrt_ok(const VkFormat *f, unsigned n, bool load)
-{
-   unsigned regs = 0;
-   /* loads of several targets: Mesa's load-op program (winsys), G4P_MRTLOAD=1 while untested */
-   if ((load && !g4p_opt(MRTLOAD)) || n > 4)
-      return false;
-   for (unsigned i = 0; i < n; i++) {
-      if (!pvr_apple_mrt_regs(f[i]))
-         return false;
-      regs += pvr_apple_mrt_regs(f[i]);
-   }
-   if (regs <= pvr_apple_out_regs_max())
-      return true;
-   /* 2026-12-11: or the shader packs the 8-bit / packed-float targets into one register each (pack8) */
-   enum pipe_format pf[4];
-   for (unsigned i = 0; i < n; i++)
-      pf[i] = vk_format_to_pipe_format(f[i]);
-   return pvr_apple_mrt_pack8(pf, n);
-}
-
 #endif /* PVR_PASS */

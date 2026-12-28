@@ -5595,34 +5595,6 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       }
    }
 
-   /* apple-g4p (9.69): one colour target only (pvr_arch_pass.c) */
-   if (device->ws->features.apple_usc && !g4p_opt(MRT)) {
-      uint32_t n = 0;
-      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
-         n += pRenderingInfo->pColorAttachments[i].imageView != VK_NULL_HANDLE;
-      /* 2026-11-30: layerCount is ignored with a view mask (multiview: one render per view) */
-      /* 2026-12-02: attachments without an image between them too (common/pvr_apple_mrt.h) */
-      if (n > 1 && n <= 4) {
-         VkFormat f[4];
-         bool load = false;
-         for (uint32_t i = 0, j = 0; i < pRenderingInfo->colorAttachmentCount && j < n; i++) {
-            if (pRenderingInfo->pColorAttachments[i].imageView == VK_NULL_HANDLE)
-               continue;
-            VK_FROM_HANDLE(pvr_image_view, v, pRenderingInfo->pColorAttachments[i].imageView);
-            f[j++] = v->vk.format;
-            load |= pRenderingInfo->pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
-         }
-         if (pvr_apple_mrt_ok(f, n, load))
-            n = 1;
-         else if (g4p_opt(WSIDBG))
-            mesa_loge("apple-g4p: rendering refused: %u targets, formats %d %d %d %d, load %d", n, f[0], f[1],
-                      n > 2 ? f[2] : 0, n > 3 ? f[3] : 0, load);
-      }
-      /* 9.69: other shapes store the first target only (pvr_arch_pass.c) */
-      if (n > 1)
-         mesa_logw_once("apple-g4p: rendering with these colour attachments stores the first only");
-   }
-
    /* TODO: Check not in renderpass? */
 
    suspend = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT_KHR;

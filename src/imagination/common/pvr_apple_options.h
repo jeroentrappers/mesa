@@ -338,7 +338,6 @@
    X(INT16, EXP, "shaderInt16 (16-bit integers in 32 bits)")                                                         \
    X(MRT, EXP, "any number of colour targets (bring-up)")                                                            \
    X(MRTCLEAR1, EXP, "multi-target clears read one clear word per target (old)")                                     \
-   X(MRTLOAD, EXP, "load ops of several targets through Mesa's load program")                                        \
    X(MSTWIDDLE, EXP, "multisampled images twiddled")                                                                 \
    X(NOMSAA, OFF, "one sample only")                                                                                 \
    X(NOPOLYGS, OFF, "no geometry shaders through the poly emulation")                                                \

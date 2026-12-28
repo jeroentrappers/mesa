@@ -865,36 +865,6 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    uint32_t *dep_list;
    bool *flush_on_dep;
 
-   /*
-    * apple-g4p (9.69): one colour target per subpass (no multiple-render-target end of tile yet: a render with
-    * several hung the GPU and lost the device). G4P_MRT=1: create it anyway.
-    */
-   if (device->ws->features.apple_usc && !g4p_opt(MRT)) {
-      for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
-         uint32_t n = 0;
-         VkFormat f[4];
-         bool load = false;
-         for (uint32_t j = 0; j < pCreateInfo->pSubpasses[i].colorAttachmentCount; j++) {
-            const uint32_t att = pCreateInfo->pSubpasses[i].pColorAttachments[j].attachment;
-            if (att == VK_ATTACHMENT_UNUSED)
-               continue;
-            if (n < 4) {
-               f[n] = pCreateInfo->pAttachments[att].format;
-               load |= pCreateInfo->pAttachments[att].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
-            }
-            n++;
-         }
-         /* the targets in order; unused slots between them keep their own registers (common/pvr_apple_mrt.h) */
-         if (n > 1 && pvr_apple_mrt_ok(f, n, load))
-            continue;
-         /*
-          * 9.69: other shapes: created, the end of tile then stores the first target only (the others' draws are
-          * wrong, not a lost device: Zink aborted the whole process on the error).
-          */
-         if (n > 1)
-            mesa_logw_once("apple-g4p: render passes with these colour attachments store the first only");
-      }
-   }
    VkResult result;
 
    alloc = pAllocator ? pAllocator : &device->vk.alloc;

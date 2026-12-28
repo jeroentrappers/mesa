@@ -1512,8 +1512,7 @@ static void apple_pixel_outputs(struct apple_enc *e, pco_shader *shader)
     * several targets (9.69): up to four, RGBA8 / BGRA8 UNORM (two output
     * registers each, f16 pairs) and R32 float / integer (one), at most four
     * registers, each target's outputs right after the previous target's: the
-    * winsys's multi-target end of tile (formats checked at render pass /
-    * rendering creation, pvr_apple_mrt_ok()).
+    * winsys's multi-target end of tile.
     */
    bool mrt2 = ntargets > 1;
    unsigned mrt_reg = 0;
