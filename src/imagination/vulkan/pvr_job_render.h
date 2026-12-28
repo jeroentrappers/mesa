@@ -146,7 +146,6 @@ struct pvr_render_job {
    bool pbe_wide0; /* apple-g4p: its image is wide (common/pvr_apple_wide.h): stream tail flags bit 4 */
    /* apple-g4p (9.69): emits 1..3 (several colour targets), the stream's tail records "G4P" | 4 + (k - 1) */
    uint32_t pbe_emit_count;
-   bool apple_unstorable; /* apple-g4p: a target the A8's PBE cannot store (flags bit 3) */
    /*
     * apple-g4p (2026-11-28, G4P_TILEBUF): targets in tile buffers (past the A8's four output registers), copied from
     * the tile buffer (8 dwords per pixel, 512 pixels a row) into their image after the render
@@ -159,6 +158,13 @@ struct pvr_render_job {
       enum pvr_memlayout layout;
       bool clear;            /* load op CLEAR: the copy-in writes clear_raw instead of the target */
       uint32_t clear_raw[4]; /* the clear colour's raw channels (32-bit formats) */
+      /*
+       * not a tile buffer's (@tile_buffer ~0): the end of tile stored this target here, as it cannot store rows that are
+       * no multiple of 16 bytes or a base that is none of 64 (the small levels of a linear image). Rows of @bounce_pitch
+       * bytes here and of @pitch in the image, @row_B of them pixels
+       */
+      uint64_t bounce;
+      uint32_t bounce_pitch, pitch, row_B;
    } apple_tbcopy[PVR_MAX_COLOR_ATTACHMENTS];
    uint32_t apple_tbcopy_count;
    uint32_t apple_tb_pitch, apple_tb_rows; /* the tile buffers' layout for this render, pixels: whole tiles */

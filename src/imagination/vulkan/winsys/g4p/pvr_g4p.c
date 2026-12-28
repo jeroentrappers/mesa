@@ -1530,20 +1530,6 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    }
 
    /*
-    * 9.69: a linear target the A8's PBE cannot store (Mesa's flag: rows not 16-byte multiples or a base not 64-byte
-    * aligned, e.g. a 1x1 RG8 mip level): the render is not run (it hung the GPU, MMU fault) and its syncs signalled.
-    * G4P_STOREALL=1: run it anyway.
-    */
-   if (have_state && (pbe_flags & 8) && !g4p_opt(STOREALL)) {
-      mesa_logw_once("apple-g4p: renders into targets the A8 cannot store (row pitch / alignment) are skipped");
-      VkResult r = g4p_wait_syncs(ws, waits, 2);
-      if (r != VK_SUCCESS)
-         return r;
-      g4p_signal_syncs(ws, signals, 2);
-      return VK_SUCCESS;
-   }
-
-   /*
     * 2026-11-28: 4x MSAA (G4P_MSAA=1 advertises it; re/MSAA-A8.md, every captured 4x pass generated word for word by
     * g4prender.py): TE_AA, the sample positions, ISP_AA, the macrotile y doubled, region sizes x 4, ISP_CTL, the
     * firmware flags, the end of tile at sample rate, the PBE's box-filter resolve (slot sets 1 and 2), no cover draw

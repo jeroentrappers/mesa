@@ -1306,7 +1306,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
       *stream_ptr++ = 0x47345000U | 3U;
       *stream_ptr++ = cs0[0];
       *stream_ptr++ = cs0[1];
-      *stream_ptr++ = (job->pbe_swap_rb0 ? 1U : 0U) | (job->apple_load_usc ? 2U : 0U) | (job->apple_unstorable ? 8U : 0U) |
+      *stream_ptr++ = (job->pbe_swap_rb0 ? 1U : 0U) | (job->apple_load_usc ? 2U : 0U) |
                       (job->pbe_wide0 ? 0x10U : 0U) | pvr_apple_out_reg_flags(job->pbe_out_reg[0]) |
                       ((uint32_t)job->pbe_format0 & 0xffffffU) << 8;
       if (job->apple_load_usc) {

@@ -7377,6 +7377,23 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
    struct pvr_winsys *ws = device->ws;
    for (uint32_t i = 0; i < job->apple_tbcopy_count; i++) {
       const struct pvr_apple_tbcopy *c = &job->apple_tbcopy[i];
+      if (c->bounce) {
+         uint64_t bounce_B = 0, image_B = 0;
+         uint8_t *bounce = ws->ops->apple_cpu_ptr(ws, c->bounce, &bounce_B);
+         uint8_t *image = ws->ops->apple_cpu_ptr(ws, c->addr, &image_B);
+         if (!bounce || !image || (uint64_t)c->bounce_pitch * c->height > bounce_B ||
+             (uint64_t)c->pitch * (c->height - 1) + c->row_B > image_B) {
+            mesa_loge("apple-g4p: colour target %ux%u at %#" PRIx64 " not copied", c->width, c->height, c->addr);
+            continue;
+         }
+         for (uint32_t y = 0; y < c->height; y++) {
+            if (in)
+               memcpy(bounce + (size_t)y * c->bounce_pitch, image + (size_t)y * c->pitch, c->row_B);
+            else
+               memcpy(image + (size_t)y * c->pitch, bounce + (size_t)y * c->bounce_pitch, c->row_B);
+         }
+         continue;
+      }
       if (g4p_opt(TBDBG))
          mesa_loge("g4p tb %s: tile buffer %u offset %u -> %#" PRIx64 " %ux%u format %d clear %d", in ? "in" : "out",
                    c->tile_buffer, c->offset_dw, c->addr, c->width, c->height, c->format, c->clear);

@@ -22,6 +22,7 @@
  */
 
 #include "pvr_g4p_meta.h"
+#include "pvr_apple_wide.h"
 #include "pvr_cmd_buffer.h"
 
 #include <assert.h>
@@ -1253,11 +1254,12 @@ static void pvr_setup_pbe_state(
    const uint32_t samples,
    uint32_t pbe_cs_words[static const ROGUE_NUM_PBESTATE_STATE_WORDS],
    uint64_t pbe_reg_words[static const ROGUE_NUM_PBESTATE_REG_WORDS],
-   uint32_t view_index)
+   uint32_t view_index,
+   const struct pvr_apple_tbcopy *bounce /* apple-g4p: stored here instead of in the image (or NULL) */)
 {
    const struct pvr_image *image = pvr_image_view_get_image(iview);
    const struct pvr_image_plane *plane = pvr_view_plane_const(image, iview->vk.aspects);
-   uint32_t level_pitch = plane->mip_levels[iview->vk.base_mip_level].pitch;
+   uint32_t level_pitch = bounce ? bounce->bounce_pitch : plane->mip_levels[iview->vk.base_mip_level].pitch;
 
    struct pvr_pbe_surf_params surface_params;
    struct pvr_pbe_render_params render_params;
@@ -1330,6 +1332,9 @@ static void pvr_setup_pbe_state(
                                 iview->vk.base_array_layer * plane->layer_size);
       }
    }
+
+   if (bounce)
+      surface_params.addr = PVR_DEV_ADDR(bounce->bounce);
 
    surface_params.mem_layout = image->memlayout;
    surface_params.stride = pvr_stride_from_pitch(level_pitch, iview->vk.format);
@@ -1691,8 +1696,6 @@ struct pvr_emit_state {
    VkFormat format0;
    /* apple-g4p (9.69): every emit's (the multi-target end of tile) */
    bool swap_rbn[PVR_MAX_COLOR_ATTACHMENTS];
-   /* apple-g4p (9.69): a linear target the A8's PBE cannot store (rows not 16-byte multiples or base not 64-aligned) */
-   bool apple_unstorable;
    VkFormat formatn[PVR_MAX_COLOR_ATTACHMENTS];
    bool widen[PVR_MAX_COLOR_ATTACHMENTS]; /* apple-g4p: a wide image's target (common/pvr_apple_wide.h) */
    uint32_t out_reg[PVR_MAX_COLOR_ATTACHMENTS]; /* apple-g4p: its first output register, ~0: in a tile buffer */
@@ -1711,8 +1714,9 @@ struct pvr_emit_state {
    uint32_t emit_count;
 };
 
-static void
-pvr_setup_emit_state(const struct pvr_device_info *dev_info,
+static VkResult
+pvr_setup_emit_state(struct pvr_cmd_buffer *cmd_buffer,
+                     const struct pvr_device_info *dev_info,
                      const struct pvr_renderpass_hwsetup_render *hw_render,
                      struct pvr_render_pass_info *render_pass_info,
                      uint32_t view_index,
@@ -1727,7 +1731,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                     state) {
          state.emptytile = true;
       }
-      return;
+      return VK_SUCCESS;
    }
 
    static_assert(USC_MRT_RESOURCE_TYPE_OUTPUT_REG + 1 ==
@@ -1735,7 +1739,6 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                  "The loop below needs adjusting.");
 
    emit_state->emit_count = 0;
-   emit_state->apple_unstorable = false;
    emit_state->apple_packed = 0;
    for (uint32_t resource_type = USC_MRT_RESOURCE_TYPE_OUTPUT_REG;
         resource_type <= USC_MRT_RESOURCE_TYPE_MEMORY;
@@ -1796,6 +1799,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             emit_state->format0 = iview->vk.format;
          }
          emit_state->swap_rbn[emit_state->emit_count] = pvr_get_format_swizzle(iview->vk.format)[0] == PIPE_SWIZZLE_Z;
+         struct pvr_apple_tbcopy *bounce = NULL;
          {
             const struct pvr_image *img = pvr_image_view_get_image(iview);
             const struct pvr_image_plane *pl = &img->planes[0];
@@ -1803,8 +1807,6 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             const uint64_t a = img->dev_addr.addr + pl->offset +
                                pvr_image_subresource_offset(img, pl, iview->vk.base_mip_level,
                                                             iview->vk.base_array_layer);
-            if (img->memlayout == PVR_MEMLAYOUT_LINEAR && (ml->pitch % 16 || a % 64))
-               emit_state->apple_unstorable = true;
             if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY &&
                 emit_state->apple_tbcopy_count < PVR_MAX_COLOR_ATTACHMENTS) {
                emit_state->apple_tbcopy[emit_state->apple_tbcopy_count++] = (struct pvr_apple_tbcopy){
@@ -1837,6 +1839,31 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                if (!g4p_opt(TBEMIT))
                   continue;
             }
+            /* rows or a base the end of tile cannot store (MMU fault, hung GPU): into a buffer, copied after the render */
+            if (cmd_buffer->device->ws->features.apple_usc && img->memlayout == PVR_MEMLAYOUT_LINEAR &&
+                (ml->pitch % 16 || a % 64) && emit_state->apple_tbcopy_count < PVR_MAX_COLOR_ATTACHMENTS) {
+               const uint32_t cpp = pvr_apple_texel_bytes(vk_format_to_pipe_format(iview->vk.format), img->apple_wide);
+               const uint32_t bounce_pitch = cpp * align(iview->vk.extent.width, 32);
+               struct pvr_suballoc_bo *bo;
+               const VkResult result =
+                  pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap,
+                                                (uint64_t)bounce_pitch * align(iview->vk.extent.height, 32), &bo);
+               if (result != VK_SUCCESS)
+                  return result;
+               bounce = &emit_state->apple_tbcopy[emit_state->apple_tbcopy_count++];
+               *bounce = (struct pvr_apple_tbcopy){
+                  .tile_buffer = ~0U,
+                  .addr = a - pvr_image_subresource_offset(img, pl, iview->vk.base_mip_level, iview->vk.base_array_layer) +
+                          pvr_image_subresource_offset(img, pl, iview->vk.base_mip_level,
+                                                       iview->vk.base_array_layer + view_index),
+                  .width = iview->vk.extent.width,
+                  .height = iview->vk.extent.height,
+                  .bounce = bo->dev_addr.addr,
+                  .bounce_pitch = bounce_pitch,
+                  .pitch = ml->pitch,
+                  .row_B = cpp * iview->vk.extent.width,
+               };
+            }
          }
          emit_state->formatn[emit_state->emit_count] = iview->vk.format;
          emit_state->widen[emit_state->emit_count] = pvr_image_view_get_image(iview)->apple_wide;
@@ -1855,11 +1882,13 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                              samples,
                              emit_state->pbe_cs_words[emit_state->emit_count],
                              emit_state->pbe_reg_words[emit_state->emit_count],
-                             view_index);
+                             view_index,
+                             bounce);
          emit_state->emit_count += 1;
       }
    }
 
+   return VK_SUCCESS;
 }
 
 static inline bool
@@ -1965,7 +1994,9 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
          VkResult result;
 
          memset(emit_state.tile_buffer_ids, ~0, sizeof(emit_state.tile_buffer_ids));
-         pvr_setup_emit_state(dev_info, hw_render, render_pass_info, layer, &emit_state);
+         result = pvr_setup_emit_state(cmd_buffer, dev_info, hw_render, render_pass_info, layer, &emit_state);
+         if (result != VK_SUCCESS)
+            return result;
          if (emit_state.emit_count != job->pbe_emit_count && hw_render->eot_surface_count) {
             mesa_logw_once("apple-g4p: layer %u: %u targets, layer 0 %u: layered output drawn into layer 0 only", layer,
                            emit_state.emit_count, job->pbe_emit_count);
@@ -2117,11 +2148,9 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
              sizeof(emit_state.tile_buffer_ids));
 
       u_foreach_bit (view_idx, hw_render->view_mask) {
-         pvr_setup_emit_state(dev_info,
-                              hw_render,
-                              render_pass_info,
-                              view_idx,
-                              &emit_state);
+         result = pvr_setup_emit_state(cmd_buffer, dev_info, hw_render, render_pass_info, view_idx, &emit_state);
+         if (result != VK_SUCCESS)
+            return result;
 
          unsigned pixel_output_width =
             pvr_get_pixel_output_width(hw_render, dev_info);
@@ -2176,7 +2205,6 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       for (unsigned k = 0; k < 4; k++)
          job->pbe_out_reg[k] = k < emit_state.emit_count && hw_render->eot_surface_count ? emit_state.out_reg[k] : ~0U;
       job->pbe_packed = emit_state.apple_packed;
-      job->apple_unstorable = emit_state.apple_unstorable;
       job->apple_tbcopy_count = emit_state.apple_tbcopy_count;
       memcpy(job->apple_tbcopy, emit_state.apple_tbcopy, sizeof(job->apple_tbcopy));
       for (unsigned k = 1; k < MIN2(emit_state.emit_count, 4); k++) {
