@@ -693,16 +693,18 @@ static nir_def *apple_int_unorm_fixup(nir_builder *b, nir_def *result, nir_def *
       static const unsigned hi_pos[4] = { 21, 22, 23, 31 };
       /*
        * 2026-12-19: default (G4P_NORG16SWZ=1: off); counted with the border emulations, so a program refused for
-       * registers is compiled again without them too (pvr_arch_pipeline.c, pco_apple_no_border): such a program reads
+       * registers is compiled again without them too (pvr_arch_pipeline.c, pco_apple_extras_off): such a program reads
        * an RG16 view with a swizzle unswizzled, as before
        */
       /* at most 16 per program: Zink's dynamically indexed sampler arrays sample at dozens of sites (GLES3.1
        * opaque_type_indexing.sampler.*.compute.usampler2d compiled in 182 s instead of 114 s, over the run's limit; not in
        * compute either: 126 s with the cap) */
-      const bool rg16swz = !g4p_opt(NORG16SWZ) && !pco_apple_no_border && pco_apple_border_emitted < 16 &&
-                           b->shader->info.stage != MESA_SHADER_COMPUTE;
-      if (rg16swz)
+      const bool rg16swz = !g4p_opt(NORG16SWZ) && !(pco_apple_extras_off & PCO_APPLE_EXTRA_RG16_SWIZZLE) &&
+                           pco_apple_border_emitted < 16 && b->shader->info.stage != MESA_SHADER_COMPUTE;
+      if (rg16swz) {
          pco_apple_border_emitted++;
+         pco_apple_extras_used |= PCO_APPLE_EXTRA_RG16_SWIZZLE;
+      }
       for (unsigned c = 0; c < result->num_components && rg16swz; c++) {
          nir_def *hb = nir_ine_imm(b, nir_iand_imm(b, pck, 1u << hi_pos[c]), 0);
          rg[c] = nir_bcsel(b, dlane[c], nir_bcsel(b, hb, raw1, raw0), nir_b2i32(b, hb));
@@ -1141,7 +1143,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     */
    const nir_alu_type bbase = nir_alu_type_get_base_type(tex->dest_type);
    nir_def *bfac = NULL;
-   if (ctx->apple_usc && !g4p_opt(NOBORDEREMU) && !pco_apple_no_border && !tex->is_shadow &&
+   if (ctx->apple_usc && !g4p_opt(NOBORDEREMU) && !(pco_apple_extras_off & PCO_APPLE_EXTRA_BORDER) && !tex->is_shadow &&
        !(tex->backend_flags & (APPLE_GATHER | APPLE_BUF2D | APPLE_CUBEFACE)) && smp_desc_set != ~0u &&
        (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl ||
         tex->op == nir_texop_txd) &&
@@ -1150,6 +1152,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        float_coords && float_coords->bit_size == 32 && tex->def.bit_size == 32 &&
        (bbase == nir_type_float || bbase == nir_type_uint || bbase == nir_type_int)) {
       pco_apple_border_emitted++;
+      pco_apple_extras_used |= PCO_APPLE_EXTRA_BORDER;
       nir_def *fmeta = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
                                              .component = PCO_SAMPLER_META_RSVD0);
       /* samplers with no axis in clamp-to-border mode: a branch, none of the rest (registers: the A8 has 32) */
@@ -1485,10 +1488,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        b->shader->info.stage == MESA_SHADER_FRAGMENT && !use_int_coords && params.coords->bit_size == 32 && smp_desc_set != ~0u &&
        (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl) &&
        nir_alu_type_get_base_type(tex->dest_type) == nir_type_float && !g4p_opt(NOCUBESEAMCOLOR) &&
-       !pco_apple_no_border) {
+       !(pco_apple_extras_off & PCO_APPLE_EXTRA_CUBE_SEAMS)) {
       /* counted with the clamp-to-border emulations: a stage refused with them is compiled again without
-       * (pvr_arch_pipeline.c, pco_apple_no_border; the hardware's per-face sample there) */
+       * (pvr_arch_pipeline.c, pco_apple_extras_off; the hardware's per-face sample there) */
       pco_apple_border_emitted++;
+      pco_apple_extras_used |= PCO_APPLE_EXTRA_CUBE_SEAMS;
       nir_def *fmeta = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,
                                              .component = PCO_SAMPLER_META_RSVD0);
       nir_def *minl = nir_load_smp_meta_pco(b, 1, smp_elem, .desc_set = smp_desc_set, .binding = smp_binding,

@@ -979,6 +979,28 @@ static bool pvr_apple_retry_ok(void)
    return !g4p_opt(NORETRY) && pco_apple_ra_work < limit * 1000000;
 }
 
+/*
+ * apple-g4p: the next compile does without one more of the emulations the last one had (enum pco_apple_extra); without
+ * all of them when that one was long, as it compiles as long again each time (robustness2 null_descriptor programs:
+ * 11 to 24 M of register allocation work, 20 s on the laptop, and none fits without the first alone)
+ */
+static void pvr_apple_drop_extra(void)
+{
+   static const char *const lost[] = {
+      "the swizzle of RG16 integer views is ignored",
+      "gathers clamp to the edge instead of the border colour",
+      "cube arrays are filtered within a face",
+      "samples clamp to the edge instead of the border colour",
+   };
+   uint8_t drop = pco_apple_extras_used & ~pco_apple_extras_off;
+
+   if (pco_apple_ra_work < 4000000)
+      drop &= -drop;
+   pco_apple_extras_off |= drop;
+   u_foreach_bit (i, drop)
+      mesa_logw("apple-g4p: a shader does not fit the registers, compiled again: %s", lost[i]);
+}
+
 /* Compiles and uploads shaders and PDS programs. */
 /*
  * apple-g4p: a refused shader whose allocation already spilled for this many rounds is not compiled again with fewer
@@ -1616,6 +1638,7 @@ static VkResult pvr_compute_pipeline_compile(
    VkResult result;
 
    pco_apple_border_emitted = 0;
+   pco_apple_extras_used = 0;
    result =
       vk_pipeline_shader_stage_to_nir(&device->vk,
                                       compute_pipeline->base.pipeline_flags,
@@ -1748,18 +1771,15 @@ static VkResult pvr_compute_pipeline_compile(
                 result == VK_SUCCESS ? "created" : "still refused");
       return result;
    }
-   /*
-    * apple-g4p (2026-12-11): still refused with clamp-to-border emulations in it (their registers): compiled again
-    * without them (clamp to edge in those samples, as before the emulation)
-    */
-   if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub && pco_apple_border_emitted &&
-       !pco_apple_no_border) {
+   /* apple-g4p: still refused: compiled again without the first of its emulations that is left (enum pco_apple_extra) */
+   if (device->ws->features.apple_usc && pco_shader_data(cs)->common.apple_stub &&
+       (pco_apple_extras_used & ~pco_apple_extras_off)) {
+      const uint8_t off = pco_apple_extras_off;
+
       ralloc_free(shader_mem_ctx);
-      pco_apple_no_border = true;
+      pvr_apple_drop_extra();
       result = pvr_compute_pipeline_compile(device, cache, pCreateInfo, allocator, compute_pipeline);
-      pco_apple_no_border = false;
-      mesa_loge("g4p: compute compiled again without clamp-to-border emulation: %s",
-                result == VK_SUCCESS ? "created" : "still refused");
+      pco_apple_extras_off = off;
       return result;
    }
    if (pvr_apple_stub_refused(device, cs)) {
@@ -5380,7 +5400,7 @@ static bool pvr_apple_fs_primitive_id_zero(nir_builder *b, nir_intrinsic_instr *
 }
 
 /* apple-g4p (2026-12-11): the last graphics compile of this thread failed for a refusal with border emulations */
-static __thread bool pvr_apple_border_refused;
+static __thread bool pvr_apple_extras_refused;
 
 /* a finished program: its data and A8 code */
 struct pvr_code {
@@ -5615,7 +5635,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    struct usc_mrt_setup mrt_setup = { 0 };
 
    pco_apple_border_emitted = 0;
-   pvr_apple_border_refused = false;
+   pco_apple_extras_used = 0;
+   pvr_apple_extras_refused = false;
    pvr_capture_reset();
 
    /*
@@ -6078,11 +6099,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          mesa_loge("g4p: stage %d compiled again with one spill a round, %u fewer temporaries: %s", stage, cut,
                    pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
       }
-      /* apple-g4p (2026-12-11): refused with clamp-to-border emulations in the pipeline: the caller compiles it again
-       * without them */
-      if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub && pco_apple_border_emitted &&
-          !pco_apple_no_border) {
-         pvr_apple_border_refused = true;
+      /* apple-g4p: refused with emulations it can go without: the caller compiles the pipeline again without one */
+      if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+          (pco_apple_extras_used & ~pco_apple_extras_off)) {
+         pvr_apple_extras_refused = true;
          result = VK_ERROR_INITIALIZATION_FAILED;
          goto err_free_build_context;
       }
@@ -6477,21 +6497,15 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       mesa_loge("g4p poly: tessellation pipeline compiled again with the TES as compute: %s",
                 result == VK_SUCCESS ? "created" : "still refused");
    }
-   /*
-    * apple-g4p (2026-12-11): a stage refused with clamp-to-border emulations in the pipeline (their registers: the
-    * robustness2 null_descriptor sampled_image fragment programs spill past the 96 homes) is compiled again without
-    * them, clamp to edge in those samples as before the emulation
-    */
-   if (result == VK_ERROR_INITIALIZATION_FAILED && pvr_apple_border_refused) {
+   /* apple-g4p: a stage refused for registers: the pipeline without its emulations, one after the other */
+   while (result == VK_ERROR_INITIALIZATION_FAILED && pvr_apple_extras_refused) {
       pvr_poly_pipeline_destroy(device, allocator, gfx_pipeline);
       gfx_pipeline->apple_stub = false;
-      pvr_apple_border_refused = false;
-      pco_apple_no_border = true;
+      pvr_apple_extras_refused = false;
+      pvr_apple_drop_extra();
       result = pvr_graphics_pipeline_compile(device, cache, pCreateInfo, allocator, gfx_pipeline, &state);
-      pco_apple_no_border = false;
-      mesa_loge("g4p: pipeline compiled again without clamp-to-border emulation: %s",
-                result == VK_SUCCESS ? "created" : "still refused");
    }
+   pco_apple_extras_off = 0;
    if (cacheable && result == VK_SUCCESS)
       pvr_capture_store(device, cache, key, gfx_pipeline, cached, cached_size);
 

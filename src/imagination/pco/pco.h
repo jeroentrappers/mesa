@@ -75,12 +75,20 @@ extern __thread bool pco_apple_spill_one; /* spill one value a round (pco_ra.c) 
  */
 extern __thread bool pco_apple_tgbar_budget;
 extern __thread char pco_apple_refusal[96];
-/*
- * apple-g4p (2026-12-11): clamp-to-border emulations emitted in this compile (counted), and set: none emitted (a
- * pipeline refused with them is compiled again without; thread-local, pvr_arch_pipeline.c)
- */
+/* apple-g4p (2026-12-11): how many of the emulations below this compile emitted */
 extern __thread unsigned pco_apple_border_emitted;
-extern __thread bool pco_apple_no_border;
+/*
+ * apple-g4p: emulations a program can go without when it is refused for registers, in the order they are given up
+ * (pvr_arch_pipeline.c): @pco_apple_extras_used those of the programs compiled since it was cleared,
+ * @pco_apple_extras_off those not to use
+ */
+enum pco_apple_extra {
+   PCO_APPLE_EXTRA_RG16_SWIZZLE = 1 << 0,  /* RG16 integer views: without it their swizzle is ignored */
+   PCO_APPLE_EXTRA_GATHER_BORDER = 1 << 1, /* border colours of more than two gathers: clamp to edge */
+   PCO_APPLE_EXTRA_CUBE_SEAMS = 1 << 2,    /* cube arrays filtered across faces: within the face */
+   PCO_APPLE_EXTRA_BORDER = 1 << 3,        /* border colours of samples: clamp to edge */
+};
+extern __thread uint8_t pco_apple_extras_used, pco_apple_extras_off;
 /* apple-g4p (2026-12-02): compute programs spill vectors too (thread-local; the poly emulation's programs) */
 extern __thread bool pco_apple_vecspill_cs;
 

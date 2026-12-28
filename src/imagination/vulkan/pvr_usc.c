@@ -126,8 +126,10 @@ static struct usc_front_key *usc_front_key(const pco_ctx *ctx, const void *in, u
    const struct {
       const void *ctx;
       unsigned temp_cut;
-      bool cf_borrow, tgbar_budget, no_border, vecspill_cs, tgbar_fallback;
-   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_tgbar_budget, pco_apple_no_border,
+      bool cf_borrow, tgbar_budget;
+      uint8_t extras_off;
+      bool vecspill_cs, tgbar_fallback;
+   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_tgbar_budget, pco_apple_extras_off,
             pco_apple_vecspill_cs, pvr_apple_tgbar_fallback };
    struct usc_front_key *k = calloc(1, sizeof(*k) + sizeof(sw) + size);
    if (!k)
@@ -196,8 +198,10 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    const struct {
       const void *ctx;
       unsigned temp_cut;
-      bool cf_borrow, tgbar_budget, no_border, vecspill_cs, tgbar_fallback;
-   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_tgbar_budget, pco_apple_no_border,
+      bool cf_borrow, tgbar_budget;
+      uint8_t extras_off;
+      bool vecspill_cs, tgbar_fallback;
+   } sw = { ctx, pco_apple_temp_cut, pco_apple_cf_borrow, pco_apple_tgbar_budget, pco_apple_extras_off,
             pco_apple_vecspill_cs, pvr_apple_tgbar_fallback };
    struct mesa_blake3 h;
    _mesa_blake3_init(&h);

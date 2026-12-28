@@ -5143,7 +5143,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        * refused); G4P_GATHERBORDERALL=1: every shader
        * 2026-12-27: up to 16 (KHR gpu_shader5.texture_gather_offset_color_clamp_to_*: six); past two they count as
        * emulations, so a program refused with them is compiled again without (pvr_arch_pipeline.c,
-       * pco_apple_no_border). G4P_GATHERBORDER2=1: two (old).
+       * pco_apple_extras_off). G4P_GATHERBORDER2=1: two (old).
        */
       /*
        * 2026-12-10: textureGatherOffsets (explicit tg4 offsets, Vulkan ConstOffsets) split into four gathers first, so
@@ -5154,9 +5154,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_tg4_offsets = true });
       const unsigned gathers = apple_count_tg4_2d(nir);
       bool border_emul = gathers <= 2 || g4p_opt(GATHERBORDERALL) ||
-                         (gathers <= 16 && !pco_apple_no_border && !g4p_opt(GATHERBORDER2));
-      if (border_emul && gathers > 2)
+                         (gathers <= 16 && !(pco_apple_extras_off & PCO_APPLE_EXTRA_GATHER_BORDER) && !g4p_opt(GATHERBORDER2));
+      if (border_emul && gathers > 2) {
          pco_apple_border_emitted++;
+         pco_apple_extras_used |= PCO_APPLE_EXTRA_GATHER_BORDER;
+      }
       const bool several = gathers > 1;
       NIR_PASS(_, nir, nir_shader_instructions_pass, apple_lower_tg4, nir_metadata_control_flow, &border_emul);
       /*

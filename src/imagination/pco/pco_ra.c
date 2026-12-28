@@ -451,7 +451,7 @@ static unsigned apple_tgbar_budget_temps(void)
    return g4p_opt(TGBARBUDGETTEMPS) ? (unsigned)atoi(g4p_opt(TGBARBUDGETTEMPS)) : 12u;
 }
 __thread unsigned pco_apple_border_emitted;
-__thread bool pco_apple_no_border;
+__thread uint8_t pco_apple_extras_used, pco_apple_extras_off;
 
 /*
  * apple-g4p (2026-12-02): vector spilling for compute programs as well, for the compiles that set it (the
