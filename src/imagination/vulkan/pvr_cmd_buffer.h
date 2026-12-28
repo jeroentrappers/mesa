@@ -581,6 +581,10 @@ struct pvr_sub_cmd {
 };
 
 struct pvr_render_pass_info {
+   /* apple-g4p: instead of the render pass object's render apple_hw_render_idx (pvr_cmd_buffer_state.apple_loadop) */
+   struct pvr_renderpass_hwsetup_render *apple_hw_render;
+   uint32_t apple_hw_render_idx;
+
    const struct pvr_render_pass *pass;
    struct pvr_framebuffer *framebuffer;
 
@@ -780,20 +784,15 @@ struct pvr_cmd_buffer_xfb_state {
 
 struct pvr_cmd_buffer_state {
    /*
-    * apple-g4p (2026-12-02): load ops / render init ops the clear-as-load-op path (pvr_blit.c) switched to clears,
-    * with their values before, restored once the render's job is built: they belong to the render pass object, and a
-    * later begin of the same pass (without clear values) read clear_values NULL (segfault) and cleared instead of
-    * loading
+    * apple-g4p: the current render's setup with clears made its load ops (pvr_blit.c apple_clear_attachments_as_load_op):
+    * a copy, as the render pass object is shared with other command buffers; render_pass_info.apple_hw_render points to
+    * it until the render's job is built
     */
    struct {
-      unsigned n;
-      struct {
-         struct pvr_load_op *lo;
-         uint32_t load_mask, clear_mask;
-      } lo[8];
-      struct pvr_renderpass_hwsetup_render *hw_render;
-      VkAttachmentLoadOp depth_init, stencil_init;
-   } apple_loadop_saved;
+      struct pvr_renderpass_hwsetup_render hw_render;
+      struct pvr_load_op_state load_op_state;
+      struct pvr_load_op load_ops[8];
+   } apple_loadop;
 
    /* apple-g4p (9.69): the current vkCmdBeginRendering, for clears after draws done as a render split */
    struct {

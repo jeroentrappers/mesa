@@ -3133,16 +3133,26 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
    }
    if (!pass_info->clear_values)
       return false;
+   if (hw_render != pass_info->apple_hw_render) {
+      if (ls && ls->load_op_count > ARRAY_SIZE(state->apple_loadop.load_ops))
+         return false;
+      state->apple_loadop.hw_render = *hw_render;
+      if (ls) {
+         typed_memcpy(state->apple_loadop.load_ops, ls->load_ops, ls->load_op_count);
+         state->apple_loadop.load_op_state = (struct pvr_load_op_state){ .load_op_count = ls->load_op_count,
+                                                                         .load_ops = state->apple_loadop.load_ops };
+         state->apple_loadop.hw_render.load_op_state = &state->apple_loadop.load_op_state;
+      }
+      pass_info->apple_hw_render = &state->apple_loadop.hw_render;
+      pass_info->apple_hw_render_idx = sub_cmd->hw_render_idx;
+      hw_render = pass_info->apple_hw_render;
+      ls = hw_render->load_op_state;
+   }
    for (uint32_t k = 0; k < attachmentCount; k++) {
       if (pAttachments[k].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) {
          const uint32_t ds = hw_render->ds_attach_idx;
          if (ds == VK_ATTACHMENT_UNUSED)
             continue; /* no depth / stencil attachment in this render: no effect */
-         if (!state->apple_loadop_saved.hw_render) { /* restored after the job (pvr_apple_loadop_restore) */
-            state->apple_loadop_saved.hw_render = hw_render;
-            state->apple_loadop_saved.depth_init = hw_render->depth_init;
-            state->apple_loadop_saved.stencil_init = hw_render->stencil_init;
-         }
          if (pAttachments[k].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
             hw_render->depth_init = VK_ATTACHMENT_LOAD_OP_CLEAR;
             pass_info->clear_values[ds].depthStencil.depth = pAttachments[k].clearValue.depthStencil.depth;
@@ -3172,20 +3182,6 @@ static bool apple_clear_attachments_as_load_op(struct pvr_cmd_buffer *cmd_buffer
                                                   : lo->subpass->color_attachments[i];
             if (idx != global)
                continue;
-            /* the masks before, once per load op: restored after the job (pvr_apple_loadop_restore) */
-            {
-               unsigned s = 0;
-               while (s < state->apple_loadop_saved.n && state->apple_loadop_saved.lo[s].lo != lo)
-                  s++;
-               if (s == state->apple_loadop_saved.n && s < ARRAY_SIZE(state->apple_loadop_saved.lo)) {
-                  state->apple_loadop_saved.lo[s].lo = lo;
-                  state->apple_loadop_saved.lo[s].load_mask = lo->clears_loads_state.rt_load_mask;
-                  state->apple_loadop_saved.lo[s].clear_mask = lo->clears_loads_state.rt_clear_mask;
-                  state->apple_loadop_saved.n++;
-               } else if (s == state->apple_loadop_saved.n) {
-                  return false; /* nothing left to save it in: not this path */
-               }
-            }
             lo->clears_loads_state.rt_load_mask &= ~BITFIELD_BIT(i);
             lo->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
          }
