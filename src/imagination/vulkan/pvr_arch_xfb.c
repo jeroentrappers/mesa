@@ -863,9 +863,14 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
    if (cmd_buffer->device->ws->features.apple_usc) {
       /*
        * apple-g4p (9.69): software transform feedback: the Rogue stream-out (is_active, counter programs) hung the A8
-       * and stays off; capture state only. A counter buffer resumes from the value End wrote to it earlier in this
-       * command buffer (0 otherwise).
+       * and stays off; capture state only. A session resumes from its counter buffers: at the byte counts End noted
+       * earlier in this command buffer, or, when another one wrote them, at what they hold at submission (@resume of
+       * a first record, which the session's draws then continue).
        */
+      struct pvr_winsys *ws = cmd_buffer->device->ws;
+      struct pvr_apple_xfb_rec start = { .prev = xfb_state->apple_rec };
+      bool late = false;
+
       xfb_state->apple_active = true;
       xfb_state->apple_rec_xfb = NULL;
       for (uint32_t i = 0; i < PVR_XFB_MAX_BUFFERS; i++) {
@@ -875,11 +880,28 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
             continue;
          VK_FROM_HANDLE(pvr_buffer, cbuf, pCounterBuffers[i - firstCounterBuffer]);
          const uint64_t ca = cbuf->dev_addr.addr + (pCounterBufferOffsets ? pCounterBufferOffsets[i - firstCounterBuffer] : 0);
-         for (unsigned k = 0; k < xfb_state->apple_ncounters; k++)
-            if (xfb_state->apple_counters[k].addr == ca) {
-               xfb_state->apple_written[i] = xfb_state->apple_counters[k].value;
-               xfb_state->apple_rec_xfb = xfb_state->apple_counters[k].rec;
-            }
+         unsigned k = 0;
+         while (k < xfb_state->apple_ncounters && xfb_state->apple_counters[k].addr != ca)
+            k++;
+         if (k < xfb_state->apple_ncounters) {
+            xfb_state->apple_written[i] = xfb_state->apple_counters[k].value;
+            xfb_state->apple_rec_xfb = xfb_state->apple_counters[k].rec;
+         } else {
+            late = true;
+         }
+         uint64_t avail = 0;
+         const uint32_t *counter = ws->ops->apple_cpu_ptr ? ws->ops->apple_cpu_ptr(ws, ca, &avail) : NULL;
+         start.resume[i] = avail >= 4 ? counter : NULL;
+      }
+      if (late) {
+         struct pvr_suballoc_bo *bo;
+         const VkResult result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, &start, sizeof(start), &bo);
+         if (result != VK_SUCCESS) {
+            pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+            return;
+         }
+         memset(xfb_state->apple_written, 0, sizeof(xfb_state->apple_written));
+         xfb_state->apple_rec = xfb_state->apple_rec_xfb = pvr_bo_suballoc_get_map_addr(bo);
       }
       return;
    }
@@ -917,6 +939,13 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
    }
 }
 
+static void pvr_apple_xfb_end_fixup_fn(const struct pvr_apple_gsxfb_fixup *f)
+{
+   for (unsigned b = 0; b < 4; b++)
+      if (f->counter[b])
+         *f->counter[b] = (uint32_t)(f->xfb_addr[b] + pvr_apple_xfb_rec_bytes(f->rec, b));
+}
+
 void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    VkCommandBuffer commandBuffer,
    uint32_t firstCounterBuffer,
@@ -933,12 +962,24 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (cmd_buffer->device->ws->features.apple_usc) {
+      struct pvr_winsys *ws = cmd_buffer->device->ws;
+      /* the counts into the counter buffers, for a later command buffer: when the render is submitted, after its draws */
+      struct pvr_apple_gsxfb_fixup end = { .fn = pvr_apple_xfb_end_fixup_fn, .rec = xfb_state->apple_rec_xfb };
+      bool store = false;
+
       xfb_state->apple_active = false;
       for (uint32_t i = 0; pCounterBuffers && i < counterBufferCount; i++) {
          if (pCounterBuffers[i] == VK_NULL_HANDLE || firstCounterBuffer + i >= PVR_XFB_MAX_BUFFERS)
             continue;
          VK_FROM_HANDLE(pvr_buffer, cbuf, pCounterBuffers[i]);
          const uint64_t ca = cbuf->dev_addr.addr + (pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0);
+         uint64_t avail = 0;
+         uint32_t *counter = ws->ops->apple_cpu_ptr ? ws->ops->apple_cpu_ptr(ws, ca, &avail) : NULL;
+         if (avail >= 4) {
+            end.counter[firstCounterBuffer + i] = counter;
+            end.xfb_addr[firstCounterBuffer + i] = xfb_state->apple_written[firstCounterBuffer + i];
+            store |= counter != NULL;
+         }
          unsigned k = 0;
          while (k < xfb_state->apple_ncounters && xfb_state->apple_counters[k].addr != ca)
             k++;
@@ -948,6 +989,11 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
          xfb_state->apple_counters[k].value = xfb_state->apple_written[firstCounterBuffer + i];
          xfb_state->apple_counters[k].rec = xfb_state->apple_rec_xfb;
          xfb_state->apple_ncounters = MAX2(xfb_state->apple_ncounters, k + 1);
+      }
+      if (store) {
+         result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
+         if (result == VK_SUCCESS)
+            util_dynarray_append(&state->current_sub_cmd->gfx.apple_gsxfb_fixups, end);
       }
       return;
    }

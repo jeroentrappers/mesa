@@ -10945,7 +10945,9 @@ static uint32_t apple_xfb_fit(struct pvr_cmd_buffer *cmd_buffer, uint32_t count,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
 
-   if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline || !xs->apple_active || instances > 1)
+   /* (a session with records: the bytes before the draw are known at submission only) */
+   if (!cmd_buffer->device->ws->features.apple_usc || !state->gfx_pipeline || !xs->apple_active || instances > 1 ||
+       xs->apple_rec_xfb)
       return 0;
    const nir_xfb_info *xi = state->gfx_pipeline->vs_data.vs.xfb_info;
    if (!xi)
@@ -11001,13 +11003,69 @@ static void apple_xfb_sink(struct pvr_cmd_buffer *cmd_buffer)
 }
 
 /*
+ * apple-g4p: where the records of a vertex shader's captured draw go, once the bytes captured before it are known (its
+ * session has records): what apple_xfb_draw does at record time. A list that does not fit is not captured at all.
+ */
+static void pvr_apple_vsxfb_fixup_fn(const struct pvr_apple_gsxfb_fixup *f)
+{
+   struct pvr_apple_xfb_rec *r = f->rec;
+   const uint32_t inst = MAX2(f->instances, 1), vpp = f->xfb_vpp;
+   const uint64_t prims = f->static_prims;
+   uint64_t fit = prims;
+
+   for (unsigned b = 0; b < 4; b++) {
+      if (!f->xfb_stride[b])
+         continue;
+      const uint64_t before = pvr_apple_xfb_rec_bytes(r->prev_xfb, b);
+      const uint64_t room = f->xfb_room[b] > before ? f->xfb_room[b] - before : 0;
+      /* the shader stores a list's incomplete last primitive too */
+      const uint64_t recs = f->strip_mode ? prims * vpp : f->vertices;
+      if (recs * inst * f->xfb_stride[b] > room)
+         fit = f->strip_mode && inst == 1 ? MIN2(fit, room / ((uint64_t)vpp * f->xfb_stride[b])) : 0;
+   }
+   for (unsigned b = 0; b < 4; b++) {
+      const uint64_t before = pvr_apple_xfb_rec_bytes(r->prev_xfb, b);
+      uint64_t base = fit ? f->xfb_addr[b] + before : f->scratch;
+
+      r->written[b] = before + fit * inst * vpp * f->xfb_stride[b];
+      if (!f->xfb_stride[b])
+         continue;
+      if (!f->strip_mode)
+         base -= (uint64_t)f->first * f->xfb_stride[b];
+      f->blk[2 * b] = (uint32_t)base;
+      f->blk[2 * b + 1] = (uint32_t)(base >> 32);
+   }
+   f->blk[10] = f->strip_mode | (uint32_t)MIN2(fit, 0x3fffffffu) << 2;
+   r->prims = fit * inst;
+   r->needed = prims * inst;
+   if (fit < prims)
+      mesa_logw_once("apple-g4p: transform feedback overflow: primitives past the buffer end are not captured");
+}
+
+static struct pvr_apple_xfb_rec *pvr_apple_xfb_rec_add(struct pvr_cmd_buffer *cmd_buffer, bool xfb);
+
+/* after the draw's push constants were uploaded: its fixup, when apple_xfb_draw left it to the submission */
+static void apple_xfb_draw_late(struct pvr_cmd_buffer *cmd_buffer, struct pvr_apple_gsxfb_fixup *fx)
+{
+   const struct pvr_push_constants *pc = &cmd_buffer->state.push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
+
+   if (!fx->fn || !pc->apple_map)
+      return;
+   fx->rec = pvr_apple_xfb_rec_add(cmd_buffer, true);
+   fx->blk = (uint32_t *)((uint8_t *)pc->apple_map + PVR_APPLE_XFB_OFFSET);
+   if (fx->rec)
+      util_dynarray_append(&cmd_buffer->state.current_sub_cmd->gfx.apple_gsxfb_fixups, *fx);
+}
+
+/*
  * apple-g4p (9.69): a draw while capturing (software transform feedback, pco_nir.c apple_lower_xfb_sysvals): the
  * vertex stage's push-constant block (PVR_APPLE_XFB_OFFSET) gets each buffer's record base for this draw, the first
  * vertex folded in (the shader adds hardware vertex index x stride), and the vertex count; then the bytes written
  * advance. A draw whose records do not fit stores into scratch memory instead (nothing captured; partial captures
  * are not done yet). ES 3.0 allows only non-indexed draws while capturing.
  */
-static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, uint32_t count, uint32_t instances)
+static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, uint32_t count, uint32_t instances,
+                           struct pvr_apple_gsxfb_fixup *late)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_cmd_buffer_xfb_state *xs = &state->xfb_state;
@@ -11055,6 +11113,37 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
       }
    }
    const uint64_t n_inst = MAX2(instances, 1);
+   if (active && xs->apple_rec_xfb) {
+      uint64_t need = 0;
+      for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++) {
+         const struct pvr_xfb_binding *bd = &xs->bindings[b];
+         const uint64_t cap = bd->buffer_limit.addr > bd->buffer_addr.addr ? bd->buffer_limit.addr - bd->buffer_addr.addr : 0;
+         if (!(xi->buffers_written & (1u << b)) || !xi->buffers[b].stride || !bd->buffer_addr.addr)
+            continue;
+         late->xfb_stride[b] = xi->buffers[b].stride;
+         late->xfb_addr[b] = bd->buffer_addr.addr + xs->apple_written[b];
+         late->xfb_room[b] = cap > xs->apple_written[b] ? cap - xs->apple_written[b] : 0;
+         need = MAX2(need, (uint64_t)MAX2(written_recs, 1) * n_inst * late->xfb_stride[b]);
+      }
+      struct pvr_suballoc_bo *scratch;
+      if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, MAX2(need, 64), &scratch) !=
+          VK_SUCCESS)
+         return;
+      late->fn = pvr_apple_vsxfb_fixup_fn;
+      late->scratch = scratch->dev_addr.addr;
+      late->first = first;
+      late->vertices = written_recs;
+      late->instances = instances;
+      late->strip_mode = strip_mode;
+      late->static_prims = strip_mode ? strip_prims : count / vpp;
+      late->xfb_vpp = vpp;
+      blk[8] = count;
+      blk[9] = count ? first + count - 1 : 0;
+      blk[11] = first;
+      update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_APPLE_XFB_OFFSET,
+                            PVR_APPLE_XFB_SIZE, blk);
+      return;
+   }
    for (unsigned b = 0; b < MIN2(PVR_XFB_MAX_BUFFERS, 4); b++) {
       const struct pvr_xfb_binding *bd = &xs->bindings[b];
       const uint64_t stride = xi->buffers[b].stride;
@@ -11719,12 +11808,12 @@ static void pvr_apple_tessgs_fixup_fn(const struct pvr_apple_tessgs_fixup *f)
       for (unsigned b = 0; f->xfb && b < 4; b++) {
          if (!f->xfb_stride[b])
             continue;
-         const uint64_t before = r->prev_xfb ? r->prev_xfb->written[b] : 0;
+         const uint64_t before = pvr_apple_xfb_rec_bytes(r->prev_xfb, b);
          const uint64_t room = f->xfb_room[b] > before ? f->xfb_room[b] - before : 0;
          fit = MIN2(fit, room / ((uint64_t)f->xfb_vpp * f->xfb_stride[b]));
       }
       for (unsigned b = 0; f->xfb && b < 4; b++) {
-         const uint64_t before = r->prev_xfb ? r->prev_xfb->written[b] : 0;
+         const uint64_t before = pvr_apple_xfb_rec_bytes(r->prev_xfb, b);
          gp->xfb_base[b] = f->xfb_stride[b] ? f->xfb_addr[b] + before : 0;
          r->written[b] = before + fit * f->xfb_vpp * f->xfb_stride[b];
       }
@@ -11875,12 +11964,12 @@ static void pvr_apple_gsxfb_fixup_fn(const struct pvr_apple_gsxfb_fixup *f)
    for (unsigned b = 0; b < 4; b++) {
       if (!f->xfb_stride[b])
          continue;
-      const uint64_t before = r->prev_xfb ? r->prev_xfb->written[b] : 0;
+      const uint64_t before = pvr_apple_xfb_rec_bytes(r->prev_xfb, b);
       const uint64_t room = f->xfb_room[b] > before ? f->xfb_room[b] - before : 0;
       fit = MIN2(fit, room / ((uint64_t)f->xfb_vpp * f->xfb_stride[b]));
    }
    for (unsigned b = 0; b < 4; b++) {
-      const uint64_t before = r->prev_xfb ? r->prev_xfb->written[b] : 0;
+      const uint64_t before = pvr_apple_xfb_rec_bytes(r->prev_xfb, b);
       gp->xfb_base[b] = f->xfb_stride[b] ? f->xfb_addr[b] + before : 0;
       r->written[b] = before + fit * f->xfb_vpp * f->xfb_stride[b];
    }
@@ -13105,12 +13194,14 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
 
-   apple_xfb_draw(cmd_buffer, firstVertex, vertexCount, instanceCount);
+   struct pvr_apple_gsxfb_fixup late_xfb = { 0 };
+   apple_xfb_draw(cmd_buffer, firstVertex, vertexCount, instanceCount, &late_xfb);
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
    if (result != VK_SUCCESS)
       goto end_cmd_draw;
+   apple_xfb_draw_late(cmd_buffer, &late_xfb);
 
    /* Write the VDM control stream for the primitive. */
    pvr_emit_vdm_index_list(cmd_buffer,

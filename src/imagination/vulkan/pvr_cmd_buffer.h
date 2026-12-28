@@ -309,6 +309,15 @@ struct pvr_apple_gsxfb_fixup {
    uint64_t xfb_addr[4], xfb_room[4];
    uint32_t xfb_stride[4]; /* 0: the buffer is not written */
    uint32_t xfb_vpp;
+   /*
+    * a vertex shader's draw in a session that resumes or follows such a record: its push-constant block (CPU view of
+    * PVR_APPLE_XFB_OFFSET), its parameters (apple_xfb_draw), and scratch memory for records that do not fit
+    */
+   uint32_t *blk;
+   uint32_t first, vertices, instances, strip_mode;
+   uint64_t scratch;
+   /* the end of a session: the counter buffers (CPU views, NULL: none) get @xfb_addr plus @rec's bytes */
+   uint32_t *counter[4];
 };
 
 struct pvr_sub_cmd_gfx {
@@ -721,7 +730,7 @@ struct pvr_cmd_buffer_xfb_state {
    struct {
       uint64_t addr, value;
       struct pvr_apple_xfb_rec *rec;
-   } apple_counters[8];
+   } apple_counters[8]; /* more: from the counter buffers, as those of other command buffers */
    unsigned apple_ncounters;
    /* primitives captured since Begin of the command buffer, a stream query's start, results queued for End */
    uint64_t apple_prims, apple_qstart;

@@ -48,6 +48,11 @@ struct pvr_query_pool {
 struct pvr_apple_xfb_rec {
    const struct pvr_apple_xfb_rec *prev, *prev_xfb;
    uint64_t written[4];
+   /*
+    * the start of a session that resumes: @written continues from these byte counts (CPU views: a counter buffer another
+    * command buffer wrote, or an earlier record of this one), read at submission; NULL: from 0
+    */
+   const uint32_t *resume[4];
    uint64_t prims, needed, gen;
    const uint32_t *gen_src; /* a draw without a fixup: the tessellator's index count (CPU view), / @gen_vpp */
    uint32_t gen_vpp;
@@ -59,6 +64,12 @@ struct pvr_apple_xfb_rec {
    uint32_t gen_idx_count;
    bool gen_list; /* lists, not strips */
 };
+
+/* the bytes a session captured into buffer @b up to and with @r (NULL: none) */
+static inline uint64_t pvr_apple_xfb_rec_bytes(const struct pvr_apple_xfb_rec *r, unsigned b)
+{
+   return r ? r->written[b] + (r->resume[b] ? *(volatile const uint32_t *)r->resume[b] : 0) : 0;
+}
 
 struct pvr_query_info {
    enum pvr_query_type type;
