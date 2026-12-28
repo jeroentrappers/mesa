@@ -606,6 +606,11 @@ static bool apple_opt_vreg_prop(pco_shader *shader)
          pco_foreach_instr_src_ssa (psrc, instr)
             nuses[psrc->val]++;
       }
+      /* an if reads its condition without an instruction: such a copy stays */
+      pco_foreach_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond))
+            nuses[pif->cond.val]++;
+      }
 
       pco_foreach_block_in_func (block, func) {
          /* forward: mbyp %t, $v */
