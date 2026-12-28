@@ -248,7 +248,10 @@ bool apple_enc_move(struct apple_enc *e, uint16_t dst, pco_ref src)
         pco_ref_get_reg_index(src) == PCO_SR_Y_P)) {
       const unsigned r =
          e->pos_reg + (pco_ref_get_reg_index(src) == PCO_SR_Y_P);
-      EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), A8_MOV_TAIL);
+      if (r > APPLE_MAX_REG)
+         apple_enc_home_read(e, dst, r); /* the move's source field ends at r31 */
+      else
+         EMIT(e, 0x0198, dst, (uint16_t)(0x0100 | r << 2), A8_MOV_TAIL);
       return true;
    }
    if (e->fs && pco_ref_get_reg_class(src) == PCO_REG_CLASS_PIXOUT &&

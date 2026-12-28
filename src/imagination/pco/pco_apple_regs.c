@@ -472,11 +472,14 @@ unsigned apple_src_to_reg(struct apple_enc *e, pco_ref ref, unsigned scratch)
       const unsigned pr =
          e->pos_reg + (pco_ref_get_reg_index(ref) == PCO_SR_Y_P);
       e->max_temp = MAX2(e->max_temp, scratch + 1);
-      EMIT(e,
-           0x0198,
-           apple_reg_word(e, scratch),
-           (uint16_t)(0x0100 | pr << 2),
-           A8_MOV_TAIL);
+      if (pr > APPLE_MAX_REG)
+         apple_enc_home_read(e, apple_reg_word(e, scratch), pr); /* the move's source field ends at r31 */
+      else
+         EMIT(e,
+              0x0198,
+              apple_reg_word(e, scratch),
+              (uint16_t)(0x0100 | pr << 2),
+              A8_MOV_TAIL);
       return scratch;
    }
 
