@@ -1080,7 +1080,8 @@ static bool pvr_physical_device_get_properties(
       .transformFeedbackQueries = pdevice->ws->features.apple_usc,
       .transformFeedbackStreamsLinesTriangles = false,
       .transformFeedbackRasterizationStreamSelect = false,
-      .transformFeedbackDraw = true,
+      /* apple-g4p: the Rogue counter programs of vkCmdDrawIndirectByteCountEXT hang the A8 */
+      .transformFeedbackDraw = !pdevice->ws->features.apple_usc,
 
       /* VK_EXT_physical_device_drm */
       .drmHasPrimary = pdevice->has_primary,
