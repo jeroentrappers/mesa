@@ -300,7 +300,7 @@ static bool apple_blit_region(struct pvr_cmd_buffer *cmd_buffer, const struct pv
       for (uint32_t l = 0; l < layers && *result == VK_SUCCESS; l++)
          for (int32_t y = 0; y < dh && *result == VK_SUCCESS; y++)
             *result = pvr_arch_apple_rect_op(cmd_buffer,
-                                             PVR_DEV_ADDR_OFFSET(s.addr, l * s.layer + (y + 1) * (int64_t)-s.pitch),
+                                             PVR_DEV_ADDR_OFFSET(s.addr, l * s.layer + (y + 1) * -(int64_t)s.pitch),
                                              s.pitch, PVR_DEV_ADDR_OFFSET(d.addr, l * d.layer + y * (uint64_t)d.pitch),
                                              d.pitch, dw * bpp, 1, 0, 1);
       return true;
