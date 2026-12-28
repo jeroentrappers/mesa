@@ -7749,7 +7749,7 @@ static void apple_mul_const(struct apple_prog *p, unsigned rd, unsigned rs, uint
  * frame (9.30). Source / destination bases in shared 0/1, 2/3; the pitches are baked in.
  */
 static unsigned apple_rect_prog(uint32_t src_pitch, uint32_t dst_pitch, uint32_t cols, uint32_t c0, bool fill,
-                                uint32_t src_xstep, uint16_t *out)
+                                uint16_t *out)
 {
    struct apple_prog p = { .n = 0 };
    const bool padded = cols > 32 && cols % 32;
@@ -7774,8 +7774,6 @@ static unsigned apple_rect_prog(uint32_t src_pitch, uint32_t dst_pitch, uint32_t
       apple_mov_shared(&p, 0, 0);
       apple_alu(&p, 0x00a1, 0, 0, 10);
       apple_alu(&p, 0x00a1, 0, 0, 8);
-      if (src_xstep == 2)                            /* 2:1 (mipmaps, 9.59): source column 2 x the destination's */
-         apple_alu(&p, 0x00a1, 0, 0, 8);
       apple_mov_shared(&p, 1, 1);
       APPLE_EMIT(&p, 0x2510, 0x0504, 0x0100, 0x0020, 0x004d); /* r2 = [r0:r1], wait */
    }
@@ -7808,15 +7806,14 @@ VkResult pvr_arch_apple_rect_op(struct pvr_cmd_buffer *cmd_buffer,
                                 uint32_t dst_pitch,
                                 uint32_t row_bytes,
                                 uint32_t rows,
-                                uint32_t fill_data,
-                                uint32_t src_xstep)
+                                uint32_t fill_data)
 {
    VkResult result = VK_SUCCESS;
    const bool fill = src_addr.addr == PVR_DEV_ADDR_INVALID.addr;
 
    if (!rows || !row_bytes)
       return VK_SUCCESS;
-   if (src_xstep == 1 && (((fill || src_pitch == row_bytes) && dst_pitch == row_bytes) || rows == 1))
+   if (((fill || src_pitch == row_bytes) && dst_pitch == row_bytes) || rows == 1)
       return pvr_arch_apple_buffer_op(cmd_buffer, src_addr, dst_addr, (uint64_t)row_bytes * rows, fill_data);
 
    result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_QUERY);
@@ -7831,7 +7828,7 @@ VkResult pvr_arch_apple_rect_op(struct pvr_cmd_buffer *cmd_buffer,
       const uint32_t cols = MIN2(512, words - c0);
       uint16_t code[APPLE_PROG_WORDS];
       struct pvr_suballoc_bo *usc;
-      const unsigned len = apple_rect_prog(src_pitch, dst_pitch, cols, c0, fill, src_xstep, code);
+      const unsigned len = apple_rect_prog(src_pitch, dst_pitch, cols, c0, fill, code);
       result = len ? pvr_cmd_buffer_upload_usc(cmd_buffer, code, len, 64, &usc) : VK_ERROR_UNKNOWN;
       if (result == VK_SUCCESS)
          result = apple_buffer_dispatch(cmd_buffer, sub_cmd, usc->dev_addr, src_addr, dst_addr, 0, fill_data, rows,

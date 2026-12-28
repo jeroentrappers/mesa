@@ -1138,8 +1138,7 @@ VkResult PVR_PER_ARCH(apple_rect_op)(struct pvr_cmd_buffer *cmd_buffer,
                                      uint32_t dst_pitch,
                                      uint32_t row_bytes,
                                      uint32_t rows,
-                                     uint32_t fill_data,
-                                    uint32_t src_xstep);
+                                     uint32_t fill_data);
 
 #   define pvr_arch_apple_rect_op PVR_PER_ARCH(apple_rect_op)
 

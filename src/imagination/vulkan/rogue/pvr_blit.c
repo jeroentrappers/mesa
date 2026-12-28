@@ -270,7 +270,7 @@ static bool apple_img_span(const struct pvr_image *img, const VkImageSubresource
 
 /*
  * apple-g4p (9.59): blits as compute rectangle copies (no transfer jobs on the A8 yet): same format, 4-byte texels,
- * no flips, the same size (a copy) or exactly 2:1 in both axes (mipmap generation: nearest, the even texel).
+ * the same size, upright or flipped vertically.
  * True when done here.
  */
 static bool apple_blit_region(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_image *src,
@@ -302,26 +302,21 @@ static bool apple_blit_region(struct pvr_cmd_buffer *cmd_buffer, const struct pv
             *result = pvr_arch_apple_rect_op(cmd_buffer,
                                              PVR_DEV_ADDR_OFFSET(s.addr, l * s.layer + (y + 1) * -(int64_t)s.pitch),
                                              s.pitch, PVR_DEV_ADDR_OFFSET(d.addr, l * d.layer + y * (uint64_t)d.pitch),
-                                             d.pitch, dw * bpp, 1, 0, 1);
+                                             d.pitch, dw * bpp, 1, 0);
       return true;
    }
 
    if (!cmd_buffer->device->ws->features.apple_usc || src->vk.format != dst->vk.format ||
-       vk_format_get_blocksize(src->vk.format) != 4 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
-       /* same size, or a 2:1 step per axis: 2n or 2n + 1 (odd mip sizes, the last row / column dropped) -> n */
-       !((sw == dw && sh == dh) ||
-         ((sw == 2 * dw || sw == 2 * dw + 1 || (sw == 1 && dw == 1)) &&
-          (sh == 2 * dh || sh == 2 * dh + 1 || (sh == 1 && dh == 1)))) ||
+       vk_format_get_blocksize(src->vk.format) != 4 || sw <= 0 || sh <= 0 || sw != dw || sh != dh ||
        r->srcOffsets[1].z - r->srcOffsets[0].z != 1 || r->dstOffsets[1].z - r->dstOffsets[0].z != 1 ||
        !apple_img_span(src, &r->srcSubresource, r->srcOffsets[0], &s) ||
        !apple_img_span(dst, &r->dstSubresource, r->dstOffsets[0], &d))
       return false;
-   const uint32_t xstep = sw == dw ? 1 : 2, ystep = sh == dh ? 1 : 2;
    const uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
    *result = VK_SUCCESS;
    for (uint32_t l = 0; l < layers && *result == VK_SUCCESS; l++)
-      *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_OFFSET(s.addr, l * s.layer), s.pitch * ystep,
-                                       PVR_DEV_ADDR_OFFSET(d.addr, l * d.layer), d.pitch, dw * 4, dh, 0, xstep);
+      *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_OFFSET(s.addr, l * s.layer), s.pitch,
+                                       PVR_DEV_ADDR_OFFSET(d.addr, l * d.layer), d.pitch, dw * 4, dh, 0);
    return true;
 }
 
@@ -1017,8 +1012,7 @@ static bool apple_copy_layers(struct pvr_cmd_buffer *cmd_buffer,
                                        dst_pitch,
                                        row_bytes,
                                        rows,
-                                       0,
-                                       1);
+                                       0);
    return true;
 }
 
@@ -1724,7 +1718,7 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
          /* a pixel's samples lie next to each other: rows of samples x pitch bytes, as in apple_img_span() (before
           * 2026-12-23 a 4x clear reached the first quarter of the rows only) */
          *result = pvr_arch_apple_rect_op(cmd_buffer, PVR_DEV_ADDR_INVALID, 0, base, mip->pitch * ns, w * 4 * ns, h,
-                                          packed, 1);
+                                          packed);
       }
    }
    return true;
