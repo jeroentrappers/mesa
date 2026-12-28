@@ -43,7 +43,7 @@
 #include "pvr_winsys_helper.h"
 #include "util/list.h"
 #include "util/rb_tree.h"
-#include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "util/vma.h"
@@ -151,6 +151,7 @@ struct g4p_vma {
    struct pvr_winsys_vma base;
    struct rb_node node;      /* in g4p_winsys::maps while mapped */
    struct list_head bo_link; /* in g4p_bo::vmas while mapped */
+   struct util_dynarray returns; /* struct g4p_return: the patched stream returns in it (maps_lock) */
 };
 
 struct g4p_free_list {
@@ -397,6 +398,7 @@ static void g4p_maps_remove(struct g4p_winsys *g, struct g4p_vma *v)
    rb_tree_remove(&g->maps, &v->node);
    list_del(&v->bo_link);
    v->bo_link.next = NULL;
+   util_dynarray_fini(&v->returns);
 }
 
 static void g4p_maps_add(struct g4p_winsys *g, struct g4p_bo *bo, struct g4p_vma *v)
@@ -592,45 +594,50 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
 }
 
 /*
- * apple-g4p (9.69): the callee returns g4p_flatten_vdm_calls turned into links (below). 2026-12-19: an entry is
- * forgotten when its mapping is taken down. Kept, a later control stream at the same address had a block there
- * (an index list in the middle of a secondary) taken for a patched return and overwritten with a link back: the
- * secondary's later draws were cut off (Vulkan draw.dynamic_rendering.partial_secondary_cmd_buff.basic_draw
- * *_multi_command after any test with a secondary in the same process).
+ * apple-g4p: a callee's stream return that g4p_flatten_vdm_calls (below) turned into a link, with the link as written:
+ * the next call of the same callee writes it again. Kept with the mapping it lies in, and only taken for one while the
+ * words are still ours: a freed stream buffer can be used for another stream without being unmapped (pvr_bo's page
+ * cache), whose own links at that address must stay (Vulkan partial_secondary_cmd_buff.basic_draw*, 2026-12-19).
  */
-static struct {
-   simple_mtx_t lock;
-   uint64_t va[512];
-   unsigned n;
-} g4p_patched_returns = { .lock = SIMPLE_MTX_INITIALIZER };
+struct g4p_return {
+   uint64_t va;
+   uint32_t w[2];
+};
 
-static bool g4p_is_patched_return(uint64_t va)
+/* maps_lock held */
+static struct g4p_return *g4p_find_return(struct g4p_vma *v, uint64_t va)
 {
-   bool found = false;
-   simple_mtx_lock(&g4p_patched_returns.lock);
-   for (unsigned i = 0; i < g4p_patched_returns.n && !found; i++)
-      found = g4p_patched_returns.va[i] == va;
-   simple_mtx_unlock(&g4p_patched_returns.lock);
-   return found;
+   util_dynarray_foreach (&v->returns, struct g4p_return, ret)
+      if (ret->va == va)
+         return ret;
+   return NULL;
 }
 
-static void g4p_add_patched_return(uint64_t va)
+static bool g4p_is_patched_return(struct g4p_winsys *g, uint64_t va, const uint32_t *w)
 {
-   simple_mtx_lock(&g4p_patched_returns.lock);
-   if (g4p_patched_returns.n < ARRAY_SIZE(g4p_patched_returns.va))
-      g4p_patched_returns.va[g4p_patched_returns.n++] = va;
-   simple_mtx_unlock(&g4p_patched_returns.lock);
+   pthread_mutex_lock(&g->maps_lock);
+   struct pvr_winsys_vma *v = g4p_maps_find(g, va);
+   const struct g4p_return *ret = v ? g4p_find_return(container_of(v, struct g4p_vma, base), va) : NULL;
+   const bool ours = ret && ret->w[0] == w[0] && ret->w[1] == w[1];
+   pthread_mutex_unlock(&g->maps_lock);
+   return ours;
 }
 
-static void g4p_forget_patched_returns(uint64_t start, uint64_t end)
+static void g4p_note_patched_return(struct g4p_winsys *g, uint64_t va, const uint32_t *w)
 {
-   simple_mtx_lock(&g4p_patched_returns.lock);
-   for (unsigned i = 0; i < g4p_patched_returns.n;)
-      if (g4p_patched_returns.va[i] >= start && g4p_patched_returns.va[i] < end)
-         g4p_patched_returns.va[i] = g4p_patched_returns.va[--g4p_patched_returns.n];
+   pthread_mutex_lock(&g->maps_lock);
+   struct pvr_winsys_vma *v = g4p_maps_find(g, va);
+   if (v) {
+      struct g4p_vma *gv = container_of(v, struct g4p_vma, base);
+      const struct g4p_return now = { .va = va, .w = { w[0], w[1] } };
+      struct g4p_return *ret = g4p_find_return(gv, va);
+
+      if (ret)
+         *ret = now;
       else
-         i++;
-   simple_mtx_unlock(&g4p_patched_returns.lock);
+         util_dynarray_append(&gv->returns, now);
+   }
+   pthread_mutex_unlock(&g->maps_lock);
 }
 
 static void g4p_vma_unmap(struct pvr_winsys_vma *vma)
@@ -651,7 +658,6 @@ static void g4p_vma_unmap(struct pvr_winsys_vma *vma)
       g4p_maps_remove(g, container_of(vma, struct g4p_vma, base));
       pthread_mutex_unlock(&g->maps_lock);
    }
-   g4p_forget_patched_returns(vma->dev_addr.addr, vma->dev_addr.addr + vma->mapped_size);
    vma->bo = NULL;
    vma->mapped_size = 0;
 }
@@ -1344,8 +1350,6 @@ static void g4p_mrt_eot(uint16_t w[33], unsigned n)
  * buffer, which keeps a link's space after it). A callee can be called from several streams: its patched returns
  * are remembered and pointed at the current caller's continuation.
  */
-/* (the list of patched returns is above g4p_vma_unmap, which forgets those of a mapping taken down) */
-
 static void g4p_flatten_vdm_calls(struct g4p_winsys *g, uint64_t va0)
 {
    uint64_t va = va0, ret[8];
@@ -1356,13 +1360,12 @@ static void g4p_flatten_vdm_calls(struct g4p_winsys *g, uint64_t va0)
          return;
       const uint32_t t = w[0] >> 29;
       /* a patched return is a plain link still */
-      if (depth && (t == 5 || (t == 4 && !(w[0] & (3U << 27)) && g4p_is_patched_return(va)))) {
+      if (depth && (t == 5 || (t == 4 && !(w[0] & (3U << 27)) && g4p_is_patched_return(g, va, w)))) {
          /* the callee's end: a link back to the caller's continuation */
          const uint64_t back = ret[--depth];
-         if (t == 5)
-            g4p_add_patched_return(va);
          w[0] = 4U << 29 | (uint32_t)((back >> 32) & 0xff);
          w[1] = (uint32_t)back & ~3U;
+         g4p_note_patched_return(g, va, w);
          va = back;
          continue;
       }
