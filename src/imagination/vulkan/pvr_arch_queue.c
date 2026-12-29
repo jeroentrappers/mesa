@@ -576,7 +576,8 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       const volatile uint32_t *src = dp->src;
       const uint32_t count = src[0], instances = src[1], first = src[2];
       const uint32_t offset = dp->indexed ? src[3] : first; /* vertex offset / first vertex */
-      if (!count || !instances || count > (1u << 24) || instances > (1u << 16) || first > (1u << 26)) {
+      const bool counted_out = dp->count && dp->count_index >= MIN2(*(const volatile uint32_t *)dp->count, dp->count_max);
+      if (counted_out || !count || !instances || count > (1u << 24) || instances > (1u << 16) || first > (1u << 26)) {
          dp->list[0] = dp->link[0];
          dp->list[1] = dp->link[1];
       } else {

@@ -1420,6 +1420,11 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
                                               &supported_features);
    if (ws->features.apple_usc)
       pvr_apple_f16_outputs = true;
+   /* apple-g4p (2026-12-29): draw counts read at submission, as the indirect parameters (pvr_arch_queue.c) */
+   if (ws->features.apple_usc) {
+      supported_extensions.KHR_draw_indirect_count = true;
+      supported_features.drawIndirectCount = true;
+   }
    /*
     * apple-g4p (2026-12-26): the A8 always filters cubes across their faces: its sampler has no second word (Rogue's
     * cemedge_dontfilter) and no bit of the first turns it off (all 128 tried), so no VK_EXT_non_seamless_cube_map.

@@ -13525,6 +13525,90 @@ static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t
 }
 
 
+/*
+ * apple-g4p (2026-12-29): vkCmdDraw*IndirectCount. Patched draws (apple_draw_patched) get the count's CPU view: one
+ * at or past min(count, maxDrawCount) at submission is linked over, as a draw of no vertices. maxDrawCount is capped
+ * to the parameters the buffer holds. Other pipelines (geometry, transform feedback) take the count at record time.
+ */
+#define PVR_APPLE_COUNT_DRAWS_MAX 4096u
+static void apple_draw_indirect_count(struct pvr_cmd_buffer *cmd_buffer, VkBuffer _buffer, VkDeviceSize offset,
+                                      VkBuffer _count_buffer, VkDeviceSize count_offset, uint32_t max, uint32_t stride,
+                                      bool indexed)
+{
+   VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(pvr_buffer, count_buffer, _count_buffer);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_winsys *ws = cmd_buffer->device->ws;
+   const uint32_t size = indexed ? 20 : 16;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (!max)
+      return;
+   uint64_t cavail = 0, avail = 0;
+   const uint32_t *cp = ws->features.apple_usc && ws->ops->apple_cpu_ptr
+                           ? ws->ops->apple_cpu_ptr(ws, count_buffer->dev_addr.addr + count_offset, &cavail)
+                           : NULL;
+   const uint32_t *ap = cp && cavail >= 4 ? apple_indirect_params(cmd_buffer, buffer, offset) : NULL;
+   if (ap)
+      ws->ops->apple_cpu_ptr(ws, buffer->dev_addr.addr + offset, &avail);
+   if (!ap || avail < size) {
+      pvr_g4p_not_done("an indirect count draw whose buffers the CPU cannot read: dropped");
+      return;
+   }
+   if (!stride)
+      stride = size;
+   const uint64_t fit = (avail - size) / stride + 1;
+   uint32_t n = (uint32_t)MIN2((uint64_t)max, fit);
+   if (apple_skip_stub_draw(cmd_buffer))
+      return;
+   if (n <= PVR_APPLE_COUNT_DRAWS_MAX && apple_draw_patchable(cmd_buffer)) {
+      for (uint32_t i = 0; i < n; i++) {
+         struct pvr_sub_cmd *sub = state->current_sub_cmd;
+         const unsigned before =
+            sub && sub->type == PVR_SUB_CMD_TYPE_GRAPHICS
+               ? util_dynarray_num_elements(&sub->gfx.apple_draw_patches, struct pvr_apple_draw_patch)
+               : 0;
+         state->draw_index = i;
+         apple_draw_patched(cmd_buffer, (const uint32_t *)((const uint8_t *)ap + (size_t)i * stride), indexed);
+         sub = state->current_sub_cmd;
+         if (!sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+             util_dynarray_num_elements(&sub->gfx.apple_draw_patches, struct pvr_apple_draw_patch) <= before)
+            continue;
+         struct pvr_apple_draw_patch *dp =
+            util_dynarray_top_ptr(&sub->gfx.apple_draw_patches, struct pvr_apple_draw_patch);
+         dp->count = cp;
+         dp->count_index = i;
+         dp->count_max = max;
+      }
+      state->draw_index = 0;
+      return;
+   }
+   /* the count at record time (wrong only when the GPU writes it later in the same command buffer) */
+   n = MIN2(n, *cp);
+   if (!n)
+      return;
+   if (indexed)
+      PVR_PER_ARCH(CmdDrawIndexedIndirect)(pvr_cmd_buffer_to_handle(cmd_buffer), _buffer, offset, n, stride);
+   else
+      PVR_PER_ARCH(CmdDrawIndirect)(pvr_cmd_buffer_to_handle(cmd_buffer), _buffer, offset, n, stride);
+}
+
+void PVR_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                                        VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+                                        uint32_t stride)
+{
+   apple_draw_indirect_count(pvr_cmd_buffer_from_handle(commandBuffer), buffer, offset, countBuffer,
+                             countBufferOffset, maxDrawCount, stride, false);
+}
+
+void PVR_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                                               VkBuffer countBuffer, VkDeviceSize countBufferOffset,
+                                               uint32_t maxDrawCount, uint32_t stride)
+{
+   apple_draw_indirect_count(pvr_cmd_buffer_from_handle(commandBuffer), buffer, offset, countBuffer,
+                             countBufferOffset, maxDrawCount, stride, true);
+}
+
 void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
                                           VkBuffer _buffer,
                                           VkDeviceSize offset,

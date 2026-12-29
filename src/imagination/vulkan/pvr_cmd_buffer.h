@@ -257,6 +257,9 @@ struct pvr_apple_draw_patch {
    bool indexed;
    uint32_t index_base;
    uint32_t index_stride;
+   /* vkCmdDraw*IndirectCount: the count's CPU view (NULL: none), this draw's index and the call's maxDrawCount */
+   const uint32_t *count;
+   uint32_t count_index, count_max;
 };
 
 struct pvr_apple_indirect_patch {
