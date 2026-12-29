@@ -1113,10 +1113,15 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
     * border table is not known): result = P E + (1 - P) B, E the clamp-to-edge sample, B the border colour (meta
     * PCO_SAMPLER_META_APPLE_BORDER), P the product over the border axes of the in-range weight of the footprint at the
     * sampled level(s). P computed before the sample (only it is live across it), the blend after it in a branch.
+    * 2026-12-29: not in the driver's own shaders (vk_meta samples clamp to edge on every axis). With it the image
+    * copy's fragment program was refused at every retry and ran compiled again without it (14,976 bytes; now 3,136),
+    * the image-to-buffer kernel on the borrowed control-flow pair (7,232; now 2,816). The GPUXFER hangs seen with it
+    * (copy_image viewclass_32_bits array / 3D) stay without it: not their cause (cka, 1 in ~1,000 cases).
     */
    const nir_alu_type bbase = nir_alu_type_get_base_type(tex->dest_type);
    nir_def *bfac = NULL;
-   if (ctx->apple_usc && !(pco_apple_extras_off & PCO_APPLE_EXTRA_BORDER) && !tex->is_shadow &&
+   if (ctx->apple_usc && !b->shader->info.internal && !(pco_apple_extras_off & PCO_APPLE_EXTRA_BORDER) &&
+       !tex->is_shadow &&
        !(tex->backend_flags & (APPLE_GATHER | APPLE_BUF2D | APPLE_CUBEFACE)) && smp_desc_set != ~0u &&
        (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl ||
         tex->op == nir_texop_txd) &&
