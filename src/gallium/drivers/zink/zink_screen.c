@@ -909,15 +909,7 @@ zink_init_screen_caps(struct zink_screen *screen)
       screen->info.props.limits.maxFragmentDualSrcAttachments : 0;
 
    caps->max_render_targets = screen->info.props.limits.maxColorAttachments;
-   /*
-    * the Apple A8 (pvr, apple-g4p): its end of tile stores 4 registers a pixel, 128 bits over all colour targets (as
-    * Metal on that GPU family): a GL framebuffer over it is unsupported (fbobject.c) rather than misrendered
-    */
-   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
-       strstr(screen->info.driver_props.driverInfo, "apple-g4p") && !getenv("G4P_NOFBBITS") &&
-       /* 2026-12-01: targets past 128 bits go to pvr's tile buffers (G4P_NOTILEBUF=1: refused as before) */
-       getenv("G4P_NOTILEBUF"))
-      caps->max_color_target_bits = 128;
+   /* the Apple A8 (pvr, apple-g4p): colour targets past its 128 bits a pixel go to pvr's tile buffers (2026-12-01) */
 
    caps->occlusion_query = screen->info.feats.features.occlusionQueryPrecise;
 
@@ -1006,7 +998,7 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->stream_output_interleave_buffers = screen->info.have_EXT_transform_feedback;
    /* components a separate transform feedback buffer can take: the Vulkan per-buffer data size limit (the default
     * is the GL minimum, 4: separate captures of arrays / matrices were not supported) */
-   if (screen->info.have_EXT_transform_feedback && !getenv("ZINK_XFB_SEP4"))
+   if (screen->info.have_EXT_transform_feedback)
       caps->max_stream_output_separate_components =
          MIN2(screen->info.tf_props.maxTransformFeedbackBufferDataSize / 4, 64);
 

@@ -381,8 +381,7 @@ try_copy_region(struct pipe_context *pctx, const struct pipe_blit_info *info)
        !util_format_is_compressed(new_info.src.resource->format) &&
        !util_format_is_compressed(new_info.dst.resource->format) &&
        new_info.src.resource->nr_samples <= 1 && new_info.dst.resource->nr_samples <= 1 &&
-       util_can_blit_via_copy_region(&new_info, true, ctx->render_condition_active) &&
-       !getenv("ZINK_NORAWCOPY")) {
+       util_can_blit_via_copy_region(&new_info, true, ctx->render_condition_active)) {
       pctx->resource_copy_region(pctx, new_info.dst.resource, new_info.dst.level, new_info.dst.box.x,
                                  new_info.dst.box.y, new_info.dst.box.z, new_info.src.resource,
                                  new_info.src.level, &new_info.src.box);
