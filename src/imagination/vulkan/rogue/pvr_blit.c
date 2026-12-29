@@ -2286,8 +2286,8 @@ static VkResult pvr_clear_color_attachment_static(
        !cmd_buffer->device->ws->features.apple_usc)
       program_idx = ~0u;
    if (program_idx == ~0u) {
-      mesa_logw_once("pvr: attachment clear of %u dwords at output %u not supported, skipped", out_reg_count,
-                     output_offset);
+      pvr_g4p_not_done("attachment clear of %u dwords at output %u not supported, skipped", out_reg_count,
+                       output_offset);
       return VK_SUCCESS;
    }
 

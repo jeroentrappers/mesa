@@ -3928,8 +3928,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                    * 9.63: the sample addresses sixteen four-dword sampler slots (brkosebay's multi-image form: W0
                    * bits 15:14 and W2 bits 10:9; 12 until 2026-11-27); a seventeenth or later shares the last
                    */
-                  mesa_logw_once("apple-g4p: more than sixteen sampler states in a shader: the extra ones share the "
-                                 "last");
+                  pvr_g4p_not_done("more than sixteen sampler states in a shader: the extra ones share the last");
                   continue;
                }
                const struct pvr_descriptor_set_layout *sl =

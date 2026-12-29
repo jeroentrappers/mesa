@@ -65,6 +65,7 @@
 #include "vk_sync_dummy.h"
 #include "vk_util.h"
 #include "common/pvr_apple_options.h"
+#include "pvr_g4p_meta.h"
 
 static inline enum pvr_winsys_ctx_priority
 pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
@@ -660,8 +661,8 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
          gp->num_wgs[2] = z;
       }
       if (groups > gp->max_groups)
-         mesa_logw_once("apple-g4p: a patched grid of %" PRIu64 " groups was cut to its spill buffer's %u", groups,
-                        gp->max_groups);
+         pvr_g4p_not_done("a patched grid of %" PRIu64 " groups was cut to its spill buffer's %u", groups,
+                          gp->max_groups);
       if (g4p_opt(POLYDBG))
          mesa_loge("g4p poly: grid %u x %u x %u patched in before the pre-pass", x, y, z);
    }

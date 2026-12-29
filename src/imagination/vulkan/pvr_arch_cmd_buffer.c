@@ -1021,14 +1021,17 @@ pvr_load_op_constants_create_and_upload(struct pvr_cmd_buffer *cmd_buffer,
    assert(!(buffer_size % sizeof(uint32_t)));
    /*
     * apple-g4p (9.69): the constants differed from what the load program reads (GLES3 color_clear.masked_rgba:
-    * an assertion, the whole dEQP process lost): logged, and the buffer is the program's size, zero-filled
+    * an assertion, the whole dEQP process lost): the buffer is the program's size, zero-filled. On the A8 the program
+    * runs only for a render that loads a target (apple_load_usc); one that only clears takes the packed clear words
+    * from the background program the winsys builds (RGBA8: 1 word here, 2 f16 registers in the program, unused).
     */
    const unsigned want_size = MAX2(buffer_size, load_op->shareds_count * sizeof(uint32_t));
    if (buffer_size / sizeof(uint32_t) != load_op->shareds_count) {
       if (!cmd_buffer->device->ws->features.apple_usc)
          assert(buffer_size / sizeof(uint32_t) == load_op->shareds_count);
-      mesa_logw_once("apple-g4p: load op constants: %u dwords for a program reading %u", buffer_size / 4,
-                     load_op->shareds_count);
+      else if (load_op->clears_loads_state.rt_load_mask)
+         pvr_g4p_not_done("load op constants: %u dwords for a program reading %u (zero-filled)", buffer_size / 4,
+                          load_op->shareds_count);
    }
 
    result =
@@ -1988,7 +1991,7 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
          if (result != VK_SUCCESS)
             return result;
          if (emit_state.emit_count != job->pbe_emit_count && hw_render->eot_surface_count) {
-            mesa_logw_once("apple-g4p: layer %u: %u targets, layer 0 %u: layered output drawn into layer 0 only", layer,
+            pvr_g4p_not_done("layer %u: %u targets, layer 0 %u: layered output drawn into layer 0 only", layer,
                            emit_state.emit_count, job->pbe_emit_count);
             util_dynarray_clear(&sub_cmd->apple_layer_jobs);
             return VK_SUCCESS;
@@ -2037,7 +2040,7 @@ static VkResult pvr_apple_layer_jobs_init(const struct pvr_device_info *dev_info
    }
 
    if (sub_cmd->apple_draws > sub_cmd->apple_layered_draws)
-      mesa_logw_once("apple-g4p: draws without gl_Layer in a layered geometry shader render are drawn into every layer");
+      pvr_g4p_not_done("draws without gl_Layer in a layered geometry shader render are drawn into every layer");
 
    /* the start-of-render deferred clears of layers past 0: each layer's render clears itself */
    if (sub_cmd->apple_ri_count) {
@@ -8206,7 +8209,7 @@ static void pvr_apple_dispatch_indirect_patched(struct pvr_cmd_buffer *cmd_buffe
    if (!k3 || (wg3d ? k3[0] != 0 || k3[1] != 1 || k3[2] != 2 : k3[0] != 5 || k3[1] != 0 || k3[2] != 0) ||
        (k3[-3] >> 30) != 0 || !csb->pvr_bo ||
        (uint8_t *)(k3 - 3) < (uint8_t *)csb->start || (uint8_t *)(k3 + 4) > (uint8_t *)csb->next) {
-      mesa_logw_once("apple-g4p: an indirect dispatch's kernel words were not found: dispatched once");
+      pvr_g4p_not_done("an indirect dispatch's kernel words were not found: dispatched once");
       return;
    }
    const struct pvr_push_constants *up = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
@@ -8224,7 +8227,7 @@ static void pvr_apple_dispatch_indirect_patched(struct pvr_cmd_buffer *cmd_buffe
       .wg3d = wg3d,
    };
    if (state->compute_pipeline->cs_data.common.apple_num_wgs && !ip.num_wgs)
-      mesa_logw_once("apple-g4p: an indirect dispatch's workgroup count push constants were not found");
+      pvr_g4p_not_done("an indirect dispatch's workgroup count push constants were not found");
    util_dynarray_append(&sub->apple_indirect_patches, ip);
    /* the next dispatch uploads its own push constants (these are patched at submission) */
    struct pvr_push_constants *pc = &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
@@ -8262,6 +8265,8 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
          mesa_logw_once("apple-g4p: indirect dispatches emulated with the group count at record time");
          if (g[0] && g[1] && g[2] && (uint64_t)g[0] * g[1] * g[2] <= 65535)
             pvr_cmd_dispatch(cmd_buffer, PVR_DEV_ADDR_INVALID, (uint32_t[]){ 0, 0, 0 }, (uint32_t[]){ g[0], g[1], g[2] });
+         else if (g[0] && g[1] && g[2])
+            pvr_g4p_not_done("an indirect dispatch of %u x %u x %u groups at record time: dropped", g[0], g[1], g[2]);
          return;
       }
    }
@@ -10958,7 +10963,7 @@ static void apple_xfb_sink(struct pvr_cmd_buffer *cmd_buffer)
       blk[2 * b + 1] = (uint32_t)(scratch->dev_addr.addr >> 32);
    }
    if (xs->apple_active)
-      mesa_logw_once("apple-g4p: transform feedback of indexed draws is not captured");
+      pvr_g4p_not_done("transform feedback of an indexed draw is not captured");
    update_push_constants(&state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY], PVR_APPLE_XFB_OFFSET,
                          PVR_APPLE_XFB_SIZE, blk);
 }
@@ -10972,13 +10977,14 @@ static void pvr_apple_vsxfb_fixup_fn(const struct pvr_apple_gsxfb_fixup *f)
    struct pvr_apple_xfb_rec *r = f->rec;
    const uint32_t inst = MAX2(f->instances, 1), vpp = f->xfb_vpp;
    const uint64_t prims = f->static_prims;
-   uint64_t fit = prims;
+   uint64_t fit = prims, could = prims * inst;
 
    for (unsigned b = 0; b < 4; b++) {
       if (!f->xfb_stride[b])
          continue;
       const uint64_t before = pvr_apple_xfb_rec_bytes(r->prev_xfb, b);
       const uint64_t room = f->xfb_room[b] > before ? f->xfb_room[b] - before : 0;
+      could = MIN2(could, room / ((uint64_t)vpp * f->xfb_stride[b]));
       /* the shader stores a list's incomplete last primitive too */
       const uint64_t recs = f->strip_mode ? prims * vpp : f->vertices;
       if (recs * inst * f->xfb_stride[b] > room)
@@ -10999,8 +11005,9 @@ static void pvr_apple_vsxfb_fixup_fn(const struct pvr_apple_gsxfb_fixup *f)
    f->blk[10] = f->strip_mode | (uint32_t)MIN2(fit, 0x3fffffffu) << 2;
    r->prims = fit * inst;
    r->needed = prims * inst;
-   if (fit < prims)
-      mesa_logw_once("apple-g4p: transform feedback overflow: primitives past the buffer end are not captured");
+   if (fit * inst < could) /* (past the buffer's end nothing is captured: as it should be) */
+      pvr_g4p_not_done("transform feedback overflow in a resumed capture: %" PRIu64 " of %" PRIu64
+                       " primitives that fit are lost", could - fit * inst, could);
 }
 
 static struct pvr_apple_xfb_rec *pvr_apple_xfb_rec_add(struct pvr_cmd_buffer *cmd_buffer, bool xfb);
@@ -11022,8 +11029,8 @@ static void apple_xfb_draw_late(struct pvr_cmd_buffer *cmd_buffer, struct pvr_ap
  * apple-g4p (9.69): a draw while capturing (software transform feedback, pco_nir.c apple_lower_xfb_sysvals): the
  * vertex stage's push-constant block (PVR_APPLE_XFB_OFFSET) gets each buffer's record base for this draw, the first
  * vertex folded in (the shader adds hardware vertex index x stride), and the vertex count; then the bytes written
- * advance. A draw whose records do not fit stores into scratch memory instead (nothing captured; partial captures
- * are not done yet). ES 3.0 allows only non-indexed draws while capturing.
+ * advance. A draw whose records do not fit is split before (apple_xfb_fit()) or, a strip, capped; an instanced one
+ * stores into scratch memory instead (nothing captured). ES 3.0 allows only non-indexed draws while capturing.
  */
 static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, uint32_t count, uint32_t instances,
                            struct pvr_apple_gsxfb_fixup *late)
@@ -11125,8 +11132,10 @@ static void apple_xfb_draw(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
          if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, cmd_buffer->device->heaps.general_heap, need, &scratch) != VK_SUCCESS)
             continue;
          base = scratch->dev_addr.addr;
-         if (active)
-            mesa_logw_once("apple-g4p: transform feedback overflow: the draw's records are not captured");
+         /* nothing more fits: as it should be; room for a primitive: an instanced draw, whose first ones are lost */
+         if (active && room >= vpp * stride)
+            pvr_g4p_not_done("transform feedback overflow of a draw of %u instances: the primitives that fit are lost",
+                             instances);
       } else {
          xs->apple_written[b] += used;
          captured = true;
@@ -11317,10 +11326,10 @@ static void pvr_apple_poly_dispatch_patched(struct pvr_cmd_buffer *cmd_buffer,
          gp.next_va = csb->pvr_bo->vma->dev_addr.addr + ((const uint8_t *)(k3 + 4) - (const uint8_t *)csb->start);
       }
       if (cp->cs_data.common.apple_num_wgs && !gp.num_wgs)
-         mesa_logw_once("apple-g4p: a patched dispatch's workgroup count push constants were not found");
+         pvr_g4p_not_done("a patched dispatch's workgroup count push constants were not found");
       util_dynarray_append(&pre->compute.apple_grid_patches, gp);
    } else if (grid_src) {
-      mesa_logw_once("apple-g4p: a patched dispatch's KERNEL3 word was not found");
+      pvr_g4p_not_done("a patched dispatch's KERNEL3 word was not found");
    }
 
    /* G4P_POLYDBG=1: the push constants as uploaded for the dispatch (the block's addresses read back) */
@@ -11798,8 +11807,7 @@ static void pvr_apple_tessgs_fixup_fn(const struct pvr_apple_tessgs_fixup *f)
       r->prims = fit;
       r->needed = f->xfb ? total : 0;
       r->gen = total;
-      if (fit < r->needed)
-         mesa_logw_once("apple-g4p: transform feedback overflow: primitives past the buffer end are not captured");
+      /* past the buffer's end nothing is captured: as it should be (the query counts them) */
    }
    /* no instances: no vertices either (the instance word's count - 1 clamps at one instance) */
    if (!gp->draw.instance_count)
@@ -11951,8 +11959,7 @@ static void pvr_apple_gsxfb_fixup_fn(const struct pvr_apple_gsxfb_fixup *f)
    gp->xfb_verts[0] = (uint32_t)MIN2(fit * f->xfb_vpp, UINT32_MAX);
    r->prims = fit;
    r->needed = total;
-   if (fit < total)
-      mesa_logw_once("apple-g4p: transform feedback overflow: primitives past the buffer end are not captured");
+   /* past the buffer's end nothing is captured: as it should be (the query counts them) */
    if (g4p_opt(POLYDBG))
       mesa_loge("g4p poly xfb: %u input primitives, %" PRIu64 " primitives, %" PRIu64 " captured", inputs, total, fit);
 }
@@ -12021,7 +12028,7 @@ static void pvr_apple_poly_tess_gs(struct pvr_cmd_buffer *cmd_buffer, const stru
    const bool xfb = state->xfb_state.apple_active && p->xfb && p->xfb_static_prims >= 0;
    const bool count_xfb = state->xfb_state.apple_active && p->xfb && !xfb && p->gs_count;
    if (state->xfb_state.apple_active && p->xfb && !xfb && !count_xfb)
-      mesa_logw_once("apple-g4p: transform feedback of a geometry shader whose output count is not known at compile "
+      pvr_g4p_not_done("transform feedback of a geometry shader whose output count is not known at compile "
                      "time is not captured");
    if (pvr_apple_poly_pre2(cmd_buffer, &pre2) != VK_SUCCESS || !pre2)
       return;
@@ -12653,7 +12660,7 @@ static uint64_t pvr_apple_poly_unroll_restart(struct pvr_cmd_buffer *cmd_buffer,
    uint64_t avail = 0;
    const void *src = ws->ops->apple_cpu_ptr(ws, ib->dev_addr.addr + off, &avail);
    if (!src) {
-      mesa_logw_once("apple-g4p: primitive restart of a geometry shader draw: the index buffer cannot be read");
+      pvr_g4p_not_done("primitive restart of a geometry shader draw: the index buffer cannot be read");
       return 0;
    }
    avail = MIN2(avail, ib->vk.size - off) / isz;
@@ -12844,7 +12851,7 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
    /* resolved before the render: a count from the GPU, or after a draw whose count is */
    const bool late_xfb = xfb && (p->xfb_static_prims < 0 || state->xfb_state.apple_rec_xfb);
    if (state->xfb_state.apple_active && p->xfb && !xfb)
-      mesa_logw_once("apple-g4p: transform feedback of a geometry shader whose output count is not known at compile "
+      pvr_g4p_not_done("transform feedback of a geometry shader whose output count is not known at compile "
                      "time is not captured");
    /*
     * M4: a layered GS draws layer 0's primitives only (PVR_POLY_PC_LAYER 0) unless G4P_LAYERREPLAY=1 renders once
@@ -12985,8 +12992,7 @@ static bool pvr_apple_poly_draw_src(struct pvr_cmd_buffer *cmd_buffer,
       gp.xfb_verts[0] = (uint32_t)MIN2(fit * p->xfb_vpp, UINT32_MAX);
       xs->apple_prims += fit;
       xs->apple_needed += total;
-      if (fit < total)
-         mesa_logw_once("apple-g4p: transform feedback overflow: primitives past the buffer end are not captured");
+      /* past the buffer's end nothing is captured: as it should be (the query counts them) */
       if (dbg)
          mesa_loge("g4p poly xfb: %" PRIu64 " primitives (%d per input), %" PRIu64 " captured, base0 %#" PRIx64,
                    total, p->xfb_static_prims, fit, (uint64_t)gp.xfb_base[0]);
@@ -13446,13 +13452,13 @@ static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t
    uint32_t *list = state->apple_patch_list;
    struct pvr_sub_cmd *sub = state->current_sub_cmd;
    if (!list || !sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
-      mesa_logw_once("apple-g4p: an indirect draw's index list was not found: drawn with the record-time parameters");
+      pvr_g4p_not_done("an indirect draw's index list was not found: drawn with the record-time parameters");
       return;
    }
    struct pvr_csb *csb = &sub->gfx.control_stream;
    const unsigned nwords = indexed ? 5 : 4;
    if (!csb->pvr_bo || (uint8_t *)list < (uint8_t *)csb->start || (uint8_t *)(list + nwords) > (uint8_t *)csb->next) {
-      mesa_logw_once("apple-g4p: an indirect draw's index list was not found: drawn with the record-time parameters");
+      pvr_g4p_not_done("an indirect draw's index list was not found: drawn with the record-time parameters");
       return;
    }
    const uint64_t next_va = csb->pvr_bo->vma->dev_addr.addr + ((uint8_t *)(list + nwords) - (uint8_t *)csb->start);
@@ -13521,6 +13527,8 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
          /* implausible counts (parameters a GPU job writes later, read too early) are skipped: they hung the GPU */
          if (d[0] && d[1] && d[0] <= (1u << 24) && d[1] <= (1u << 16) && d[2] <= (1u << 26))
             PVR_PER_ARCH(CmdDrawIndexed)(commandBuffer, d[0], d[1], d[2], (int32_t)d[3], d[4]);
+         else if (d[0] && d[1])
+            pvr_g4p_not_done("an indirect indexed draw of %u indices x %u instances at record time: dropped", d[0], d[1]);
       }
       state->draw_index = 0;
       return;
@@ -13599,6 +13607,8 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
          state->draw_index = i;
          if (d[0] && d[1] && d[0] <= (1u << 24) && d[1] <= (1u << 16) && d[2] <= (1u << 26))
             PVR_PER_ARCH(CmdDraw)(commandBuffer, d[0], d[1], d[2], d[3]);
+         else if (d[0] && d[1])
+            pvr_g4p_not_done("an indirect draw of %u vertices x %u instances at record time: dropped", d[0], d[1]);
       }
       state->draw_index = 0;
       return;
