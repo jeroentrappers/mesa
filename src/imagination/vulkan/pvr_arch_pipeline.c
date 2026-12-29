@@ -999,7 +999,7 @@ static void pvr_apple_drop_extra(void)
       drop &= -drop;
    pco_apple_extras_off |= drop;
    u_foreach_bit (i, drop)
-      mesa_logw("apple-g4p: a shader does not fit the registers, compiled again: %s", lost[i]);
+      pvr_g4p_not_done("a shader does not fit the registers, compiled again: %s", lost[i]);
 }
 
 /* Compiles and uploads shaders and PDS programs. */
