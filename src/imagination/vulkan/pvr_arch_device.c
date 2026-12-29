@@ -1109,6 +1109,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_g4p_not_done_total();
    simple_mtx_destroy(&device->apple_poly_kernel_mtx);
    pvr_bo_suballoc_free(device->apple_tess_heap_bo);
+   pvr_bo_suballoc_free(device->null_index_bo);
+   vk_free(&device->vk.alloc, device->null_index_buffer);
    simple_mtx_destroy(&device->apple_tess_mtx);
    simple_mtx_destroy(&device->apple_job_mtx);
    simple_mtx_destroy(&device->apple_tess_submit_mtx);

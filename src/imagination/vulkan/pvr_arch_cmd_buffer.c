@@ -3832,6 +3832,30 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
    cmd_buffer->state.dirty.vertex_bindings = true;
 }
 
+/* PVR_NULL_INDEX_BYTES of zeros as a buffer, made on first use; NULL: no memory */
+#define PVR_NULL_INDEX_BYTES (1u << 20)
+static struct pvr_buffer *pvr_null_index_buffer(struct pvr_device *device)
+{
+   simple_mtx_lock(&device->apple_tess_mtx);
+   if (!device->null_index_buffer) {
+      struct pvr_suballoc_bo *bo = NULL;
+      struct pvr_buffer *b = vk_zalloc(&device->vk.alloc, sizeof(*b), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (b && pvr_bo_suballoc(&device->suballoc_general, PVR_NULL_INDEX_BYTES,
+                               pvr_get_slc_cache_line_size(&device->pdevice->dev_info), true, &bo) == VK_SUCCESS) {
+         memset(pvr_bo_suballoc_get_map_addr(bo), 0, PVR_NULL_INDEX_BYTES);
+         b->vk.size = PVR_NULL_INDEX_BYTES;
+         b->dev_addr = bo->dev_addr;
+         device->null_index_bo = bo;
+         device->null_index_buffer = b;
+      } else {
+         vk_free(&device->vk.alloc, b);
+      }
+   }
+   struct pvr_buffer *b = device->null_index_buffer;
+   simple_mtx_unlock(&device->apple_tess_mtx);
+   return b;
+}
+
 void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
                                        VkBuffer buffer,
                                        VkDeviceSize offset,
@@ -3841,6 +3865,17 @@ void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_buffer, index_buffer, buffer);
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
+
+   /* VK_KHR_maintenance6: no buffer, every index reads zero (the device's zeroed stand-in, from its start) */
+   if (!index_buffer) {
+      index_buffer = pvr_null_index_buffer(cmd_buffer->device);
+      if (!index_buffer) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      offset = 0;
+      size = VK_WHOLE_SIZE;
+   }
 
    assert(offset < index_buffer->vk.size);
    assert(size == VK_WHOLE_SIZE || offset + size <= index_buffer->vk.size);
@@ -13363,6 +13398,12 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    if (!instanceCount && cmd_buffer->device->ws->features.apple_usc)
       return;
    apple_count_prims(cmd_buffer, indexCount, instanceCount);
+   if (state->index_buffer_binding.buffer && state->index_buffer_binding.buffer == cmd_buffer->device->null_index_buffer &&
+       ((uint64_t)firstIndex + indexCount) * vk_index_type_to_bytes(state->index_buffer_binding.type) > PVR_NULL_INDEX_BYTES) {
+      pvr_g4p_not_done("a draw of %u indices from a null index buffer: past its %u bytes of zeros", indexCount,
+                       PVR_NULL_INDEX_BYTES);
+      return;
+   }
    if (apple_skip_stub_draw(cmd_buffer))
       return;
    /* apple-g4p (2026-12-02, M3): a geometry pipeline (G4P_POLYGS=1) draws through the emulation */

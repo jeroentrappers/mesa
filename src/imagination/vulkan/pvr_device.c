@@ -642,6 +642,7 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
                                const VkBindBufferMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   VkResult first_error = VK_SUCCESS;
    uint32_t i;
 
    for (i = 0; i < bindInfoCount; i++) {
@@ -655,6 +656,14 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
                                         buffer->alignment,
                                         &buffer->vma,
                                         &buffer->dev_addr);
+      /* VK_KHR_maintenance6: each bind's own result; the others stay bound */
+      const VkBindMemoryStatus *status = vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+      if (status) {
+         *status->pResult = result;
+         if (result != VK_SUCCESS && first_error == VK_SUCCESS)
+            first_error = result;
+         continue;
+      }
       if (result != VK_SUCCESS) {
          while (i--) {
             VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
@@ -665,7 +674,7 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
       }
    }
 
-   return VK_SUCCESS;
+   return first_error;
 }
 
 /* Event functions. */

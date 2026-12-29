@@ -427,6 +427,7 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                               const VkBindImageMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   VkResult first_error = VK_SUCCESS;
    uint32_t i;
 
    for (i = 0; i < bindInfoCount; i++) {
@@ -458,6 +459,14 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                image->alignment,
                                &image->vma,
                                &image->dev_addr);
+      /* VK_KHR_maintenance6: each bind's own result; the others stay bound */
+      const VkBindMemoryStatus *status = vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+      if (status) {
+         *status->pResult = result;
+         if (result != VK_SUCCESS && first_error == VK_SUCCESS)
+            first_error = result;
+         continue;
+      }
       if (result != VK_SUCCESS) {
          while (i--) {
             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
@@ -469,7 +478,7 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       }
    }
 
-   return VK_SUCCESS;
+   return first_error;
 }
 
 void pvr_get_image_subresource_layout(const struct pvr_image *image,

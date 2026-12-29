@@ -218,6 +218,12 @@ struct pvr_device {
    simple_mtx_t apple_job_mtx; /* pvr_apple_job_lock() */
    struct pvr_suballoc_bo *apple_tess_heap_bo;
    uint32_t apple_tess_heap_B;
+   /*
+    * VK_KHR_maintenance6: a VK_NULL_HANDLE index buffer reads zeros (nullDescriptor). Bound in its place: zeroed
+    * memory made on first use (@apple_tess_mtx), described as a buffer for the draw paths (no Vulkan object).
+    */
+   struct pvr_suballoc_bo *null_index_bo;
+   struct pvr_buffer *null_index_buffer;
    struct pvr_compute_pipeline *apple_poly_kernels[16][13 /* PVR_POLY_KERNEL_SPECS */];
    bool apple_poly_kernel_failed[16][13 /* PVR_POLY_KERNEL_SPECS */];
    struct {
