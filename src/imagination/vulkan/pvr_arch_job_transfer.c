@@ -6823,7 +6823,8 @@ static bool apple_resolve_zs_texel(enum pipe_format pf, unsigned bpp, enum pvr_r
    const bool zf = pf == PIPE_FORMAT_Z32_FLOAT && bpp == 4;
    const bool s8 = pf == PIPE_FORMAT_S8_UINT && bpp == 1;
    const bool z16 = pf == PIPE_FORMAT_Z16_UNORM && bpp == 2;
-   const bool z24 = pf == PIPE_FORMAT_Z24X8_UNORM && bpp == 3; /* D24S8's depth bytes (G4P_D24) */
+   /* D24S8's depth bytes (3, G4P_D24) or X8_D24_UNORM_PACK32 (4, depth in bits 0..23; resolve depth_max / average) */
+   const bool z24 = pf == PIPE_FORMAT_Z24X8_UNORM && (bpp == 3 || bpp == 4);
    if (!zf && !s8 && !z16 && !z24)
       return false;
    memcpy(out, t, bpp);
@@ -6831,13 +6832,15 @@ static bool apple_resolve_zs_texel(enum pipe_format pf, unsigned bpp, enum pvr_r
       uint32_t r = 0;
       uint64_t sum = 0;
       for (unsigned k = 0; k < ss; k++) {
-         const uint32_t v = t[k * 3] | t[k * 3 + 1] << 8 | (uint32_t)t[k * 3 + 2] << 16;
+         const uint32_t v = t[k * bpp] | t[k * bpp + 1] << 8 | (uint32_t)t[k * bpp + 2] << 16;
          sum += v;
          r = !k ? v : op == PVR_RESOLVE_MIN ? MIN2(r, v) : MAX2(r, v);
       }
       if (op == PVR_RESOLVE_BLEND)
          r = (uint32_t)((sum + ss / 2) / ss);
       out[0] = r, out[1] = r >> 8, out[2] = r >> 16;
+      if (bpp == 4)
+         out[3] = 0;
       return true;
    }
    if (z16) { /* unorm: the integers order as the depths; the average rounded to nearest */
