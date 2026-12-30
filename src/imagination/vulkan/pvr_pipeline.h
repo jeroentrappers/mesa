@@ -177,6 +177,12 @@ struct pvr_apple_poly_pipeline {
 struct pvr_graphics_pipeline {
    struct pvr_pipeline base;
 
+   /*
+    * apple-g4p (2026-12-30): a linked pipeline's stages that came from libraries (their library's
+    * VIEW_INDEX_FROM_DEVICE_INDEX applies, not the link's), and of those the ones whose library had it
+    */
+   VkShaderStageFlags apple_gpl_lib_stages, apple_gpl_vifd_stages;
+
    /* apple-g4p (9.69): a stage is the A8 stand-in program (not encodable): its draws are skipped */
    bool apple_stub;
 

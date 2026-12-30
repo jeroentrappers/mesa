@@ -5508,6 +5508,18 @@ err_free_vertex_bo:
    return result;
 }
 
+/* a stage's pipeline flags: a library's stage has its library's VIEW_INDEX_FROM_DEVICE_INDEX (2026-12-30) */
+static VkPipelineCreateFlags2KHR pvr_gpl_stage_flags(const struct pvr_graphics_pipeline *p, VkShaderStageFlagBits stage)
+{
+   VkPipelineCreateFlags2KHR f = p->base.pipeline_flags;
+   if (p->apple_gpl_lib_stages & stage) {
+      f &= ~VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR;
+      if (p->apple_gpl_vifd_stages & stage)
+         f |= VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR;
+   }
+   return f;
+}
+
 static VkResult
 pvr_graphics_pipeline_compile(struct pvr_device *const device,
                               struct vk_pipeline_cache *cache,
@@ -5651,7 +5663,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
       result =
          vk_pipeline_shader_stage_to_nir(&device->vk,
-                                         gfx_pipeline->base.pipeline_flags,
+                                         pvr_gpl_stage_flags(gfx_pipeline, pCreateInfo->pStages[stage_index].stage),
                                          &pCreateInfo->pStages[stage_index],
                                          pco_spirv_options(),
                                          pco_nir_options(),
@@ -6421,6 +6433,7 @@ struct pvr_gpl_stage {
    VkPipelineRobustnessCreateInfoEXT robust;
    VkSpecializationInfo spec;
    void *mem; /* code, entry name, map entries, specialization data */
+   bool vifd; /* its library was created with VIEW_INDEX_FROM_DEVICE_INDEX */
 };
 
 struct pvr_graphics_lib {
@@ -6568,16 +6581,21 @@ static void pvr_gpl_copy_vi(struct pvr_graphics_lib *lib, const VkPipelineVertex
    }
 }
 
-static void pvr_gpl_copy_ri(struct pvr_graphics_lib *lib, const VkPipelineRenderingCreateInfo *ri)
+/* the attachment formats only with fragment output state: without it they are ignored (may be anything) */
+static void pvr_gpl_copy_ri(struct pvr_graphics_lib *lib, const VkPipelineRenderingCreateInfo *ri, bool fo)
 {
    lib->has_ri = true;
    lib->ri = *ri;
    lib->ri.pNext = NULL;
-   const uint32_t n = MIN2(ri->colorAttachmentCount, ARRAY_SIZE(lib->ri_formats));
-   if (ri->pColorAttachmentFormats)
+   const uint32_t n = fo ? MIN2(ri->colorAttachmentCount, ARRAY_SIZE(lib->ri_formats)) : 0;
+   if (n && ri->pColorAttachmentFormats)
       memcpy(lib->ri_formats, ri->pColorAttachmentFormats, n * sizeof(VkFormat));
    lib->ri.colorAttachmentCount = n;
-   lib->ri.pColorAttachmentFormats = ri->pColorAttachmentFormats ? lib->ri_formats : NULL;
+   lib->ri.pColorAttachmentFormats = n && ri->pColorAttachmentFormats ? lib->ri_formats : NULL;
+   if (!fo) {
+      lib->ri.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+      lib->ri.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+   }
 }
 
 /* a layout with every set any of @layouts has (independent sets: each library holds its own) */
@@ -6640,7 +6658,7 @@ static void pvr_graphics_lib_destroy(struct pvr_device *device, const VkAllocati
 
 /* a stage of this library (a later one of the same stage replaces it) */
 static VkResult pvr_gpl_add_stage(struct pvr_device *device, const VkAllocationCallbacks *alloc,
-                                  struct pvr_graphics_lib *lib, const VkPipelineShaderStageCreateInfo *st)
+                                  struct pvr_graphics_lib *lib, const VkPipelineShaderStageCreateInfo *st, bool vifd)
 {
    uint32_t i = 0;
    while (i < lib->stage_count && lib->stages[i].info.stage != st->stage)
@@ -6656,6 +6674,7 @@ static VkResult pvr_gpl_add_stage(struct pvr_device *device, const VkAllocationC
    else
       lib->stage_count++;
    lib->stages[i] = tmp;
+   lib->stages[i].vifd = vifd;
    /* the copy points into itself */
    lib->stages[i].info.pNext = &lib->stages[i].smci;
    if (tmp.info.pSpecializationInfo)
@@ -6702,7 +6721,7 @@ static VkResult pvr_graphics_lib_create(struct pvr_device *device, const VkGraph
          continue;
       lib->lib_flags |= sub->lib_flags;
       for (uint32_t s = 0; s < sub->stage_count && result == VK_SUCCESS; s++)
-         result = pvr_gpl_add_stage(device, alloc, lib, &sub->stages[s].info);
+         result = pvr_gpl_add_stage(device, alloc, lib, &sub->stages[s].info, sub->stages[s].vifd);
       if (sub->has_vi)
          pvr_gpl_copy_vi(lib, &sub->vi);
       if (sub->has_rp) {
@@ -6710,8 +6729,8 @@ static VkResult pvr_graphics_lib_create(struct pvr_device *device, const VkGraph
          lib->render_pass = sub->render_pass;
          lib->subpass = sub->subpass;
       }
-      if (sub->has_ri && !lib->has_ri)
-         pvr_gpl_copy_ri(lib, &sub->ri);
+      if (sub->has_ri && (!lib->has_ri || (sub->lib_flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)))
+         pvr_gpl_copy_ri(lib, &sub->ri, true); /* already sanitized */
       if (sub->has_robust && !lib->has_robust) {
          lib->has_robust = true;
          lib->robust = sub->robust;
@@ -6729,7 +6748,8 @@ static VkResult pvr_graphics_lib_create(struct pvr_device *device, const VkGraph
       allowed |= VK_SHADER_STAGE_FRAGMENT_BIT;
    for (uint32_t i = 0; i < ci->stageCount && result == VK_SUCCESS; i++) {
       if (ci->pStages[i].stage & allowed)
-         result = pvr_gpl_add_stage(device, alloc, lib, &ci->pStages[i]);
+         result = pvr_gpl_add_stage(device, alloc, lib, &ci->pStages[i],
+                                    lib->base.pipeline_flags & VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR);
    }
    if ((own & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) && ci->pVertexInputState)
       pvr_gpl_copy_vi(lib, ci->pVertexInputState);
@@ -6740,8 +6760,8 @@ static VkResult pvr_graphics_lib_create(struct pvr_device *device, const VkGraph
          lib->subpass = ci->subpass;
       }
       const VkPipelineRenderingCreateInfo *ri = vk_find_struct_const(ci->pNext, PIPELINE_RENDERING_CREATE_INFO);
-      if (ri && (!lib->has_ri || (own & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)))
-         pvr_gpl_copy_ri(lib, ri);
+      if (ri && !ci->renderPass && (!lib->has_ri || (own & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)))
+         pvr_gpl_copy_ri(lib, ri, own & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
    }
    const VkPipelineRobustnessCreateInfoEXT *rob = vk_find_struct_const(ci->pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
    if (rob) {
@@ -6764,9 +6784,16 @@ static VkResult pvr_graphics_lib_create(struct pvr_device *device, const VkGraph
       memset(&state, 0, sizeof(state));
       memset(&mv, 0, sizeof(mv));
       memset(&rp, 0, sizeof(rp));
-      /* renderPass is ignored (may be anything) in a library without these parts */
-      if (own & (shaders | VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT))
+      /*
+       * renderPass is ignored (may be anything) in a library without these parts; the rendering info's formats
+       * without fragment output state (its view mask is read)
+       */
+      if ((own & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) || ((own & shaders) && ci->renderPass)) {
          pvr_create_renderpass_state(ci, &mv, &rp);
+      } else if (own & shaders) {
+         const VkPipelineRenderingCreateInfo *ri = vk_find_struct_const(ci->pNext, PIPELINE_RENDERING_CREATE_INFO);
+         mv.view_mask = ri ? ri->viewMask : 0;
+      }
       pvr_gpl_merge_states(&state, ci);
       result = vk_graphics_pipeline_state_fill(&device->vk, &state, ci, &mv, &rp, 0, &all, NULL, 0, NULL);
       if (result != VK_SUCCESS)
@@ -6796,6 +6823,7 @@ struct pvr_gpl_link {
    VkPipelineRenderingCreateInfo ri;
    VkPipelineRobustnessCreateInfoEXT robust;
    struct vk_pipeline_layout *layout; /* a reference, or NULL */
+   VkShaderStageFlags lib_stages, vifd_stages;
 };
 
 static bool pvr_gpl_link_init(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *ci,
@@ -6819,8 +6847,15 @@ static bool pvr_gpl_link_init(struct pvr_device *device, const VkGraphicsPipelin
       l->ci.subpass = 0;
    }
    uint32_t n = 0;
-   for (uint32_t i = 0; i < ci->stageCount && n < ARRAY_SIZE(l->stages); i++)
-      l->stages[n++] = ci->pStages[i];
+   VkShaderStageFlags allowed = 0;
+   if (own & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT)
+      allowed |= VK_SHADER_STAGE_ALL_GRAPHICS & ~VK_SHADER_STAGE_FRAGMENT_BIT;
+   if (own & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)
+      allowed |= VK_SHADER_STAGE_FRAGMENT_BIT;
+   for (uint32_t i = 0; allowed && i < ci->stageCount && n < ARRAY_SIZE(l->stages); i++) {
+      if (ci->pStages[i].stage & allowed)
+         l->stages[n++] = ci->pStages[i];
+   }
 
    struct vk_pipeline_layout *layouts[1 + 8] = { vk_pipeline_layout_from_handle(ci->layout) };
    unsigned nl = 1;
@@ -6829,8 +6864,12 @@ static bool pvr_gpl_link_init(struct pvr_device *device, const VkGraphicsPipelin
       const struct pvr_graphics_lib *lib = pvr_gpl_from_handle(li->pLibraries[i]);
       if (!lib)
          continue;
-      for (uint32_t s = 0; s < lib->stage_count && n < ARRAY_SIZE(l->stages); s++)
+      for (uint32_t s = 0; s < lib->stage_count && n < ARRAY_SIZE(l->stages); s++) {
          l->stages[n++] = lib->stages[s].info;
+         l->lib_stages |= lib->stages[s].info.stage;
+         if (lib->stages[s].vifd)
+            l->vifd_stages |= lib->stages[s].info.stage;
+      }
       if (lib->has_vi && !l->ci.pVertexInputState)
          l->ci.pVertexInputState = &lib->vi;
       if (lib->has_rp && (!rp_lib || (lib->lib_flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)))
@@ -6850,7 +6889,10 @@ static bool pvr_gpl_link_init(struct pvr_device *device, const VkGraphicsPipelin
    }
 
    const void *next = ci->pNext;
-   if (!l->ci.renderPass && ri_lib && !vk_find_struct_const(ci->pNext, PIPELINE_RENDERING_CREATE_INFO)) {
+   /* the library's comes first (found first) where the link's own would be ignored */
+   if (!l->ci.renderPass && ri_lib &&
+       (!(own & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) ||
+        !vk_find_struct_const(ci->pNext, PIPELINE_RENDERING_CREATE_INFO))) {
       l->ri = ri_lib->ri;
       l->ri.pNext = next;
       next = &l->ri;
@@ -6870,7 +6912,8 @@ static bool pvr_gpl_link_init(struct pvr_device *device, const VkGraphicsPipelin
 static VkResult
 pvr_graphics_pipeline_create_full(struct pvr_device *device, struct vk_pipeline_cache *cache,
                                   const VkGraphicsPipelineCreateInfo *pCreateInfo,
-                                  const VkAllocationCallbacks *allocator, VkPipeline *const pipeline_out);
+                                  const VkAllocationCallbacks *allocator, VkPipeline *const pipeline_out,
+                                  VkShaderStageFlags lib_stages, VkShaderStageFlags vifd_stages);
 
 /* If allocator == NULL, the internal one will be used. */
 static VkResult
@@ -6885,12 +6928,13 @@ pvr_graphics_pipeline_create(struct pvr_device *device,
 
    struct pvr_gpl_link link;
    if (pvr_gpl_link_init(device, pCreateInfo, &link)) {
-      VkResult r = pvr_graphics_pipeline_create_full(device, cache, &link.ci, allocator, pipeline_out);
+      VkResult r = pvr_graphics_pipeline_create_full(device, cache, &link.ci, allocator, pipeline_out, link.lib_stages,
+                                                     link.vifd_stages);
       if (link.layout)
          vk_pipeline_layout_unref(&device->vk, link.layout);
       return r;
    }
-   return pvr_graphics_pipeline_create_full(device, cache, pCreateInfo, allocator, pipeline_out);
+   return pvr_graphics_pipeline_create_full(device, cache, pCreateInfo, allocator, pipeline_out, 0, 0);
 }
 
 static VkResult
@@ -6898,7 +6942,9 @@ pvr_graphics_pipeline_create_full(struct pvr_device *device,
                                   struct vk_pipeline_cache *cache,
                                   const VkGraphicsPipelineCreateInfo *pCreateInfo,
                                   const VkAllocationCallbacks *allocator,
-                                  VkPipeline *const pipeline_out)
+                                  VkPipeline *const pipeline_out,
+                                  VkShaderStageFlags lib_stages,
+                                  VkShaderStageFlags vifd_stages)
 {
    struct pvr_graphics_pipeline *gfx_pipeline;
    VkResult result;
@@ -6910,6 +6956,8 @@ pvr_graphics_pipeline_create_full(struct pvr_device *device,
                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!gfx_pipeline)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   gfx_pipeline->apple_gpl_lib_stages = lib_stages;
+   gfx_pipeline->apple_gpl_vifd_stages = vifd_stages;
 
    /* Compiles and uploads shaders and PDS programs too. */
    result = pvr_graphics_pipeline_init(device,
@@ -7077,6 +7125,9 @@ VkResult PVR_PER_ARCH(GetPipelineExecutableStatisticsKHR)(
       break;
    }
 
+   case PVR_PIPELINE_TYPE_GRAPHICS_LIB: /* compiled at link: nothing to report */
+      break;
+
    default:
       UNREACHABLE("Unknown pipeline type.");
    }
@@ -7151,6 +7202,9 @@ VkResult PVR_PER_ARCH(GetPipelineExecutablePropertiesKHR)(
       }
       break;
    }
+   case PVR_PIPELINE_TYPE_GRAPHICS_LIB: /* compiled at link: nothing to report */
+      break;
+
    default:
       UNREACHABLE("Unknown pipeline type.");
    }
@@ -7238,6 +7292,9 @@ VkResult PVR_PER_ARCH(GetPipelineExecutableInternalRepresentationsKHR)(
 
       break;
    }
+
+   case PVR_PIPELINE_TYPE_GRAPHICS_LIB: /* compiled at link: nothing to report */
+      break;
 
    default:
       UNREACHABLE("Unknown pipeline type.");
