@@ -68,6 +68,11 @@ static inline bool pvr_set_for_stage(const struct pvr_descriptor_set_layout *sl,
    return (BITFIELD_BIT(stage) & sl->stage_flags) || used;
 }
 
+/* robustBufferAccess, or robustness2's (exact ranges: the same checks, the sizes not rounded up) */
+static inline bool pvr_robust_buffers(const struct pvr_device *device)
+{
+   return device->vk.enabled_features.robustBufferAccess || device->vk.enabled_features.robustBufferAccess2;
+}
 #include "pvr_sampler.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
@@ -304,7 +309,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
    const size_t const_entries_size_in_bytes =
       pvr_pds_get_max_vertex_program_const_map_size_in_bytes(
          &device->pdevice->dev_info,
-         device->vk.enabled_features.robustBufferAccess);
+         pvr_robust_buffers(device));
    struct pvr_pds_upload *const program = &program_out->program;
    struct pvr_pds_info *const info = &program_out->info;
    struct pvr_const_map_entry *new_entries;
@@ -331,7 +336,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
       input,
       NULL,
       info,
-      device->vk.enabled_features.robustBufferAccess,
+      pvr_robust_buffers(device),
       &device->pdevice->dev_info);
 
    code_size_in_dwords = info->code_size_in_dwords;
@@ -352,7 +357,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
       input,
       staging_buffer,
       info,
-      device->vk.enabled_features.robustBufferAccess,
+      pvr_robust_buffers(device),
       &device->pdevice->dev_info);
 
    assert(info->code_size_in_dwords <= code_size_in_dwords);
@@ -4095,9 +4100,10 @@ static void pvr_early_init_shader_data(pco_data *data,
 {
    const VkGraphicsPipelineCreateInfo *pGraphicsCreateInfo = pCreateInfo;
 
-   data->common.robust_buffer_access =
-      device->vk.enabled_features.robustBufferAccess;
-   data->common.robust_image_access = device->vk.enabled_features.robustImageAccess;
+   /* 2026-12-29: robustness2's features imply the checks too (rob2-ckc: none were made, BIF faults) */
+   data->common.robust_buffer_access = pvr_robust_buffers(device);
+   data->common.robust_image_access =
+      device->vk.enabled_features.robustImageAccess || device->vk.enabled_features.robustImageAccess2;
    /*
     * apple-g4p (2026-12-21): VK_EXT_pipeline_robustness. Zink asks for none in GL contexts that are not robust; the
     * bounds checks cost the glperf compute kernel 5 registers and ~40 instructions per store. The pipeline's
@@ -4125,7 +4131,7 @@ static void pvr_early_init_shader_data(pco_data *data,
          }
       }
       if (rs) {
-         const bool dflt = device->vk.enabled_features.robustBufferAccess;
+         const bool dflt = pvr_robust_buffers(device);
          const VkPipelineRobustnessBufferBehaviorEXT b[2] = { rs->storageBuffers, rs->uniformBuffers };
          bool robust = false;
          for (unsigned i = 0; i < 2; i++)

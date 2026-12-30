@@ -450,8 +450,9 @@ static void pvr_physical_device_get_supported_features(
       .robustImageAccess = true,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
-      .robustBufferAccess2 = false,
-      .robustImageAccess2 = false,
+      /* apple-g4p (2026-12-29, measuring): the shader's bounds checks against the exact range (pco_nir.c) */
+      .robustBufferAccess2 = g4p_opt(ROBUST2) != NULL,
+      .robustImageAccess2 = g4p_opt(ROBUST2) != NULL,
       .nullDescriptor = true,
 
       /* Vulkan 1.2 / VK_KHR_uniform_buffer_standard_layout */
