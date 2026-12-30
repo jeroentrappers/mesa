@@ -292,6 +292,7 @@ typedef struct _pco_common_data {
     * bytes per workgroup of the spill buffer the dispatch provides at spill_info (0: none)
     */
    unsigned apple_spill_group_bytes;
+   bool apple_has_loop; /* apple-g4p (2026-12-30): a compute program with a loop: its job gets the longest deadline */
    /* compute (G4P_CSBANK1): registers of bank 1 the program uses, its temporaries; 0: everything in bank 3 */
    unsigned apple_b1_regs;
    unsigned apple_b3_regs; /* apple-g4p: bank 3 of a bank-1 compute program with its homes there (0: the inputs only) */

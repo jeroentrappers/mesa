@@ -592,6 +592,42 @@ static bool apple_div64_filter(const nir_instr *instr, UNUSED const void *data)
 static bool apple_lower_f16_conv(nir_builder *b, nir_alu_instr *alu, UNUSED void *data);
 static bool apple_lower_scmp64(nir_builder *b, nir_alu_instr *alu, UNUSED void *data);
 
+/*
+ * apple-g4p (2026-12-30): an [[unroll]] hint unrolls a loop whatever its size (nir_opt_loop_unroll). Past the cap
+ * (NIR instruction cost x trip count, G4P_UNROLLCAP, default 6144 as pvr_poly's) the hint is dropped and the usual
+ * limits decide. NIR's cost counts a sample as one instruction, before the A8's texture lowering: Vulkan
+ * image_robustness *unroll* 3d / 2d_array (21 trips, cost 378..501 each) unrolled to 111416 values, 90 s of register
+ * allocation per compile on the laptop, past the CTS's 90 s per case on the phone. G4P_NOUNROLLCAP=1: every hint kept.
+ */
+static void apple_cap_forced_unroll_list(struct exec_list *list, uint64_t cap)
+{
+   foreach_list_typed (nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         apple_cap_forced_unroll_list(&nif->then_list, cap);
+         apple_cap_forced_unroll_list(&nif->else_list, cap);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         const nir_loop_info *li = loop->info;
+         apple_cap_forced_unroll_list(&loop->body, cap);
+         if (loop->control == nir_loop_control_unroll && li && li->max_trip_count &&
+             (uint64_t)li->instr_cost * li->max_trip_count > cap)
+            loop->control = nir_loop_control_none;
+      }
+   }
+}
+
+static void apple_cap_forced_unroll(nir_shader *nir)
+{
+   if (g4p_opt(NOUNROLLCAP))
+      return;
+   const uint64_t cap = g4p_opt(UNROLLCAP) ? strtoull(g4p_opt(UNROLLCAP), NULL, 0) : 6144;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_all, false);
+      apple_cap_forced_unroll_list(&impl->body, cap);
+   }
+}
+
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    bool progress;
@@ -680,6 +716,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       APPLE_OPT_PASS(nir_opt_loop);
       APPLE_OPT_PASS(nir_lower_alu_to_scalar, NULL, NULL);
       APPLE_OPT_PASS(nir_opt_undef);
+      apple_cap_forced_unroll(nir);
       APPLE_OPT_PASS(nir_opt_loop_unroll);
    } while (progress);
 }
@@ -2638,6 +2675,22 @@ static bool apple_dbg_tex_zero(nir_builder *b, nir_tex_instr *tex, void *data)
    b->cursor = nir_before_instr(&tex->instr);
    nir_def_replace(&tex->def, nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
    return true;
+}
+
+
+/* apple-g4p (2026-12-30): any loop left in the shader (the job may run long: the longest deadline) */
+static bool apple_cf_has_loop(struct exec_list *list)
+{
+   foreach_list_typed (nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (apple_cf_has_loop(&nif->then_list) || apple_cf_has_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
 }
 
 static bool apple_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *cb_data)
@@ -5104,6 +5157,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_copy_prop);
    }
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      data->common.apple_has_loop = apple_cf_has_loop(&nir_shader_get_entrypoint(nir)->body);
    if (nir->info.stage == MESA_SHADER_COMPUTE && g4p_opt(DBGTEXZERO)) {
       unsigned mask = (unsigned)strtoul(g4p_opt(DBGTEXZERO), NULL, 0);
       NIR_PASS(_, nir, nir_shader_tex_pass, apple_dbg_tex_zero, nir_metadata_control_flow, &mask);

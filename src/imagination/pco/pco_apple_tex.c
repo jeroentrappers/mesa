@@ -422,7 +422,8 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     */
    const bool vtx = e->shader->stage == MESA_SHADER_VERTEX ||
                     (e->shader->stage == MESA_SHADER_COMPUTE &&
-                     (!pco_instr_get_mod(instr, PCO_OP_MOD_NNCOORDS) || tao)),
+                     (!pco_instr_get_mod(instr, PCO_OP_MOD_NNCOORDS) || tao ||
+                      (g4p_opt(CSMSVTX) && pco_instr_get_mod(instr, PCO_OP_MOD_SNO)))),
               xlod = !vtx && (lod == PCO_LOD_MODE_REPLACE ||
                               (cs_tao && lod == PCO_LOD_MODE_BIAS));
    /*

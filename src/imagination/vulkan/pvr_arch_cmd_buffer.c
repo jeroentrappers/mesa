@@ -8115,6 +8115,12 @@ static void pvr_cmd_dispatch_into(
       pvr_g4p_not_done("a GPU-side indirect dispatch of a compute shader with homes in memory is skipped");
       goto end_cmd_dispatch;
    }
+   /*
+    * apple-g4p (2026-12-30): a loop may run long too (Vulkan image_robustness r32ui sampled_image samples_4 .comp, a
+    * 2101-iteration loop over 66 workgroups, no memory spills, ran past 1 s)
+    */
+   if (cs_data->common.apple_has_loop && !g4p_opt(NOLOOPLONGJOB))
+      sub_cmd->apple_long_job = true;
    if (cs_data->common.apple_spill_group_bytes) {
       sub_cmd->apple_long_job = true;
       state->apple_cs_groups = MAX2((uint64_t)workgroup_size[0] * workgroup_size[1] * workgroup_size[2],
