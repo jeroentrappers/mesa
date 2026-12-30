@@ -2481,13 +2481,17 @@ static VkResult g4p_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
     */
    img[3] = (uint32_t)MIN2(1000 + wgs / 64, 10000);
    /*
-    * 2026-12-02: memory spills (pvr_cmd_dispatch apple_long_job): the kernel's cap, 10 s. G4P_CSTIMEOUT=ms: every
-    * compute job's deadline (100..10000)
+    * 2026-12-02: memory spills (pvr_cmd_dispatch apple_long_job): the kernel's cap. G4P_CSTIMEOUT=ms: every
+    * compute job's deadline (100..60000)
+    */
+   /*
+    * 2026-12-30: 60 s (kernels from that day; older ones cap at 10 s): Vulkan image_robustness r32ui sampled_image
+    * dontunroll .comp, 66 workgroups of a 2101-iteration loop with memory spills, runs 8 to 12 s (r32f: 8.4 s)
     */
    if (info->flags.apple_long_job)
-      img[3] = 10000;
+      img[3] = 60000;
    if (g4p_opt(CSTIMEOUT))
-      img[3] = (uint32_t)CLAMP(atoi(g4p_opt(CSTIMEOUT)), 100, 10000);
+      img[3] = (uint32_t)CLAMP(atoi(g4p_opt(CSTIMEOUT)), 100, 60000);
    if (dump)
       mesa_loge("g4p: cdm %" PRIu64 " workgroups, timeout %u ms", wgs, img[3]);
 

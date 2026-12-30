@@ -2620,6 +2620,26 @@ static bool apple_ubo_offset_const(nir_def *off)
  * apple-g4p (2026-12-23): robustImageAccess for texelFetch (storage images: nir_lower_robust_access): a texel outside the
  * level returns zero, and is fetched at 0, inside the image. Texel buffers have their own check (apple_bound_texel_buffer).
  */
+
+/* G4P_DBGTEXZERO=mask (tool, hang bisection): compute texture ops of the masked kinds give zero instead
+ * (1 tex, 2 txl, 4 txd, 8 txf, 16 any other op) */
+static bool apple_dbg_tex_zero(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   unsigned mask = *(unsigned *)data, bit;
+   switch (tex->op) {
+   case nir_texop_tex: bit = 1; break;
+   case nir_texop_txl: bit = 2; break;
+   case nir_texop_txd: bit = 4; break;
+   case nir_texop_txf: bit = 8; break;
+   default: bit = 16; break;
+   }
+   if (!(mask & bit))
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def_replace(&tex->def, nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
+   return true;
+}
+
 static bool apple_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *cb_data)
 {
    if ((tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms) || tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
@@ -5083,6 +5103,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_algebraic);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_copy_prop);
+   }
+   if (nir->info.stage == MESA_SHADER_COMPUTE && g4p_opt(DBGTEXZERO)) {
+      unsigned mask = (unsigned)strtoul(g4p_opt(DBGTEXZERO), NULL, 0);
+      NIR_PASS(_, nir, nir_shader_tex_pass, apple_dbg_tex_zero, nir_metadata_control_flow, &mask);
    }
    if (data->common.robust_image_access && !g4p_opt(NOROBUSTTXF))
       NIR_PASS(_, nir, nir_shader_tex_pass, apple_robust_txf, nir_metadata_control_flow, NULL);
