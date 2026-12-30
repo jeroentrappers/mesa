@@ -167,6 +167,7 @@
    X(TESSBATCH, TUNE, "tessellate in batches of n")                                                                  \
    X(TESSDUMP, DEBUG, "a tessellation draw's heap and blob as files in DIR")                                         \
    X(TESSGSOWNMB, EXP, "MB of own buffers for tessellation + GS draws before the heap")                              \
+   X(D24, EXP, "offer D24_UNORM_S8_UINT / X8_D24_UNORM_PACK32 (Rogue's 24-bit integer ZLS, cleared with a float as D16)") \
    X(DBIASINT, EXP, "D16 renders: ISP_CTL bit 20 (Rogue dbias_is_int) and the integer bias factor (being measured)") \
    X(ROBUST2, EXP, "offer robustBufferAccess2 / robustImageAccess2 (being measured)")                               \
    X(TESSHEAPMB, TUNE, "the tessellation heap size in MB")                                                           \

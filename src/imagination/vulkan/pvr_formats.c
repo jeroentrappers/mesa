@@ -333,7 +333,8 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
     * pvr_arch_job_render.c). D24 is not offered (9.58)
     */
    if (pdevice->ws->features.apple_usc && vk_format_has_depth(vk_format) && vk_format != VK_FORMAT_D32_SFLOAT &&
-       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT && vk_format != VK_FORMAT_D16_UNORM)
+       vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT && vk_format != VK_FORMAT_D16_UNORM &&
+       !(g4p_opt(D24) && (vk_format == VK_FORMAT_D24_UNORM_S8_UINT || vk_format == VK_FORMAT_X8_D24_UNORM_PACK32)))
       return 0;
    /*
     * apple-g4p: no 3-byte texel formats (the image state has none; GL falls back to RGBA8 with alpha 1, 9.59), and

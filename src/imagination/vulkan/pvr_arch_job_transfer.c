@@ -6823,9 +6823,23 @@ static bool apple_resolve_zs_texel(enum pipe_format pf, unsigned bpp, enum pvr_r
    const bool zf = pf == PIPE_FORMAT_Z32_FLOAT && bpp == 4;
    const bool s8 = pf == PIPE_FORMAT_S8_UINT && bpp == 1;
    const bool z16 = pf == PIPE_FORMAT_Z16_UNORM && bpp == 2;
-   if (!zf && !s8 && !z16)
+   const bool z24 = pf == PIPE_FORMAT_Z24X8_UNORM && bpp == 3; /* D24S8's depth bytes (G4P_D24) */
+   if (!zf && !s8 && !z16 && !z24)
       return false;
    memcpy(out, t, bpp);
+   if (z24) {
+      uint32_t r = 0;
+      uint64_t sum = 0;
+      for (unsigned k = 0; k < ss; k++) {
+         const uint32_t v = t[k * 3] | t[k * 3 + 1] << 8 | (uint32_t)t[k * 3 + 2] << 16;
+         sum += v;
+         r = !k ? v : op == PVR_RESOLVE_MIN ? MIN2(r, v) : MAX2(r, v);
+      }
+      if (op == PVR_RESOLVE_BLEND)
+         r = (uint32_t)((sum + ss / 2) / ss);
+      out[0] = r, out[1] = r >> 8, out[2] = r >> 16;
+      return true;
+   }
    if (z16) { /* unorm: the integers order as the depths; the average rounded to nearest */
       uint16_t v, r = 0;
       uint32_t sum = 0;
@@ -6918,18 +6932,25 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
              * 9.69: Z32_FLOAT_S8X24 (the A8's D32S8: f32 depth, then the stencil byte): both, or with DSMERGE only
              * the aspect PICKD names (depth) or the other one (stencil), the rest of each texel kept
              */
-            if (dpf != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+            /* 2026-12-30 (G4P_D24): Z24_UNORM_S8_UINT, depth in bytes 0..2 (unorm), stencil in byte 3 */
+            const bool z24 = dpf == PIPE_FORMAT_Z24_UNORM_S8_UINT && dbpp == 4;
+            if (dpf != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && !z24)
                return false;
             const bool wz = !merge || (cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD), ws8 = !merge || !wz;
             const uint8_t s8 = cmd->clear_color[1].ui;
+            uint8_t zb[4];
+            if (z24)
+               util_format_pack_z_float(PIPE_FORMAT_Z24X8_UNORM, zb, &cmd->clear_color[0].f, 1);
+            else
+               memcpy(zb, &cmd->clear_color[0].f, 4);
             for (int32_t y = y0; y < y1; y++)
                for (int32_t x = x0; x < x1; x++)
                   for (unsigned smp = 0; smp < MAX2(cmd->dst.sample_count, 1); smp++) {
                      uint8_t *t = dst + (apple_texel(&cmd->dst, x, y) + smp) * dbpp;
                      if (wz)
-                        memcpy(t, &cmd->clear_color[0].f, 4);
+                        memcpy(t, zb, z24 ? 3 : 4);
                      if (ws8)
-                        t[4] = s8;
+                        t[z24 ? 3 : 4] = s8;
                   }
             apple_tex3d_probe(&cmd->dst, dst, dbpp);
             return true;
@@ -6993,7 +7014,15 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
     * separately (GLES3 texture.shadow / format.sized d24_unorm_s8_uint, d32f_s8: 'transfer not done on the CPU').
     * Texel for texel, no scaling (aspect copies are 1:1); the other aspect is kept.
     */
-   const bool zs_dst = dpf == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && dbpp == 8, zs_src = spf == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && sbpp == 8;
+   const bool z24_dst = dpf == PIPE_FORMAT_Z24_UNORM_S8_UINT && dbpp == 4, z24_src = spf == PIPE_FORMAT_Z24_UNORM_S8_UINT && sbpp == 4;
+   const bool zs_dst = (dpf == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && dbpp == 8) || z24_dst;
+   const bool zs_src = (spf == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && sbpp == 8) || z24_src;
+   /*
+    * 2026-12-30 (G4P_D24): D24S8 is Z24_UNORM_S8_UINT (4 bytes: depth bytes 0..2, stencil byte 3); its depth aspect is
+    * X8_D24 (Z24X8_UNORM), the same bytes, so the aspects are byte ranges as for Z32_FLOAT_S8X24
+    */
+   const unsigned zb_len = z24_dst || z24_src ? 3 : 4, s8_at = z24_dst || z24_src ? 3 : 4;
+   const enum pipe_format zplain = z24_dst || z24_src ? PIPE_FORMAT_Z24X8_UNORM : PIPE_FORMAT_Z32_FLOAT;
    int zs_off = -1, zs_len = 0, zs_soff = 0;
    if (g4p_opt(ZSDBG))
       mesa_loge("g4p zs: %s -> %s, bpp %u -> %u, flags %#x", util_format_name(spf), util_format_name(dpf), sbpp, dbpp,
@@ -7001,21 +7030,25 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    if (merge && (!(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) || fill_other) && zs_dst) {
       /* a merge: PICKD takes the depth from the source, otherwise the stencil; the source plain or combined */
       const bool pd = cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD;
-      zs_off = pd ? 0 : 4, zs_len = pd ? 4 : 1;
+      zs_off = pd ? 0 : s8_at, zs_len = pd ? zb_len : 1;
       zs_soff = zs_src ? zs_off : 0;
-      if ((!zs_src && sbpp != (unsigned)zs_len) || (zs_src && sbpp != 8))
+      if (z24_dst != z24_src && zs_src)
+         return false;
+      /* a plain source: S8 (1 byte), Z32_FLOAT (4) or X8_D24 (4 bytes, depth in 0..2) */
+      if ((!zs_src && !(sbpp == (unsigned)zs_len || (pd && z24_dst && spf == PIPE_FORMAT_Z24X8_UNORM && sbpp == 4))) ||
+          (zs_src && sbpp != dbpp))
          return false;
    } else if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL)) {
       return false;
    } else if (depth && !same) {
-      if (zs_dst && spf == PIPE_FORMAT_Z32_FLOAT && sbpp == 4)
-         zs_off = 0, zs_len = 4, zs_soff = 0;
+      if (zs_dst && spf == zplain && sbpp == 4)
+         zs_off = 0, zs_len = zb_len, zs_soff = 0;
       else if (zs_dst && spf == PIPE_FORMAT_S8_UINT && sbpp == 1)
-         zs_off = 4, zs_len = 1, zs_soff = 0;
-      else if (zs_src && dpf == PIPE_FORMAT_Z32_FLOAT && dbpp == 4)
-         zs_off = 0, zs_len = 4, zs_soff = 0;
+         zs_off = s8_at, zs_len = 1, zs_soff = 0;
+      else if (zs_src && dpf == zplain && dbpp == 4)
+         zs_off = 0, zs_len = zb_len, zs_soff = 0;
       else if (zs_src && dpf == PIPE_FORMAT_S8_UINT && dbpp == 1)
-         zs_off = 0, zs_len = 1, zs_soff = 4;
+         zs_off = 0, zs_len = 1, zs_soff = s8_at;
    }
    if (zs_off >= 0) {
       const int32_t sw0 = src->surface.width, sh0 = src->surface.height;
@@ -7038,20 +7071,29 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                   uint8_t smp[16 * 4];
                   for (unsigned k = 0; k < zss; k++)
                      memcpy(smp + k * zs_len, t + k * sbpp + zs_soff, zs_len);
-                  if (apple_resolve_zs_texel(zs_len == 4 ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_S8_UINT, zs_len,
-                                             src->resolve_op, smp, zss, rv))
+                  if (apple_resolve_zs_texel(zs_len == 4   ? PIPE_FORMAT_Z32_FLOAT
+                                             : zs_len == 3 ? PIPE_FORMAT_Z24X8_UNORM
+                                                           : PIPE_FORMAT_S8_UINT,
+                                             zs_len, src->resolve_op, smp, zss, rv))
                      val = rv;
                }
                if (zs_dst) {
                   memcpy(dp + zs_off, val, zs_len); /* into the combined texel, the other aspect kept */
                   if (fill_other) {
-                     if (zs_off)
+                     if (zs_off && z24_dst) {
+                        uint8_t zb[4];
+                        util_format_pack_z_float(PIPE_FORMAT_Z24X8_UNORM, zb, &cmd->clear_color[0].f, 1);
+                        memcpy(dp, zb, 3);
+                     } else if (zs_off) {
                         memcpy(dp, &cmd->clear_color[0].f, 4);
-                     else
-                        dp[4] = (uint8_t)cmd->clear_color[1].ui;
+                     } else {
+                        dp[s8_at] = (uint8_t)cmd->clear_color[1].ui;
+                     }
                   }
                } else {
                   memcpy(dp, val, zs_len);
+                  if (zs_len == 3 && dbpp == 4)
+                     dp[3] = 0; /* X8_D24's unused byte */
                }
             }
       }

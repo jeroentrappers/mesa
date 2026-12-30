@@ -1124,7 +1124,8 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          break;
 
       case ROGUE_CR_ZLS_FORMAT_TYPE_24BITINT:
-         value.value = _mesa_float_to_unorm(depth_clear, 24);
+         /* apple-g4p (2026-12-30, G4P_D24): a float, as for 16BITINT (9.58: 0xffffff cleared to about 0) */
+         value.value = pdevice->ws->features.apple_usc ? fui(depth_clear) : _mesa_float_to_unorm(depth_clear, 24);
          break;
 
       default:
