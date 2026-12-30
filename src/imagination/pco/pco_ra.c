@@ -3205,9 +3205,11 @@ bool pco_ra(pco_shader *shader)
    shader->data.common.apple_spill_rounds = ctx.spill_rounds;
    pco_apple_ra_work += (uint64_t)ctx.spill_rounds * pco_entrypoint(shader)->next_ssa;
    if (shader->ctx->apple_usc && ctx.spill_rounds && g4p_opt(RADBG))
-      mesa_loge("pco/apple RADBG: stage %d allocation ended after %u spill rounds (%u spilled), %.1f s, %.1f s colouring, %u values",
+      mesa_loge("pco/apple RADBG: stage %d allocation ended after %u spill rounds (%u spilled), %.1f s, %.1f s colouring, %u values, "
+                "%u temps (%u reserved, %u grown), %u vtxins",
                 shader->stage, ctx.spill_rounds, ctx.spilled_temps, ctx.time_total / 1e9, ctx.time_color / 1e9,
-                pco_entrypoint(shader)->next_ssa);
+                pco_entrypoint(shader)->next_ssa, ctx.allocable_temps, ctx.temp_alloc_offset, ctx.apple_grown,
+                ctx.allocable_vtxins);
    /* 2026-12-01: compute homes that do not fit the registers go to memory (pco_apple.c apple_map_homes) */
    if (shader->ctx->apple_usc && ctx.spilled_temps > PCO_APPLE_MAX_HOMES && shader->stage == MESA_SHADER_COMPUTE &&
        (g4p_opt(MEMHOMES) || g4p_opt(MEMHOMECAP))) {

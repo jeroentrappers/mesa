@@ -1175,7 +1175,16 @@ static void pvr_poly_mark_invocation_loops(nir_shader *nir, unsigned invocations
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
 
-   if (invocations <= 1)
+   /*
+    * 2026-12-30: the GS's own loops too (for (i < 3) EmitVertex(): the rast VS keeps the selected outputs of every
+    * output in loop registers; 14 of them live through the loop with float64 outputs, 152 temps spilled, the program
+    * refused: interface_matching vert_geom_frag float64). Any top-level loop with an exact trip count under the cap;
+    * G4P_NOGSLOOPUNROLL=1: invocation loops only, as before. Vertex programs only: a rast program in compute (after
+    * tessellation) spills to memory, and unrolled it went past the homes (synchronization *tess_eval*geometry*:
+    * 278 / 220 temps, refused).
+    */
+   const bool user_loops = !g4p_opt(NOGSLOOPUNROLL) && nir->info.stage == MESA_SHADER_VERTEX;
+   if (invocations <= 1 && !user_loops)
       return;
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -1187,8 +1196,9 @@ static void pvr_poly_mark_invocation_loops(nir_shader *nir, unsigned invocations
          continue;
       nir_loop *loop = nir_cf_node_as_loop(node);
       const nir_loop_info *li = loop->info;
-      if (!li || !li->exact_trip_count_known || li->max_trip_count != invocations ||
-          (uint64_t)li->instr_cost * invocations > PVR_POLY_UNROLL_CAP)
+      if (!li || !li->exact_trip_count_known || !li->max_trip_count ||
+          (li->max_trip_count != invocations && !user_loops) ||
+          (uint64_t)li->instr_cost * li->max_trip_count > PVR_POLY_UNROLL_CAP)
          continue;
       loop->control = nir_loop_control_unroll;
    }
