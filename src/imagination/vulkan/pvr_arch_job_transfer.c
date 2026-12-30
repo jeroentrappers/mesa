@@ -7086,6 +7086,23 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                                              zs_len, src->resolve_op, smp, zss, rv))
                      val = rv;
                }
+               /*
+                * 2026-12-30: multisampled into multisampled (same count): every sample, not sample 0 only (CTS
+                * copy_and_blit depth_stencil_msaa_copy *_S_4_bit: sample 1's stencil stayed 0)
+                */
+               if (zss > 1 && zss == zds) {
+                  for (unsigned k = 1; k < zss; k++) {
+                     const uint8_t *tk = t + k * sbpp + zs_soff;
+                     uint8_t *dk = dp + k * dbpp;
+                     if (zs_dst) {
+                        memcpy(dk + zs_off, tk, zs_len);
+                     } else {
+                        memcpy(dk, tk, zs_len);
+                        if (zs_len == 3 && dbpp == 4)
+                           dk[3] = 0;
+                     }
+                  }
+               }
                if (zs_dst) {
                   memcpy(dp + zs_off, val, zs_len); /* into the combined texel, the other aspect kept */
                   if (fill_other) {
