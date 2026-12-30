@@ -440,6 +440,11 @@ pvr_descriptor_set_create(struct pvr_device *device,
       result = pvr_pool_alloc(pool, set->size, &set->dev_addr, &set->mapping);
       if (result != VK_SUCCESS)
          goto err_free_descriptor_set;
+      /*
+       * apple-g4p (2026-12-30): an unwritten descriptor reads as zero (descriptorBindingPartiallyBound: an unwritten
+       * UBO's address 0 makes APPLE_UBO read the set itself), also in a pool's memory a freed set left behind
+       */
+      memset(set->mapping, 0, set->size);
    }
 
    vk_descriptor_set_layout_ref(&layout->vk);
