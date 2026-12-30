@@ -177,16 +177,16 @@ VkResult pvr_arch_queues_create(struct pvr_device *device,
 {
    VkResult result;
 
-   /* Check requested queue families and queues */
-   assert(pCreateInfo->queueCreateInfoCount == 1);
-   assert(pCreateInfo->pQueueCreateInfos[0].queueFamilyIndex == 0);
-   assert(pCreateInfo->pQueueCreateInfos[0].queueCount <= PVR_MAX_QUEUES);
-
-   const VkDeviceQueueCreateInfo *queue_create =
-      &pCreateInfo->pQueueCreateInfos[0];
+   /* apple-g4p: up to two families (pvr_physical_device.c), each up to PVR_MAX_QUEUES queues */
+   uint32_t total = 0;
+   for (uint32_t c = 0; c < pCreateInfo->queueCreateInfoCount; c++) {
+      assert(pCreateInfo->pQueueCreateInfos[c].queueFamilyIndex < 2);
+      assert(pCreateInfo->pQueueCreateInfos[c].queueCount <= PVR_MAX_QUEUES);
+      total += pCreateInfo->pQueueCreateInfos[c].queueCount;
+   }
 
    device->queues = vk_alloc(&device->vk.alloc,
-                             queue_create->queueCount * sizeof(*device->queues),
+                             MAX2(total, 1) * sizeof(*device->queues),
                              8,
                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!device->queues)
@@ -194,12 +194,16 @@ VkResult pvr_arch_queues_create(struct pvr_device *device,
 
    device->queue_count = 0;
 
-   for (uint32_t i = 0; i < queue_create->queueCount; i++) {
-      result = pvr_queue_init(device, &device->queues[i], queue_create, i);
-      if (result != VK_SUCCESS)
-         goto err_queues_finish;
+   for (uint32_t c = 0; c < pCreateInfo->queueCreateInfoCount; c++) {
+      const VkDeviceQueueCreateInfo *queue_create = &pCreateInfo->pQueueCreateInfos[c];
 
-      device->queue_count++;
+      for (uint32_t i = 0; i < queue_create->queueCount; i++) {
+         result = pvr_queue_init(device, &device->queues[device->queue_count], queue_create, i);
+         if (result != VK_SUCCESS)
+            goto err_queues_finish;
+
+         device->queue_count++;
+      }
    }
 
    return VK_SUCCESS;

@@ -157,6 +157,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance5 = true,
       .KHR_maintenance6 = true,
       .KHR_maintenance7 = true,
+      .KHR_maintenance8 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
@@ -402,6 +403,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_maintenance7 */
       .maintenance7 = true,
+
+      /* VK_KHR_maintenance8 */
+      .maintenance8 = true,
 
       /* Vulkan 1.1 / VK_KHR_shader_draw_parameters */
       .shaderDrawParameters = true,
@@ -1580,11 +1584,19 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    uint32_t *pQueueFamilyPropertyCount,
    VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2,
                           out,
                           pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
+   /*
+    * apple-g4p (2026-12-29): two families alike (the A8 runs every job on the same engines, one after the other): a
+    * second family for cross-family ownership transfers and concurrent sharing (synchronization2 multi_queue
+    * *use_all*, "Concurrent requires more than 1 queue family")
+    */
+   const uint32_t families = pdevice->ws->features.apple_usc ? 2 : 1;
 
+   for (uint32_t f = 0; f < families; f++)
    vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = pvr_queue_family_properties;
 
