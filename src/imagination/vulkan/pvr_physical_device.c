@@ -207,6 +207,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_display_control = PVR_USE_WSI_PLATFORM_DISPLAY,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
+      .EXT_depth_bias_control = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_global_priority = true,
@@ -462,6 +463,12 @@ static void pvr_physical_device_get_supported_features(
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = false,
       .extendedDynamicState2PatchControlPoints = false,
+
+      /* VK_EXT_depth_bias_control: the format's representation only (the A8 scales by the exponent, as for floats) */
+      .depthBiasControl = true,
+      .leastRepresentableValueForceUnormRepresentation = false,
+      .floatRepresentation = false,
+      .depthBiasExact = false,
 
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3TessellationDomainOrigin = false,
