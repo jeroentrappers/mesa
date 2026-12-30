@@ -56,6 +56,18 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_robustness.h"
+
+/*
+ * apple-g4p (2026-12-29): a set is the stage's when its stage flags name the stage or when the shader uses it. A
+ * shader reading a set its stage may not see is invalid, but the CTS does it (synchronization2 multi_queue
+ * intermediate_barrier_use_all: the extra write op's pipeline gets the first write op's vertex shader with its own
+ * fragment-only set): it asserted in set_resource_used, the phone crashed. Every set's bindings are filled in.
+ */
+static inline bool pvr_set_for_stage(const struct pvr_descriptor_set_layout *sl, mesa_shader_stage stage, bool used)
+{
+   return (BITFIELD_BIT(stage) & sl->stage_flags) || used;
+}
+
 #include "pvr_sampler.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
@@ -543,10 +555,8 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       const pco_range *desc_set_dynamic_range = &desc_set_data->dynamic_range;
 
       /* If the descriptor set isn't for this stage or is unused, skip it. */
-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
-         assert(!desc_set_data->used);
+      if (!pvr_set_for_stage(set_layout, stage, desc_set_data->used))
          continue;
-      }
 
       if (!desc_set_data->used)
          continue;
@@ -3335,10 +3345,7 @@ static void pvr_init_descriptors(pco_data *data,
       pco_descriptor_set_data *desc_set_data =
          &data->common.desc_sets[desc_set];
 
-      /* If the descriptor set isn't for this stage, skip it. */
-      if (!(BITFIELD_BIT(nir->info.stage) & set_layout->stage_flags))
-         continue;
-
+      /* apple-g4p: every set (pvr_set_for_stage) */
       desc_set_data->binding_count = set_layout->binding_count;
       desc_set_data->bindings =
          rzalloc_array_size(NULL,
@@ -3433,7 +3440,7 @@ static void pvr_setup_descriptors(pco_data *data,
       bool ok[PVR_MAX_DESCRIPTOR_SETS] = { false };
       for (unsigned ds = 0; ds < layout->set_count; ++ds) {
          const struct pvr_descriptor_set_layout *sl = vk_to_pvr_descriptor_set_layout(layout->set_layouts[ds]);
-         if (!(BITFIELD_BIT(stage) & sl->stage_flags) || !data->common.desc_sets[ds].used)
+         if (!data->common.desc_sets[ds].used)
             continue;
          size[ds] = sl->size / sizeof(uint32_t);
          ok[ds] = pvr_apple_set_texstate_low(data, sl, ds);
@@ -3490,10 +3497,8 @@ static void pvr_setup_descriptors(pco_data *data,
       assert(!(set_layout->size % sizeof(uint32_t)));
 
       /* If the descriptor set isn't for this stage or is unused, skip it. */
-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
-         assert(!desc_set_data->used);
+      if (!pvr_set_for_stage(set_layout, stage, desc_set_data->used))
          continue;
-      }
 
       if (!desc_set_data->used)
          continue;
@@ -3586,10 +3591,8 @@ static void pvr_setup_descriptors(pco_data *data,
          continue;
 
       /* If the descriptor set isn't for this stage or is unused, skip it. */
-      if (!(BITFIELD_BIT(stage) & set_layout->stage_flags)) {
-         assert(!desc_set_data->used);
+      if (!pvr_set_for_stage(set_layout, stage, desc_set_data->used))
          continue;
-      }
 
       if (!desc_set_data->used)
          continue;
@@ -3999,7 +4002,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
       unsigned dmas = data->common.apple_smp_count + data->common.apple_img_count + 5;
       for (unsigned ds = 0; ds < layout->set_count; ds++) {
          const struct pvr_descriptor_set_layout *sl = vk_to_pvr_descriptor_set_layout(layout->set_layouts[ds]);
-         if (!sl || !(BITFIELD_BIT(nir->info.stage) & sl->stage_flags))
+         if (!sl || !pvr_set_for_stage(sl, nir->info.stage, data->common.desc_sets[ds].used))
             continue;
          dmas += 1 + (sl->dynamic_buffer_count > 0);
          for (unsigned b = 0; b < sl->binding_count; b++)
