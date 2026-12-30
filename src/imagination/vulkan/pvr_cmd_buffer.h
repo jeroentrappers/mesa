@@ -260,6 +260,9 @@ struct pvr_apple_draw_patch {
    /* vkCmdDraw*IndirectCount: the count's CPU view (NULL: none), this draw's index and the call's maxDrawCount */
    const uint32_t *count;
    uint32_t count_index, count_max;
+   /* VK_EXT_conditional_rendering (2026-12-30): the predicate's CPU view (NULL: none); drawn when (*cond != 0) != cond_inv */
+   const uint32_t *cond;
+   bool cond_inv;
 };
 
 struct pvr_apple_indirect_patch {
@@ -269,6 +272,8 @@ struct pvr_apple_indirect_patch {
    uint32_t *num_wgs; /* NULL: the program does not read it */
    const uint32_t *src;
    bool wg3d; /* the grid kick (KERNEL3..5 = X, Y, Z - 1), else linear */
+   const uint32_t *cond; /* VK_EXT_conditional_rendering, as pvr_apple_draw_patch */
+   bool cond_inv;
 };
 
 /*
@@ -885,6 +890,11 @@ struct pvr_cmd_buffer_state {
 
    uint64_t cond_render_buffer_addr;
    bool cond_render_invert;
+   /*
+    * apple-g4p (2026-12-30): VK_EXT_conditional_rendering on the A8: the predicate's CPU view while a block is open
+    * (NULL: none). Patched draws / dispatches read it at submission; anything else at record time.
+    */
+   const uint32_t *apple_cond;
 
    /* Address of data segment for vertex attrib upload program. */
    uint32_t pds_vertex_attrib_offset;

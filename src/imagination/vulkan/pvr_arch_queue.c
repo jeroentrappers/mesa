@@ -581,7 +581,9 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       const uint32_t count = src[0], instances = src[1], first = src[2];
       const uint32_t offset = dp->indexed ? src[3] : first; /* vertex offset / first vertex */
       const bool counted_out = dp->count && dp->count_index >= MIN2(*(const volatile uint32_t *)dp->count, dp->count_max);
-      if (counted_out || !count || !instances || count > (1u << 24) || instances > (1u << 16) || first > (1u << 26)) {
+      /* VK_EXT_conditional_rendering: the predicate as it is now (earlier jobs have run) */
+      const bool cond_out = dp->cond && (*(const volatile uint32_t *)dp->cond != 0) == dp->cond_inv;
+      if (counted_out || cond_out || !count || !instances || count > (1u << 24) || instances > (1u << 16) || first > (1u << 26)) {
          dp->list[0] = dp->link[0];
          dp->list[1] = dp->link[1];
       } else {
@@ -675,7 +677,8 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    util_dynarray_foreach (&sub_cmd->apple_indirect_patches, struct pvr_apple_indirect_patch, ip) {
       const volatile uint32_t *src = ip->src;
       const uint32_t x = src[0], y = src[1], z = src[2];
-      if (!x || !y || !z) {
+      const bool cond_out = ip->cond && (*(const volatile uint32_t *)ip->cond != 0) == ip->cond_inv;
+      if (!x || !y || !z || cond_out) {
          ip->kernel[0] = 1u << 30 | (uint32_t)(ip->next_va >> 32 & 0xff); /* STREAM_LINK0 */
          ip->kernel[1] = (uint32_t)ip->next_va & ~3u;                      /* STREAM_LINK1 */
       } else {

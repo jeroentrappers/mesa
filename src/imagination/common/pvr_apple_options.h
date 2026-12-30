@@ -125,6 +125,7 @@
    X(F16, EXP, "shaderFloat16 (16-bit floats in 32 bits)")                                                           \
    X(FMTDBG, DEBUG, "which image shapes are refused")                                                                \
    X(INT16, EXP, "shaderInt16 (16-bit integers in 32 bits)")                                                         \
+   X(NOCONDREND, OFF, "VK_EXT_conditional_rendering not advertised")                                                 \
    X(NOMSAA, OFF, "one sample only")                                                                                 \
    X(NOPOLYGS, OFF, "no geometry shaders through the poly emulation")                                                \
    X(NOPOLYTESS, OFF, "no tessellation through the poly emulation")                                                  \

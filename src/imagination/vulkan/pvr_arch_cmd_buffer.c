@@ -8181,6 +8181,33 @@ pvr_apple_next_part(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_compute_
    return next;
 }
 
+/*
+ * apple-g4p (2026-12-30): VK_EXT_conditional_rendering. The A8 has no predicated draws: a draw or indirect dispatch
+ * inside a block is patched at submission (struct pvr_apple_draw_patch / pvr_apple_indirect_patch, ->cond: linked over
+ * when the predicate fails, read after the jobs before it ran); clears, based dispatches and draws that cannot be
+ * patched (geometry / transform feedback pipelines, secondaries copied into the primary) take the predicate at record
+ * time (wrong only when the GPU writes it later in the same command buffer).
+ */
+static bool apple_cond_skip_now(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   const uint32_t *c = cmd_buffer->state.apple_cond;
+   return c && (*(const volatile uint32_t *)c != 0) == cmd_buffer->state.cond_render_invert;
+}
+
+/* @words copied where the patch can read them at submission (the command buffer's upload memory), or NULL */
+static const uint32_t *apple_cond_params(struct pvr_cmd_buffer *cmd_buffer, const uint32_t *words, size_t size)
+{
+   struct pvr_suballoc_bo *bo = NULL;
+   if (pvr_arch_cmd_buffer_upload_general(cmd_buffer, words, size, &bo) != VK_SUCCESS || !bo)
+      return NULL;
+   return (const uint32_t *)pvr_bo_suballoc_get_map_addr(bo);
+}
+
+static bool apple_draw_patchable(struct pvr_cmd_buffer *cmd_buffer);
+static bool state_cs_no_spill(const struct pvr_cmd_buffer *cmd_buffer);
+static void pvr_apple_dispatch_indirect_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t *src);
+static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t *d, bool indexed);
+
 void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                    uint32_t baseGroupX,
                                    uint32_t baseGroupY,
@@ -8202,6 +8229,20 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
 
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
+   if (cmd_buffer->state.apple_cond) {
+      /* without a base group: as an indirect dispatch, the predicate read at submission */
+      const uint32_t g[3] = { groupCountX, groupCountY, groupCountZ };
+      const uint32_t *p = !baseGroupX && !baseGroupY && !baseGroupZ && !g4p_opt(INDIRECTREC) &&
+                                state_cs_no_spill(cmd_buffer)
+                             ? apple_cond_params(cmd_buffer, g, sizeof(g))
+                             : NULL;
+      if (p) {
+         pvr_apple_dispatch_indirect_patched(cmd_buffer, p);
+         return;
+      }
+      if (apple_cond_skip_now(cmd_buffer))
+         return;
+   }
 
    pvr_cmd_dispatch(cmd_buffer,
                     PVR_DEV_ADDR_INVALID,
@@ -8265,6 +8306,8 @@ static void pvr_apple_dispatch_indirect_patched(struct pvr_cmd_buffer *cmd_buffe
       .num_wgs = m && avail >= PVR_APPLE_NUM_WGS_OFFSET + 12 ? m + PVR_APPLE_NUM_WGS_OFFSET / 4 : NULL,
       .src = src,
       .wg3d = wg3d,
+      .cond = state->apple_cond,
+      .cond_inv = state->cond_render_invert,
    };
    if (state->compute_pipeline->cs_data.common.apple_num_wgs && !ip.num_wgs)
       pvr_g4p_not_done("an indirect dispatch's workgroup count push constants were not found");
@@ -8301,6 +8344,8 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
          pvr_apple_dispatch_indirect_patched(cmd_buffer, g);
          return;
       }
+      if (g && avail >= 12 && apple_cond_skip_now(cmd_buffer))
+         return;
       if (g && avail >= 12) {
          mesa_logw_once("apple-g4p: indirect dispatches emulated with the group count at record time");
          if (g[0] && g[1] && g[2] && (uint64_t)g[0] * g[1] * g[2] <= 65535)
@@ -13304,6 +13349,16 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
     */
    if (!instanceCount && cmd_buffer->device->ws->features.apple_usc)
       return;
+   if (state->apple_cond && !state->apple_patch_draw) {
+      const uint32_t d[4] = { vertexCount, instanceCount, firstVertex, firstInstance };
+      const uint32_t *p = apple_draw_patchable(cmd_buffer) ? apple_cond_params(cmd_buffer, d, sizeof(d)) : NULL;
+      if (p) {
+         apple_draw_patched(cmd_buffer, p, false);
+         return;
+      }
+      if (apple_cond_skip_now(cmd_buffer))
+         return;
+   }
    {
       /* the part that fits the transform feedback buffers, then the rest (to scratch) */
       const uint32_t fit = apple_xfb_fit(cmd_buffer, vertexCount, instanceCount);
@@ -13408,6 +13463,16 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    /* apple-g4p (2026-12-10): no instances, nothing drawn (as CmdDraw) */
    if (!instanceCount && cmd_buffer->device->ws->features.apple_usc)
       return;
+   if (state->apple_cond && !state->apple_patch_draw) {
+      const uint32_t d[5] = { indexCount, instanceCount, firstIndex, (uint32_t)vertexOffset, firstInstance };
+      const uint32_t *p = apple_draw_patchable(cmd_buffer) ? apple_cond_params(cmd_buffer, d, sizeof(d)) : NULL;
+      if (p) {
+         apple_draw_patched(cmd_buffer, p, true);
+         return;
+      }
+      if (apple_cond_skip_now(cmd_buffer))
+         return;
+   }
    apple_count_prims(cmd_buffer, indexCount, instanceCount);
    if (state->index_buffer_binding.buffer && state->index_buffer_binding.buffer == cmd_buffer->device->null_index_buffer &&
        ((uint64_t)firstIndex + indexCount) * vk_index_type_to_bytes(state->index_buffer_binding.type) > PVR_NULL_INDEX_BYTES) {
@@ -13521,6 +13586,8 @@ static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t
       .base_instance = state->apple_patch_base_instance,
       .base_vertex = state->apple_patch_base_vertex,
       .indexed = indexed,
+      .cond = state->apple_cond,
+      .cond_inv = state->cond_render_invert,
    };
    pvr_csb_pack (&dp.link[0], VDMCTRL_STREAM_LINK0, link) {
       link.link_addrmsb = PVR_DEV_ADDR(next_va);
@@ -13553,6 +13620,8 @@ static void apple_draw_indirect_count(struct pvr_cmd_buffer *cmd_buffer, VkBuffe
    const uint32_t size = indexed ? 20 : 16;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (cmd_buffer->state.apple_cond && !apple_draw_patchable(cmd_buffer) && apple_cond_skip_now(cmd_buffer))
+      return; /* VK_EXT_conditional_rendering at record time (patched draws read it at submission) */
    if (!max)
       return;
    uint64_t cavail = 0, avail = 0;
@@ -13639,6 +13708,8 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (cmd_buffer->state.apple_cond && !apple_draw_patchable(cmd_buffer) && apple_cond_skip_now(cmd_buffer))
+      return; /* VK_EXT_conditional_rendering at record time (patched draws read it at submission) */
    if (apple_skip_stub_draw(cmd_buffer))
       return;
 
@@ -13720,6 +13791,8 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (cmd_buffer->state.apple_cond && !apple_draw_patchable(cmd_buffer) && apple_cond_skip_now(cmd_buffer))
+      return; /* VK_EXT_conditional_rendering at record time (patched draws read it at submission) */
    if (apple_skip_stub_draw(cmd_buffer))
       return;
 
@@ -13964,6 +14037,8 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   if (cmd_buffer->state.apple_cond && !apple_draw_patchable(cmd_buffer) && apple_cond_skip_now(cmd_buffer))
+      return; /* VK_EXT_conditional_rendering at record time (patched draws read it at submission) */
 
    result = pvr_update_indirect_draw_byte_count_ext(cmd_buffer,
                                                     drawCount,
@@ -15188,6 +15263,16 @@ void pvr_CmdBeginConditionalRenderingEXT(
 
    state->cond_render_invert = pConditionalRenderingBegin->flags &
                                VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+
+   struct pvr_winsys *ws = cmd_buffer->device->ws;
+   uint64_t avail = 0;
+   state->apple_cond = ws->features.apple_usc && ws->ops->apple_cpu_ptr
+                          ? ws->ops->apple_cpu_ptr(ws, state->cond_render_buffer_addr, &avail)
+                          : NULL;
+   if (ws->features.apple_usc && (!state->apple_cond || avail < 4)) {
+      state->apple_cond = NULL;
+      pvr_g4p_not_done("a conditional rendering predicate the CPU cannot read: ignored");
+   }
 }
 
 void pvr_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
@@ -15197,4 +15282,5 @@ void pvr_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 
    state->cond_render_buffer_addr = 0;
    state->cond_render_invert = true;
+   state->apple_cond = NULL;
 }
