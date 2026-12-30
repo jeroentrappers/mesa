@@ -2249,19 +2249,31 @@ static void apple_split_int_flat(nir_shader *producer, nir_shader *consumer)
 /*
  * apple-g4p: struct varyings (Vulkan keeps them whole through linking) split into one variable per member at
  * consecutive locations, so the flat transport below sees their scalars (Vulkan glsl.linkage.varying.struct.*).
- * Only when every access is through a member deref of the variable.
+ * Only when every access is through a member deref of the variable. 2026-12-30: arrays of structs too, at
+ * constant indices, one variable per element and member: a struct array stayed whole and its integer members went
+ * as raw bits through the float iterator (pipeline interface_matching *member_of_array_of_structures*_frag_in).
  */
 static void apple_split_io_structs(nir_shader *nir, nir_variable_mode mode)
 {
    nir_variable *vars[64];
    unsigned n = 0;
    nir_foreach_variable_with_modes (v, nir, mode) {
-      if (glsl_type_is_struct(v->type) && v->data.location >= VARYING_SLOT_VAR0 && n < ARRAY_SIZE(vars))
+      const struct glsl_type *t = v->type;
+      if (glsl_type_is_array(t) && glsl_type_is_struct(glsl_get_array_element(t)) && !glsl_type_is_unsized_array(t))
+         t = glsl_get_array_element(t);
+      if (glsl_type_is_struct(t) && v->data.location >= VARYING_SLOT_VAR0 && n < ARRAY_SIZE(vars))
          vars[n++] = v;
    }
    for (unsigned i = 0; i < n; i++) {
       nir_variable *v = vars[i];
-      bool ok = true;
+      const bool arr = glsl_type_is_array(v->type);
+      const struct glsl_type *st = arr ? glsl_get_array_element(v->type) : v->type;
+      const unsigned ne = arr ? glsl_get_length(v->type) : 1;
+      const unsigned nm = glsl_get_length(st);
+      bool ok = ne * nm <= 64;
+      /* an array's members are placed by count: explicit member locations only in a plain struct */
+      for (unsigned m = 0; arr && m < nm; m++)
+         ok &= glsl_get_struct_field_data(st, m)->location < VARYING_SLOT_VAR0;
       nir_foreach_function_impl (impl, nir) {
          nir_foreach_block (block, impl) {
             nir_foreach_instr (instr, block) {
@@ -2271,9 +2283,25 @@ static void apple_split_io_structs(nir_shader *nir, nir_variable_mode mode)
                if (d->deref_type != nir_deref_type_var || d->var != v)
                   continue;
                nir_foreach_use_including_if (src, &d->def) {
-                  if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_deref ||
-                      nir_instr_as_deref(nir_src_use_instr(src))->deref_type != nir_deref_type_struct)
+                  if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_deref) {
                      ok = false;
+                     continue;
+                  }
+                  nir_deref_instr *u = nir_instr_as_deref(nir_src_use_instr(src));
+                  if (!arr) {
+                     ok &= u->deref_type == nir_deref_type_struct;
+                     continue;
+                  }
+                  if (u->deref_type != nir_deref_type_array || !nir_src_is_const(u->arr.index) ||
+                      nir_src_as_uint(u->arr.index) >= ne) {
+                     ok = false;
+                     continue;
+                  }
+                  nir_foreach_use_including_if (src2, &u->def) {
+                     if (nir_src_is_if(src2) || nir_src_use_instr(src2)->type != nir_instr_type_deref ||
+                         nir_instr_as_deref(nir_src_use_instr(src2))->deref_type != nir_deref_type_struct)
+                        ok = false;
+                  }
                }
             }
          }
@@ -2281,24 +2309,25 @@ static void apple_split_io_structs(nir_shader *nir, nir_variable_mode mode)
       if (!ok)
          continue;
 
-      const unsigned nm = glsl_get_length(v->type);
-      nir_variable *mv[32];
-      if (nm > ARRAY_SIZE(mv))
-         continue;
+      nir_variable *mv[64];
       unsigned loc = v->data.location;
-      for (unsigned m = 0; m < nm; m++) {
-         const struct glsl_struct_field *f = glsl_get_struct_field_data(v->type, m);
-         mv[m] = nir_variable_clone(v, nir);
-         mv[m]->type = f->type;
-         mv[m]->name = ralloc_asprintf(nir, "%s_%u", v->name ? v->name : "io", m);
-         mv[m]->data.location = f->location >= VARYING_SLOT_VAR0 ? (int)f->location : (int)loc;
-         mv[m]->data.location_frac = 0;
-         if (f->interpolation != INTERP_MODE_NONE || mv[m]->data.interpolation == INTERP_MODE_NONE)
-            mv[m]->data.interpolation = f->interpolation ? f->interpolation : v->data.interpolation;
-         if (glsl_base_type_is_integer(glsl_get_base_type(glsl_without_array_or_matrix(f->type))) && mode == nir_var_shader_in)
-            mv[m]->data.interpolation = INTERP_MODE_FLAT;
-         loc = mv[m]->data.location + glsl_count_vec4_slots(f->type, false, false);
-         nir_shader_add_variable(nir, mv[m]);
+      for (unsigned e = 0; e < ne; e++) {
+         for (unsigned m = 0; m < nm; m++) {
+            const struct glsl_struct_field *f = glsl_get_struct_field_data(st, m);
+            nir_variable *x = mv[e * nm + m] = nir_variable_clone(v, nir);
+            x->type = f->type;
+            x->name = arr ? ralloc_asprintf(nir, "%s_%u_%u", v->name ? v->name : "io", e, m)
+                          : ralloc_asprintf(nir, "%s_%u", v->name ? v->name : "io", m);
+            x->data.location = f->location >= VARYING_SLOT_VAR0 ? (int)f->location : (int)loc;
+            x->data.location_frac = 0;
+            if (f->interpolation != INTERP_MODE_NONE || x->data.interpolation == INTERP_MODE_NONE)
+               x->data.interpolation = f->interpolation ? f->interpolation : v->data.interpolation;
+            if (glsl_base_type_is_integer(glsl_get_base_type(glsl_without_array_or_matrix(f->type))) &&
+                mode == nir_var_shader_in)
+               x->data.interpolation = INTERP_MODE_FLAT;
+            loc = x->data.location + glsl_count_vec4_slots(f->type, false, false);
+            nir_shader_add_variable(nir, x);
+         }
       }
 
       nir_foreach_function_impl (impl, nir) {
@@ -2310,11 +2339,19 @@ static void apple_split_io_structs(nir_shader *nir, nir_variable_mode mode)
                nir_deref_instr *d = nir_instr_as_deref(instr);
                if (d->deref_type != nir_deref_type_struct)
                   continue;
-               nir_deref_instr *p = nir_deref_instr_parent(d);
+               nir_deref_instr *p = nir_deref_instr_parent(d), *a = NULL;
+               if (arr) {
+                  if (!p || p->deref_type != nir_deref_type_array)
+                     continue;
+                  a = p;
+                  p = nir_deref_instr_parent(p);
+               }
                if (!p || p->deref_type != nir_deref_type_var || p->var != v)
                   continue;
+               /* v's own array derefs only: their indices were checked constant above */
+               const unsigned e = a ? nir_src_as_uint(a->arr.index) : 0;
                b.cursor = nir_before_instr(instr);
-               nir_deref_instr *nd = nir_build_deref_var(&b, mv[d->strct.index]);
+               nir_deref_instr *nd = nir_build_deref_var(&b, mv[e * nm + d->strct.index]);
                nir_def_replace(&d->def, &nd->def);
             }
          }
