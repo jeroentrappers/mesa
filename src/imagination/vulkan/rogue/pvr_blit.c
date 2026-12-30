@@ -710,6 +710,12 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
                                                do_resolve);
    if (pvr_vk_format_is_combined_ds(src->vk.format)) {
       dst_format = dst->vk.format;
+   } else if (pvr_vk_format_is_combined_ds(dst->vk.format)) {
+      /* A colour source into one aspect of a combined depth / stencil image
+       * (VK_KHR_maintenance8): the destination keeps its own texel layout,
+       * the aspect is picked by the source's texel size.
+       */
+      dst_format = dst->vk.format;
    } else if (src_block_compressed && !dst_block_compressed) {
       src_format = dst_format =
          pvr_get_copy_or_resolve_format(dst->vk.format,

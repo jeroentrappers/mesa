@@ -7041,13 +7041,19 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    } else if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL)) {
       return false;
    } else if (depth && !same) {
-      if (zs_dst && spf == zplain && sbpp == 4)
+      /*
+       * 2026-12-30: a colour format on the other side is a bit copy of one aspect (VK_KHR_maintenance8 depth /
+       * stencil <-> colour copies): 4 bytes = the depth aspect (D32_SFLOAT or X8_D24), 1 byte = the stencil aspect
+       * (CTS api.ds_color_copy d32_sfloat_s8_uint <-> r32 / r8, 'transfer not done on the CPU' or a wrong byte)
+       */
+      const bool scol = !util_format_is_depth_or_stencil(spf), dcol = !util_format_is_depth_or_stencil(dpf);
+      if (zs_dst && (spf == zplain || scol) && sbpp == 4)
          zs_off = 0, zs_len = zb_len, zs_soff = 0;
-      else if (zs_dst && spf == PIPE_FORMAT_S8_UINT && sbpp == 1)
+      else if (zs_dst && (spf == PIPE_FORMAT_S8_UINT || scol) && sbpp == 1)
          zs_off = s8_at, zs_len = 1, zs_soff = 0;
-      else if (zs_src && dpf == zplain && dbpp == 4)
+      else if (zs_src && (dpf == zplain || dcol) && dbpp == 4)
          zs_off = 0, zs_len = zb_len, zs_soff = 0;
-      else if (zs_src && dpf == PIPE_FORMAT_S8_UINT && dbpp == 1)
+      else if (zs_src && (dpf == PIPE_FORMAT_S8_UINT || dcol) && dbpp == 1)
          zs_off = 0, zs_len = 1, zs_soff = s8_at;
    }
    if (zs_off >= 0) {
