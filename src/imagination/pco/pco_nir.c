@@ -5084,7 +5084,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_copy_prop);
    }
-   if (data->common.robust_image_access)
+   if (data->common.robust_image_access && !g4p_opt(NOROBUSTTXF))
       NIR_PASS(_, nir, nir_shader_tex_pass, apple_robust_txf, nir_metadata_control_flow, NULL);
    /*
     * apple-g4p (2026-12-26): storage images checked without robustness too: their accesses are plain memory loads and
