@@ -115,6 +115,7 @@ enum pvr_pipeline_type {
    PVR_PIPELINE_TYPE_INVALID = 0, /* explicitly treat 0 as undefined */
    PVR_PIPELINE_TYPE_GRAPHICS,
    PVR_PIPELINE_TYPE_COMPUTE,
+   PVR_PIPELINE_TYPE_GRAPHICS_LIB, /* apple-g4p (2026-12-30): VK_EXT_graphics_pipeline_library, compiled at link */
 };
 
 enum pvr_pipeline_stage_bits {

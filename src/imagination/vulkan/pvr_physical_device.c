@@ -160,6 +160,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance8 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
+      .KHR_pipeline_library = true,
       .KHR_pipeline_executable_properties = true,
       .KHR_present_id = PVR_USE_WSI_PLATFORM,
       .KHR_present_id2 = PVR_USE_WSI_PLATFORM,
@@ -213,6 +214,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_external_memory_dma_buf = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
+      .EXT_graphics_pipeline_library = true, /* apple-g4p (2026-12-30): compiled at link (pvr_arch_pipeline.c) */
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
@@ -564,6 +566,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.3 / VK_EXT_texel_buffer_alignment */
       .texelBufferAlignment = true,
+
+      /* VK_EXT_graphics_pipeline_library */
+      .graphicsPipelineLibrary = true,
 
       /* VK_EXT_transform_feedback */
       .transformFeedback = true,
@@ -1090,6 +1095,10 @@ static bool pvr_physical_device_get_properties(
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers =
          get_custom_border_color_samplers(&pdevice->dev_info),
+
+      /* VK_EXT_graphics_pipeline_library: libraries are compiled when linked */
+      .graphicsPipelineLibraryFastLinking = false,
+      .graphicsPipelineLibraryIndependentInterpolationDecoration = false,
 
       /* EXT_transform_feedback */
       .maxTransformFeedbackStreams = PVR_XFB_MAX_STREAMS,
