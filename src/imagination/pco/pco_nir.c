@@ -2708,10 +2708,81 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
  * (its offset made safe later) and its result is replaced by zero when any byte of it is past the size.
  * G4P_NOROBUST2ZERO=1: off.
  */
+/*
+ * apple-g4p (2026-12-30): the value of a formatless image load out of bounds. nir_lower_robust_access gives
+ * (0, 0, 0, 1) for PIPE_FORMAT_NONE; robustness wants alpha 0 for a view whose format has alpha (robustness2
+ * ...rgba32*...storage_image / storage_texel_buffer.no_fmt_qual: r32 / rg32 passed, rgba32 failed). The view's channel
+ * count from its formatless info (image_deref_format, lowered in pco_nir_tex.c): four channels, alpha 0. Matches the
+ * if / phi nir_lower_robust_access builds. G4P_NOFMTLESSALPHA=1: off.
+ */
+static bool apple_fmtless_oob_alpha(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_phi)
+      return false;
+   nir_phi_instr *phi = nir_instr_as_phi(instr);
+   if (phi->def.num_components != 4 || phi->def.bit_size != 32 || exec_list_length(&phi->srcs) != 2)
+      return false;
+   nir_intrinsic_instr *ld = NULL;
+   nir_def *k = NULL;
+   nir_foreach_phi_src (src, phi) {
+      nir_instr *p = nir_def_instr(src->src.ssa);
+      if (p->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(p)->intrinsic == nir_intrinsic_image_deref_load)
+         ld = nir_instr_as_intrinsic(p);
+      else
+         k = src->src.ssa;
+   }
+   if (!ld || !k || nir_intrinsic_format(ld) != PIPE_FORMAT_NONE)
+      return false;
+   /* the out-of-bounds value: a vec4 of constants (folded later) or a load_const, (0, 0, 0, 1 / 1.0) */
+   uint32_t kv[4];
+   for (unsigned c = 0; c < 4; c++) {
+      nir_scalar sc = nir_scalar_resolved(k, c);
+      if (!nir_scalar_is_const(sc))
+         return false;
+      kv[c] = nir_scalar_as_uint(sc);
+   }
+   if (kv[0] || kv[1] || kv[2] || (kv[3] != 1 && kv[3] != 0x3f800000))
+      return false;
+   nir_cf_node *prev = nir_cf_node_prev(&phi->instr.block->cf_node);
+   if (!prev || prev->type != nir_cf_node_if)
+      return false;
+   nir_if *nif = nir_cf_node_as_if(prev);
+   if (ld->instr.block != nir_if_last_then_block(nif))
+      return false;
+   b->cursor = nir_after_phis(phi->instr.block);
+   nir_def *info = nir_image_deref_format(b, 32, ld->src[0].ssa, .image_dim = nir_intrinsic_image_dim(ld),
+                                          .image_array = nir_intrinsic_image_array(ld), .format = PIPE_FORMAT_NONE,
+                                          .access = nir_intrinsic_access(ld));
+   nir_def *has_alpha = nir_ieq_imm(b, nir_iand_imm(b, nir_ushr_imm(b, info, 7), 3), 3);
+   nir_def *w = nir_bcsel(b, nif->condition.ssa, nir_channel(b, &phi->def, 3),
+                          nir_bcsel(b, has_alpha, nir_imm_int(b, 0), nir_imm_int(b, kv[3])));
+   nir_def *res = nir_vec4(b, nir_channel(b, &phi->def, 0), nir_channel(b, &phi->def, 1), nir_channel(b, &phi->def, 2), w);
+   nir_def_rewrite_uses_after(&phi->def, res);
+   return true;
+}
+
 static bool apple_robust2_zero_loads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if ((intr->intrinsic != nir_intrinsic_load_ssbo && intr->intrinsic != nir_intrinsic_load_ubo) ||
-       !robustness_filter(intr, data))
+   if (intr->intrinsic != nir_intrinsic_load_ssbo && intr->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+   const pco_common_data *common = data;
+   bool checked = robustness_filter(intr, data);
+   /*
+    * a constant UBO offset is read from shareds (nothing to fault, so the filter leaves it unchecked), but robustness2
+    * wants zero past the range there too (robustness2 ...uniform_buffer...len_4 / len_31 .frag): the load stays in
+    * shareds, its result selected by the run-time size. Not inline uniform blocks (no range).
+    */
+   if (!checked && intr->intrinsic == nir_intrinsic_load_ubo && common->apple_fs_ubo &&
+       apple_ubo_offset_const(intr->src[1].ssa)) {
+      nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
+      nir_intrinsic_instr *desc = nir_scalar_as_intrinsic(scalar);
+      nir_intrinsic_instr *res = desc && desc->intrinsic == nir_intrinsic_load_vulkan_descriptor
+                                    ? nir_src_as_intrinsic(desc->src[0])
+                                    : NULL;
+      checked = res && res->intrinsic == nir_intrinsic_vulkan_resource_index &&
+                !is_inline_ubo(nir_intrinsic_desc_set(res), nir_intrinsic_binding(res), common);
+   }
+   if (!checked)
       return false;
    b->cursor = nir_after_instr(&intr->instr);
    nir_def *index = intr->src[0].ssa;
@@ -5041,6 +5112,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                nir_lower_robust_access,
                robustness_filter,
                &data->common);
+      if (ctx->apple_usc && !g4p_opt(NOFMTLESSALPHA))
+         NIR_PASS(_, nir, nir_shader_instructions_pass, apple_fmtless_oob_alpha, nir_metadata_control_flow, NULL);
    }
 
    if (nir->info.stage == MESA_SHADER_COMPUTE &&

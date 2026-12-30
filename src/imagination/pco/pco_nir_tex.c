@@ -1924,6 +1924,10 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       lod = intr->src[1].ssa;
       break;
 
+   case nir_intrinsic_image_deref_format:
+      lod = nir_imm_int(b, 0);
+      break;
+
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
       lod = nir_imm_int(b, 0);
@@ -1951,6 +1955,18 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned binding = nir_scalar_as_uint(scalar);
 
    nir_def *elem = nir_channel(b, intr->src[0].ssa, 2);
+
+   /*
+    * apple-g4p (2026-12-30): not a pipe_format: the view's formatless info (meta PCK_INFO >> PVR_APPLE_FMTLESS_SHIFT,
+    * common/pvr_apple_texel.h; 0 for a null descriptor). Only pco_nir.c apple_fmtless_oob_alpha makes these.
+    */
+   if (intr->intrinsic == nir_intrinsic_image_deref_format) {
+      nir_def *tex_meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem, .desc_set = desc_set, .binding = binding);
+      nir_def_rewrite_uses(&intr->def,
+                           nir_ushr_imm(b, nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO), PVR_APPLE_FMTLESS_SHIFT));
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
 
    if (intr->intrinsic == nir_intrinsic_image_deref_size) {
       if (image_dim == GLSL_SAMPLER_DIM_BUF) {
