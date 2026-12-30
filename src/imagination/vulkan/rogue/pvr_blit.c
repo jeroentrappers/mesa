@@ -3449,6 +3449,8 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
    /* apple-g4p (2026-12-30): VK_EXT_conditional_rendering, the predicate at record time (pvr_arch_cmd_buffer.c) */
    if (state->apple_cond && (*(const volatile uint32_t *)state->apple_cond != 0) == state->cond_render_invert)
       return;
+   if (!state->apple_cond && state->apple_cond_inherit)
+      pvr_g4p_not_done("a clear in a secondary that inherits conditional rendering: runs whatever the primary's predicate");
    VkClearRect apple_rects[16], apple_layers[16];
    /* the A8's paths below keep that many rectangles: more in turns (the ones past 16 were dropped) */
    if (cmd_buffer->device->ws->features.apple_usc && rectCount > ARRAY_SIZE(apple_rects)) {

@@ -8202,6 +8202,10 @@ pvr_apple_next_part(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_compute_
 static bool apple_cond_skip_now(const struct pvr_cmd_buffer *cmd_buffer)
 {
    const uint32_t *c = cmd_buffer->state.apple_cond;
+   /* an inheriting secondary does not know the primary's predicate yet: what cannot be patched runs */
+   if (!c && cmd_buffer->state.apple_cond_inherit)
+      pvr_g4p_not_done("a draw / dispatch / clear in a secondary that inherits conditional rendering, not patched: "
+                       "runs whatever the primary's predicate");
    return c && (*(const volatile uint32_t *)c != 0) == cmd_buffer->state.cond_render_invert;
 }
 
@@ -13633,7 +13637,8 @@ static void apple_draw_indirect_count(struct pvr_cmd_buffer *cmd_buffer, VkBuffe
    const uint32_t size = indexed ? 20 : 16;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
-   if (cmd_buffer->state.apple_cond && !apple_draw_patchable(cmd_buffer) && apple_cond_skip_now(cmd_buffer))
+   if ((cmd_buffer->state.apple_cond || cmd_buffer->state.apple_cond_inherit) && !apple_draw_patchable(cmd_buffer) &&
+       apple_cond_skip_now(cmd_buffer))
       return; /* VK_EXT_conditional_rendering at record time (patched draws read it at submission) */
    if (!max)
       return;
@@ -13721,7 +13726,8 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
-   if (cmd_buffer->state.apple_cond && !apple_draw_patchable(cmd_buffer) && apple_cond_skip_now(cmd_buffer))
+   if ((cmd_buffer->state.apple_cond || cmd_buffer->state.apple_cond_inherit) && !apple_draw_patchable(cmd_buffer) &&
+       apple_cond_skip_now(cmd_buffer))
       return; /* VK_EXT_conditional_rendering at record time (patched draws read it at submission) */
    if (apple_skip_stub_draw(cmd_buffer))
       return;
@@ -13804,7 +13810,8 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
-   if (cmd_buffer->state.apple_cond && !apple_draw_patchable(cmd_buffer) && apple_cond_skip_now(cmd_buffer))
+   if ((cmd_buffer->state.apple_cond || cmd_buffer->state.apple_cond_inherit) && !apple_draw_patchable(cmd_buffer) &&
+       apple_cond_skip_now(cmd_buffer))
       return; /* VK_EXT_conditional_rendering at record time (patched draws read it at submission) */
    if (apple_skip_stub_draw(cmd_buffer))
       return;
@@ -14050,7 +14057,8 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
-   if (cmd_buffer->state.apple_cond && !apple_draw_patchable(cmd_buffer) && apple_cond_skip_now(cmd_buffer))
+   if ((cmd_buffer->state.apple_cond || cmd_buffer->state.apple_cond_inherit) && !apple_draw_patchable(cmd_buffer) &&
+       apple_cond_skip_now(cmd_buffer))
       return; /* VK_EXT_conditional_rendering at record time (patched draws read it at submission) */
 
    result = pvr_update_indirect_draw_byte_count_ext(cmd_buffer,
