@@ -770,13 +770,17 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorStorageImages = 4,
       .maxPerStageDescriptorInputAttachments = 4,
       .maxPerStageResources = 57,
-      .maxDescriptorSetSamplers = 3U * 16U,
-      .maxDescriptorSetUniformBuffers = 3U * 12U,
+      /*
+       * apple-g4p (2026-12-30): six stages (tessellation and geometry are exposed), the spec's minimums
+       * (info.device_properties, vulkan1p2_limits_validation); only layouts are held to these
+       */
+      .maxDescriptorSetSamplers = 6U * 16U,
+      .maxDescriptorSetUniformBuffers = 6U * 12U,
       .maxDescriptorSetUniformBuffersDynamic = 8U,
-      .maxDescriptorSetStorageBuffers = 3U * 4U,
+      .maxDescriptorSetStorageBuffers = 6U * 4U,
       .maxDescriptorSetStorageBuffersDynamic = 4U,
-      .maxDescriptorSetSampledImages = 3U * 16U,
-      .maxDescriptorSetStorageImages = 3U * 4U,
+      .maxDescriptorSetSampledImages = 6U * 16U,
+      .maxDescriptorSetStorageImages = 6U * 4U,
       .maxDescriptorSetInputAttachments = 4U,
 
       /* Vertex Shader Limits */
