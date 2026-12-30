@@ -1408,6 +1408,30 @@ static nir_variable *pvr_poly_rast_var(nir_shader *nir, struct pvr_poly_rast_var
    return rv->made[loc];
 }
 
+/*
+ * 2026-12-30: a 64-bit GS output (one slot: double / dvec2) whose 32-bit halves are 32-bit component @comp: its clone
+ * (index in @idx). Stored as a uvec4 poly_out the halves were lost in linking: nir_remove_unused_varyings counts a
+ * float64_t input as one component, so the high words looked unread (interface_matching vert_geom_frag float64).
+ */
+static nir_variable *pvr_poly_rast_var64(nir_shader *nir, struct pvr_poly_rast_vars *rv, gl_varying_slot loc,
+                                         unsigned comp)
+{
+   for (unsigned i = 0; i < rv->n && loc != rv->prim_id_slot; i++) {
+      const nir_variable *v = rv->gs_vars[i];
+      if (v->data.location != (int)loc || !glsl_type_is_vector_or_scalar(v->type) || v->data.compact ||
+          !glsl_type_is_64bit(v->type) || glsl_type_is_dual_slot(v->type))
+         continue;
+      if (comp < v->data.location_frac || comp >= v->data.location_frac + 2 * glsl_get_components(v->type))
+         continue;
+      if (!rv->clones[i]) {
+         rv->clones[i] = nir_variable_clone(v, nir);
+         nir_shader_add_variable(nir, rv->clones[i]);
+      }
+      return rv->clones[i];
+   }
+   return NULL;
+}
+
 /* a slot whose variables leave component @comp out: nothing reads it (a pass-through GS copies whole slots) */
 static bool pvr_poly_rast_comp_unused(const struct pvr_poly_rast_vars *rv, gl_varying_slot loc, unsigned comp)
 {
@@ -1450,6 +1474,27 @@ static bool pvr_poly_rast_store_to_var(nir_builder *b, nir_intrinsic_instr *intr
       if (pvr_poly_rast_comp_unused(rv, loc, comp + first)) {
          todo &= ~BITFIELD_BIT(first);
          continue;
+      }
+      nir_variable *v64 = val->bit_size == 32 && !g4p_opt(NORAST64) ? pvr_poly_rast_var64(b->shader, rv, loc, comp + first)
+                                                                   : NULL;
+      if (v64) {
+         /* every half of the variable in this store: 64-bit values to the variable, else the uvec4 as before */
+         const unsigned n = glsl_get_components(v64->type), f = v64->data.location_frac;
+         bool all = true;
+         for (unsigned j = 0; j < 2 * n; j++) {
+            const int src = (int)(f + j) - (int)comp;
+            all &= src >= 0 && src < val->num_components && (todo & BITFIELD_BIT(src));
+         }
+         if (all) {
+            nir_def *d[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned j = 0; j < n; j++) {
+               const unsigned lo = f + 2 * j - comp;
+               d[j] = nir_pack_64_2x32_split(b, nir_channel(b, val, lo), nir_channel(b, val, lo + 1));
+               todo &= ~(BITFIELD_BIT(lo) | BITFIELD_BIT(lo + 1));
+            }
+            nir_store_deref(b, nir_build_deref_var(b, v64), n == 1 ? d[0] : nir_vec(b, d, n), BITFIELD_MASK(n));
+            continue;
+         }
       }
       nir_variable *var = pvr_poly_rast_var(b->shader, rv, loc, comp + first, nir_intrinsic_src_type(intr));
       const unsigned vcomps = glsl_get_components(var->type), frac = var->data.location_frac;

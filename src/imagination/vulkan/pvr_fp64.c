@@ -9,6 +9,7 @@
  */
 
 #include "pvr_fp64.h"
+#include "common/pvr_apple_options.h"
 
 #include "pco/pco.h"
 
@@ -83,6 +84,47 @@ static bool pvr_fp64_split_ffma(nir_builder *b, nir_alu_instr *alu, UNUSED void 
    return true;
 }
 
+/*
+ * 2026-12-30: a 64-bit multiply by +-2.0 in integer operations (exact in IEEE arithmetic: the exponent + 1; zero and
+ * denormals the magnitude shifted left, which carries into the normal range; the largest exponent to inf; inf / NaN
+ * unchanged) instead of __fmul64. The GS of interface_matching vert_geom_frag float64 doubles its inputs: six
+ * __fmul64 in the rast VS went past the vertex program's 96 homes. G4P_NOFP64MUL2=1: off.
+ */
+static bool pvr_fp64_mul2(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_fmul || alu->def.bit_size != 64 || alu->def.num_components != 1)
+      return false;
+   unsigned k;
+   double c = 0.0;
+   for (k = 0; k < 2; k++) {
+      if (nir_src_is_const(alu->src[k].src)) {
+         c = nir_src_comp_as_float(alu->src[k].src, alu->src[k].swizzle[0]);
+         if (c == 2.0 || c == -2.0)
+            break;
+      }
+   }
+   if (k == 2)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x = nir_mov_alu(b, alu->src[1 - k], 1);
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, x), *hi = nir_unpack_64_2x32_split_y(b, x);
+   if (c < 0.0)
+      hi = nir_ixor(b, hi, nir_imm_int(b, (int)0x80000000u));
+   nir_def *sign = nir_iand_imm(b, hi, 0x80000000u);
+   nir_def *e = nir_iand_imm(b, nir_ushr_imm(b, hi, 20), 0x7ff);
+   /* zero / denormal: the 63-bit magnitude << 1 */
+   nir_def *dhi = nir_ior(b, sign, nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, hi, 0x7fffffffu), 1), nir_ushr_imm(b, lo, 31)));
+   nir_def *dlo = nir_ishl_imm(b, lo, 1);
+   /* normal: exponent + 1; 0x7fe: inf */
+   nir_def *nhi = nir_bcsel(b, nir_ieq_imm(b, e, 0x7fe), nir_ior_imm(b, sign, 0x7ff00000u), nir_iadd_imm(b, hi, 0x00100000));
+   nir_def *nlo = nir_bcsel(b, nir_ieq_imm(b, e, 0x7fe), nir_imm_int(b, 0), lo);
+   nir_def *is_den = nir_ieq_imm(b, e, 0), *is_spec = nir_ieq_imm(b, e, 0x7ff);
+   nir_def *rhi = nir_bcsel(b, is_spec, hi, nir_bcsel(b, is_den, dhi, nhi));
+   nir_def *rlo = nir_bcsel(b, is_spec, lo, nir_bcsel(b, is_den, dlo, nlo));
+   nir_def_replace(&alu->def, nir_pack_64_2x32_split(b, rlo, rhi));
+   return true;
+}
+
 bool pvr_lower_fp64(nir_shader *nir)
 {
    pco_lower_fp64_hook = pvr_lower_fp64;
@@ -99,6 +141,8 @@ bool pvr_lower_fp64(nir_shader *nir)
     * those 64-bit fmul / fadd reached pco (precision_double.cross)
     */
    NIR_PASS(_, nir, nir_shader_alu_pass, pvr_fp64_split_ffma, nir_metadata_control_flow, NULL);
+   if (!g4p_opt(NOFP64MUL2))
+      NIR_PASS(_, nir, nir_shader_alu_pass, pvr_fp64_mul2, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_doubles, lib, PVR_FP64_OPTIONS);
    bool conv = false;
    NIR_PASS(conv, nir, nir_lower_int64_float_conversions);
