@@ -1094,10 +1094,18 @@ static bool pvr_physical_device_get_properties(
       .drmRenderMinor = (int64_t) minor(pdevice->render_devid),
 
       /* Vulkan 1.2 / VK_KHR_depth_stencil_resolve */
+      /* apple-g4p (2026-12-29): the A8's resolves run on the CPU, by mode (apple_resolve_zs_texel) */
       .supportedDepthResolveModes =
-         VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-      .supportedStencilResolveModes =
-         VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+         VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+         (pdevice->ws->features.apple_usc
+             ? VK_RESOLVE_MODE_AVERAGE_BIT | VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT
+             : 0),
+      /*
+       * stencil: sample 0 only for now. A program that writes depth and discards per sample still has its stencil
+       * op applied to the discarded samples (depth_stencil_resolve *_testing_stencil, every mode: re/HANDOFF-GPU.md
+       * 2026-12-29); min / max (apple_resolve_zs_texel takes them) would add failures of the same cause.
+       */
+      .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
       .independentResolveNone = true,
       .independentResolve = true,
 

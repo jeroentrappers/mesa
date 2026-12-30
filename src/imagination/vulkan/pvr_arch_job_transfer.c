@@ -6806,6 +6806,58 @@ static bool apple_blit_half_direct(struct pvr_device *device, const struct pvr_t
    return true;
 }
 
+/*
+ * apple-g4p (2026-12-29): a depth / stencil resolve by its mode (VK_KHR_depth_stencil_resolve): a sample, the minimum,
+ * the maximum or (depth only) the average of @ss samples of @t into @out. False: not a format this takes (then sample
+ * 0, as before).
+ */
+static bool apple_resolve_zs_texel(enum pipe_format pf, unsigned bpp, enum pvr_resolve_op op, const uint8_t *t,
+                                   unsigned ss, uint8_t *out)
+{
+   if (op >= PVR_RESOLVE_SAMPLE0) {
+      const unsigned k = (unsigned)(op - PVR_RESOLVE_SAMPLE0) < ss ? (unsigned)(op - PVR_RESOLVE_SAMPLE0) : 0;
+      memcpy(out, t + k * bpp, bpp);
+      return true;
+   }
+   /* plain aspects only: a combined texel's aspect copies take the merge path (apple_cpu_transfer_staged) */
+   const bool zf = pf == PIPE_FORMAT_Z32_FLOAT && bpp == 4;
+   const bool s8 = pf == PIPE_FORMAT_S8_UINT && bpp == 1;
+   const bool z16 = pf == PIPE_FORMAT_Z16_UNORM && bpp == 2;
+   if (!zf && !s8 && !z16)
+      return false;
+   memcpy(out, t, bpp);
+   if (z16) { /* unorm: the integers order as the depths; the average rounded to nearest */
+      uint16_t v, r = 0;
+      uint32_t sum = 0;
+      for (unsigned k = 0; k < ss; k++) {
+         memcpy(&v, t + k * bpp, 2);
+         sum += v;
+         r = !k ? v : op == PVR_RESOLVE_MIN ? MIN2(r, v) : MAX2(r, v);
+      }
+      if (op == PVR_RESOLVE_BLEND)
+         r = (uint16_t)((sum + ss / 2) / ss);
+      memcpy(out, &r, 2);
+      return true;
+   }
+   if (zf) {
+      float v, r = 0.0f;
+      for (unsigned k = 0; k < ss; k++) {
+         memcpy(&v, t + k * bpp, 4);
+         r = !k ? v : op == PVR_RESOLVE_MIN ? MIN2(r, v) : op == PVR_RESOLVE_MAX ? MAX2(r, v) : r + v;
+      }
+      if (op == PVR_RESOLVE_BLEND)
+         r /= ss;
+      memcpy(out, &r, 4);
+   }
+   if (s8 && op != PVR_RESOLVE_BLEND) { /* stencil has no average: sample 0 stays */
+      uint8_t r = t[0];
+      for (unsigned k = 1; k < ss; k++)
+         r = op == PVR_RESOLVE_MIN ? MIN2(r, t[k]) : MAX2(r, t[k]);
+      out[0] = r;
+   }
+   return true;
+}
+
 static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
    if (apple_blit_half_direct(device, cmd) || apple_cpu_transfer_direct(device, cmd))
@@ -6850,7 +6902,12 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    const int32_t x1 = MIN2(cmd->scissor.offset.x + (int32_t)cmd->scissor.extent.width, (int32_t)cmd->dst.width);
    const int32_t y1 = MIN2(cmd->scissor.offset.y + (int32_t)cmd->scissor.extent.height, (int32_t)cmd->dst.height);
 
-   if (cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) {
+   /*
+    * 2026-12-29: a merge with a source and FILL (a depth / stencil resolve whose attachment clears the other aspect,
+    * pvr_copy_or_resolve_depth_stencil_region clear_complement): the aspect copy below, the other aspect filled
+    */
+   const bool fill_other = merge && cmd->source_count == 1 && (cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL);
+   if ((cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) && !fill_other) {
       uint8_t texel[16] = { 0 };
       if (cmd->source_count)
          return false;
@@ -6941,7 +6998,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    if (g4p_opt(ZSDBG))
       mesa_loge("g4p zs: %s -> %s, bpp %u -> %u, flags %#x", util_format_name(spf), util_format_name(dpf), sbpp, dbpp,
                 cmd->flags);
-   if (merge && !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) && zs_dst) {
+   if (merge && (!(cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) || fill_other) && zs_dst) {
       /* a merge: PICKD takes the depth from the source, otherwise the stencil; the source plain or combined */
       const bool pd = cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD;
       zs_off = pd ? 0 : 4, zs_len = pd ? 4 : 1;
@@ -6962,6 +7019,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    }
    if (zs_off >= 0) {
       const int32_t sw0 = src->surface.width, sh0 = src->surface.height;
+      const unsigned zss = MAX2(src->surface.sample_count, 1), zds = MAX2(cmd->dst.sample_count, 1);
       for (uint32_t m = 0; m < src->mapping_count; m++) {
          const VkRect2D *sr = &src->mappings[m].src_rect, *dr = &src->mappings[m].dst_rect;
          if (sr->extent.width != dr->extent.width || sr->extent.height != dr->extent.height || src->mappings[m].flip_x ||
@@ -6973,10 +7031,28 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                const int32_t sy = CLAMP(sr->offset.y + y - dr->offset.y, 0, sh0 - 1);
                const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sbpp;
                uint8_t *dp = dst + apple_texel(&cmd->dst, x, y) * dbpp;
-               if (zs_dst)
-                  memcpy(dp + zs_off, t + zs_soff, zs_len); /* into the combined texel, the other aspect kept */
-               else
-                  memcpy(dp, t + zs_soff, zs_len);
+               /* 2026-12-29: a multisampled source into one sample: the aspect resolved by the mode, not sample 0 */
+               uint8_t rv[4];
+               const uint8_t *val = t + zs_soff;
+               if (zss > 1 && zds == 1 && zss <= 16) {
+                  uint8_t smp[16 * 4];
+                  for (unsigned k = 0; k < zss; k++)
+                     memcpy(smp + k * zs_len, t + k * sbpp + zs_soff, zs_len);
+                  if (apple_resolve_zs_texel(zs_len == 4 ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_S8_UINT, zs_len,
+                                             src->resolve_op, smp, zss, rv))
+                     val = rv;
+               }
+               if (zs_dst) {
+                  memcpy(dp + zs_off, val, zs_len); /* into the combined texel, the other aspect kept */
+                  if (fill_other) {
+                     if (zs_off)
+                        memcpy(dp, &cmd->clear_color[0].f, 4);
+                     else
+                        dp[4] = (uint8_t)cmd->clear_color[1].ui;
+                  }
+               } else {
+                  memcpy(dp, val, zs_len);
+               }
             }
       }
       apple_tex3d_probe(&cmd->dst, dst, dbpp);
@@ -7150,6 +7226,9 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                const uint8_t *t = sp + apple_texel(&src->surface, sx, sy) * sbpp;
                if (ss > 1 || ds > 1) {
                   /* multisampled ends: a resolve averages the samples (integers: sample 0), else sample for sample */
+                  if (ss > 1 && ds == 1 && depth && same &&
+                      apple_resolve_zs_texel(spf, sbpp, src->resolve_op, t, ss, dp))
+                     continue;
                   if (ss > 1 && ds == 1 && !integer && !depth) {
                      float acc[4] = { 0, 0, 0, 0 }, c[4];
                      for (unsigned k = 0; k < ss; k++) {
