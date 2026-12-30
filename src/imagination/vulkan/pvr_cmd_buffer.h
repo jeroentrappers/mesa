@@ -263,6 +263,7 @@ struct pvr_apple_draw_patch {
    /* VK_EXT_conditional_rendering (2026-12-30): the predicate's CPU view (NULL: none); drawn when (*cond != 0) != cond_inv */
    const uint32_t *cond;
    bool cond_inv;
+   bool cond_inherit; /* recorded in a secondary that inherits conditional rendering: the primary's at execution */
 };
 
 struct pvr_apple_indirect_patch {
@@ -274,6 +275,7 @@ struct pvr_apple_indirect_patch {
    bool wg3d; /* the grid kick (KERNEL3..5 = X, Y, Z - 1), else linear */
    const uint32_t *cond; /* VK_EXT_conditional_rendering, as pvr_apple_draw_patch */
    bool cond_inv;
+   bool cond_inherit;
 };
 
 /*
@@ -895,6 +897,8 @@ struct pvr_cmd_buffer_state {
     * (NULL: none). Patched draws / dispatches read it at submission; anything else at record time.
     */
    const uint32_t *apple_cond;
+   /* a secondary begun with conditionalRenderingEnable: its draws / dispatches are patched, the primary's predicate in */
+   bool apple_cond_inherit;
 
    /* Address of data segment for vertex attrib upload program. */
    uint32_t pds_vertex_attrib_offset;

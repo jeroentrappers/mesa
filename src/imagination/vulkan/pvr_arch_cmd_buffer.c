@@ -6140,6 +6140,17 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
       state->dirty.isp_userpass = true;
    }
 
+   /* apple-g4p (2026-12-30): inherited conditional rendering (pvr_apple_cond_inherit at vkCmdExecuteCommands) */
+   state->apple_cond = NULL;
+   state->apple_cond_inherit = false;
+   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY && pBeginInfo->pInheritanceInfo &&
+       cmd_buffer->device->ws->features.apple_usc) {
+      const VkCommandBufferInheritanceConditionalRenderingInfoEXT *cr =
+         vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext,
+                              COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT);
+      state->apple_cond_inherit = cr && cr->conditionalRenderingEnable;
+   }
+
    state->query_indices = UTIL_DYNARRAY_INIT;
 
    memset(state->barriers_needed,
@@ -8229,7 +8240,7 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
 
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
-   if (cmd_buffer->state.apple_cond) {
+   if (cmd_buffer->state.apple_cond || cmd_buffer->state.apple_cond_inherit) {
       /* without a base group: as an indirect dispatch, the predicate read at submission */
       const uint32_t g[3] = { groupCountX, groupCountY, groupCountZ };
       const uint32_t *p = !baseGroupX && !baseGroupY && !baseGroupZ && !g4p_opt(INDIRECTREC) &&
@@ -8308,6 +8319,7 @@ static void pvr_apple_dispatch_indirect_patched(struct pvr_cmd_buffer *cmd_buffe
       .wg3d = wg3d,
       .cond = state->apple_cond,
       .cond_inv = state->cond_render_invert,
+      .cond_inherit = !state->apple_cond && state->apple_cond_inherit,
    };
    if (state->compute_pipeline->cs_data.common.apple_num_wgs && !ip.num_wgs)
       pvr_g4p_not_done("an indirect dispatch's workgroup count push constants were not found");
@@ -13349,7 +13361,7 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
     */
    if (!instanceCount && cmd_buffer->device->ws->features.apple_usc)
       return;
-   if (state->apple_cond && !state->apple_patch_draw) {
+   if ((state->apple_cond || state->apple_cond_inherit) && !state->apple_patch_draw) {
       const uint32_t d[4] = { vertexCount, instanceCount, firstVertex, firstInstance };
       const uint32_t *p = apple_draw_patchable(cmd_buffer) ? apple_cond_params(cmd_buffer, d, sizeof(d)) : NULL;
       if (p) {
@@ -13463,7 +13475,7 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    /* apple-g4p (2026-12-10): no instances, nothing drawn (as CmdDraw) */
    if (!instanceCount && cmd_buffer->device->ws->features.apple_usc)
       return;
-   if (state->apple_cond && !state->apple_patch_draw) {
+   if ((state->apple_cond || state->apple_cond_inherit) && !state->apple_patch_draw) {
       const uint32_t d[5] = { indexCount, instanceCount, firstIndex, (uint32_t)vertexOffset, firstInstance };
       const uint32_t *p = apple_draw_patchable(cmd_buffer) ? apple_cond_params(cmd_buffer, d, sizeof(d)) : NULL;
       if (p) {
@@ -13588,6 +13600,7 @@ static void apple_draw_patched(struct pvr_cmd_buffer *cmd_buffer, const uint32_t
       .indexed = indexed,
       .cond = state->apple_cond,
       .cond_inv = state->cond_render_invert,
+      .cond_inherit = !state->apple_cond && state->apple_cond_inherit,
    };
    pvr_csb_pack (&dp.link[0], VDMCTRL_STREAM_LINK0, link) {
       link.link_addrmsb = PVR_DEV_ADDR(next_va);
@@ -14207,6 +14220,36 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
  * only creates a copy of sec_sub_cmd and links it to the cmd_buffer's
  * sub_cmd list.
  */
+/*
+ * apple-g4p (2026-12-30): inherited conditional rendering. The draw patches a secondary recorded with
+ * conditionalRenderingEnable (copied into the primary's list from @first on) and its dispatch patches take the
+ * primary's predicate as it is open now (none: they run). The dispatch patches are the secondary's own array (the
+ * compute sub-command is shared): a secondary executed under two predicates keeps the last one.
+ */
+static void pvr_apple_cond_inherit(const struct pvr_cmd_buffer *primary, struct util_dynarray *draws, unsigned first,
+                                   struct util_dynarray *dispatches)
+{
+   const struct pvr_cmd_buffer_state *ps = &primary->state;
+   if (draws) {
+      struct pvr_apple_draw_patch *dp = util_dynarray_begin(draws);
+      const unsigned n = util_dynarray_num_elements(draws, struct pvr_apple_draw_patch);
+      for (unsigned i = first; i < n; i++) {
+         if (!dp[i].cond_inherit)
+            continue;
+         dp[i].cond = ps->apple_cond;
+         dp[i].cond_inv = ps->cond_render_invert;
+      }
+   }
+   if (dispatches) {
+      util_dynarray_foreach (dispatches, struct pvr_apple_indirect_patch, ip) {
+         if (!ip->cond_inherit)
+            continue;
+         ip->cond = ps->apple_cond;
+         ip->cond_inv = ps->cond_render_invert;
+      }
+   }
+}
+
 static VkResult pvr_execute_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                     struct pvr_sub_cmd *sec_sub_cmd)
 {
@@ -14236,6 +14279,8 @@ static VkResult pvr_execute_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    case PVR_SUB_CMD_TYPE_QUERY:
    case PVR_SUB_CMD_TYPE_COMPUTE:
       primary_sub_cmd->compute = sec_sub_cmd->compute;
+      if (sec_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE)
+         pvr_apple_cond_inherit(cmd_buffer, NULL, 0, &primary_sub_cmd->compute.apple_indirect_patches);
       break;
 
    case PVR_SUB_CMD_TYPE_TRANSFER:
@@ -14310,8 +14355,10 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
             return vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          c->type = sec_sub_cmd->type;
          c->owned = false;
-         if (c->type == PVR_SUB_CMD_TYPE_COMPUTE)
+         if (c->type == PVR_SUB_CMD_TYPE_COMPUTE) {
             c->compute = sec_sub_cmd->compute;
+            pvr_apple_cond_inherit(cmd_buffer, NULL, 0, &c->compute.apple_indirect_patches);
+         }
          else
             c->event = sec_sub_cmd->event;
          list_addtail(&c->link, &primary_sub_cmd->link);
@@ -14326,7 +14373,10 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       /* M6: the secondary's GPU-written index counts are applied with the primary's render */
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_count_patches, &sec_sub_cmd->gfx.apple_count_patches);
+      const unsigned dp_before =
+         util_dynarray_num_elements(&primary_sub_cmd->gfx.apple_draw_patches, struct pvr_apple_draw_patch);
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_draw_patches, &sec_sub_cmd->gfx.apple_draw_patches);
+      pvr_apple_cond_inherit(cmd_buffer, &primary_sub_cmd->gfx.apple_draw_patches, dp_before, NULL);
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_tb_patches, &sec_sub_cmd->gfx.apple_tb_patches);
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.apple_gsxfb_fixups, &sec_sub_cmd->gfx.apple_gsxfb_fixups);
       /* 2026-12-26: and its layered draws make the primary's render one per layer */

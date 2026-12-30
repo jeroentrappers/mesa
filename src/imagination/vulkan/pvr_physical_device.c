@@ -1488,11 +1488,12 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_features.colorWriteEnable = false;
       /*
        * 2026-12-30: VK_EXT_conditional_rendering, the predicate read at submission (patched draws / dispatches) or at
-       * record time (pvr_arch_cmd_buffer.c apple_cond_skip_now). Not inherited by secondaries yet.
+       * record time (pvr_arch_cmd_buffer.c apple_cond_skip_now); inherited by secondaries through their patches
+       * (pvr_apple_cond_inherit).
        */
       supported_extensions.EXT_conditional_rendering = !g4p_opt(NOCONDREND);
       supported_features.conditionalRendering = !g4p_opt(NOCONDREND);
-      supported_features.inheritedConditionalRendering = false;
+      supported_features.inheritedConditionalRendering = !g4p_opt(NOCONDREND);
       /* primitives generated queries: counted on the CPU from the draw parameters (pvr_arch_cmd_buffer.c, 9.69) */
       supported_extensions.EXT_primitives_generated_query = true;
       supported_features.primitivesGeneratedQuery = true;
