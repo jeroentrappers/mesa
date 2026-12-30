@@ -4115,6 +4115,7 @@ static void pvr_early_init_shader_data(pco_data *data,
 
    /* 2026-12-29: robustness2's features imply the checks too (rob2-ckc: none were made, BIF faults) */
    data->common.robust_buffer_access = pvr_robust_buffers(device);
+   data->common.robust_buffer_access2 = device->vk.enabled_features.robustBufferAccess2;
    data->common.robust_image_access =
       device->vk.enabled_features.robustImageAccess || device->vk.enabled_features.robustImageAccess2;
    /*
@@ -4152,6 +4153,12 @@ static void pvr_early_init_shader_data(pco_data *data,
                          ? dflt
                          : b[i] != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
          data->common.robust_buffer_access = robust;
+         bool robust2 = false;
+         for (unsigned i = 0; i < 2; i++)
+            robust2 |= b[i] == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT
+                          ? device->vk.enabled_features.robustBufferAccess2
+                          : b[i] == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+         data->common.robust_buffer_access2 = robust2;
          if (rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT)
             data->common.robust_image_access = rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
       }

@@ -2701,6 +2701,30 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    return false;
 }
 
+/*
+ * apple-g4p (2026-12-30): robustBufferAccess2. nir_lower_robust_access moves an access out of range to offset 0 (the
+ * robustBufferAccess behaviour: any value from the buffer); robustness2 wants zero for a load past the range
+ * (robustness2 ...storage_buffer / uniform_buffer ... len_N: element 0 read where zero was expected). The load stays
+ * (its offset made safe later) and its result is replaced by zero when any byte of it is past the size.
+ * G4P_NOROBUST2ZERO=1: off.
+ */
+static bool apple_robust2_zero_loads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if ((intr->intrinsic != nir_intrinsic_load_ssbo && intr->intrinsic != nir_intrinsic_load_ubo) ||
+       !robustness_filter(intr, data))
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *index = intr->src[0].ssa;
+   nir_def *size = intr->intrinsic == nir_intrinsic_load_ubo ? nir_get_ubo_size(b, 32, index)
+                                                              : nir_get_ssbo_size(b, 32, index);
+   const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
+   nir_def *last = nir_iadd_imm(b, intr->src[1].ssa, bytes - 1);
+   nir_def *res = nir_bcsel(b, nir_ult(b, last, size), &intr->def,
+                            nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+   nir_def_rewrite_uses_after(&intr->def, res);
+   return true;
+}
+
 /* apple-g4p: the threadgroup memory of a workgroup, the barrier's reserved words included */
 #define APPLE_SHM_BYTES 16384u
 
@@ -5008,6 +5032,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                                   (data->common.robust_image_access || data->common.apple_image_oob);
    if (apple_null_images)
       NIR_PASS(_, nir, pco_nir_lower_null_descriptors, pco_nir_lower_null_descriptor_image);
+   /* before nir_lower_robust_access, which then moves the offset of an access out of range to 0 (always safe) */
+   if (data->common.robust_buffer_access && data->common.robust_buffer_access2 && !g4p_opt(NOROBUST2ZERO))
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_robust2_zero_loads, nir_metadata_control_flow, &data->common);
    if (data->common.robust_buffer_access || data->common.robust_image_access || data->common.apple_image_oob) {
       NIR_PASS(_,
                nir,

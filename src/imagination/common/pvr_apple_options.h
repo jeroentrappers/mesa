@@ -125,6 +125,7 @@
    X(F16, EXP, "shaderFloat16 (16-bit floats in 32 bits)")                                                           \
    X(FMTDBG, DEBUG, "which image shapes are refused")                                                                \
    X(INT16, EXP, "shaderInt16 (16-bit integers in 32 bits)")                                                         \
+   X(NOROBUST2ZERO, OFF, "robustBufferAccess2 loads past the range read element 0 (as robustness 1)")             \
    X(NOFP64MUL2, OFF, "64-bit multiplies by +-2.0 through __fmul64 (as before 12-30)")                            \
    X(NORAST64, OFF, "the rast VS writes 64-bit GS outputs as uvec4 halves (as before 12-30)")                      \
    X(NOGSLOOPUNROLL, OFF, "the rast VS unrolls invocation loops only, not the GS's own")                       \

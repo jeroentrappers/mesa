@@ -369,6 +369,7 @@ typedef struct _pco_common_data {
    } uses;
 
    bool robust_buffer_access;
+   bool robust_buffer_access2; /* apple-g4p: robustness2: a load out of range reads zero (not element 0) */
    bool robust_image_access;
    bool apple_image_oob; /* apple-g4p: storage images bounds-checked without robustness (pco_nir.c) */
    bool null_descriptor;
