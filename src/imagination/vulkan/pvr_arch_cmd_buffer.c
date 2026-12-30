@@ -3761,11 +3761,16 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
                      pBindDescriptorSetsInfo->pDescriptorSets[u]);
       unsigned desc_set = u + pBindDescriptorSetsInfo->firstSet;
 
+      /*
+       * 2026-12-30: with VK_EXT_graphics_pipeline_library a layout's set layout and the set itself may be null
+       * (independent sets): the set's own layout then, and nothing bound for a null set
+       */
       const struct pvr_descriptor_set_layout *set_layout =
-         vk_to_pvr_descriptor_set_layout(
-            pipeline_layout->set_layouts[desc_set]);
+         pipeline_layout->set_layouts[desc_set] ? vk_to_pvr_descriptor_set_layout(pipeline_layout->set_layouts[desc_set])
+         : set                                  ? set->layout
+                                                : NULL;
 
-      for (unsigned u = 0; u < set_layout->dynamic_buffer_count; ++u) {
+      for (unsigned u = 0; set && set_layout && u < set_layout->dynamic_buffer_count; ++u) {
          set->dynamic_buffers[u].offset =
             has_dyn_offs ? pBindDescriptorSetsInfo->pDynamicOffsets[dyn_off++]
                          : 0;

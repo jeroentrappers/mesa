@@ -553,6 +553,8 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
       const struct pvr_descriptor_set_layout *set_layout =
          vk_to_pvr_descriptor_set_layout(layout->set_layouts[desc_set]);
+      if (!set_layout) /* a null set layout (independent sets / graphics pipeline library) */
+         continue;
 
       const pco_descriptor_set_data *desc_set_data =
          &data->common.desc_sets[desc_set];
@@ -3349,6 +3351,9 @@ static void pvr_init_descriptors(pco_data *data,
          vk_to_pvr_descriptor_set_layout(layout->set_layouts[desc_set]);
       pco_descriptor_set_data *desc_set_data =
          &data->common.desc_sets[desc_set];
+      /* 2026-12-30: a null set layout (VK_EXT_graphics_pipeline_library, independent sets): no bindings */
+      if (!set_layout)
+         continue;
 
       /* apple-g4p: every set (pvr_set_for_stage) */
       desc_set_data->binding_count = set_layout->binding_count;
@@ -3447,7 +3452,7 @@ static void pvr_setup_descriptors(pco_data *data,
       bool ok[PVR_MAX_DESCRIPTOR_SETS] = { false };
       for (unsigned ds = 0; ds < layout->set_count; ++ds) {
          const struct pvr_descriptor_set_layout *sl = vk_to_pvr_descriptor_set_layout(layout->set_layouts[ds]);
-         if (!data->common.desc_sets[ds].used)
+         if (!sl || !data->common.desc_sets[ds].used)
             continue;
          size[ds] = sl->size / sizeof(uint32_t);
          ok[ds] = pvr_apple_set_texstate_low(data, sl, ds);
@@ -3496,6 +3501,8 @@ static void pvr_setup_descriptors(pco_data *data,
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
       const struct pvr_descriptor_set_layout *set_layout =
          vk_to_pvr_descriptor_set_layout(layout->set_layouts[desc_set]);
+      if (!set_layout)
+         continue;
       const unsigned desc_set_size_dw = set_layout->size / sizeof(uint32_t);
       pco_descriptor_set_data *desc_set_data =
          &data->common.desc_sets[desc_set];
@@ -3586,6 +3593,8 @@ static void pvr_setup_descriptors(pco_data *data,
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
       const struct pvr_descriptor_set_layout *set_layout =
          vk_to_pvr_descriptor_set_layout(layout->set_layouts[desc_set]);
+      if (!set_layout)
+         continue;
       const unsigned desc_set_dynamic_size_dw =
          (set_layout->dynamic_buffer_count *
           sizeof(struct pvr_buffer_descriptor)) /
@@ -3893,7 +3902,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                   }
                   const struct pvr_descriptor_set_layout *sl =
                      vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
-                  if (binding >= sl->binding_count || sl->bindings[binding].offset == ~0u) {
+                  if (!sl || binding >= sl->binding_count || sl->bindings[binding].offset == ~0u) {
                      ok = false;
                      continue;
                   }
@@ -3943,7 +3952,7 @@ static void pvr_postprocess_shader_data(pco_data *data,
                }
                const struct pvr_descriptor_set_layout *sl =
                   vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
-               if (binding >= sl->binding_count || sl->bindings[binding].offset == ~0u) {
+               if (!sl || binding >= sl->binding_count || sl->bindings[binding].offset == ~0u) {
                   ok = false;
                   continue;
                }
