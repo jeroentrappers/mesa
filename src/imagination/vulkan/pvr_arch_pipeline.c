@@ -3995,7 +3995,8 @@ static void pvr_postprocess_shader_data(pco_data *data,
        */
       {
          const unsigned field_max = slot < 32 ? 32 - slot : 0;
-         const unsigned pds_max = 64 - MIN2(64u, 2 * PVR_MAX_DESCRIPTOR_SETS + data->common.apple_smp_count + 16);
+         /* 2026-12-30: the layout's sets (2 words each), not the limit (8 since then) */
+         const unsigned pds_max = 64 - MIN2(64u, 2 * MAX2(layout->set_count, 4u) + data->common.apple_smp_count + 16);
          unsigned img_max = MIN2(field_max, pds_max);
          if (data->common.apple_img_count > img_max)
             data->common.apple_img_count = img_max;

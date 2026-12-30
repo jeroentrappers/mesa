@@ -4035,7 +4035,12 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
     * by default, 6 sets are used to provide more granular updating
     * in compact mode, a maximum of 4 sets are used, with like-types combined
     */
+   /*
+    * powervr: compact (4 sets) also with 8 bound sets: each set costs the A8 shared registers and descriptor DMAs,
+    * and the GLES programs keep the layout they were verified with
+    */
    if ((zink_debug & ZINK_DEBUG_COMPACT) ||
+       zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
        screen->info.props.limits.maxBoundDescriptorSets < ZINK_MAX_DESCRIPTOR_SETS) {
       screen->desc_set_id[ZINK_DESCRIPTOR_TYPE_UNIFORMS] = 0;
       screen->desc_set_id[ZINK_DESCRIPTOR_TYPE_UBO] = 1;
