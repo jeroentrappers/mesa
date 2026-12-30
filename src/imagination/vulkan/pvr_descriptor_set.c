@@ -124,6 +124,15 @@ static unsigned pvr_descriptor_size(VkDescriptorType type)
    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
       return 1u;
 
+   /*
+    * apple-g4p (2026-12-30): VK_EXT_mutable_descriptor_type: room for any type a mutable descriptor may hold
+    * (dynamic buffers and inline blocks may not be in its list; pvr_GetDescriptorSetLayoutSupport refuses
+    * combined image samplers)
+    */
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+      return MAX3(sizeof(struct pvr_buffer_descriptor), sizeof(struct pvr_sampler_descriptor),
+                  sizeof(struct pvr_image_descriptor));
+
    default:
       mesa_loge("Unsupported descriptor type %s.\n",
                 vk_DescriptorType_to_str(type));
@@ -526,4 +535,20 @@ void pvr_GetDescriptorSetLayoutSupport(
       descriptor_count += pCreateInfo->pBindings[i].descriptorCount;
 
    pSupport->supported = descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
+
+   /*
+    * apple-g4p (2026-12-30): a mutable binding may not hold a combined image sampler. Its sampler place in the
+    * descriptor and the A8's texture state upload follow the binding's type in the layout, and a mutable binding's
+    * type is known only when a descriptor is written (153 binding_model.mutable cases hung the GPU, ckj).
+    */
+   const VkMutableDescriptorTypeCreateInfoEXT *mut =
+      vk_find_struct_const(pCreateInfo->pNext, MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
+   for (uint32_t i = 0; mut && i < pCreateInfo->bindingCount && i < mut->mutableDescriptorTypeListCount; i++) {
+      if (pCreateInfo->pBindings[i].descriptorType != VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+         continue;
+      const VkMutableDescriptorTypeListEXT *l = &mut->pMutableDescriptorTypeLists[i];
+      for (uint32_t t = 0; t < l->descriptorTypeCount; t++)
+         if (l->pDescriptorTypes[t] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+            pSupport->supported = false;
+   }
 }

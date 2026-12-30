@@ -3384,6 +3384,8 @@ static bool pvr_apple_set_texstate_low(const pco_data *data, const struct pvr_de
       if (!d->bindings || !d->bindings[b].used)
          continue;
       const VkDescriptorType t = sl->bindings[b].type;
+      if (t == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) /* its type is known when written only */
+         return false;
       const bool smp = t == VK_DESCRIPTOR_TYPE_SAMPLER || t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
       const bool img = t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                        t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || t == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
@@ -4012,7 +4014,8 @@ static void pvr_postprocess_shader_data(pco_data *data,
          dmas += 1 + (sl->dynamic_buffer_count > 0);
          for (unsigned b = 0; b < sl->binding_count; b++)
             if (sl->bindings[b].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                sl->bindings[b].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+                sl->bindings[b].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                sl->bindings[b].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT /* may hold one */)
                dmas += sl->bindings[b].descriptor_count;
       }
       unsigned join = dmas > PVR_APPLE_PDS_MAX_DMAS ? dmas - PVR_APPLE_PDS_MAX_DMAS : 0;

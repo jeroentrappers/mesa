@@ -481,7 +481,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       if (!src_binding->stage_flags)
          continue;
 
-      assert(src_binding->stride == dst_binding->stride);
+      /* a mutable binding is as large as any type it holds: a copy to or from one takes the smaller stride */
+      const unsigned copy_stride = MIN2(src_binding->stride, dst_binding->stride);
 
       if (vk_descriptor_type_is_dynamic(src_binding->type)) {
          const unsigned src_desc_offset =
@@ -510,7 +511,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             void *dst_desc_mapping =
                (uint8_t *)dst_set->mapping + dst_desc_offset;
 
-            memcpy(dst_desc_mapping, src_desc_mapping, src_binding->stride);
+            memcpy(dst_desc_mapping, src_desc_mapping, copy_stride);
          }
       }
    }

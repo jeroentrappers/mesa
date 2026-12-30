@@ -223,6 +223,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
+      .EXT_mutable_descriptor_type = true, /* apple-g4p (2026-12-30): pvr_descriptor_size MUTABLE */
       .EXT_multi_draw = true, /* apple-g4p (9.69): draw loops (pvr_arch_cmd_buffer.c) */
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
@@ -406,6 +407,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_maintenance8 */
       .maintenance8 = true,
+
+      /* VK_EXT_mutable_descriptor_type */
+      .mutableDescriptorType = true,
 
       /* Vulkan 1.1 / VK_KHR_shader_draw_parameters */
       .shaderDrawParameters = true,
