@@ -1673,7 +1673,14 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
    w32(td, 0x3b8, 0x1f);
    w32(td, 0x3c4, 0x202);
    /* iOS 0x1500f with over four output registers (cap1218 mix4-*), 0x1700f else */
-   w32(td, 0x3c8, ms4 ? 0x35007 : 0x1700f);
+   /*
+    * 2026-12-29 (G4P_DBIASINT=1, being measured): bit 20, Rogue's ISP_CTL dbias_is_int, on D16 renders (ZLSCTL load /
+    * store format 2): the constant depth bias as an integer, not 2^(e-n) scaled (depth_bias_control d16 at depth 0.625)
+    */
+   const uint32_t isp_dbint = g4p_opt(DBIASINT) && (((zlsctl >> 23) & 3) == 2 || ((zlsctl >> 25) & 3) == 2)
+                                 ? 1u << 20
+                                 : 0;
+   w32(td, 0x3c8, (ms4 ? 0x35007 : 0x1700f) | isp_dbint);
    w32(td, 0x3cc, 0x1fc);
    w32(td, 0x678, 0x202);
    w32(td, 0x68c, 0x202);
@@ -2227,7 +2234,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       if (fmt_regs > 4 || (rgba8 && mrtn && mesa_poc8)) {
          pixel_output_ctrl = 8;
          w32(td, 0x3cc, ms4 ? 0x0e : 0x3e);
-         w32(td, 0x3c8, ms4 ? 0x31007 : 0x1500f);
+         w32(td, 0x3c8, (ms4 ? 0x31007 : 0x1500f) | isp_dbint);
       }
       /* 9.69: two RGBA8 targets (four output registers) take the same 0x1fd (g4pvk MRT=1: 4096 / 4096 both) */
       if (rgba8 && tile_regs > 2 && tile_regs <= 4 && !(mrtn && mesa_poc8)) /* iOS clearfmt-rgba32f: +0x3cc 0x1fd (9.68) */

@@ -8794,6 +8794,12 @@ pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
 
    float nudge_factor;
 
+   /* apple-g4p (2026-12-29, G4P_DBIASINT=1): D16 with ISP_CTL's integer bias bit (winsys), Rogue's ern42307 factor */
+   if (apple_usc && format == VK_FORMAT_D16_UNORM && g4p_opt(DBIASINT)) {
+      const int sh = atoi(g4p_opt(DBIASINT)); /* the bias / 2^N (Rogue ern42307: 15; being measured) */
+      return depth_bias / (float)(1u << (sh >= 0 && sh <= 24 ? sh : 15));
+   }
+
    if (PVR_HAS_ENHANCEMENT(dev_info, 42307) && !apple_usc) {
       switch (format) {
       case VK_FORMAT_D16_UNORM:

@@ -167,6 +167,7 @@
    X(TESSBATCH, TUNE, "tessellate in batches of n")                                                                  \
    X(TESSDUMP, DEBUG, "a tessellation draw's heap and blob as files in DIR")                                         \
    X(TESSGSOWNMB, EXP, "MB of own buffers for tessellation + GS draws before the heap")                              \
+   X(DBIASINT, EXP, "D16 renders: ISP_CTL bit 20 (Rogue dbias_is_int) and the integer bias factor (being measured)") \
    X(ROBUST2, EXP, "offer robustBufferAccess2 / robustImageAccess2 (being measured)")                               \
    X(TESSHEAPMB, TUNE, "the tessellation heap size in MB")                                                           \
    X(TESSSKIP, DEBUG, "tessellation passes to skip (bit mask)")                                                      \
