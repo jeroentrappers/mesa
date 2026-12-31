@@ -2779,8 +2779,13 @@ static bool apple_robust_txf(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          }
       nir_def_init(&q->instr, &q->def, 1, 32);
       nir_builder_instr_insert(b, &q->instr);
-      /* bits 7..8: channels - 1; no info (0) reads as one channel: alpha 1 */
-      nir_def *has_alpha = nir_ieq_imm(b, nir_iand_imm(b, nir_ushr_imm(b, &q->def, 7), 3), 3);
+      /*
+       * bits 7..8: channels - 1. No info (0: every format has texel bytes) is a null descriptor, whose reads are all
+       * zero, alpha too (robustness2 null_descriptor: expectedOOB zzzz; push.template.r32ui.dontunroll
+       * ...null_descriptor.samples_1.1d.frag failed with alpha 1)
+       */
+      nir_def *has_alpha = nir_ior(b, nir_ieq_imm(b, nir_iand_imm(b, nir_ushr_imm(b, &q->def, 7), 3), 3),
+                                   nir_ieq_imm(b, &q->def, 0));
       const bool flt = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
       nir_def *one = flt ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
       nir_def *zero = nir_imm_int(b, 0);
@@ -2893,7 +2898,9 @@ static bool apple_fmtless_oob_alpha(nir_builder *b, nir_instr *instr, UNUSED voi
    nir_def *info = nir_image_deref_format(b, 32, ld->src[0].ssa, .image_dim = nir_intrinsic_image_dim(ld),
                                           .image_array = nir_intrinsic_image_array(ld), .format = PIPE_FORMAT_NONE,
                                           .access = nir_intrinsic_access(ld));
-   nir_def *has_alpha = nir_ieq_imm(b, nir_iand_imm(b, nir_ushr_imm(b, info, 7), 3), 3);
+   /* no info (0): a null descriptor, alpha 0 as well (its reads are all zero) */
+   nir_def *has_alpha = nir_ior(b, nir_ieq_imm(b, nir_iand_imm(b, nir_ushr_imm(b, info, 7), 3), 3),
+                                nir_ieq_imm(b, info, 0));
    nir_def *w = nir_bcsel(b, nif->condition.ssa, nir_channel(b, &phi->def, 3),
                           nir_bcsel(b, has_alpha, nir_imm_int(b, 0), nir_imm_int(b, kv[3])));
    nir_def *res = nir_vec4(b, nir_channel(b, &phi->def, 0), nir_channel(b, &phi->def, 1), nir_channel(b, &phi->def, 2), w);
