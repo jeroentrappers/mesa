@@ -464,8 +464,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       /* apple-g4p (2026-12-29, measuring): the shader's bounds checks against the exact range (pco_nir.c) */
-      .robustBufferAccess2 = g4p_opt(ROBUST2) != NULL,
-      .robustImageAccess2 = g4p_opt(ROBUST2) != NULL,
+      /* 2026-12-31: a random 1000 of the 84123 mustpass cases: 400 Pass / 0 Fail / 4 Timeout of 404 supported */
+      .robustBufferAccess2 = !g4p_opt(NOROBUST2),
+      .robustImageAccess2 = !g4p_opt(NOROBUST2),
       .nullDescriptor = true,
 
       /* Vulkan 1.2 / VK_KHR_uniform_buffer_standard_layout */
