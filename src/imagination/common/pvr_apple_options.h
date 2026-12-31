@@ -132,7 +132,7 @@
    X(UNROLLCAP, TUNE, "[[unroll]] hints kept up to this instruction cost x trip count (default 6144)")             \
    X(NOUNROLLCAP, OFF, "every [[unroll]] hint kept, whatever the loop's size")                                       \
    X(NOROBUST2ALPHA, OFF, "robustness2 out-of-bounds texelFetch gives zero alpha for views without alpha too")       \
-   X(MSARRSNO, EXP, "vertex / compute 2D multisample array fetches with the sample word after the address (probe)")  \
+   X(NOMSARRSNO, OFF, "vertex / compute 2D multisample array fetches without the sample word (every index one sample)") \
    X(NOROBUSTTXF, TOOL, "robustImageAccess: texelFetch not bounded in the shader (hang bisection)")              \
    X(NOROBUST2ZERO, OFF, "robustBufferAccess2 loads past the range read element 0 (as robustness 1)")             \
    X(NOFP64MUL2, OFF, "64-bit multiplies by +-2.0 through __fmul64 (as before 12-30)")                            \

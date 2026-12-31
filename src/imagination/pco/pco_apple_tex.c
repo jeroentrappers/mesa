@@ -450,10 +450,12 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
     * texture_functions.texture.*2darray*_vertex, isamplercube_vertex pass)
     */
    /*
-    * 2026-12-31 experiment (G4P_MSARRSNO=1): a 2D multisample array in the vertex form, its sample word after the
-    * address (pco's vector: u, v, layer, address lo / hi, lookup word)
+    * 2026-12-31: a 2D multisample array in the vertex form takes its sample word after the address (pco's vector: u,
+    * v, layer, address lo / hi, lookup word), with the sample bits as the other forms (measured: image_robustness
+    * r32i samples_4 2d_array .vert Fail -> Pass, twice each way; G4P_NOMSARRSNO=1: no sample word, every index read
+    * one sample)
     */
-   const bool msarr = vtx && tao && !vlod && pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && g4p_opt(MSARRSNO);
+   const bool msarr = vtx && tao && !vlod && pco_instr_get_mod(instr, PCO_OP_MOD_SNO) && !g4p_opt(NOMSARRSNO);
    if (vtx && tao && !vlod) {
       const unsigned sc = e->nscratch;
       if (sc + 4 + msarr > APPLE_MAX_REG + 1)
@@ -569,8 +571,8 @@ static bool enc_sample(struct apple_enc *e, pco_igrp *igrp, pco_instr *instr)
    /*
     * the sample index of a multisample fetch: the same two bits in the vertex form, 05ad (2026-12-26, measured: each of
     * the 4 samples read on its own; without them every index read one sample, KHR-GLES31 texture_storage_multisample
-    * verify_sample_masking_for_non_integer). The fragment form gave garbage in a vertex program. Not the vertex form
-    * with an address override (2D multisample arrays): its copied vector has no sample word [M].
+    * verify_sample_masking_for_non_integer). The fragment form gave garbage in a vertex program. The vertex form with
+    * an address override (2D multisample arrays): the sample word after the address (msarr, above).
     */
    const bool sno = pco_instr_get_mod(instr, PCO_OP_MOD_SNO) &&
                     (!vtx || !tao || msarr);
