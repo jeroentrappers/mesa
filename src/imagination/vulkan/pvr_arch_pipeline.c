@@ -300,16 +300,31 @@ pvr_pds_free_pds_info_map_entries(struct pvr_device *const device,
    }
 }
 
+/*
+ * Range-checked vertex fetches: VkPipelineRobustnessCreateInfo::vertexInputs, else the device's robustness.
+ * (pipeline_robustness.robustness2 vertex_attribute_fetch: the device has none, the pipeline asks for it; the
+ * unchecked fetch read past the buffer and hung the GPU when the next page was unmapped.)
+ */
+static bool pvr_robust_vertex_inputs(const struct pvr_device *device, const VkGraphicsPipelineCreateInfo *ci)
+{
+   const VkPipelineRobustnessCreateInfoEXT *rs =
+      ci ? vk_find_struct_const(ci->pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT) : NULL;
+   if (!rs || rs->vertexInputs == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT)
+      return pvr_robust_buffers(device);
+   return rs->vertexInputs != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+}
+
 static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
    struct pvr_device *const device,
    const VkAllocationCallbacks *const allocator,
    struct pvr_pds_vertex_primary_program_input *const input,
-   struct pvr_pds_attrib_program *const program_out)
+   struct pvr_pds_attrib_program *const program_out,
+   bool robust)
 {
    const size_t const_entries_size_in_bytes =
       pvr_pds_get_max_vertex_program_const_map_size_in_bytes(
          &device->pdevice->dev_info,
-         pvr_robust_buffers(device));
+         robust);
    struct pvr_pds_upload *const program = &program_out->program;
    struct pvr_pds_info *const info = &program_out->info;
    struct pvr_const_map_entry *new_entries;
@@ -336,7 +351,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
       input,
       NULL,
       info,
-      pvr_robust_buffers(device),
+      robust,
       &device->pdevice->dev_info);
 
    code_size_in_dwords = info->code_size_in_dwords;
@@ -357,7 +372,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
       input,
       staging_buffer,
       info,
-      pvr_robust_buffers(device),
+      robust,
       &device->pdevice->dev_info);
 
    assert(info->code_size_in_dwords <= code_size_in_dwords);
@@ -433,7 +448,8 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
    const struct pvr_pds_vertex_dma
       dma_descriptions[static const PVR_MAX_VERTEX_ATTRIB_DMAS],
    uint32_t dma_count,
-   pvr_pds_attrib_programs_array_ptr programs_out_ptr)
+   pvr_pds_attrib_programs_array_ptr programs_out_ptr,
+   bool robust)
 {
    struct pvr_pds_vertex_primary_program_input input = {
       .dma_list = dma_descriptions,
@@ -510,7 +526,8 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
          pvr_pds_vertex_attrib_program_create_and_upload(device,
                                                          allocator,
                                                          &input,
-                                                         &programs_out[i]);
+                                                         &programs_out[i],
+                                                         robust);
       if (result != VK_SUCCESS) {
          for (uint32_t j = 0; j < i; j++) {
             pvr_pds_vertex_attrib_program_destroy(device,
@@ -5475,7 +5492,8 @@ pvr_graphics_pipeline_upload(struct pvr_device *const device,
       &gfx_pipeline->vs_data,
       vtx_dma_descriptions,
       vtx_dma_count,
-      &vertex_state->pds_attrib_programs);
+      &vertex_state->pds_attrib_programs,
+      pvr_robust_vertex_inputs(device, pCreateInfo));
    if (result != VK_SUCCESS)
       goto err_free_frag_descriptor_program;
 

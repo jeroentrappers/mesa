@@ -6452,8 +6452,12 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
          /* If the stride is 0 then all attributes use the same single
           * element from the binding so the index can only be up to 0.
           */
-         if (bound_size < attribute_end || stride == 0) {
+         if (bound_size < attribute_end) {
             max_index = 0;
+         } else if (stride == 0) {
+            /* every index reads the one attribute, in range: past no index (index 0 is the robustness buffer's when
+             * it does not fit, ROBUST_VERTEX_ATTRIBUTE_ADDRESS) */
+            max_index = UINT32_MAX;
          } else {
             max_index = (uint32_t)(bound_size / stride) - 1;
 

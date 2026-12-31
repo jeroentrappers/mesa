@@ -1222,6 +1222,9 @@ void pvr_pds_generate_vertex_primary_program(
 
             pvr_debug("RobustVertexFetch DDMAD");
 
+            /* the 64-bit constant first: with max_index_const it fills the three dwords a DMA's row leaves */
+            const uint32_t robust_addr_const =
+               pvr_find_constant(const_usage, RESERVE_64BIT, "robust_addr_const");
             const uint32_t max_index_const =
                pvr_find_constant(const_usage, RESERVE_32BIT, "max_index_const");
 
@@ -1272,8 +1275,6 @@ void pvr_pds_generate_vertex_primary_program(
              * format) instead of element 0. Copy the attribute address, the predicated add below swaps in the
              * robustness buffer's.
              */
-            const uint32_t robust_addr_const =
-               pvr_find_constant(const_usage, RESERVE_64BIT, "robust_addr_const");
             struct pvr_const_map_entry_robust_vertex_attribute_address *robust_addr_entry =
                pvr_prepare_next_pds_const_map_entry(&entry_write_state, sizeof(*robust_addr_entry));
             *robust_addr_entry = (struct pvr_const_map_entry_robust_vertex_attribute_address){
