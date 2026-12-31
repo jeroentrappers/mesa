@@ -178,7 +178,7 @@ static const struct pvr_format pvr_format_table[] = {
    FORMAT_COMPRESSED(ETC2_RG11_UNORM, EAC_RG11_UNSIGNED),
    FORMAT_COMPRESSED(ETC2_RG11_SNORM, EAC_RG11_SIGNED),
    /*
-    * apple-g4p (2026-12-31, G4P_ASTC=1, being measured): ASTC LDR. The A8 does not use Rogue's compressed codes 0-13
+    * apple-g4p (2026-12-31; default 2027-01-01, G4P_NOASTC=1 off): ASTC LDR. The A8 does not use Rogue's compressed codes 0-13
     * (they read as U8 etc.): iOS's ASTC 4x4 texture state has texformat 115 (var/gpu-cap/gfx-20261122 B-tex-astc4x4,
     * tools/g4pisa/texstatecap.py); sweeps of all 128 codes on the A8 passed 8x8 at 124 only and 12x12 at 78 only.
     * The codes run by texels per block from 115 (4x4) to 127 (12x10); 12x12 (128 would not fit 7 bits) is 78.
@@ -339,7 +339,7 @@ static inline const struct pvr_format *get_format(VkFormat vk_format)
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
    if (format < ARRAY_SIZE(pvr_format_table) &&
        pvr_format_table[format].bind != 0 &&
-       (util_format_description(format)->layout != UTIL_FORMAT_LAYOUT_ASTC || g4p_opt(ASTC))) {
+       (util_format_description(format)->layout != UTIL_FORMAT_LAYOUT_ASTC || !g4p_opt(NOASTC))) {
       return &pvr_format_table[format];
    }
 
