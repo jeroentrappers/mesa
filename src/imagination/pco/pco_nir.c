@@ -2693,7 +2693,7 @@ static bool apple_cf_has_loop(struct exec_list *list)
    return false;
 }
 
-static bool apple_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *cb_data)
+static bool apple_robust_txf(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 {
    if ((tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms) || tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
        tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS || tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS || tex->is_sparse)
@@ -2719,7 +2719,43 @@ static bool apple_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *cb
    nir_src_rewrite(&tex->src[ci].src, nir_bcsel(b, in, coord, nir_imm_zero(b, coord->num_components, coord->bit_size)));
 
    b->cursor = nir_after_instr(&tex->instr);
-   nir_def *res = nir_bcsel(b, in, &tex->def, nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
+   nir_def *oob = nir_imm_zero(b, tex->def.num_components, tex->def.bit_size);
+   /*
+    * apple-g4p (2026-12-31): robustness2: (0, 0, 0, 1) for a view without alpha (the view's channel count from its
+    * formatless info, APPLE_TXSFMT; G4P_NOROBUST2ALPHA=1: zero as robustness 1)
+    */
+   const pco_data *pdata = cb_data;
+   if (pdata && pdata->common.robust_image_access2 && tex->def.num_components == 4 && tex->def.bit_size == 32 &&
+       !g4p_opt(NOROBUST2ALPHA)) {
+      unsigned nsrc = 0;
+      for (unsigned i = 0; i < tex->num_srcs; i++)
+         nsrc += tex->src[i].src_type == nir_tex_src_texture_deref ||
+                 tex->src[i].src_type == nir_tex_src_texture_offset ||
+                 tex->src[i].src_type == nir_tex_src_texture_handle;
+      nir_tex_instr *q = nir_tex_instr_create(b->shader, nsrc);
+      q->op = nir_texop_texture_samples;
+      q->sampler_dim = tex->sampler_dim;
+      q->is_array = tex->is_array;
+      q->dest_type = nir_type_int32;
+      q->texture_index = tex->texture_index;
+      q->sampler_index = tex->sampler_index;
+      q->backend_flags |= APPLE_TXSFMT;
+      for (unsigned i = 0, k = 0; i < tex->num_srcs; i++)
+         if (tex->src[i].src_type == nir_tex_src_texture_deref || tex->src[i].src_type == nir_tex_src_texture_offset ||
+             tex->src[i].src_type == nir_tex_src_texture_handle) {
+            q->src[k].src_type = tex->src[i].src_type;
+            q->src[k++].src = nir_src_for_ssa(tex->src[i].src.ssa);
+         }
+      nir_def_init(&q->instr, &q->def, 1, 32);
+      nir_builder_instr_insert(b, &q->instr);
+      /* bits 7..8: channels - 1; no info (0) reads as one channel: alpha 1 */
+      nir_def *has_alpha = nir_ieq_imm(b, nir_iand_imm(b, nir_ushr_imm(b, &q->def, 7), 3), 3);
+      const bool flt = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+      nir_def *one = flt ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+      nir_def *zero = nir_imm_int(b, 0);
+      oob = nir_vec4(b, zero, zero, zero, nir_bcsel(b, has_alpha, zero, one));
+   }
+   nir_def *res = nir_bcsel(b, in, &tex->def, oob);
    nir_def_rewrite_uses_after(&tex->def, res);
    return true;
 }
@@ -5164,7 +5200,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_shader_tex_pass, apple_dbg_tex_zero, nir_metadata_control_flow, &mask);
    }
    if (data->common.robust_image_access && !g4p_opt(NOROBUSTTXF))
-      NIR_PASS(_, nir, nir_shader_tex_pass, apple_robust_txf, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_shader_tex_pass, apple_robust_txf, nir_metadata_control_flow, data);
    /*
     * apple-g4p (2026-12-26): storage images checked without robustness too: their accesses are plain memory loads and
     * stores here, nothing drops a texel outside the level (a store past a mip level or layer landed in the next one:

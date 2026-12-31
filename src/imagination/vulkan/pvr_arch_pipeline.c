@@ -4118,6 +4118,7 @@ static void pvr_early_init_shader_data(pco_data *data,
    data->common.robust_buffer_access2 = device->vk.enabled_features.robustBufferAccess2;
    data->common.robust_image_access =
       device->vk.enabled_features.robustImageAccess || device->vk.enabled_features.robustImageAccess2;
+   data->common.robust_image_access2 = device->vk.enabled_features.robustImageAccess2;
    /*
     * apple-g4p (2026-12-21): VK_EXT_pipeline_robustness. Zink asks for none in GL contexts that are not robust; the
     * bounds checks cost the glperf compute kernel 5 registers and ~40 instructions per store. The pipeline's
@@ -4159,8 +4160,10 @@ static void pvr_early_init_shader_data(pco_data *data,
                           ? device->vk.enabled_features.robustBufferAccess2
                           : b[i] == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
          data->common.robust_buffer_access2 = robust2;
-         if (rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT)
+         if (rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT) {
             data->common.robust_image_access = rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+            data->common.robust_image_access2 = rs->images == VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT;
+         }
       }
    }
 

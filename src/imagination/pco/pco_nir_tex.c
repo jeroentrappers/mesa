@@ -67,6 +67,10 @@ static bool lower_tex_query_basic(nir_builder *b,
       break;
 
    case nir_texop_texture_samples:
+      if (apple && (tex->backend_flags & APPLE_TXSFMT)) {
+         new_def = nir_ushr_imm(b, nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO), PVR_APPLE_FMTLESS_SHIFT);
+         break;
+      }
       data->common.uses.usclib = true;
       new_def = usclib_tex_state_samples(b, tex_state);
       break;
