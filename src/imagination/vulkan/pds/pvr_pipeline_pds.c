@@ -476,6 +476,7 @@ void pvr_pds_generate_vertex_primary_program(
 
    uint32_t max_index_temp = PVR_INVALID_TEMP;
    uint32_t current_index_temp = PVR_INVALID_TEMP;
+   uint32_t attrib_addr_temp = PVR_INVALID_TEMP;
 
    uint32_t index_id_temp = PVR_INVALID_TEMP;
    uint32_t base_instance_ID_temp = PVR_INVALID_TEMP;
@@ -694,6 +695,9 @@ void pvr_pds_generate_vertex_primary_program(
             pvr_get_temps(&temp_usage, RESERVE_64BIT, "uMaxIndex");
          current_index_temp =
             pvr_get_temps(&temp_usage, RESERVE_64BIT, "uCurrentIndex");
+         /* the DMA source: the attribute's address, or the robustness buffer's past the last index */
+         attrib_addr_temp =
+            pvr_get_temps(&temp_usage, RESERVE_64BIT, "uAttribAddr");
 
          PVR_PDS_MODE_TOGGLE(code,
                              instruction,
@@ -1263,6 +1267,30 @@ void pvr_pds_generate_vertex_primary_program(
                                                                 */
                                    ));
 
+            /*
+             * robustness2: an index past the last whole attribute reads the robustness buffer (zero, alpha 1 by the
+             * format) instead of element 0. Copy the attribute address, the predicated add below swaps in the
+             * robustness buffer's.
+             */
+            const uint32_t robust_addr_const =
+               pvr_find_constant(const_usage, RESERVE_64BIT, "robust_addr_const");
+            struct pvr_const_map_entry_robust_vertex_attribute_address *robust_addr_entry =
+               pvr_prepare_next_pds_const_map_entry(&entry_write_state, sizeof(*robust_addr_entry));
+            *robust_addr_entry = (struct pvr_const_map_entry_robust_vertex_attribute_address){
+               .type = PVR_PDS_CONST_MAP_ENTRY_TYPE_ROBUSTNESS_BUFFER_ADDRESS,
+               .const_offset = robust_addr_const,
+               .robustness_buffer_offset = vertex_dma->robustness_buffer_offset,
+            };
+            PVR_PDS_MODE_TOGGLE(code,
+                                instruction,
+                                pvr_pds_inst_encode_add64(0, /* cc */
+                                                          0, /* ALUM */
+                                                          0, /* SNA */
+                                                          R64_C((const_base + 4) >> 1), /* SRC0 */
+                                                          R64_T(zero_temp >> 1), /* SRC1 */
+                                                          R64TP_T(attrib_addr_temp >> 1) /* DST */
+                                                          ));
+
             PVR_PDS_MODE_TOGGLE(
                code,
                instruction,
@@ -1291,12 +1319,22 @@ void pvr_pds_generate_vertex_primary_program(
 
             PVR_PDS_MODE_TOGGLE(code,
                                 instruction,
+                                pvr_pds_inst_encode_add64(1, /* cc */
+                                                          0, /* ALUM */
+                                                          0, /* SNA */
+                                                          R64_C(robust_addr_const >> 1), /* SRC0 */
+                                                          R64_T(zero_temp >> 1), /* SRC1 */
+                                                          R64TP_T(attrib_addr_temp >> 1) /* DST */
+                                                          ));
+
+            PVR_PDS_MODE_TOGGLE(code,
+                                instruction,
                                 pvr_pds_inst_encode_ddmad(
                                    0, /* cc  */
                                    0, /* END */
                                    R32_C(const_base + 3), /* SRC0 (REGS32) */
                                    current_index_temp, /* SRC1 (REGS32T) */
-                                   R64_C((const_base + 4) >> 1), /* SRC2
+                                   R64_T(attrib_addr_temp >> 1), /* SRC2
                                                                   * (REGS64)
                                                                   */
                                    (const_base + 6) >> 1 /* SRC3 (REGS64C) */

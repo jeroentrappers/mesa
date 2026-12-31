@@ -1069,6 +1069,8 @@ struct pvr_pds_vertex_primary_program_input {
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_COND_RENDER (15)
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTRIBUTE_STRIDE (16)
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_DRAW_INDEX (17)
+/* the robustness buffer's address + robustness_buffer_offset (struct pvr_const_map_entry_robust_vertex_attribute_address) */
+#define PVR_PDS_CONST_MAP_ENTRY_TYPE_ROBUSTNESS_BUFFER_ADDRESS (18)
 
 /* We pack all the following structs tightly into a buffer using += sizeof(x)
  * offsets, this can lead to data that is not native aligned. Supplying the

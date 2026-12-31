@@ -270,7 +270,7 @@ static inline size_t pvr_pds_get_max_vertex_program_const_map_size_in_bytes(
    const size_t attribute_size =
       (!robust_buffer_access)
          ? sizeof(struct pvr_const_map_entry_vertex_attribute_address)
-         : sizeof(struct pvr_const_map_entry_robust_vertex_attribute_address) +
+         : 2 * sizeof(struct pvr_const_map_entry_robust_vertex_attribute_address) +
               sizeof(struct pvr_const_map_entry_vertex_attribute_max_index);
 
    /* If has_pds_ddmadt the DDMAD control word is now a DDMADT control word

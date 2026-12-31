@@ -3820,10 +3820,12 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(pvr_buffer, buffer, pBuffers[i]);
       const uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
 
+      /* nullDescriptor (robustness2): a VK_NULL_HANDLE binding reads as zeros, size 0 sends its attributes to the
+       * robustness buffer */
       vb[firstBinding + i] = (struct pvr_vertex_binding){
          .buffer = buffer,
-         .offset = pOffsets[i],
-         .size = vk_buffer_range(&buffer->vk, pOffsets[i], size),
+         .offset = buffer ? pOffsets[i] : 0,
+         .size = buffer ? vk_buffer_range(&buffer->vk, pOffsets[i], size) : 0,
       };
    }
 
@@ -6306,9 +6308,10 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
           *    multiply the vertex/instance idx with the binding's stride and
           *    add that to the address provided here.
           */
+         /* a null binding: the robustness buffer (zeros) */
          const pvr_dev_addr_t addr =
-            PVR_DEV_ADDR_OFFSET(binding->buffer->dev_addr,
-                                binding->offset + attribute->offset);
+            binding->buffer ? PVR_DEV_ADDR_OFFSET(binding->buffer->dev_addr, binding->offset + attribute->offset)
+                            : cmd_buffer->device->robustness_buffer->vma->dev_addr;
 
          PVR_WRITE(qword_buffer,
                    addr.addr,
@@ -6328,7 +6331,7 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
             &state->vertex_bindings[attribute->binding_index];
          pvr_dev_addr_t addr;
 
-         if (binding->size <
+         if (!binding->buffer || binding->size <
              (attribute->offset + attribute->attrib_size_in_bytes)) {
             /* Replace with load from robustness buffer when no attribute is in
              * range
@@ -6350,6 +6353,17 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
          break;
       }
 
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_ROBUSTNESS_BUFFER_ADDRESS: {
+         const struct pvr_const_map_entry_robust_vertex_attribute_address *const attribute =
+            (struct pvr_const_map_entry_robust_vertex_attribute_address *)entries;
+         const pvr_dev_addr_t addr = PVR_DEV_ADDR_OFFSET(cmd_buffer->device->robustness_buffer->vma->dev_addr,
+                                                         attribute->robustness_buffer_offset);
+
+         PVR_WRITE(qword_buffer, addr.addr, attribute->const_offset, pds_info->data_size_in_dwords);
+         entries += sizeof(*attribute);
+         break;
+      }
+
       case PVR_PDS_CONST_MAP_ENTRY_TYPE_VERTEX_ATTR_DDMADT_OOB_BUFFER_SIZE: {
          const struct pvr_pds_const_map_entry_vertex_attr_ddmadt_oob_buffer_size
             *ddmadt_src3 =
@@ -6363,7 +6377,7 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
          uint32_t stride =
             dynamic_state->vi_binding_strides[ddmadt_src3->binding_index];
          uint32_t valid_buffer_size =
-            binding->buffer->vk.size - binding->offset - ddmadt_src3->offset;
+            binding->buffer ? binding->buffer->vk.size - binding->offset - ddmadt_src3->offset : 0;
          uint32_t attrib_size = ddmadt_src3->attrib_size_in_bytes;
          uint32_t dma_size = ddmadt_src3->size_in_dwords * 4;
          uint64_t control_qword;
@@ -6426,7 +6440,7 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
             (struct pvr_const_map_entry_vertex_attribute_max_index *)entries;
          const struct pvr_vertex_binding *const binding =
             &state->vertex_bindings[attribute->binding_index];
-         const uint64_t bound_size = binding->buffer->vk.size - binding->offset;
+         const uint64_t bound_size = binding->buffer ? binding->buffer->vk.size - binding->offset : 0;
          const uint32_t attribute_end =
             attribute->offset + attribute->attrib_size_in_bytes;
          const struct vk_dynamic_graphics_state *dynamic_state =
