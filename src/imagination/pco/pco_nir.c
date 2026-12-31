@@ -2716,6 +2716,37 @@ static bool apple_robust_txf(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_def *ok = nir_ult(b, nir_i2i32(b, nir_channel(b, coord, i)), n);
       in = in ? nir_iand(b, in, ok) : ok;
    }
+   /*
+    * apple-g4p (2026-12-31): the level too: a level past the image's (or negative: unsigned) is out of bounds
+    * (robustness2 sampled_image texelFetch(t, 0, c), c = -10..10, expects the out-of-bounds value; the A8 clamps the
+    * level and returned texels). Fetched at level 0 then. G4P_NOROBUSTLOD=1: the level unchecked.
+    */
+   if (lod && tex->op == nir_texop_txf && !g4p_opt(NOROBUSTLOD)) {
+      unsigned nsrc = 0;
+      for (unsigned i = 0; i < tex->num_srcs; i++)
+         nsrc += tex->src[i].src_type == nir_tex_src_texture_deref ||
+                 tex->src[i].src_type == nir_tex_src_texture_offset ||
+                 tex->src[i].src_type == nir_tex_src_texture_handle;
+      nir_tex_instr *q = nir_tex_instr_create(b->shader, nsrc);
+      q->op = nir_texop_query_levels;
+      q->sampler_dim = tex->sampler_dim;
+      q->is_array = tex->is_array;
+      q->dest_type = nir_type_int32;
+      q->texture_index = tex->texture_index;
+      q->sampler_index = tex->sampler_index;
+      for (unsigned i = 0, k = 0; i < tex->num_srcs; i++)
+         if (tex->src[i].src_type == nir_tex_src_texture_deref || tex->src[i].src_type == nir_tex_src_texture_offset ||
+             tex->src[i].src_type == nir_tex_src_texture_handle) {
+            q->src[k].src_type = tex->src[i].src_type;
+            q->src[k++].src = nir_src_for_ssa(tex->src[i].src.ssa);
+         }
+      nir_def_init(&q->instr, &q->def, 1, 32);
+      nir_builder_instr_insert(b, &q->instr);
+      nir_def *lod_ok = nir_ult(b, lod, &q->def);
+      in = in ? nir_iand(b, in, lod_ok) : lod_ok;
+      nir_def *lsrc = tex->src[li].src.ssa;
+      nir_src_rewrite(&tex->src[li].src, nir_bcsel(b, lod_ok, lsrc, nir_imm_zero(b, 1, lsrc->bit_size)));
+   }
    nir_src_rewrite(&tex->src[ci].src, nir_bcsel(b, in, coord, nir_imm_zero(b, coord->num_components, coord->bit_size)));
 
    b->cursor = nir_after_instr(&tex->instr);
