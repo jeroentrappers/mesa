@@ -6975,7 +6975,7 @@ static VkResult pvr_setup_descriptor_mappings(
             struct pvr_cmd_buffer_state *const cb_state = &cmd_buffer->state;
             const bool poly_spill = stage == PVR_STAGE_ALLOCATION_COMPUTE && cb_state->apple_poly_dispatch;
             /*
-             * apple-g4p (2026-12-31, G4P_FSMEMHOMES): a fragment program with homes in memory has a frame of
+             * apple-g4p (2026-12-31, fragment memory homes): a fragment program with homes in memory has a frame of
              * apple_spill_group_bytes per pixel (pco_apple.c), at base + y row + x frame: rows of the render's width
              * + 2 (a helper lane of a quad past an odd edge), height + 2 of them; word 2 is the row over 16 (the
              * prologue scales the pixel position's 16 x)

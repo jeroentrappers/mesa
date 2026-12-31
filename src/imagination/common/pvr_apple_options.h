@@ -99,7 +99,7 @@
    X(NOATOMIC, OFF, "no compute atomics (refused)")                                                                  \
    X(NOBORROW, OFF, "no register borrowing")                                                                         \
    X(NOHOMEREUSE, OFF, "no home register reuse by lifetime")                                                         \
-   X(FSMEMHOMES, EXP, "fragment programs past the home registers keep homes in memory, keyed on the pixel")          \
+   X(NOFSMEMHOMES, OFF, "fragment programs past the home registers are refused (no homes in memory per pixel)")      \
    X(NOMEMHOMES, OFF, "no memory homes: compute programs past the home registers are refused")                       \
    X(REGDBG, DEBUG, "register layout of each program")                                                               \
    X(RELOADDBG, DEBUG, "reload register use logged")                                                                 \

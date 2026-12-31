@@ -924,7 +924,7 @@ struct pvr_cmd_buffer_state {
    bool apple_poly_dispatch;
    uint64_t apple_poly_spill, apple_poly_spill_B;
    /*
-    * apple-g4p (2026-12-31): the frames of fragment programs with homes in memory (G4P_FSMEMHOMES): @apple_fs_spill_B
+    * apple-g4p (2026-12-31): the frames of fragment programs with homes in memory (pco_apple_fs_mem_homes; G4P_NOFSMEMHOMES): @apple_fs_spill_B
     * bytes at @apple_fs_spill, reused by later draws of the command buffer that need no more (fragments of one pixel
     * never overlap)
     */

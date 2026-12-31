@@ -2058,7 +2058,7 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
       EMIT(&e, 0x8104, (uint16_t)(2 * e.cov_reg), A8_WAIT(0));
    if (e.fs && e.mem_slots && !e.failed) {
       /*
-       * 2026-12-31 (G4P_FSMEMHOMES): the fragment's frame: base + (16 y) row / 16 + (16 x) frame / 16, the pixel
+       * 2026-12-31 (fragment memory homes): the fragment's frame: base + (16 y) row / 16 + (16 x) frame / 16, the pixel
        * position's raw words (16 x + the sample's offset, masked) scaled by the strides over 16 (the frame is a
        * multiple of 16 bytes; the row's, spill info word 2, is set per render: pvr_arch_cmd_buffer.c). r0..r2 are
        * free here (the position read writes r0 / r1).

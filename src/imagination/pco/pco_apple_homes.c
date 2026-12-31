@@ -13,7 +13,7 @@ static unsigned ref_home(pco_ref ref);
 /* 2026-12-31: fragment memory homes (pco_internal.h) */
 bool pco_apple_fs_mem_homes(const pco_shader *shader)
 {
-   return shader->stage == MESA_SHADER_FRAGMENT && g4p_opt(FSMEMHOMES) && !shader->data.fs.uses.sample_shading;
+   return shader->stage == MESA_SHADER_FRAGMENT && !g4p_opt(NOFSMEMHOMES) && !shader->data.fs.uses.sample_shading;
 }
 
 void apple_enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
