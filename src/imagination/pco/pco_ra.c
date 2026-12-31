@@ -1089,6 +1089,17 @@ static unsigned apple_home_ranges(pco_func *func, unsigned *first, unsigned *las
  * apple-g4p (2026-12-08): the most homes live at once (per instruction: never more than the encoder's count per
  * group). Further spills only add homes, so it never falls from one round to the next.
  */
+/*
+ * apple-g4p (2026-12-31): the most homes a vertex / fragment program may have live at once: the registers above r31,
+ * and for a fragment program with memory homes 256 words more (a 1 KiB frame a pixel: 64 MiB at 256 x 256, the
+ * buffer's cap); past it the allocation stops as before (float_controls2 fp64 fragment programs spilled 1900 values
+ * over minutes without it)
+ */
+static unsigned apple_gfx_homes_cap(const pco_shader *shader)
+{
+   return PCO_APPLE_MAX_HOMES + (pco_apple_fs_mem_homes(shader) ? 256u : 0u);
+}
+
 static unsigned apple_live_homes_peak(pco_func *func)
 {
    unsigned *first = malloc(sizeof(unsigned) * PCO_APPLE_HOME_INDICES * 2);
@@ -1209,12 +1220,12 @@ static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_grap
     * it), and after G4P_VREGSPILLGFXMAX rounds (default 160): robustness2 ...unroll...sampled_image...2d_array.frag
     * spent more than 15 minutes in vreg rounds (one allocation each) before this.
     */
-   if (func->parent_shader->stage != MESA_SHADER_COMPUTE && !pco_apple_fs_mem_homes(func->parent_shader)) {
+   if (func->parent_shader->stage != MESA_SHADER_COMPUTE) {
       const char *mx = g4p_opt(VREGSPILLGFXMAX);
       if (ctx->spill_rounds >= (mx ? (unsigned)atoi(mx) : 160u))
          return false;
-      if (ctx->spilled_temps > PCO_APPLE_MAX_HOMES &&
-          apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES)
+      const unsigned cap = apple_gfx_homes_cap(func->parent_shader);
+      if (ctx->spilled_temps > cap && apple_live_homes_peak(func) > cap)
          return false;
    }
    unsigned *vuses = rzalloc_array_size(NULL, sizeof(*vuses), num_vregs);
@@ -2610,10 +2621,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        */
       const bool apple_live_full = apple_homes(func, ctx) &&
                                    func->parent_shader->stage != MESA_SHADER_COMPUTE &&
-                                   !pco_apple_fs_mem_homes(func->parent_shader) &&
-                                   ctx->spilled_temps > PCO_APPLE_MAX_HOMES &&
+                                   ctx->spilled_temps > apple_gfx_homes_cap(func->parent_shader) &&
                                    !(pco_apple_vec_first && ctx->spill_rounds < 300) &&
-                                   apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES;
+                                   apple_live_homes_peak(func) > apple_gfx_homes_cap(func->parent_shader);
       /*
        * 2026-12-23: a bank-1 compute program with more homes live at once than bank 3 holds is refused by the encoder
        * (b3homes) after the whole allocation, then compiled again for bank 3: stop here, further spills only add
