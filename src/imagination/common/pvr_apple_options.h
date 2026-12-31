@@ -128,7 +128,7 @@
    X(NOFMTLESSALPHA, OFF, "formatless image loads out of bounds give (0, 0, 0, 1) whatever the view (as before 12-30)") \
    X(DBGTEXZERO, TOOL, "mask: compute texture ops give zero (1 tex, 2 txl, 4 txd, 8 txf, 16 other; hang bisection)")  \
    X(NOLOOPLONGJOB, OFF, "compute programs with a loop keep the size-based job deadline (not the longest)")          \
-   X(CSMSVTX, EXP, "compute multisample fetches in the vertex form (05ad) instead of the fragment form (018d)")      \
+   X(NOCSMSVTX, OFF, "compute multisample fetches in the fragment form (018d), not the vertex form (05ad)")          \
    X(UNROLLCAP, TUNE, "[[unroll]] hints kept up to this instruction cost x trip count (default 6144)")             \
    X(NOUNROLLCAP, OFF, "every [[unroll]] hint kept, whatever the loop's size")                                       \
    X(NOROBUSTTXF, TOOL, "robustImageAccess: texelFetch not bounded in the shader (hang bisection)")              \
