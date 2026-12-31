@@ -2804,9 +2804,18 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_atomic:
-   case nir_intrinsic_image_deref_atomic_swap:
-      return (common->robust_image_access || common->apple_image_oob) && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS &&
+   case nir_intrinsic_image_deref_atomic_swap: {
+      /*
+       * Writes always: the A8's image stores are plain memory stores with no bounds check, so one past the image
+       * lands in the next allocation, a control stream among them (pipeline_robustness.robustness2 *.vert draw 1000
+       * points into an 8x8 image with image robustness disabled: TA / compute hangs). G4P_NOSTOREGUARD=1: robustness
+       * only.
+       */
+      const bool write = intr->intrinsic != nir_intrinsic_image_deref_load && common->apple_image_store_guard;
+      return (common->robust_image_access || common->apple_image_oob || write) &&
+             nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS &&
              nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS_MS;
+   }
 
    default:
       if (!common->robust_buffer_access)
@@ -5245,6 +5254,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * zero). For Zink only (pvr_arch_pipeline.c): undefined for Vulkan without robustImageAccess.
     */
    data->common.apple_image_oob &= ctx->apple_usc && !nir->info.internal;
+   data->common.apple_image_store_guard = ctx->apple_usc && !nir->info.internal && !g4p_opt(NOSTOREGUARD);
    /*
     * apple-g4p (2026-12-26): the null guards of images before the bounds checks, so outside them: the checks give
     * (0, 0, 0, 1) for a load past an image of unknown format, a null descriptor (size 0, so always past it) must read
@@ -5258,7 +5268,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    /* before nir_lower_robust_access, which then moves the offset of an access out of range to 0 (always safe) */
    if (data->common.robust_buffer_access && data->common.robust_buffer_access2 && !g4p_opt(NOROBUST2ZERO))
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_robust2_zero_loads, nir_metadata_control_flow, &data->common);
-   if (data->common.robust_buffer_access || data->common.robust_image_access || data->common.apple_image_oob) {
+   if (data->common.robust_buffer_access || data->common.robust_image_access || data->common.apple_image_oob ||
+       data->common.apple_image_store_guard) {
       NIR_PASS(_,
                nir,
                nir_lower_robust_access,
