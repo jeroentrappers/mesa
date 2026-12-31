@@ -3412,6 +3412,13 @@ static inline unsigned pco_nir_blend_load_to_mask(nir_intrinsic_op op)
 /* apple-g4p (2026-12-31): the same bit on a texture_samples query: the view's formatless info instead (meta PCK_INFO
  * >> PVR_APPLE_FMTLESS_SHIFT, common/pvr_apple_texel.h): the alpha of a robustness2 out-of-bounds texelFetch */
 #define APPLE_TXSFMT APPLE_TXSALPHA
+
+/*
+ * apple-g4p (2026-12-31): a fragment program whose homes do not fit the registers keeps the rest in memory, one
+ * frame per pixel (fragments of one pixel never overlap on the A8: tools/gl/g4pvsat VA_FS=race), G4P_FSMEMHOMES=1.
+ * Not with sample shading (the samples of a pixel would share the frame).
+ */
+bool pco_apple_fs_mem_homes(const pco_shader *shader);
 /* apple-g4p (2026-12-26): a cube / 3D sample of a compute program for a linear image: by face / slice, not native */
 #define APPLE_FACEPATH (1u << 24)
 

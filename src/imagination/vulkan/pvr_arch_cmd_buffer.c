@@ -6974,9 +6974,33 @@ static VkResult pvr_setup_descriptor_mappings(
             }
             struct pvr_cmd_buffer_state *const cb_state = &cmd_buffer->state;
             const bool poly_spill = stage == PVR_STAGE_ALLOCATION_COMPUTE && cb_state->apple_poly_dispatch;
+            /*
+             * apple-g4p (2026-12-31, G4P_FSMEMHOMES): a fragment program with homes in memory has a frame of
+             * apple_spill_group_bytes per pixel (pco_apple.c), at base + y row + x frame: rows of the render's width
+             * + 2 (a helper lane of a quad past an odd edge), height + 2 of them; word 2 is the row over 16 (the
+             * prologue scales the pixel position's 16 x)
+             */
+            const bool fs_spill = stage == PVR_STAGE_ALLOCATION_FRAGMENT && data->common.apple_spill_group_bytes;
+            if (fs_spill) {
+               const struct pvr_render_state *rstate = cb_state->render_pass_info.rstate;
+               const uint32_t w = rstate ? rstate->width : 4096, h = rstate ? rstate->height : 4096;
+               const uint64_t row = (uint64_t)(w + 2) * data->common.apple_spill_group_bytes;
+               total_spill_mem_size = row * (h + 2);
+               spill_block_size = row / 16;
+               if (total_spill_mem_size > PVR_APPLE_SPILL_MAX_BYTES) {
+                  mesa_loge("apple-g4p: fragment spill buffer %ux%u x %u bytes is over the %u MiB cap", w, h,
+                            data->common.apple_spill_group_bytes, PVR_APPLE_SPILL_MAX_BYTES >> 20);
+                  return vk_error(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               }
+               if (g4p_opt(WSIDBG))
+                  mesa_loge("apple-g4p: fragment spill buffer %ux%u x %u bytes", w, h,
+                            data->common.apple_spill_group_bytes);
+            }
             uint64_t spill_addr;
             if (poly_spill && cb_state->apple_poly_spill_B >= total_spill_mem_size) {
                spill_addr = cb_state->apple_poly_spill;
+            } else if (fs_spill && cb_state->apple_fs_spill_B >= total_spill_mem_size) {
+               spill_addr = cb_state->apple_fs_spill;
             } else {
                struct pvr_suballoc_bo *spill_buffer_bo;
                result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
@@ -6991,6 +7015,10 @@ static VkResult pvr_setup_descriptor_mappings(
                if (poly_spill) {
                   cb_state->apple_poly_spill = spill_addr;
                   cb_state->apple_poly_spill_B = total_spill_mem_size;
+               }
+               if (fs_spill) {
+                  cb_state->apple_fs_spill = spill_addr;
+                  cb_state->apple_fs_spill_B = total_spill_mem_size;
                }
             }
 

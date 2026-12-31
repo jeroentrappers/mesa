@@ -923,6 +923,12 @@ struct pvr_cmd_buffer_state {
     */
    bool apple_poly_dispatch;
    uint64_t apple_poly_spill, apple_poly_spill_B;
+   /*
+    * apple-g4p (2026-12-31): the frames of fragment programs with homes in memory (G4P_FSMEMHOMES): @apple_fs_spill_B
+    * bytes at @apple_fs_spill, reused by later draws of the command buffer that need no more (fragments of one pixel
+    * never overlap)
+    */
+   uint64_t apple_fs_spill, apple_fs_spill_B;
    uint64_t apple_tess_chunk_vb;
    uint64_t apple_tessgs_own_B; /* bytes of the tessellation + GS draws' own buffers (PVR_APPLE_TESSGS_OWN_MAX) */
    /*

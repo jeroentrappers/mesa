@@ -1209,7 +1209,7 @@ static bool apple_try_spill_vreg(pco_func *func, pco_ra_ctx *ctx, struct ra_grap
     * it), and after G4P_VREGSPILLGFXMAX rounds (default 160): robustness2 ...unroll...sampled_image...2d_array.frag
     * spent more than 15 minutes in vreg rounds (one allocation each) before this.
     */
-   if (func->parent_shader->stage != MESA_SHADER_COMPUTE) {
+   if (func->parent_shader->stage != MESA_SHADER_COMPUTE && !pco_apple_fs_mem_homes(func->parent_shader)) {
       const char *mx = g4p_opt(VREGSPILLGFXMAX);
       if (ctx->spill_rounds >= (mx ? (unsigned)atoi(mx) : 160u))
          return false;
@@ -2610,6 +2610,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        */
       const bool apple_live_full = apple_homes(func, ctx) &&
                                    func->parent_shader->stage != MESA_SHADER_COMPUTE &&
+                                   !pco_apple_fs_mem_homes(func->parent_shader) &&
                                    ctx->spilled_temps > PCO_APPLE_MAX_HOMES &&
                                    !(pco_apple_vec_first && ctx->spill_rounds < 300) &&
                                    apple_live_homes_peak(func) > PCO_APPLE_MAX_HOMES;

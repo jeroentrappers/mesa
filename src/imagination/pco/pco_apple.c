@@ -405,7 +405,7 @@ static bool enc_move_group(struct apple_enc *e,
       }
    }
    /* 2026-12-01: a spill to / reload from a home in memory */
-   if (e->cs && e->mem_slots) {
+   if ((e->cs || e->fs) && e->mem_slots) {
       const pco_ref msr = apple_group_src(igrp, instr->src[0]),
                     mdr = igrp->dests.w[0];
       const unsigned ms = apple_mem_home(e, msr), md = apple_mem_home(e, mdr);
@@ -1874,7 +1874,7 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
     * against the all-register encoding).
     */
    bool mem_homes = false;
-   const bool mem_ok = e.cs && !g4p_opt(NOMEMHOMES) && !g4p_opt(NOHOMEREUSE);
+   const bool mem_ok = (e.cs || pco_apple_fs_mem_homes(shader)) && !g4p_opt(NOMEMHOMES) && !g4p_opt(NOHOMEREUSE);
    if (shader->data.common.spilled_temps && !g4p_opt(NOHOMEREUSE)) {
       if (mem_ok && (force_mem || g4p_opt(MEMHOMECAP)))
          mem_homes = true;
@@ -1975,13 +1975,17 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
             si->count);
          e.failed = true;
       } else if (e.mem_slots) {
+         /* a fragment frame: a multiple of 16 bytes, the prologue's pixel position is 16 x (+ the sample's offset) */
+         if (shader->stage == MESA_SHADER_FRAGMENT)
+            e.mem_slots = ALIGN_POT(e.mem_slots, 4);
          e.mem_base = 32 + e.home_skip + e.nhomes;
          e.nhomes += 2;
          e.max_temp = MAX2(e.max_temp, e.mem_base + 2);
          if (g4p_opt(WSIDBG) || g4p_opt(REGDBG))
             mesa_loge(
-               "pco/apple: compute: %u home registers from r%u, %u words in memory per invocation (address in r%u, "
+               "pco/apple: stage %d: %u home registers from r%u, %u words in memory per invocation (address in r%u, "
                "ceiling r%u)",
+               shader->stage,
                e.nhomes - 2,
                32 + e.home_skip,
                e.mem_slots,
@@ -2052,6 +2056,30 @@ static bool encode_ir_apple(pco_ctx *ctx, pco_shader *shader, bool b1, bool forc
    if (e.cov_reg)
       /* the coverage (G4P_FSSTGUARD=5), wait */
       EMIT(&e, 0x8104, (uint16_t)(2 * e.cov_reg), A8_WAIT(0));
+   if (e.fs && e.mem_slots && !e.failed) {
+      /*
+       * 2026-12-31 (G4P_FSMEMHOMES): the fragment's frame: base + (16 y) row / 16 + (16 x) frame / 16, the pixel
+       * position's raw words (16 x + the sample's offset, masked) scaled by the strides over 16 (the frame is a
+       * multiple of 16 bytes; the row's, spill info word 2, is set per render: pvr_arch_cmd_buffer.c). r0..r2 are
+       * free here (the position read writes r0 / r1).
+       */
+      const unsigned si = shader->data.common.spill_info.start;
+      EMIT(&e, 0x211c, 0x6800, A8_WAIT(0));
+      apple_enc_mov_imm(&e, apple_reg_word(&e, 2), ~15u);
+      apple_enc_alu2(&e, apple_reg_word(&e, 0), 0, 2, ALU_AND);
+      apple_enc_alu2(&e, apple_reg_word(&e, 1), 1, 2, ALU_AND);
+      apple_enc_mov_imm(&e, apple_reg_word(&e, 2), e.mem_slots / 4);
+      apple_enc_alu2(&e, apple_reg_word(&e, 0), 0, 2, ALU_IMUL);
+      apple_enc_shared_move(&e, apple_reg_word(&e, 2), si + 2);
+      apple_enc_alu2(&e, apple_reg_word(&e, 1), 1, 2, ALU_IMUL);
+      apple_enc_alu2(&e, apple_reg_word(&e, 0), 0, 1, ALU_IADD);
+      apple_enc_shared_move(&e, apple_reg_word(&e, 1), si);
+      apple_enc_alu2(&e, apple_reg_word(&e, 0), 0, 1, ALU_IADD);
+      apple_enc_shared_move(&e, apple_reg_word(&e, 1), si + 1);
+      apple_enc_alu2(&e, apple_reg_word(&e, e.mem_base), 0, 0, ALU_OR);
+      apple_enc_alu2(&e, apple_reg_word(&e, e.mem_base + 1), 1, 1, ALU_OR);
+      shader->data.common.apple_spill_group_bytes = 4 * e.mem_slots;
+   }
    /*
     * 2026-12-18: the tile load (`211c 2900 0200`, the pixel position's `211c 6800` form) writes r0 too: issued at the
     * first output read, it overwrote a live r0 with the first target's tile value (GLES3 draw_buffers_indexed
@@ -2222,9 +2250,9 @@ stand_in:
     * register ceiling (borrowed or scratch registers past the reserve) is
     * refused rather than run (the robustness2 hang)
     */
-   if (e.cs && e.mem_slots && e.mem_regmax && e.max_temp > e.mem_regmax) {
+   if ((e.cs || e.fs) && e.mem_slots && e.mem_regmax && e.max_temp > e.mem_regmax) {
       mesa_loge(
-         "pco/apple: compute with memory homes uses %u registers, over the ceiling of %u",
+         "pco/apple: a program with memory homes uses %u registers, over the ceiling of %u",
          e.max_temp,
          e.mem_regmax);
       e.failed = true;

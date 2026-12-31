@@ -10,6 +10,12 @@
 
 static unsigned ref_home(pco_ref ref);
 
+/* 2026-12-31: fragment memory homes (pco_internal.h) */
+bool pco_apple_fs_mem_homes(const pco_shader *shader)
+{
+   return shader->stage == MESA_SHADER_FRAGMENT && g4p_opt(FSMEMHOMES) && !shader->data.fs.uses.sample_shading;
+}
+
 void apple_enc_home_read(struct apple_enc *e, uint16_t dst, unsigned r)
 {
    EMIT(e,
@@ -49,42 +55,53 @@ bool apple_enc_mem_home(struct apple_enc *e,
                         pco_ref dr)
 {
    const unsigned v = apple_hw_reg(e, ms != ~0U ? dr : sr);
+   /* the address and data registers: r0..r2 in compute (CS_TEMPS), a fragment group's scratch (free between groups) */
+   unsigned t = e->cs ? 0 : e->grp_scratch;
+   /* the move's own register among the first three: the other three of the group's six */
+   if (!e->cs && v >= t && v <= t + 2)
+      t += 3;
    bool ok = (ms == ~0U) != (md == ~0U) && igrp->hdr.rpt <= 1 &&
              !igrp->hdr.end && !apple_ref_has_mods(sr) &&
-             !apple_ref_has_mods(dr) && v != ~0U && v >= 3 &&
-             v <= APPLE_MAX_REG && e->mem_base + 1 < 128 && !e->b1 /* bank-3 words (G4P_CSBANK1) */;
-   /* an index register's copy in r0..r2 would be overwritten */
+             !apple_ref_has_mods(dr) && v != ~0U && (v >= 3 || !e->cs) &&
+             v <= APPLE_MAX_REG && e->mem_base + 1 < 128 && (!e->b1 || e->fs) /* bank-1 compute: G4P_CSBANK1 */ &&
+             t + 2 <= APPLE_MAX_REG && (v < t || v > t + 2);
+   /* an index register's copy in the three would be overwritten */
    for (unsigned k = 0; k < 2; k++)
-      ok &= !(e->idx_val[k] && e->idx_val[k] - 1 < 3);
+      ok &= !(e->idx_val[k] && e->idx_val[k] - 1 >= t && e->idx_val[k] - 1 < t + 3);
    if (!ok) {
       if (g4p_opt(WSIDBG))
          mesa_loge(
-            "pco/apple: memory home move refused: slot %d / %d, register r%d, rpt %u",
+            "pco/apple: memory home move refused: slot %d / %d, register r%d, rpt %u (scratch r%u, end %d, mods %d / %d, "
+            "address r%u, index copies %u %u)",
             (int)ms,
             (int)md,
             (int)v,
-            igrp->hdr.rpt);
+            igrp->hdr.rpt, t, igrp->hdr.end, apple_ref_has_mods(sr), apple_ref_has_mods(dr), e->mem_base,
+            e->idx_val[0], e->idx_val[1]);
       apple_unsupported(e, "memory home move", 0);
       return false;
    }
    const unsigned slot = ms != ~0U ? ms : md;
-   apple_enc_home_read(e, REG(0), e->mem_base);
-   apple_enc_home_read(e, REG(1), e->mem_base + 1);
+   apple_enc_home_read(e, REG(t), e->mem_base);
+   apple_enc_home_read(e, REG(t + 1), e->mem_base + 1);
    if (slot) {
-      apple_enc_mov_imm(e, REG(2), 4 * slot);
+      apple_enc_mov_imm(e, REG(t + 2), 4 * slot);
       /* no carry: the user range is 0x3_2000_0000..0x3_3c00_0000 */
-      apple_enc_alu2(e, REG(0), 0, 2, ALU_IADD);
+      apple_enc_alu2(e, REG(t), t, t + 2, ALU_IADD);
    }
    if (md != ~0U) {
-      apple_enc_alu2(e, REG(2), v, v, ALU_OR);
-      EMIT(e, 0x2510, 0x0504, 0x8100, 0x4020);
+      apple_enc_alu2(e, REG(t + 2), v, v, ALU_OR);
+      /* fragment programs: the bank-1 forms (W0 and the data word without bit 10), as their loads / stores */
+      EMIT(e, e->b1 ? 0x2110 : 0x2510, (uint16_t)((e->b1 ? 0x0100 : 0x0500) | 2 * (t + 2)), (uint16_t)(0x8100 | 2 * t),
+           0x4020);
    } else {
-      EMIT(e, 0x2510, (uint16_t)(0x0500 | 2 * v), 0x0100, 0x0020);
+      EMIT(e, e->b1 ? 0x2110 : 0x2510, (uint16_t)((e->b1 ? 0x0100 : 0x0500) | 2 * v), (uint16_t)(0x0100 | 2 * t),
+           0x0020);
       if (v < 64)
          e->kmask &= ~(1ull << v);
    }
    EMIT(e, A8_WAIT(0));
-   e->kmask &= ~7ull;
+   e->kmask &= ~(7ull << t);
    e->max_temp = MAX2(e->max_temp, MAX2(e->mem_base + 2, v + 1));
    return !e->failed;
 }
