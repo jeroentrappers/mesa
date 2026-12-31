@@ -55,6 +55,8 @@
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 #include "util/format/u_format.h"
+#include "util/texcompress_astc.h"
+#include "util/texcompress_etc.h"
 #include "util/format_srgb.h"
 #include "util/half_float.h"
 #include "vk_format.h"
@@ -6896,6 +6898,85 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
    return done;
 }
 
+/*
+ * 2027-01-01: a compressed blit source (ETC2 / EAC / ASTC) decoded on the CPU into a linear RGBA float surface of its
+ * texels, which the blit below reads like any float source (sRGB decoded to linear first, as a blit filters in linear):
+ * the source as its block grid in a same-size uncompressed format (the twiddled grid is pow2(ceil(texels / block)),
+ * pvr_image.c), each block through util's unpackers (ASTC: _mesa_unpack_astc_2d_ldr, RGBA8, sRGB-encoded for sRGB).
+ * The surface and its texels stay valid until the next call (thread-local buffer). NULL: not handled.
+ */
+static const float *apple_decode_compressed(struct pvr_winsys *ws, const struct pvr_transfer_cmd_surface *surf,
+                                            struct pvr_transfer_cmd_surface *out)
+{
+   static __thread float *buf;
+   static __thread uint64_t cap;
+   const enum pipe_format pf = vk_format_to_pipe_format(surf->vk_format);
+   const struct util_format_description *d = util_format_description(pf);
+   const unsigned bw = d->block.width, bh = d->block.height, bb = d->block.bits / 8;
+   if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED || surf->depth > 1 || MAX2(surf->sample_count, 1) != 1 ||
+       (bb != 8 && bb != 16) || bw > 12 || bh > 12 || !surf->width || !surf->height)
+      return NULL;
+   struct pvr_transfer_cmd_surface bs = *surf;
+   bs.width = DIV_ROUND_UP(surf->width, bw);
+   bs.height = DIV_ROUND_UP(surf->height, bh);
+   bs.stride = surf->mem_layout == PVR_MEMLAYOUT_LINEAR ? DIV_ROUND_UP(surf->stride, bw) : bs.width;
+   bs.vk_format = bb == 8 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32A32_UINT;
+   uint32_t bpp = 0;
+   const uint8_t *p = apple_surface_ptr(ws, &bs, &bpp);
+   if (!p || bpp != bb)
+      return NULL;
+   const uint64_t n = (uint64_t)surf->width * surf->height * 4;
+   if (n * sizeof(float) > (256ull << 20))
+      return NULL;
+   if (n > cap) {
+      float *nb = realloc(buf, n * sizeof(float));
+      if (!nb)
+         return NULL;
+      buf = nb;
+      cap = n;
+   }
+   const bool astc = d->layout == UTIL_FORMAT_LAYOUT_ASTC, etc = d->layout == UTIL_FORMAT_LAYOUT_ETC;
+   enum pipe_format epf = util_format_is_srgb(pf) ? PIPE_FORMAT_R8G8B8A8_SRGB : PIPE_FORMAT_R8G8B8A8_UNORM;
+   unsigned ebpp = 4;
+   switch (pf) {
+   case PIPE_FORMAT_ETC2_R11_UNORM: epf = PIPE_FORMAT_R16_UNORM; ebpp = 2; break;
+   case PIPE_FORMAT_ETC2_R11_SNORM: epf = PIPE_FORMAT_R16_SNORM; ebpp = 2; break;
+   case PIPE_FORMAT_ETC2_RG11_UNORM: epf = PIPE_FORMAT_R16G16_UNORM; break;
+   case PIPE_FORMAT_ETC2_RG11_SNORM: epf = PIPE_FORMAT_R16G16_SNORM; break;
+   default: break;
+   }
+   if (!astc && !etc)
+      return NULL;
+   const enum pipe_format rgba8 = util_format_is_srgb(pf) ? PIPE_FORMAT_R8G8B8A8_SRGB : PIPE_FORMAT_R8G8B8A8_UNORM;
+   uint8_t px8[12 * 12 * 4];
+   float px[12 * 12 * 4];
+   for (uint32_t by = 0; by < bs.height; by++)
+      for (uint32_t bx = 0; bx < bs.width; bx++) {
+         const uint8_t *blk = p + apple_texel(&bs, bx, by) * bb;
+         if (astc) {
+            _mesa_unpack_astc_2d_ldr(px8, bw * 4, blk, bb, bw, bh, pf);
+            util_format_unpack_rgba_rect(rgba8, px, bw * 16, px8, bw * 4, bw, bh);
+         } else if (etc) {
+            /* util's ETC2 / EAC entries are not decoders (only ETC1's is): Mesa's ETC2 / EAC decoder, RGBA8 (sRGB
+             * encoded for the sRGB forms) or 16-bit unorm / snorm R / RG for EAC, then to floats */
+            _mesa_unpack_etc2_format(px8, bw * ebpp, blk, bb, bw, bh, pf, false);
+            util_format_unpack_rgba_rect(epf, px, bw * 16, px8, bw * ebpp, bw, bh);
+         } else {
+            return NULL;
+         }
+         for (unsigned y = 0; y < bh && by * bh + y < surf->height; y++) {
+            const unsigned w = MIN2(bw, surf->width - bx * bw);
+            memcpy(buf + ((uint64_t)(by * bh + y) * surf->width + bx * bw) * 4, px + y * bw * 4, w * 4 * sizeof(float));
+         }
+      }
+   *out = *surf;
+   out->vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   out->mem_layout = PVR_MEMLAYOUT_LINEAR;
+   out->stride = surf->width;
+   out->sample_count = 1;
+   return buf;
+}
+
 static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pvr_transfer_cmd *cmd,
                                       struct apple_dst_stage *st)
 {
@@ -7004,7 +7085,20 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    if (cmd->source_count != 1)
       return false;
    const struct pvr_transfer_cmd_source *src = &cmd->sources[0];
-   const uint8_t *sp = apple_stage_source(&src->surface, apple_surface_ptr(ws, &src->surface, &sbpp));
+   /* 2027-01-01: a compressed blit source as its decoded texels (apple_decode_compressed) */
+   struct pvr_transfer_cmd_source apple_dec_src;
+   const float *apple_dec = NULL;
+   if (vk_format_is_compressed(src->surface.vk_format) && !vk_format_is_compressed(cmd->dst.vk_format) &&
+       !g4p_opt(NOBLITDECODE)) {
+      apple_dec_src = *src;
+      apple_dec = apple_decode_compressed(ws, &src->surface, &apple_dec_src.surface);
+      if (!apple_dec)
+         return false;
+      src = &apple_dec_src;
+      sbpp = 16;
+   }
+   const uint8_t *sp = apple_dec ? (const uint8_t *)apple_dec
+                                 : apple_stage_source(&src->surface, apple_surface_ptr(ws, &src->surface, &sbpp));
    const enum pipe_format spf = vk_format_to_pipe_format(src->surface.vk_format);
    if (!sp || sbpp > 16)
       return false;

@@ -367,6 +367,9 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
          flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
                   VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+         /* apple-g4p (2027-01-01): blit sources, decoded on the CPU (pvr_arch_job_transfer.c apple_decode_compressed) */
+         if (pdevice->ws->features.apple_usc && !g4p_opt(NOBLITDECODE))
+            flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
       } else if (vk_tiling == VK_IMAGE_TILING_OPTIMAL) {
          flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
                   VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
@@ -477,9 +480,11 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
     * 2026-11-28: blits run on the CPU per texel through util_format (pvr_arch_job_transfer.c apple_cpu_transfer),
     * any texel size: every uncompressed format keeps them
     */
+   /* 2027-01-01: compressed sources too, decoded on the CPU (apple_decode_compressed); never as destinations */
    if (pdevice->ws->features.apple_usc && vk_format_get_blocksize(vk_format) != 4 &&
        vk_format_is_compressed(vk_format))
-      flags &= ~(VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
+      flags &= g4p_opt(NOBLITDECODE) ? ~(VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT)
+                                     : ~VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
    /* ... and as destinations in every format they read (not only render targets): the CPU packs the texels */
    if (pdevice->ws->features.apple_usc && (flags & VK_FORMAT_FEATURE_2_BLIT_SRC_BIT) &&
        !vk_format_is_compressed(vk_format))
