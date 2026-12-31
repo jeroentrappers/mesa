@@ -170,7 +170,10 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    const bool pow2_blocks = image->memlayout == PVR_MEMLAYOUT_TWIDDLED && vk_format_is_compressed(plane_format) &&
                             (bw != 4 || bh != 4);
    if (pow2_blocks) {
-      const uint32_t pw = plane->physical_extent.width, ph = plane->physical_extent.height;
+      /* from the image's own extent, not the power-of-two physical one: an npot 6x5 image of height 65 has 16 block
+       * rows (pow2(ceil(65 / 5))), not 32 (ceil(128 / 5) = 26 -> 32): levels 1+ of npot images read past (ASTC's
+       * magenta error colour); for 4 x 4 blocks the two agree */
+      const uint32_t pw = image->vk.extent.width, ph = image->vk.extent.height;
       const uint32_t chain = util_logbase2(MAX2(pw, ph)) + 1;
       for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
          const uint32_t ew = util_next_power_of_two(DIV_ROUND_UP(u_minify(pw, l), bw));
