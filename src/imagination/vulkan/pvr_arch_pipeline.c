@@ -5964,7 +5964,15 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub && pvr_apple_retry_ok() &&
           (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) &&
           pco_nir_apple_remat_desc(nir_shaders[stage])) {
-         for (unsigned cut = 0; cut <= 8u && pco_shader_data(*pco)->common.apple_stub; cut += 4) {
+         /*
+          * 2026-12-31: moving the descriptor words frees a handful of values; a program refused with several times
+          * the 96 homes spilled gets the same allocation from the full budget again (robustness2 rgba32f.unroll
+          * .storage_image.null_descriptor.3d.frag: 1556 spilled both times, 3 of its 13 s), so it starts 4 below
+          * (G4P_REMATCUT0=1: from the full budget always)
+          */
+         const unsigned first_cut =
+            pco_shader_data(*pco)->common.spilled_temps > 4u * 96u && !g4p_opt(REMATCUT0) ? 4u : 0u;
+         for (unsigned cut = first_cut; cut <= 8u && pco_shader_data(*pco)->common.apple_stub; cut += 4) {
             pco_apple_temp_cut = cut;
             ralloc_free(*pco);
             *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
