@@ -45,6 +45,7 @@
 #include "util/compiler.h"
 #include "util/format/format_utils.h"
 #include "util/format/u_formats.h"
+#include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -236,7 +237,8 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
 {
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
    if (format < pdevice->formats.count &&
-       pdevice->formats.formats[format].bind != 0) {
+       pdevice->formats.formats[format].bind != 0 &&
+       (util_format_description(format)->layout != UTIL_FORMAT_LAYOUT_ASTC || g4p_opt(ASTC))) {
       return &pdevice->formats.formats[format];
    }
 

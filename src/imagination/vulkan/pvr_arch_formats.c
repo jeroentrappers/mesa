@@ -24,6 +24,8 @@
 #include "util/compiler.h"
 #include "util/format/format_utils.h"
 #include "util/format/u_formats.h"
+#include "util/format/u_format.h"
+#include "common/pvr_apple_options.h"
 #include "util/half_float.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -73,6 +75,14 @@
       .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,        \
       .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID,      \
       .bind = FLAGS__T__,                                       \
+   }
+
+#define FORMAT_RAW_COMPRESSED(vk, code)                  \
+   [PIPE_FORMAT_##vk] = {                                \
+      .tex_format = (code),                              \
+      .depth_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID, \
+      .stencil_tex_format = ROGUE_TEXSTATE_FORMAT_INVALID, \
+      .bind = FLAGS__T__,                                \
    }
 
 #define FORMAT_DEPTH_STENCIL(vk, combined_fmt, d_fmt, s_fmt) \
@@ -167,6 +177,40 @@ static const struct pvr_format pvr_format_table[] = {
    FORMAT_COMPRESSED(ETC2_R11_SNORM, EAC_R11_SIGNED),
    FORMAT_COMPRESSED(ETC2_RG11_UNORM, EAC_RG11_UNSIGNED),
    FORMAT_COMPRESSED(ETC2_RG11_SNORM, EAC_RG11_SIGNED),
+   /*
+    * apple-g4p (2026-12-31, G4P_ASTC=1, being measured): ASTC LDR. The A8 does not use Rogue's compressed codes 0-13
+    * (they read as U8 etc.): iOS's ASTC 4x4 texture state has texformat 115 (var/gpu-cap/gfx-20261122 B-tex-astc4x4,
+    * tools/g4pisa/texstatecap.py); sweeps of all 128 codes on the A8 passed 8x8 at 124 only and 12x12 at 78 only.
+    * The codes run by texels per block from 115 (4x4) to 127 (12x10); 12x12 (128 would not fit 7 bits) is 78.
+    */
+   FORMAT_RAW_COMPRESSED(ASTC_4x4, 115),
+   FORMAT_RAW_COMPRESSED(ASTC_4x4_SRGB, 115),
+   FORMAT_RAW_COMPRESSED(ASTC_5x4, 116),
+   FORMAT_RAW_COMPRESSED(ASTC_5x4_SRGB, 116),
+   FORMAT_RAW_COMPRESSED(ASTC_5x5, 117),
+   FORMAT_RAW_COMPRESSED(ASTC_5x5_SRGB, 117),
+   FORMAT_RAW_COMPRESSED(ASTC_6x5, 118),
+   FORMAT_RAW_COMPRESSED(ASTC_6x5_SRGB, 118),
+   FORMAT_RAW_COMPRESSED(ASTC_6x6, 119),
+   FORMAT_RAW_COMPRESSED(ASTC_6x6_SRGB, 119),
+   FORMAT_RAW_COMPRESSED(ASTC_8x5, 120),
+   FORMAT_RAW_COMPRESSED(ASTC_8x5_SRGB, 120),
+   FORMAT_RAW_COMPRESSED(ASTC_8x6, 121),
+   FORMAT_RAW_COMPRESSED(ASTC_8x6_SRGB, 121),
+   FORMAT_RAW_COMPRESSED(ASTC_10x5, 122),
+   FORMAT_RAW_COMPRESSED(ASTC_10x5_SRGB, 122),
+   FORMAT_RAW_COMPRESSED(ASTC_10x6, 123),
+   FORMAT_RAW_COMPRESSED(ASTC_10x6_SRGB, 123),
+   FORMAT_RAW_COMPRESSED(ASTC_8x8, 124),
+   FORMAT_RAW_COMPRESSED(ASTC_8x8_SRGB, 124),
+   FORMAT_RAW_COMPRESSED(ASTC_10x8, 125),
+   FORMAT_RAW_COMPRESSED(ASTC_10x8_SRGB, 125),
+   FORMAT_RAW_COMPRESSED(ASTC_10x10, 126),
+   FORMAT_RAW_COMPRESSED(ASTC_10x10_SRGB, 126),
+   FORMAT_RAW_COMPRESSED(ASTC_12x10, 127),
+   FORMAT_RAW_COMPRESSED(ASTC_12x10_SRGB, 127),
+   FORMAT_RAW_COMPRESSED(ASTC_12x12, 78),
+   FORMAT_RAW_COMPRESSED(ASTC_12x12_SRGB, 78),
    FORMAT_YCBCR(G8_B8R8_420_UNORM, YVU420_2PLANE),
    FORMAT_YCBCR(G8_B8_R8_420_UNORM, YUV420_3PLANE),
    /* apple-g4p (2026-12-23): sampled plane by plane (pvr_nir_lower_ycbcr.c), the texture format is not used; not
@@ -294,7 +338,8 @@ static inline const struct pvr_format *get_format(VkFormat vk_format)
 {
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
    if (format < ARRAY_SIZE(pvr_format_table) &&
-       pvr_format_table[format].bind != 0) {
+       pvr_format_table[format].bind != 0 &&
+       (util_format_description(format)->layout != UTIL_FORMAT_LAYOUT_ASTC || g4p_opt(ASTC))) {
       return &pvr_format_table[format];
    }
 

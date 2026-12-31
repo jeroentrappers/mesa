@@ -289,7 +289,7 @@ static void pvr_physical_device_get_supported_features(
       .multiViewport = true,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
-      .textureCompressionASTC_LDR = false,
+      .textureCompressionASTC_LDR = g4p_opt(ASTC) != NULL,
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,

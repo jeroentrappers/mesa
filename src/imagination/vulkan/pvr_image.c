@@ -159,6 +159,40 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
 
    plane->layer_size = 0;
 
+   /*
+    * apple-g4p (2026-12-31): blocks other than 4 x 4 (ASTC 5x4..12x12, offered on the A8 only) in a 2D-twiddled
+    * image: each level's block grid is a power of two per side, pow2(ceil(level texels / block)), as the Morton order
+    * addresses it (the CPU transfers' apple_addr pads the same way) and as the A9's TextureGen2 lays them out
+    * (Orchard pvr_g5p_image.c). The default minifies the block count and keeps it unpadded: ASTC 5x4 / 6x6 / 10x5 ..
+    * levels 1+ were read from the wrong offsets (4x4 / 8x8 on power-of-two images passed).
+    */
+   const unsigned bw = vk_format_get_blockwidth(plane_format), bh = vk_format_get_blockheight(plane_format);
+   const bool pow2_blocks = image->memlayout == PVR_MEMLAYOUT_TWIDDLED && vk_format_is_compressed(plane_format) &&
+                            (bw != 4 || bh != 4);
+   if (pow2_blocks) {
+      const uint32_t pw = plane->physical_extent.width, ph = plane->physical_extent.height;
+      const uint32_t chain = util_logbase2(MAX2(pw, ph)) + 1;
+      for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
+         const uint32_t ew = util_next_power_of_two(DIV_ROUND_UP(u_minify(pw, l), bw));
+         const uint32_t eh = util_next_power_of_two(DIV_ROUND_UP(u_minify(ph, l), bh));
+         const VkDeviceSize level_size = (VkDeviceSize)image->vk.samples * cpp * ew * eh;
+         if (l < image->vk.mip_levels) {
+            struct pvr_mip_level *mip_level = &plane->mip_levels[l];
+            mip_level->pitch = cpp * ew;
+            mip_level->height_pitch = eh;
+            mip_level->size = level_size;
+            mip_level->offset = plane->layer_size;
+         }
+         /* the whole chain counts in a layer's size when the image has levels (as below) */
+         if (l < image->vk.mip_levels || image->vk.mip_levels > 1)
+            plane->layer_size += level_size;
+      }
+      if (image->vk.array_layers > 1)
+         plane->layer_size = align64(plane->layer_size, image->alignment);
+      plane->size = plane->layer_size * image->vk.array_layers;
+      return;
+   }
+
    for (uint32_t i = 0; i < image->vk.mip_levels; i++) {
       struct pvr_mip_level *mip_level = &plane->mip_levels[i];
 

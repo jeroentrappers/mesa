@@ -188,6 +188,7 @@
    X(DBIASINT, EXP, "D16 renders: ISP_CTL bit 20 (Rogue dbias_is_int) and the integer bias factor (being measured)") \
    X(NOROBUST2, OFF, "robustBufferAccess2 / robustImageAccess2 not offered (default on since 2026-12-31)")            \
    X(REMATCUT0, OFF, "the descriptor-word retry starts from the full temporary budget even after a large spill")      \
+   X(ASTC, EXP, "offer ASTC LDR textures (TPU compressed formats 0-13, being measured)")                       \
    X(TESSHEAPMB, TUNE, "the tessellation heap size in MB")                                                           \
    X(TESSSKIP, DEBUG, "tessellation passes to skip (bit mask)")                                                      \
    X(TEX3DPROBE, TOOL, "3D-twiddle probe: each texel its own memory index")                                          \
