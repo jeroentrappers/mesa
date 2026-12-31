@@ -1409,7 +1409,7 @@ pvr_render_job_ws_fragment_state_init(struct pvr_render_ctx *ctx,
 
    state->wait = wait;
    pvr_frag_state_flags_init(job, &state->flags);
-   state->flags.apple_long_job = p_atomic_read(&ctx->device->apple_long_code);
+   state->flags.apple_long_job = p_atomic_read(&ctx->device->apple_long_code) || job->apple_long_job;
 }
 
 /**

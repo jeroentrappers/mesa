@@ -388,6 +388,7 @@ struct pvr_sub_cmd_gfx {
     * operations.
     */
    bool frag_uses_atomic_ops;
+   bool apple_has_loop; /* a vertex / fragment program with a loop was drawn: the render gets the long deadline */
 
    bool disable_compute_overlap;
 

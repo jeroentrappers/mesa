@@ -5231,8 +5231,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_copy_prop);
    }
-   if (nir->info.stage == MESA_SHADER_COMPUTE)
-      data->common.apple_has_loop = apple_cf_has_loop(&nir_shader_get_entrypoint(nir)->body);
+   data->common.apple_has_loop = apple_cf_has_loop(&nir_shader_get_entrypoint(nir)->body);
    if (nir->info.stage == MESA_SHADER_COMPUTE && g4p_opt(DBGTEXZERO)) {
       unsigned mask = (unsigned)strtoul(g4p_opt(DBGTEXZERO), NULL, 0);
       NIR_PASS(_, nir, nir_shader_tex_pass, apple_dbg_tex_zero, nir_metadata_control_flow, &mask);

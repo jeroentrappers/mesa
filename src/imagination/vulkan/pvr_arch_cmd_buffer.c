@@ -2501,6 +2501,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    }
 
    job->frag_uses_atomic_ops = sub_cmd->frag_uses_atomic_ops;
+   job->apple_long_job = sub_cmd->apple_has_loop;
    job->disable_compute_overlap = false;
    job->max_shared_registers = cmd_buffer->state.max_shared_regs;
 
@@ -10536,6 +10537,13 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
    sub_cmd->frag_uses_atomic_ops |= fs_data->common.uses.atomics;
    sub_cmd->frag_has_side_effects |= fs_data->common.uses.side_effects;
+   /*
+    * apple-g4p (2026-12-31): a vertex program with a 2101-iteration loop and homes past r31 ran 2.46 s (robustness2
+    * rgba32f.dontunroll.vertex_attribute_fetch.len_256 .vert: "TA did not finish" at the 2 s default), as compute
+    * loops do (G4P_NOLOOPLONGJOB=1: not)
+    */
+   if ((vs_data->common.apple_has_loop || fs_data->common.apple_has_loop) && !g4p_opt(NOLOOPLONGJOB))
+      sub_cmd->apple_has_loop = true;
    sub_cmd->frag_uses_texture_rw |= false;
    sub_cmd->vertex_uses_texture_rw |= false;
 

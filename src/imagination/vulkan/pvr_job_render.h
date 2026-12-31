@@ -70,6 +70,7 @@ struct pvr_rt_mtile_info {
  * (although it doesn't subclass).
  */
 struct pvr_render_job {
+   bool apple_long_job; /* apple-g4p: a program with a loop was drawn (the 10 s render deadline) */
    struct {
       bool run_frag : 1;
       bool geometry_terminate : 1;
