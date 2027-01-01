@@ -4091,6 +4091,28 @@ trans_trig(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
                         fred_dest_b);
 }
 
+/*
+ * apple-g4p (2027-01-01): an 8 / 16-bit integer lives in a 32-bit register whose upper bits are left as they come
+ * (the narrowing conversions are moves; nir_lower_bit_size runs the ALU ops in 32 bits between them): widening it
+ * zero- or sign-extends here. Was a move too, so a 16-bit 0xffff + 1 stayed 0x10000 (shaderInt16 experiment).
+ */
+static pco_ref apple_small_int_ext(trans_ctx *tctx, pco_ref src, unsigned sbits, bool is_signed)
+{
+   pco_ref s32 = pco_ref_bits(src, 32);
+   pco_ref r = pco_ref_new_ssa32(tctx->func);
+   pco_ref k = pco_ref_new_ssa32(tctx->func);
+   if (!is_signed) {
+      pco_movi32(&tctx->b, k, pco_ref_imm32(BITFIELD_MASK(sbits)));
+      pco_logical(&tctx->b, r, pco_ref_null(), s32, pco_ref_null(), k, .logiop = PCO_LOGIOP_AND);
+      return r;
+   }
+   pco_ref t = pco_ref_new_ssa32(tctx->func);
+   pco_movi32(&tctx->b, k, pco_ref_imm32(32 - sbits));
+   pco_shift(&tctx->b, t, s32, k, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+   pco_shift(&tctx->b, r, t, k, pco_ref_null(), .shiftop = PCO_SHIFTOP_ASR_TWB);
+   return r;
+}
+
 static pco_instr *
 trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
 {
@@ -4132,6 +4154,17 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
       src = pco_ref_bits(src, 32);
       break;
 
+   /* apple-g4p (2027-01-01): to 8 / 16 bits as to 32 (the register's upper bits are free: apple_small_int_ext) */
+   case nir_op_f2i8:
+   case nir_op_f2i16:
+   case nir_op_f2u8:
+   case nir_op_f2u16:
+      dest = pco_ref_bits(dest, 32);
+      roundzero = true;
+      pck_fmt = (op == nir_op_f2u8 || op == nir_op_f2u16) ? PCO_PCK_FMT_U32 : PCO_PCK_FMT_S32;
+      unpck = false;
+      break;
+
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
@@ -4142,16 +4175,28 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
 
    /* Just consume/treat as 32-bit for now. */
    /* TODO: support non-32 bit vars. */
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
-   case nir_op_u2u32:
+   case nir_op_u2u32: {
+      const unsigned sbits = pco_ref_get_bits(src), dbits = pco_ref_get_bits(dest);
       dest = pco_ref_bits(dest, 32);
+      if (sbits > 1 && sbits < dbits && sbits < 32 && !g4p_opt(NOSMALLEXT))
+         return pco_mov(&tctx->b,
+                        dest,
+                        apple_small_int_ext(tctx, src, sbits, op == nir_op_i2i8 || op == nir_op_i2i16 ||
+                                                                 op == nir_op_i2i32));
       src = pco_ref_bits(src, 32);
       return pco_mov(&tctx->b, dest, src);
+   }
 
    case nir_op_i2f32:
    case nir_op_u2f32:
+      /* 2027-01-01: from an 8 / 16-bit integer: its register extended first (apple_small_int_ext) */
+      if (pco_ref_get_bits(src) > 1 && pco_ref_get_bits(src) < 32 && !g4p_opt(NOSMALLEXT))
+         src = apple_small_int_ext(tctx, src, pco_ref_get_bits(src), op == nir_op_i2f32);
       roundzero = tctx->ftz32b;
       pck_fmt = (op == nir_op_u2f32) ? PCO_PCK_FMT_U32 : PCO_PCK_FMT_S32;
       unpck = true;
@@ -4514,10 +4559,16 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
+   case nir_op_f2i8:
+   case nir_op_f2i16:
+   case nir_op_f2u8:
+   case nir_op_f2u16:
    case nir_op_i2f32:
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
    case nir_op_u2f32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
    case nir_op_u2u32:
       instr = trans_conv(tctx, alu->op, dest, src[0]);

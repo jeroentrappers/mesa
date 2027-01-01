@@ -318,7 +318,7 @@ static void pvr_physical_device_get_supported_features(
        */
       .shaderInt64 = g4p_opt(NOINT64) == NULL,
       /* apple-g4p (2026-12-06): G4P_INT16=1 (experiment): 16-bit integers, widened to 32 bits */
-      .shaderInt16 = g4p_opt(INT16) != NULL,
+      .shaderInt16 = g4p_opt(INT16) != NULL || g4p_opt(SMALLSTORE) != NULL,
       .shaderResourceResidency = false,
       .shaderResourceMinLod = false,
       .sparseBinding = false,
@@ -334,9 +334,14 @@ static void pvr_physical_device_get_supported_features(
       .inheritedQueries = false,
 
       /* Vulkan 1.1 */
-      .storageBuffer16BitAccess = false,
-      .uniformAndStorageBuffer16BitAccess = false,
-      .storagePushConstant16 = false,
+      /*
+       * apple-g4p (2027-01-01): G4P_SMALLSTORE=1 (experiment): 8 / 16-bit buffer and push constant data, as words
+       * (apple_mem_access_size_align: loads shifted, stores as word and / or atomics), and 8 / 16-bit integers in 32
+       * bits
+       */
+      .storageBuffer16BitAccess = g4p_opt(SMALLSTORE) != NULL,
+      .uniformAndStorageBuffer16BitAccess = g4p_opt(SMALLSTORE) != NULL,
+      .storagePushConstant16 = g4p_opt(SMALLSTORE) != NULL,
       .storageInputOutput16 = g4p_opt(INT16) != NULL, /* apple-g4p (2026-12-06, experiment) */
       .variablePointers = false,
       .protectedMemory = false,
@@ -345,13 +350,13 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
       .drawIndirectCount = false,
-      .storageBuffer8BitAccess = false,
-      .uniformAndStorageBuffer8BitAccess = false,
-      .storagePushConstant8 = false,
+      .storageBuffer8BitAccess = g4p_opt(SMALLSTORE) != NULL,
+      .uniformAndStorageBuffer8BitAccess = g4p_opt(SMALLSTORE) != NULL,
+      .storagePushConstant8 = g4p_opt(SMALLSTORE) != NULL,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
       .shaderFloat16 = g4p_opt(F16) != NULL, /* apple-g4p (2026-12-06, experiment): computed in 32 bits */
-      .shaderInt8 = false,
+      .shaderInt8 = g4p_opt(SMALLSTORE) != NULL,
       .descriptorIndexing = false,
       .shaderInputAttachmentArrayDynamicIndexing = true,
       .shaderUniformTexelBufferArrayDynamicIndexing = true,
@@ -1527,6 +1532,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
        * transfers (one queue family), 64-bit bit-field operations lowered in NIR. G4P_NOMAINT9=1: off.
        */
       supported_extensions.KHR_maintenance9 = !g4p_opt(NOMAINT9);
+      /* 2027-01-01: G4P_SMALLSTORE=1 (experiment; the features in pvr_physical_device_get_supported_features) */
+      supported_extensions.KHR_16bit_storage = g4p_opt(SMALLSTORE) != NULL;
+      supported_extensions.KHR_8bit_storage = g4p_opt(SMALLSTORE) != NULL;
       supported_features.maintenance9 = !g4p_opt(NOMAINT9);
       /* primitives generated queries: counted on the CPU from the draw parameters (pvr_arch_cmd_buffer.c, 9.69) */
       supported_extensions.EXT_primitives_generated_query = true;

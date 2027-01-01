@@ -82,6 +82,11 @@ static const nir_shader_compiler_options nir_options = {
    /* apple-g4p (2026-12-06): 16-bit halves of a word as shifts / masks (16-bit storage, fp16 in 32 bits) */
    .lower_pack_32_2x16_split = true,
    .lower_unpack_32_2x16_split = true,
+   /* apple-g4p (2027-01-01): byte / word extracts and inserts as shifts and masks (8 / 16-bit storage experiment) */
+   .lower_extract_byte = true,
+   .lower_extract_word = true,
+   .lower_insert_byte = true,
+   .lower_insert_word = true,
 
    .lower_interpolate_at = true,
 
@@ -5210,6 +5215,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                         nir_var_mem_push_const,
                .may_lower_unaligned_stores_to_atomics = true,
             });
+   /*
+    * apple-g4p (2027-01-01): the 8 / 16-bit accesses' shifts and masks are 8 / 16-bit ops: in 32 bits as well
+    * (trans_shift asserted; 8 / 16-bit storage experiment)
+    */
+   if (ctx->apple_usc)
+      NIR_PASS(_, nir, nir_lower_bit_size, apple_widen_small_int_cb, NULL);
    NIR_PASS(_,
             nir,
             nir_lower_io_to_scalar,

@@ -128,6 +128,8 @@
    X(F16, EXP, "shaderFloat16 (16-bit floats in 32 bits)")                                                           \
    X(FMTDBG, DEBUG, "which image shapes are refused")                                                                \
    X(INT16, EXP, "shaderInt16 (16-bit integers in 32 bits)")                                                         \
+   X(SMALLSTORE, EXP, "8 / 16-bit storage and 8 / 16-bit integers (words and word atomics, 32-bit ALU)")            \
+   X(NOSMALLEXT, OFF, "8 / 16-bit integers widened by a move (upper bits as they come; old)")                      \
    X(NOFMTLESSALPHA, OFF, "formatless image loads out of bounds give (0, 0, 0, 1) whatever the view (as before 12-30)") \
    X(DBGTEXZERO, TOOL, "mask: compute texture ops give zero (1 tex, 2 txl, 4 txd, 8 txf, 16 other; hang bisection)")  \
    X(NOLOOPLONGJOB, OFF, "compute programs with a loop keep the size-based job deadline (not the longest)")          \
