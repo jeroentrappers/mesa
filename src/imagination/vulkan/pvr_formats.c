@@ -263,6 +263,9 @@ static bool pvr_apple_xfer_only_format(const struct pvr_physical_device *pdevice
 {
    if (!pdevice->ws->features.apple_usc)
       return false;
+   /* 2027-01-01: R4G4_UNORM_PACK8 has no util_format: the CPU transfers take it as A4R4 (apple_xfer_pf) */
+   if (vk_format == VK_FORMAT_R4G4_UNORM_PACK8)
+      return true;
    /* 2027-01-01: and maintenance5's A8 / A1B5G5R5 (extension enums past the core range: api.copy_and_blit *a8_unorm*,
     * *a1b5g5r5_unorm_pack16* were "format not supported") */
    const bool m5 = vk_format == VK_FORMAT_A8_UNORM_KHR || vk_format == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR;

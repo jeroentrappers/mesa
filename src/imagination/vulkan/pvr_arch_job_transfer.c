@@ -6893,6 +6893,43 @@ static bool apple_cpu_transfer(struct pvr_device *device, const struct pvr_trans
 }
 
 /*
+ * apple-g4p (2027-01-01): VK_FORMAT_R4G4_UNORM_PACK8 has no util_format (vk_format_to_pipe_format: NONE, whose one byte
+ * is its size as well): the CPU transfers read and write it as A4R4_UNORM (R in the high nibble; the low one, A4R4's
+ * alpha, is R4G4's green), moved between alpha and green around util's unpack / pack. No Vulkan format maps to
+ * A4R4_UNORM, so it stands for R4G4 only.
+ */
+static enum pipe_format apple_xfer_pf(VkFormat vk_format)
+{
+   return vk_format == VK_FORMAT_R4G4_UNORM_PACK8 ? PIPE_FORMAT_A4R4_UNORM : vk_format_to_pipe_format(vk_format);
+}
+
+static void apple_unpack_rgba(enum pipe_format pf, void *dst, const void *src, unsigned n)
+{
+   util_format_unpack_rgba(pf, dst, src, n);
+   if (pf == PIPE_FORMAT_A4R4_UNORM) {
+      float *f = dst;
+      for (unsigned i = 0; i < n; i++, f += 4) {
+         f[1] = f[3];
+         f[2] = 0.0f;
+         f[3] = 1.0f;
+      }
+   }
+}
+
+static void apple_pack_rgba(enum pipe_format pf, void *dst, const void *src, unsigned n)
+{
+   if (pf != PIPE_FORMAT_A4R4_UNORM) {
+      util_format_pack_rgba(pf, dst, src, n);
+      return;
+   }
+   const float *f = src;
+   for (unsigned i = 0; i < n; i++, f += 4) {
+      const float t[4] = { f[0], 0.0f, 0.0f, f[1] };
+      util_format_pack_rgba(pf, (uint8_t *)dst + i, t, 1);
+   }
+}
+
+/*
  * 2027-01-01: a compressed blit source (ETC2 / EAC / ASTC) decoded on the CPU into a linear RGBA float surface of its
  * texels, which the blit below reads like any float source (sRGB decoded to linear first, as a blit filters in linear):
  * the source as its block grid in a same-size uncompressed format (the twiddled grid is pow2(ceil(texels / block)),
@@ -6904,7 +6941,7 @@ static const float *apple_decode_compressed(struct pvr_winsys *ws, const struct 
 {
    static __thread float *buf;
    static __thread uint64_t cap;
-   const enum pipe_format pf = vk_format_to_pipe_format(surf->vk_format);
+   const enum pipe_format pf = apple_xfer_pf(surf->vk_format);
    const struct util_format_description *d = util_format_description(pf);
    const unsigned bw = d->block.width, bh = d->block.height, bb = d->block.bits / 8;
    if (surf->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED || surf->depth > 1 || MAX2(surf->sample_count, 1) != 1 ||
@@ -6987,7 +7024,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    struct pvr_winsys *ws = device->ws;
    uint32_t dbpp = 0, sbpp = 0;
    uint8_t *dst = apple_stage_dest(st, cmd, apple_surface_ptr(ws, &cmd->dst, &dbpp));
-   const enum pipe_format dpf = vk_format_to_pipe_format(cmd->dst.vk_format);
+   const enum pipe_format dpf = apple_xfer_pf(cmd->dst.vk_format);
    const struct util_format_description *dd = util_format_description(dpf);
 
    /* depth / stencil merges: fills of a combined depth-stencil format only (one aspect of it, below) */
@@ -7051,7 +7088,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
          uint32_t c[4];
          for (unsigned i = 0; i < 4; i++)
             c[i] = cmd->clear_color[i].ui;
-         util_format_pack_rgba(dpf, texel, c, 1);
+         apple_pack_rgba(dpf, texel, c, 1);
       } else if (util_format_is_scaled(dpf)) {
          /*
           * 2026-12-02: USCALED / SSCALED clear values come as integers (the CTS gives them in uint32 / int32, its
@@ -7061,12 +7098,12 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
          float c[4];
          for (unsigned i = 0; i < 4; i++)
             c[i] = sgn ? (float)cmd->clear_color[i].i : (float)cmd->clear_color[i].ui;
-         util_format_pack_rgba(dpf, texel, c, 1);
+         apple_pack_rgba(dpf, texel, c, 1);
       } else {
          float c[4];
          for (unsigned i = 0; i < 4; i++)
             c[i] = cmd->clear_color[i].f;
-         util_format_pack_rgba(dpf, texel, c, 1);
+         apple_pack_rgba(dpf, texel, c, 1);
       }
       /*
        * 2026-12-10: every sample of a multisampled (linear) surface, which apple_texel() addresses at sample 0 with the
@@ -7099,7 +7136,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
    }
    const uint8_t *sp = apple_dec ? (const uint8_t *)apple_dec
                                  : apple_stage_source(&src->surface, apple_surface_ptr(ws, &src->surface, &sbpp));
-   const enum pipe_format spf = vk_format_to_pipe_format(src->surface.vk_format);
+   const enum pipe_format spf = apple_xfer_pf(src->surface.vk_format);
    if (!sp || sbpp > 16)
       return false;
    const bool same = spf == dpf;
@@ -7402,11 +7439,11 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                   if (ss > 1 && ds == 1 && !integer && !depth) {
                      float acc[4] = { 0, 0, 0, 0 }, c[4];
                      for (unsigned k = 0; k < ss; k++) {
-                        util_format_unpack_rgba(spf, c, t + k * sbpp, 1);
+                        apple_unpack_rgba(spf, c, t + k * sbpp, 1);
                         for (unsigned i = 0; i < 4; i++)
                            acc[i] += c[i] / ss;
                      }
-                     util_format_pack_rgba(dpf, dp, acc, 1);
+                     apple_pack_rgba(dpf, dp, acc, 1);
                   } else {
                      for (unsigned k = 0; k < ds; k++) {
                         const uint8_t *tk = t + (ss == ds ? k : 0) * sbpp;
@@ -7414,8 +7451,8 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                            memcpy(dp + k * dbpp, tk, dbpp);
                         } else {
                            uint32_t c[4];
-                           util_format_unpack_rgba(spf, c, tk, 1);
-                           util_format_pack_rgba(dpf, dp + k * dbpp, c, 1);
+                           apple_unpack_rgba(spf, c, tk, 1);
+                           apple_pack_rgba(dpf, dp + k * dbpp, c, 1);
                         }
                      }
                   }
@@ -7425,8 +7462,8 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                   memcpy(dp, t, dbpp);
                } else {
                   uint32_t c[4];
-                  util_format_unpack_rgba(spf, c, t, 1);
-                  util_format_pack_rgba(dpf, dp, c, 1);
+                  apple_unpack_rgba(spf, c, t, 1);
+                  apple_pack_rgba(dpf, dp, c, 1);
                }
                continue;
             }
@@ -7455,12 +7492,12 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                   const int32_t sx = CLAMP(ix + (int32_t)(k & 1), 0, sw - 1), sy = CLAMP(iy + (int32_t)(k >> 1), 0, sh - 1);
                   const float w = wl * (k & 1 ? wx : 1.0f - wx) * (k >> 1 ? wy : 1.0f - wy);
                   float c[4];
-                  util_format_unpack_rgba(spf, c, apple_texel_z(&src->surface, sp, sx, sy, lz ? zl[l] : -1, sbpp), 1);
+                  apple_unpack_rgba(spf, c, apple_texel_z(&src->surface, sp, sx, sy, lz ? zl[l] : -1, sbpp), 1);
                   for (unsigned i = 0; i < 4; i++)
                      acc[i] += w * c[i];
                }
             }
-            util_format_pack_rgba(dpf, dp, acc, 1);
+            apple_pack_rgba(dpf, dp, acc, 1);
          }
       }
    }
@@ -7614,7 +7651,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
        * the output registers (pco_nir_pvfio.c): one dword for one or two channels, two for more, in channel order;
        * sRGB already encoded by the shader. Converted here instead of copied.
        */
-      const enum pipe_format pf = vk_format_to_pipe_format(c->format);
+      const enum pipe_format pf = apple_xfer_pf(c->format);
       const struct util_format_description *pd = util_format_description(pf);
       const int fc = util_format_get_first_non_void_channel(pf);
       /* 2026-12-24: R11G11B10_FLOAT too (three f16 channels; copied raw it came out as noise, tools/gl/g4pglmrt) */
@@ -7642,7 +7679,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
        */
       uint32_t clear_texel[4] = { 0 };
       if (in && c->clear && !f16pairs)
-         util_format_pack_rgba(pf, clear_texel, c->clear_raw, 1);
+         apple_pack_rgba(pf, clear_texel, c->clear_raw, 1);
       for (uint32_t y = 0; y < c->height; y++)
          for (uint32_t x = 0; x < c->width; x++) {
             const uint64_t so = (((uint64_t)y * job->apple_tb_pitch + x) * 8 + c->offset_dw) * 4, dofs = apple_texel(&surf, x, y) * bpp;
@@ -7656,7 +7693,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                         for (unsigned k = 0; k < 3; k++)
                            rgba[k] = util_format_linear_to_srgb_float(rgba[k]);
                   } else
-                     util_format_unpack_rgba(lin, rgba, dst + dofs, 1);
+                     apple_unpack_rgba(lin, rgba, dst + dofs, 1);
                   for (unsigned k = 0; k < 4; k++)
                      if (pd->swizzle[k] < 4)
                         ch[pd->swizzle[k]] = rgba[k];
@@ -7667,7 +7704,7 @@ static void apple_tilebuf_copy(struct pvr_device *device, const struct pvr_rende
                      ch[k] = _mesa_half_to_float(h[k]);
                   for (unsigned k = 0; k < 4; k++)
                      rgba[k] = pd->swizzle[k] < 4 ? ch[pd->swizzle[k]] : pd->swizzle[k] == PIPE_SWIZZLE_1 ? 1.0f : 0.0f;
-                  util_format_pack_rgba(lin, dst + dofs, rgba, 1);
+                  apple_pack_rgba(lin, dst + dofs, rgba, 1);
                }
                continue;
             }
