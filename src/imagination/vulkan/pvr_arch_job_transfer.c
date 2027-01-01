@@ -7299,12 +7299,20 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
        */
       struct apple_addr bda, bsa;
       const int32_t bw = dx1 - dx0;
+      if (g4p_opt(BLITDBG))
+         mesa_loge("g4p blit: linear %d unorm8 %d lz %d ss %u ds %u sbpp %u dbpp %u w %d dst addr %d src addr %d",
+                   linear, unorm8, lz, ss, ds, sbpp, dbpp, bw, apple_addr_init(&bda, &cmd->dst),
+                   apple_addr_init(&bsa, &src->surface));
       if (linear && unorm8 && !lz && ss == 1 && ds == 1 && dx0 < dx1 && dy0 < dy1 &&
           sbpp <= 16 && bw <= 16384 && !g4p_opt(NOBLITFAST) && apple_addr_init(&bda, &cmd->dst) &&
           apple_addr_init(&bsa, &src->surface)) {
-         uint64_t *col = malloc(sizeof(uint64_t) * 2 * bw + sizeof(float) * bw);
+         /* 2027-01-01: + each destination column's offset, once (apple_addr_col per pixel was the loop's top cost) */
+         uint64_t *col = malloc(sizeof(uint64_t) * 3 * bw + sizeof(float) * bw);
          if (col) {
-            float *cw = (float *)(col + 2 * bw);
+            uint64_t *dcol = col + 2 * bw;
+            float *cw = (float *)(col + 3 * bw);
+            for (int32_t dx = dx0; dx < dx1; dx++)
+               dcol[dx - dx0] = apple_addr_col(&bda, dx) * dbpp;
             for (int32_t dx = dx0; dx < dx1; dx++) {
                float u = (dx - dr->offset.x + 0.5f) / dr->extent.width;
                if (src->mappings[m].flip_x)
@@ -7337,7 +7345,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                if (halves && wy == 0.5f) {
                   for (int32_t dx = dx0; dx < dx1; dx++) {
                      const unsigned c = dx - dx0;
-                     uint8_t *dp = dst + (drow + apple_addr_col(&bda, dx)) * dbpp;
+                     uint8_t *dp = dst + drow * dbpp + dcol[c];
                      for (unsigned i = 0; i < dbpp; i += 4) {
                         uint32_t t0, t1, t2, t3;
                         memcpy(&t0, r0 + col[2 * c] + i, 4);
@@ -7359,7 +7367,7 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                   const float wx = cw[c];
                   const float w[4] = { (1.0f - wx) * (1.0f - wy), wx * (1.0f - wy), (1.0f - wx) * wy, wx * wy };
                   const uint8_t *t[4] = { r0 + col[2 * c], r0 + col[2 * c + 1], r1 + col[2 * c], r1 + col[2 * c + 1] };
-                  uint8_t *dp = dst + (drow + apple_addr_col(&bda, dx)) * dbpp;
+                  uint8_t *dp = dst + drow * dbpp + dcol[c];
                   for (unsigned i = 0; i < dbpp; i++) {
                      float b = 0.0f;
                      for (unsigned k = 0; k < 4; k++)

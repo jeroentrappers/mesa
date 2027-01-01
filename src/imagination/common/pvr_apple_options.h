@@ -206,6 +206,7 @@
    X(XFBDBG, DEBUG, "transform feedback logged")                                                                     \
    X(XFERTIME, DEBUG, "phase times of the CPU transfers")                                                            \
    X(ZSDBG, DEBUG, "depth / stencil transfers logged")                                                               \
+   X(BLITDBG, DEBUG, "the CPU blit's fast path conditions logged")                                                   \
    /* --- winsys (winsys/g4p) --- */                                                                                  \
    X(BGDBG, DEBUG, "renders without a background logged")                                                            \
    X(BOTRACE, DEBUG, "buffer objects traced")                                                                        \
