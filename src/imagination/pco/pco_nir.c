@@ -1433,6 +1433,94 @@ static bool apple_lower_scmp64(nir_builder *b, nir_alu_instr *alu, UNUSED void *
    return true;
 }
 
+/* a 2x32-bit global address (lo, hi) plus a byte offset, the carry into hi */
+static nir_def *apple_addr2x32_add(nir_builder *b, nir_def *addr, unsigned off)
+{
+   if (!off)
+      return addr;
+   nir_def *lo = nir_channel(b, addr, 0), *hi = nir_channel(b, addr, 1);
+   nir_def *nlo = nir_iadd_imm(b, lo, off);
+   nir_def *carry = nir_b2i32(b, nir_ult(b, nlo, lo));
+   return nir_vec2(b, nlo, nir_iadd(b, hi, carry));
+}
+
+/*
+ * apple-g4p (2027-01-01): 64-bit load_global_2x32 / store_global_2x32 (buffer device address: doubles, int64 through a
+ * physical pointer) as 32-bit ones of at most four words: nir_lower_mem_access_bit_sizes does not take the 2x32
+ * intrinsics, and trans_load_global asserted bits == 32 (binding_model.buffer_device_address *crossconvertp2u*,
+ * memory_model u64 physbuffer on the phone under G4P_BDA=1).
+ */
+static bool apple_split_global64(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   /*
+    * 8 / 16-bit: a load takes the dword holding each component and shifts it down; a store clears and sets the
+    * component's bits with two 32-bit atomics (and, or: other components of the dword are untouched; as
+    * pco_nir_tex.c's sub-dword image stores). (ssbo.phys.layout *float16_t asserted in trans_load_global.)
+    */
+   if (intr->intrinsic == nir_intrinsic_load_global_2x32 && intr->def.bit_size < 32) {
+      b->cursor = nir_before_instr(&intr->instr);
+      const unsigned bits = intr->def.bit_size, n = intr->def.num_components;
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < n; c++) {
+         nir_def *a = apple_addr2x32_add(b, intr->src[0].ssa, c * bits / 8);
+         nir_def *lo = nir_channel(b, a, 0);
+         nir_def *w = nir_load_global_2x32(b, 1, 32, nir_vec2(b, nir_iand_imm(b, lo, ~3u), nir_channel(b, a, 1)),
+                                           .access = nir_intrinsic_access(intr), .align_mul = 4, .align_offset = 0);
+         comps[c] = nir_u2uN(b, nir_ushr(b, w, nir_ishl_imm(b, nir_iand_imm(b, lo, 3), 3)), bits);
+      }
+      nir_def_replace(&intr->def, nir_vec(b, comps, n));
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_store_global_2x32 && nir_src_bit_size(intr->src[0]) < 32) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *v = intr->src[0].ssa;
+      const unsigned bits = v->bit_size, mask = nir_intrinsic_write_mask(intr);
+      for (unsigned c = 0; c < v->num_components; c++) {
+         if (!(mask & (1u << c)))
+            continue;
+         nir_def *a = apple_addr2x32_add(b, intr->src[1].ssa, c * bits / 8);
+         nir_def *lo = nir_channel(b, a, 0);
+         nir_def *da = nir_vec2(b, nir_iand_imm(b, lo, ~3u), nir_channel(b, a, 1));
+         nir_def *shift = nir_ishl_imm(b, nir_iand_imm(b, lo, 3), 3);
+         nir_def *m = nir_ishl(b, nir_imm_int(b, (int)BITFIELD_MASK(bits)), shift);
+         nir_def *val = nir_ishl(b, nir_iand_imm(b, nir_u2u32(b, nir_channel(b, v, c)), BITFIELD_MASK(bits)), shift);
+         nir_global_atomic_2x32(b, 32, da, nir_inot(b, m), .atomic_op = nir_atomic_op_iand);
+         nir_global_atomic_2x32(b, 32, da, val, .atomic_op = nir_atomic_op_ior);
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_load_global_2x32 && intr->def.bit_size == 64) {
+      b->cursor = nir_before_instr(&intr->instr);
+      const unsigned n = intr->def.num_components;
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < n; c += 2) {
+         const unsigned k = MIN2(2, n - c); /* 64-bit components this access: 2 words each */
+         nir_def *w = nir_load_global_2x32(b, 2 * k, 32, apple_addr2x32_add(b, intr->src[0].ssa, c * 8),
+                                           .access = nir_intrinsic_access(intr), .align_mul = 4, .align_offset = 0);
+         for (unsigned j = 0; j < k; j++)
+            comps[c + j] = nir_pack_64_2x32(b, nir_channels(b, w, 3u << (2 * j)));
+      }
+      nir_def_replace(&intr->def, nir_vec(b, comps, n));
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_store_global_2x32 && nir_src_bit_size(intr->src[0]) == 64) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *v = intr->src[0].ssa;
+      const unsigned mask = nir_intrinsic_write_mask(intr);
+      for (unsigned c = 0; c < v->num_components; c++) {
+         if (!(mask & (1u << c)))
+            continue;
+         nir_store_global_2x32(b, nir_unpack_64_2x32(b, nir_channel(b, v, c)),
+                               apple_addr2x32_add(b, intr->src[1].ssa, c * 8), .write_mask = 0x3,
+                               .access = nir_intrinsic_access(intr), .align_mul = 4, .align_offset = 0);
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   return false;
+}
+
 static unsigned apple_widen_small_int_cb(const nir_instr *instr, UNUSED void *data)
 {
    if (instr->type == nir_instr_type_phi) {
@@ -5289,6 +5377,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     * apple-g4p (2027-01-01): the 8 / 16-bit accesses' shifts and masks are 8 / 16-bit ops: in 32 bits as well
     * (trans_shift asserted; 8 / 16-bit storage experiment)
     */
+   if (ctx->apple_usc)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, apple_split_global64, nir_metadata_control_flow, NULL);
    if (ctx->apple_usc)
       NIR_PASS(_, nir, nir_lower_bit_size, apple_widen_small_int_cb, NULL);
    NIR_PASS(_,

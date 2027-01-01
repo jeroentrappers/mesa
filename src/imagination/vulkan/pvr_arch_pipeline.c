@@ -1588,6 +1588,13 @@ static bool pvr_graphics_pipeline_key(struct pvr_device *device, const VkGraphic
 static void pvr_capture_store(struct pvr_device *device, struct vk_pipeline_cache *cache, const blake3_hash key,
                               const struct pvr_graphics_pipeline *gfx_pipeline, const void *old, size_t old_size)
 {
+   /*
+    * apple-g4p (2027-01-01): a pipeline created while this one compiled (its own capture ended: pvr_capture NULL)
+    * leaves this one's records incomplete: not kept (memory_model *physbuffer* compute pipelines segfaulted here
+    * under G4P_BDA=1)
+    */
+   if (!pvr_capture)
+      return;
    struct pvr_code_header h = {
       .magic = PVR_CODE_MAGIC,
       .record_count = pvr_capture->record_count,
