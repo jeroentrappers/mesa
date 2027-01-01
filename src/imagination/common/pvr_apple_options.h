@@ -144,6 +144,7 @@
    X(NORAST64, OFF, "the rast VS writes 64-bit GS outputs as uvec4 halves (as before 12-30)")                      \
    X(NOGSLOOPUNROLL, OFF, "the rast VS unrolls invocation loops only, not the GS's own")                       \
    X(NOCONDREND, OFF, "VK_EXT_conditional_rendering not advertised")                                                 \
+   X(NONESTED, OFF, "VK_EXT_nested_command_buffer off (and the winsys's flattened-call records)")                      \
    X(NOMSAA, OFF, "one sample only")                                                                                 \
    X(NOPOLYGS, OFF, "no geometry shaders through the poly emulation")                                                \
    X(NOPOLYTESS, OFF, "no tessellation through the poly emulation")                                                  \

@@ -14272,6 +14272,22 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
 
+   /*
+    * apple-g4p (2027-01-01): executed in a secondary (nested command buffers): the inner one's patches move to the
+    * outer one's list, as indices into its arrays, so that executing the outer one in a primary patches them again
+    * (the inner one is not deferred: no simultaneous use in a secondary)
+    */
+   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      util_dynarray_foreach (&sec_cmd_buffer->deferred_csb_commands, struct pvr_deferred_cs_command, cmd) {
+         struct pvr_deferred_cs_command moved = *cmd;
+         struct pvr_ppp_dbsc *st = moved.type == PVR_DEFERRED_CS_COMMAND_TYPE_DBSC ? &moved.dbsc.state
+                                                                                    : &moved.dbsc2.state;
+         st->scissor_index += prim_scissor_elems;
+         st->depthbias_index += prim_db_elems;
+         util_dynarray_append(&cmd_buffer->deferred_csb_commands, moved);
+      }
+   }
+
    util_dynarray_append_dynarray(&cmd_buffer->depth_bias_array,
                                  &sec_cmd_buffer->depth_bias_array);
 
@@ -14298,6 +14314,14 @@ static void pvr_apple_cond_inherit(const struct pvr_cmd_buffer *primary, struct 
                                    struct util_dynarray *dispatches)
 {
    const struct pvr_cmd_buffer_state *ps = &primary->state;
+   /*
+    * 2027-01-01, nested command buffers: executed in a secondary that inherits conditional rendering and has none of
+    * its own open, the patches stay inherited (the primary sets them); in any other secondary they take its own
+    * predicate (or none) for good
+    */
+   const bool nested = primary->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   if (nested && !ps->apple_cond && ps->apple_cond_inherit)
+      return;
    if (draws) {
       struct pvr_apple_draw_patch *dp = util_dynarray_begin(draws);
       const unsigned n = util_dynarray_num_elements(draws, struct pvr_apple_draw_patch);
@@ -14306,6 +14330,7 @@ static void pvr_apple_cond_inherit(const struct pvr_cmd_buffer *primary, struct 
             continue;
          dp[i].cond = ps->apple_cond;
          dp[i].cond_inv = ps->cond_render_invert;
+         dp[i].cond_inherit = !nested;
       }
    }
    if (dispatches) {
@@ -14314,6 +14339,7 @@ static void pvr_apple_cond_inherit(const struct pvr_cmd_buffer *primary, struct 
             continue;
          ip->cond = ps->apple_cond;
          ip->cond_inv = ps->cond_render_invert;
+         ip->cond_inherit = !nested;
       }
    }
 }
@@ -14377,8 +14403,11 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_sub_cmd *first_sec_cmd;
    VkResult result;
 
-   /* Inherited queries are not supported. */
-   assert(!state->vis_test_enabled);
+   /*
+    * Inherited queries are not supported. apple-g4p (2027-01-01): an outer secondary has it from its inheritance info
+    * (occlusionQueryEnable, nested command buffers); the inner one's query indices join it as in a primary
+    */
+   assert(!state->vis_test_enabled || cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY);
 
    if (list_is_empty(&sec_cmd_buffer->sub_cmds))
       return VK_SUCCESS;
@@ -14492,10 +14521,27 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          if (result != VK_SUCCESS)
             return result;
 
-         pvr_arch_csb_emit_link(
-            &primary_sub_cmd->gfx.control_stream,
-            pvr_csb_get_start_address(&sec_sub_cmd->gfx.control_stream),
-            true);
+         const pvr_dev_addr_t callee = pvr_csb_get_start_address(&sec_sub_cmd->gfx.control_stream);
+         struct pvr_csb *csb = &primary_sub_cmd->gfx.control_stream;
+         if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+            /*
+             * apple-g4p (2027-01-01): nested in a deferred secondary (render pass continue + simultaneous use): the
+             * call's words in its host stream, copied into the primary's stream with the rest
+             */
+            uint32_t *w = pvr_arch_csb_alloc_dwords(csb, pvr_cmd_length(VDMCTRL_STREAM_LINK0) +
+                                                            pvr_cmd_length(VDMCTRL_STREAM_LINK1));
+            if (!w)
+               return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, pvr_csb_get_status(csb));
+            pvr_csb_pack (&w[0], VDMCTRL_STREAM_LINK0, link) {
+               link.link_addrmsb = callee;
+               link.with_return = true;
+            }
+            pvr_csb_pack (&w[pvr_cmd_length(VDMCTRL_STREAM_LINK0)], VDMCTRL_STREAM_LINK1, link) {
+               link.link_addrlsb = callee;
+            }
+         } else {
+            pvr_arch_csb_emit_link(csb, callee, true);
+         }
       }
 
       if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
@@ -14581,7 +14627,7 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
-   assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+   /* apple-g4p (2027-01-01): or a secondary (VK_EXT_nested_command_buffer) */
 
    /* Reset the CPU copy of the most recent PPP state of the primary command
     * buffer.

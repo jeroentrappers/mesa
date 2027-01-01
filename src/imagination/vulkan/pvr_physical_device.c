@@ -1196,6 +1196,9 @@ static bool pvr_physical_device_get_properties(
       memcpy(properties->optimalTilingLayoutUUID, "apple-g4p-a8-tw1", 16);
    }
 
+   /* apple-g4p (2027-01-01): nested command buffers (the winsys flattens 8 call levels: the primary's call and 6 nested, one to spare) */
+   properties->maxCommandBufferNestingLevel = 6;
+
    /* apple-g4p (2026-12-02): the Vulkan minimum limits of geometry shaders and tessellation */
    if (pvr_apple_polygs() || pvr_apple_polytess()) {
       properties->maxTessellationGenerationLevel = 64U;
@@ -1506,6 +1509,15 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_extensions.EXT_conditional_rendering = !g4p_opt(NOCONDREND);
       supported_features.conditionalRendering = !g4p_opt(NOCONDREND);
       supported_features.inheritedConditionalRendering = !g4p_opt(NOCONDREND);
+      /*
+       * 2027-01-01: VK_EXT_nested_command_buffer. A secondary executed in a secondary is linked (or its sub-commands
+       * copied) as into a primary; the winsys flattens the nested calls (g4p_flatten_vdm_calls, 8 levels). Not with
+       * simultaneous use of the inner one (its deferred stream is copied, not linked). G4P_NONESTED=1: off.
+       */
+      supported_extensions.EXT_nested_command_buffer = !g4p_opt(NONESTED);
+      supported_features.nestedCommandBuffer = !g4p_opt(NONESTED);
+      supported_features.nestedCommandBufferRendering = !g4p_opt(NONESTED);
+      supported_features.nestedCommandBufferSimultaneousUse = false;
       /* primitives generated queries: counted on the CPU from the draw parameters (pvr_arch_cmd_buffer.c, 9.69) */
       supported_extensions.EXT_primitives_generated_query = true;
       supported_features.primitivesGeneratedQuery = true;

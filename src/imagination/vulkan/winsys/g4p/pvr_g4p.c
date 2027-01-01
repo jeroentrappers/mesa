@@ -601,35 +601,36 @@ static VkResult g4p_vma_map(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *pb
 struct g4p_return {
    uint64_t va;
    uint32_t w[2];
+   bool call; /* 2027-01-01: a call made a plain link (the caller's side), not a callee's return */
 };
 
 /* maps_lock held */
-static struct g4p_return *g4p_find_return(struct g4p_vma *v, uint64_t va)
+static struct g4p_return *g4p_find_return(struct g4p_vma *v, uint64_t va, bool call)
 {
    util_dynarray_foreach (&v->returns, struct g4p_return, ret)
-      if (ret->va == va)
+      if (ret->va == va && ret->call == call)
          return ret;
    return NULL;
 }
 
-static bool g4p_is_patched_return(struct g4p_winsys *g, uint64_t va, const uint32_t *w)
+static bool g4p_is_patched_return(struct g4p_winsys *g, uint64_t va, const uint32_t *w, bool call)
 {
    pthread_mutex_lock(&g->maps_lock);
    struct pvr_winsys_vma *v = g4p_maps_find(g, va);
-   const struct g4p_return *ret = v ? g4p_find_return(container_of(v, struct g4p_vma, base), va) : NULL;
+   const struct g4p_return *ret = v ? g4p_find_return(container_of(v, struct g4p_vma, base), va, call) : NULL;
    const bool ours = ret && ret->w[0] == w[0] && ret->w[1] == w[1];
    pthread_mutex_unlock(&g->maps_lock);
    return ours;
 }
 
-static void g4p_note_patched_return(struct g4p_winsys *g, uint64_t va, const uint32_t *w)
+static void g4p_note_patched_return(struct g4p_winsys *g, uint64_t va, const uint32_t *w, bool call)
 {
    pthread_mutex_lock(&g->maps_lock);
    struct pvr_winsys_vma *v = g4p_maps_find(g, va);
    if (v) {
       struct g4p_vma *gv = container_of(v, struct g4p_vma, base);
-      const struct g4p_return now = { .va = va, .w = { w[0], w[1] } };
-      struct g4p_return *ret = g4p_find_return(gv, va);
+      const struct g4p_return now = { .va = va, .w = { w[0], w[1] }, .call = call };
+      struct g4p_return *ret = g4p_find_return(gv, va, call);
 
       if (ret)
          *ret = now;
@@ -1229,12 +1230,12 @@ static void g4p_flatten_vdm_calls(struct g4p_winsys *g, uint64_t va0)
          return;
       const uint32_t t = w[0] >> 29;
       /* a patched return is a plain link still */
-      if (depth && (t == 5 || (t == 4 && !(w[0] & (3U << 27)) && g4p_is_patched_return(g, va, w)))) {
+      if (depth && (t == 5 || (t == 4 && !(w[0] & (3U << 27)) && g4p_is_patched_return(g, va, w, false)))) {
          /* the callee's end: a link back to the caller's continuation */
          const uint64_t back = ret[--depth];
          w[0] = 4U << 29 | (uint32_t)((back >> 32) & 0xff);
          w[1] = (uint32_t)back & ~3U;
-         g4p_note_patched_return(g, va, w);
+         g4p_note_patched_return(g, va, w, false);
          va = back;
          continue;
       }
@@ -1248,13 +1249,24 @@ static void g4p_flatten_vdm_calls(struct g4p_winsys *g, uint64_t va0)
          return;
       if (t == 4) {
          const uint64_t to = (uint64_t)(w[0] & 0xff) << 32 | (w[1] & ~3U);
-         if ((w[0] >> 28) & 1) {
+         /*
+          * 2027-01-01: a call flattened by an earlier submission is a call still: a nested callee (a secondary executed
+          * in a secondary) keeps its caller's flattened link, and its return has to come back to that caller, not
+          * to the outer return address (VK_EXT_nested_command_buffer)
+          */
+         const bool flat_call = !((w[0] >> 28) & 1) && !((w[0] >> 27) & 1) && !g4p_opt(NONESTED) &&
+                                g4p_is_patched_return(g, va, w, true);
+         if (((w[0] >> 28) & 1) || flat_call) {
             if (depth >= ARRAY_SIZE(ret) || ((w[0] >> 27) & 1))
                return; /* nested too deep, or a conditional call: left as recorded */
             ret[depth++] = va + 4 * k;
-            w[0] &= ~(1U << 28);
+            if (!flat_call) {
+               w[0] &= ~(1U << 28);
+               if (!g4p_opt(NONESTED))
+                  g4p_note_patched_return(g, va, w, true);
+            }
          } else if (depth) {
-            /* a plain link inside a callee: a buffer extension, or a call already flattened: follow it */
+            /* a plain link inside a callee: a buffer extension: follow it */
          }
          va = to;
          continue;
