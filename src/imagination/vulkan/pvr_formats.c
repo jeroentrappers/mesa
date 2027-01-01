@@ -263,7 +263,10 @@ static bool pvr_apple_xfer_only_format(const struct pvr_physical_device *pdevice
 {
    if (!pdevice->ws->features.apple_usc)
       return false;
-   if (vk_format <= VK_FORMAT_UNDEFINED || vk_format >= VK_FORMAT_G8B8G8R8_422_UNORM ||
+   /* 2027-01-01: and maintenance5's A8 / A1B5G5R5 (extension enums past the core range: api.copy_and_blit *a8_unorm*,
+    * *a1b5g5r5_unorm_pack16* were "format not supported") */
+   const bool m5 = vk_format == VK_FORMAT_A8_UNORM_KHR || vk_format == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR;
+   if (vk_format <= VK_FORMAT_UNDEFINED || (vk_format >= VK_FORMAT_G8B8G8R8_422_UNORM && !m5) ||
        vk_format_is_depth_or_stencil(vk_format) || vk_format_is_compressed(vk_format) ||
        vk_format_get_ycbcr_info(vk_format) || vk_format_get_plane_count(vk_format) != 1)
       return false;
