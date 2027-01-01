@@ -128,7 +128,7 @@
    X(FMTDBG, DEBUG, "which image shapes are refused")                                                                \
    X(INT16, EXP, "shaderInt16 (16-bit integers in 32 bits)")                                                         \
    X(NOSMALLSTORE, OFF, "no 8 / 16-bit storage, shaderInt8 / shaderInt16 (on since 2027-01-01: all 1719 storage cases pass)") \
-   X(BDA, EXP, "bufferDeviceAddress / VK_KHR_buffer_device_address (2x32-bit global pointers)")                     \
+   X(NOBDA, OFF, "no bufferDeviceAddress / VK_KHR_buffer_device_address (on since 2027-01-01)")                      \
    X(NOSMALLEXT, OFF, "8 / 16-bit integers widened by a move (upper bits as they come; old)")                      \
    X(NOF16RTZ, OFF, "f2f16 / f2f32 (float16): the encoder forms, no IEEE edge fixes, unspecified toward zero (old)") \
    X(NOFMTLESSALPHA, OFF, "formatless image loads out of bounds give (0, 0, 0, 1) whatever the view (as before 12-30)") \

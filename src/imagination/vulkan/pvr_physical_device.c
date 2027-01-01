@@ -125,7 +125,7 @@ static void pvr_physical_device_get_supported_extensions(
 {
    *extensions = (struct vk_device_extension_table){
       .KHR_bind_memory2 = true,
-      .KHR_buffer_device_address = g4p_opt(BDA) != NULL, /* apple-g4p (2027-01-01, experiment) */
+      .KHR_buffer_device_address = !g4p_opt(NOBDA), /* apple-g4p (2027-01-01; G4P_NOBDA=1 off) */
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
@@ -580,7 +580,7 @@ static void pvr_physical_device_get_supported_features(
       .transformFeedback = true,
 
       /* Vulkan 1.2 / VK_KHR_buffer_device_address */
-      .bufferDeviceAddress = g4p_opt(BDA) != NULL, /* apple-g4p (2027-01-01, experiment): 2x32-bit global pointers */
+      .bufferDeviceAddress = !g4p_opt(NOBDA), /* apple-g4p (2027-01-01): 2x32-bit global pointers; G4P_NOBDA=1 off */
       .bufferDeviceAddressCaptureReplay = false,
       .bufferDeviceAddressMultiDevice = false,
 
