@@ -268,7 +268,26 @@ static bool pvr_apple_xfer_only_format(const struct pvr_physical_device *pdevice
       return true;
    /* 2027-01-01: and maintenance5's A8 / A1B5G5R5 (extension enums past the core range: api.copy_and_blit *a8_unorm*,
     * *a1b5g5r5_unorm_pack16* were "format not supported") */
-   const bool m5 = vk_format == VK_FORMAT_A8_UNORM_KHR || vk_format == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR;
+   /* and the single-plane formats of the same range: 4444_formats (core 1.3), the padded 10 / 12-bit ones (util
+    * X6R10... packs; the util checks below decide) */
+   bool m5;
+   switch (vk_format) {
+   case VK_FORMAT_A8_UNORM_KHR:
+   case VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR:
+   case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
+   case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
+   case VK_FORMAT_R10X6_UNORM_PACK16:
+   case VK_FORMAT_R10X6G10X6_UNORM_2PACK16:
+   case VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16:
+   case VK_FORMAT_R12X4_UNORM_PACK16:
+   case VK_FORMAT_R12X4G12X4_UNORM_2PACK16:
+   case VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16:
+      m5 = true;
+      break;
+   default:
+      m5 = false;
+      break;
+   }
    if (vk_format <= VK_FORMAT_UNDEFINED || (vk_format >= VK_FORMAT_G8B8G8R8_422_UNORM && !m5) ||
        vk_format_is_depth_or_stencil(vk_format) || vk_format_is_compressed(vk_format) ||
        vk_format_get_ycbcr_info(vk_format) || vk_format_get_plane_count(vk_format) != 1)
