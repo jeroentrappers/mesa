@@ -5977,6 +5977,131 @@ static bool apple_remat_iadd_instr(nir_builder *b, nir_instr *instr, void *data)
    return st.progress;
 }
 
+/*
+ * apple-g4p (2027-01-01): a 2x32-bit global address is the previous one plus a constant (nir_lower_explicit_io's
+ * 2x32bit_global deref chain: lo = P.x + c, hi = P.y + b2i32(lo < P.x)). The algebraic passes fold the low words to
+ * root + constant, but the high word still chains carry by carry through every earlier address, and CSE shares the
+ * addresses between a load and the store to the same place: in ssbo.phys row-major layouts 288 of them (576
+ * registers) stayed live from the loads at the top to the stores at the end (register allocation spilled 1132 values,
+ * ~20 s a pipeline on the shim). Right before each access, when the high word is the root's plus carries only and the
+ * low word the root's plus a constant, the address is rebuilt as root + constant with one carry (exact below 4 GiB):
+ * only the root stays live. Runs after the last CSE. G4P_NOADDRREMAT=1: off.
+ */
+static bool apple_addr_remat_intr(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_global_2x32:
+   case nir_intrinsic_store_global_2x32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_src *apple_addr_remat_src(nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_store_global_2x32 ? &intr->src[1] : &intr->src[0];
+}
+
+static bool apple_scalar_eq(nir_scalar a, nir_scalar b)
+{
+   return a.def == b.def && a.comp == b.comp;
+}
+
+/* *hi = Y + b2i32(ult(..)), a carry into the high word (a 64-bit add's): one link down, to Y */
+static bool apple_addr_step(nir_scalar *hi)
+{
+   if (!nir_scalar_is_alu(*hi) || nir_scalar_alu_op(*hi) != nir_op_iadd)
+      return false;
+   for (unsigned k = 0; k < 2; k++) {
+      nir_scalar bs = nir_scalar_chase_movs(nir_scalar_chase_alu_src(*hi, 1 - k));
+      if (!nir_scalar_is_alu(bs) || nir_scalar_alu_op(bs) != nir_op_b2i32)
+         continue;
+      nir_scalar cmp = nir_scalar_chase_movs(nir_scalar_chase_alu_src(bs, 0));
+      if (!nir_scalar_is_alu(cmp) || nir_scalar_alu_op(cmp) != nir_op_ult)
+         continue;
+      *hi = nir_scalar_chase_movs(nir_scalar_chase_alu_src(*hi, k));
+      return true;
+   }
+   return false;
+}
+
+/* @lo = root + constant: root's low word and the constant */
+static bool apple_addr_lo_off(nir_scalar lo, nir_scalar *root, uint32_t *c)
+{
+   if (!nir_scalar_is_alu(lo) || nir_scalar_alu_op(lo) != nir_op_iadd)
+      return false;
+   for (unsigned k = 0; k < 2; k++) {
+      nir_scalar cs = nir_scalar_chase_movs(nir_scalar_chase_alu_src(lo, k));
+      if (nir_scalar_is_const(cs)) {
+         *c = nir_scalar_as_uint(cs);
+         *root = nir_scalar_chase_movs(nir_scalar_chase_alu_src(lo, 1 - k));
+         return true;
+      }
+   }
+   return false;
+}
+
+/* @lo, @hi: the two words of one 64-bit value (one vector's x / y, or push-constant dwords o / o + 4) */
+static bool apple_addr_pair(nir_scalar lo, nir_scalar hi)
+{
+   if (lo.def == hi.def)
+      return lo.comp == 0 && hi.comp == 1;
+   nir_instr *li = nir_def_instr(lo.def), *hi_i = nir_def_instr(hi.def);
+   if (li->type != nir_instr_type_intrinsic || hi_i->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *l = nir_instr_as_intrinsic(li), *h = nir_instr_as_intrinsic(hi_i);
+   return l->intrinsic == nir_intrinsic_load_push_constant && h->intrinsic == nir_intrinsic_load_push_constant &&
+          lo.def->num_components == 1 && hi.def->num_components == 1 &&
+          nir_intrinsic_base(l) == nir_intrinsic_base(h) && nir_src_is_const(l->src[0]) &&
+          nir_src_is_const(h->src[0]) &&
+          /* the offset is in dwords once pco has lowered it, in bytes before: the alignment says which */
+          (nir_src_as_uint(h->src[0]) == nir_src_as_uint(l->src[0]) + 1 ||
+           nir_src_as_uint(h->src[0]) == nir_src_as_uint(l->src[0]) + 4) &&
+          nir_intrinsic_align_mul(l) == nir_intrinsic_align_mul(h) && nir_intrinsic_align_mul(l) >= 8 &&
+          nir_intrinsic_align_offset(h) == (nir_intrinsic_align_offset(l) + 4) % nir_intrinsic_align_mul(l);
+}
+
+static bool apple_addr_remat(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (!apple_addr_remat_intr(instr))
+               continue;
+            nir_src *src = apple_addr_remat_src(nir_instr_as_intrinsic(instr));
+            const nir_scalar lo0 = nir_scalar_chase_movs(nir_get_scalar(src->ssa, 0));
+            nir_scalar rhi = nir_scalar_chase_movs(nir_get_scalar(src->ssa, 1)), rlo;
+            unsigned depth = 0;
+            while (depth < 4096 && apple_addr_step(&rhi))
+               depth++;
+            /*
+             * the low word is the root's plus a constant and the high word the root's plus carries only: the address
+             * is root + that constant (exact for offsets below 4 GiB)
+             */
+            uint32_t c;
+            if (depth < 2 || !apple_addr_lo_off(lo0, &rlo, &c) || !apple_addr_pair(rlo, rhi))
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def *r0 = nir_mov_scalar(&b, rlo);
+            nir_def *lo = nir_iadd_imm(&b, r0, c);
+            nir_def *hi = nir_iadd(&b, nir_mov_scalar(&b, rhi), nir_b2i32(&b, nir_ult(&b, lo, r0)));
+            nir_src_rewrite(src, nir_vec2(&b, lo, hi));
+            impl_progress = true;
+         }
+      }
+      nir_progress(impl_progress, impl, nir_metadata_control_flow);
+      progress |= impl_progress;
+   }
+   return progress;
+}
+
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -6065,6 +6190,12 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (ctx->apple_usc && nir->info.stage == MESA_SHADER_COMPUTE && data->cs.apple_tgbar_kick) {
       bool remat = false;
       NIR_PASS(remat, nir, nir_shader_instructions_pass, apple_remat_iadd_instr, nir_metadata_control_flow, NULL);
+      if (remat)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
+   if (ctx->apple_usc && !g4p_opt(NOADDRREMAT)) {
+      bool remat = false;
+      NIR_PASS(remat, nir, apple_addr_remat);
       if (remat)
          NIR_PASS(_, nir, nir_opt_dce);
    }
