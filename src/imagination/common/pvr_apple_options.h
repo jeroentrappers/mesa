@@ -146,6 +146,7 @@
    X(NOGSLOOPUNROLL, OFF, "the rast VS unrolls invocation loops only, not the GS's own")                       \
    X(NOCONDREND, OFF, "VK_EXT_conditional_rendering not advertised")                                                 \
    X(NONESTED, OFF, "VK_EXT_nested_command_buffer off (and the winsys's flattened-call records)")                      \
+   X(NOCONDCLEAR, OFF, "a clear in an inheriting secondary drawn there (runs whatever the predicate)")              \
    X(NOMAINT9, OFF, "VK_KHR_maintenance9 not advertised")                                                            \
    X(NOMSAA, OFF, "one sample only")                                                                                 \
    X(NOPOLYGS, OFF, "no geometry shaders through the poly emulation")                                                \

@@ -3376,6 +3376,17 @@ static bool apple_split_clear(struct pvr_cmd_buffer *cmd_buffer, VkCommandBuffer
  * geometry clear drawn instead had no effect on the phone (CTS dynamic_rendering partial_secondary_cmd_buff
  * unused_clear_attachments). A clear after draws in the secondary keeps the old way.
  */
+/*
+ * 2027-01-01: a clear in a secondary that inherits conditional rendering (none of its own open) cannot take the
+ * primary's predicate at record time (apple_cond_skip_now): kept the same way, the executing command buffer's clear
+ * checks it (and a nested one's outer secondary keeps it in turn). Legacy render passes too. CTS
+ * conditional_rendering.clear_attachments *_inherited_expect_noop. G4P_NOCONDCLEAR=1: off.
+ */
+static bool pvr_apple_sec_clear_cond_inherit(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   return cmd_buffer->state.apple_cond_inherit && !cmd_buffer->state.apple_cond && !g4p_opt(NOCONDCLEAR);
+}
+
 static bool pvr_apple_sec_clear_defer(struct pvr_cmd_buffer *cmd_buffer, uint32_t attachmentCount,
                                       const VkClearAttachment *pAttachments, uint32_t rectCount,
                                       const VkClearRect *pRects)
@@ -3385,7 +3396,8 @@ static bool pvr_apple_sec_clear_defer(struct pvr_cmd_buffer *cmd_buffer, uint32_
    if (!cmd_buffer->device->ws->features.apple_usc ||
        cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
        !(cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) || state->apple_ri.valid ||
-       !state->current_sub_cmd->is_dynamic_render || !state->current_sub_cmd->gfx.empty_cmd ||
+       !(state->current_sub_cmd->is_dynamic_render || pvr_apple_sec_clear_cond_inherit(cmd_buffer)) ||
+       !state->current_sub_cmd->gfx.empty_cmd ||
        list_first_entry(&cmd_buffer->sub_cmds, struct pvr_sub_cmd, link) != state->current_sub_cmd ||
        !attachmentCount || !rectCount)
       return false;
