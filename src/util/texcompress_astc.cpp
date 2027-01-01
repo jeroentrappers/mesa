@@ -1858,3 +1858,17 @@ _mesa_unpack_astc_2d_ldr(uint8_t *dst_row,
       dst_row += dst_stride * blk_h;
    }
 }
+
+/**
+ * One linear (not sRGB) ASTC LDR block decoded to FP16 RGBA (the ASTC default decode mode), not rounded to 8 bits:
+ * dst holds block_w x block_h texels, 4 halves each, rows of block_w texels.
+ */
+extern "C" void
+_mesa_unpack_astc_block_f16(uint16_t *dst, const uint8_t *src, enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   assert(desc && desc->layout == UTIL_FORMAT_LAYOUT_ASTC && desc->block.depth == 1 &&
+          !util_format_is_srgb(format));
+   Decoder dec(desc->block.width, desc->block.height, 1, false, false);
+   dec.decode(src, dst);
+}

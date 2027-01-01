@@ -40,6 +40,9 @@ _mesa_unpack_astc_2d_ldr(uint8_t *dst_row,
                          unsigned src_height,
                          enum pipe_format format);
 
+void
+_mesa_unpack_astc_block_f16(uint16_t *dst, const uint8_t *src, enum pipe_format format);
+
 #ifdef __cplusplus
 }
 #endif

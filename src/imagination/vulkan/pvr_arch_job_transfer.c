@@ -6953,7 +6953,13 @@ static const float *apple_decode_compressed(struct pvr_winsys *ws, const struct 
    for (uint32_t by = 0; by < bs.height; by++)
       for (uint32_t bx = 0; bx < bs.width; bx++) {
          const uint8_t *blk = p + apple_texel(&bs, bx, by) * bb;
-         if (astc) {
+         if (astc && !util_format_is_srgb(pf)) {
+            /* FP16, the ASTC default decode: 8 bits fell short of 10-bit destinations (a2r10g10b10_snorm linear) */
+            uint16_t h[12 * 12 * 4];
+            _mesa_unpack_astc_block_f16(h, blk, pf);
+            for (unsigned i = 0; i < bw * bh * 4; i++)
+               px[i] = _mesa_half_to_float(h[i]);
+         } else if (astc) {
             _mesa_unpack_astc_2d_ldr(px8, bw * 4, blk, bb, bw, bh, pf);
             util_format_unpack_rgba_rect(rgba8, px, bw * 16, px8, bw * 4, bw, bh);
          } else if (etc) {
