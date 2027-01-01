@@ -1669,11 +1669,20 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
     * second family for cross-family ownership transfers and concurrent sharing (synchronization2 multi_queue
     * *use_all*, "Concurrent requires more than 1 queue family")
     */
-   const uint32_t families = pdevice->ws->features.apple_usc ? 2 : 1;
+   /*
+    * 2027-01-01: and a compute + transfer family and a transfer-only one (the CTS runs its exclusive compute / transfer
+    * queue variants on them: "Exclusive compute queue not supported", *_transfer_queue); the same engines, the flags
+    * only say what the application may record for them. G4P_NOXQUEUES=1: the two alike only.
+    */
+   const uint32_t families = !pdevice->ws->features.apple_usc ? 1 : g4p_opt(NOXQUEUES) ? 2 : 4;
 
    for (uint32_t f = 0; f < families; f++)
    vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = pvr_queue_family_properties;
+      if (f == 2)
+         p->queueFamilyProperties.queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+      else if (f == 3)
+         p->queueFamilyProperties.queueFlags = VK_QUEUE_TRANSFER_BIT;
 
       vk_foreach_struct (sType, ext, p->pNext) {
          switch (sType) {

@@ -177,10 +177,10 @@ VkResult pvr_arch_queues_create(struct pvr_device *device,
 {
    VkResult result;
 
-   /* apple-g4p: up to two families (pvr_physical_device.c), each up to PVR_MAX_QUEUES queues */
+   /* apple-g4p: up to four families (pvr_physical_device.c), each up to PVR_MAX_QUEUES queues */
    uint32_t total = 0;
    for (uint32_t c = 0; c < pCreateInfo->queueCreateInfoCount; c++) {
-      assert(pCreateInfo->pQueueCreateInfos[c].queueFamilyIndex < 2);
+      assert(pCreateInfo->pQueueCreateInfos[c].queueFamilyIndex < 4);
       assert(pCreateInfo->pQueueCreateInfos[c].queueCount <= PVR_MAX_QUEUES);
       total += pCreateInfo->pQueueCreateInfos[c].queueCount;
    }
