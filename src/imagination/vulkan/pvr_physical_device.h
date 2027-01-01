@@ -52,6 +52,9 @@ struct pvr_physical_device {
    /* Back-pointer to instance */
    struct pvr_instance *instance;
 
+   /* apple-g4p (2027-01-01): ASTC not offered to this instance (pvr_physical_device.c: Zink keeps its emulation) */
+   bool apple_no_astc;
+
    char *render_path;
    char *display_path;
    bool has_primary;

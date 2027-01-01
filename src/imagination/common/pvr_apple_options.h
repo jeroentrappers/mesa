@@ -189,6 +189,7 @@
    X(NOROBUST2, OFF, "robustBufferAccess2 / robustImageAccess2 not offered (default on since 2026-12-31)")            \
    X(REMATCUT0, OFF, "the descriptor-word retry starts from the full temporary budget even after a large spill")      \
    X(NOASTC, OFF, "ASTC LDR textures not offered (default on since 2027-01-01)")                                  \
+   X(ZINKASTC, EXP, "ASTC offered to Zink too (it decodes ASTC itself otherwise)")                               \
    X(NOBLITDECODE, OFF, "compressed formats are not blit sources (no CPU decode in the transfer path)")           \
    X(TESSHEAPMB, TUNE, "the tessellation heap size in MB")                                                           \
    X(TESSSKIP, DEBUG, "tessellation passes to skip (bit mask)")                                                      \

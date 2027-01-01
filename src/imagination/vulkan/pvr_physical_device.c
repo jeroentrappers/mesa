@@ -1475,6 +1475,17 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
     * cemedge_dontfilter) and no bit of the first turns it off (all 128 tried), so no VK_EXT_non_seamless_cube_map.
     * Zink keeps it: its fast shader keys need it, and GLES 2 does not forbid the filtering.
     */
+   /*
+    * apple-g4p (2027-01-01): ASTC not offered to Zink, which then decodes ASTC itself (as before): with the native
+    * formats it made ASTC 3D (sliced), cube and array textures and copies the driver does not handle yet (GLES31
+    * copy_image viewclass_astc / viewclass_128_bits_mixed: 125 Fail, 45 Crash, 90 GPU recoveries; with Zink's
+    * decoding they pass). G4P_ZINKASTC=1: offered to Zink too. G4P_NOASTC=1: to nobody.
+    */
+   pdevice->apple_no_astc = g4p_opt(NOASTC) ||
+                            (instance->vk.app_info.engine_name &&
+                             !strcmp(instance->vk.app_info.engine_name, "mesa zink") && !g4p_opt(ZINKASTC));
+   if (pdevice->apple_no_astc)
+      supported_features.textureCompressionASTC_LDR = false;
    if (ws->features.apple_usc &&
        !(instance->vk.app_info.engine_name && !strcmp(instance->vk.app_info.engine_name, "mesa zink"))) {
       supported_extensions.EXT_non_seamless_cube_map = false;
