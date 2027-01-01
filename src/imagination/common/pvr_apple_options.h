@@ -34,6 +34,7 @@
 #define PVR_APPLE_OPTIONS(X)                                                                                         \
    /* --- compiler: register allocation and spilling (pco_ra.c) --- */                                               \
    X(BATCHFILL, EXP, "fill spill rounds from nodes not reached, from round n on")                            \
+   X(FILLSIZE, EXP, "compute values above which spill rounds are filled from round 32 (default 12000; every stage 30000)")                    \
    X(FSTEMPS, TUNE, "fragment programs' register budget (default 22)")                                               \
    X(TEMPS, TUNE, "every stage's register budget")                                                                   \
    X(HOMECOMPACT_AT, TOOL, "compact the home indices from n indices on, every round (emulator checks)")              \

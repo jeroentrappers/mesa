@@ -2737,7 +2737,14 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
           * they are far past the size of those that lost their allocation (robustness2 unroll null_descriptor: 194 ->
           * 69 rounds, 167 -> 72, 264 -> 121; they timed out on the phone).
           */
-         const bool huge = num_ssas > 30000;
+         /*
+          * 2027-01-01: compute programs from 12000 values (G4P_FILLSIZE=n): vk-ra-quick / vk-ra-heavy on the shim, only
+          * robustness2 null_descriptor .comp changed: 156 -> 67 rounds (1623 -> 1046 spilled, 6.2 -> 2.7 s), 117 -> 63
+          * (1347 -> 957), 153 -> 69 (1096 -> 1156), 474 -> 456 (187 -> 192); every stage from 12000 cost 25000-value
+          * vertex programs 69 -> 325 spills, so compute only
+          */
+         const unsigned cs_fill = g4p_opt(FILLSIZE) ? (unsigned)atoi(g4p_opt(FILLSIZE)) : 12000u;
+         const bool huge = num_ssas > 30000 || (func->parent_shader->stage == MESA_SHADER_COMPUTE && num_ssas > cs_fill);
          const unsigned fill_from = g4p_opt(BATCHFILL) ? (unsigned)atoi(g4p_opt(BATCHFILL)) : huge ? 32 : 256;
          if (np < nbatch && !g4p_opt(NOBATCHFILL) && ctx->spill_rounds > fill_from &&
              (g4p_opt(BATCHFILL) || huge || func->parent_shader->stage == MESA_SHADER_COMPUTE)) {
