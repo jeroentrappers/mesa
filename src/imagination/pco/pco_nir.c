@@ -1297,6 +1297,73 @@ static bool apple_widen_io16(nir_builder *b, nir_intrinsic_instr *intr, UNUSED v
  */
 static bool apple_lower_f16_conv(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
+   /*
+    * apple-g4p (2027-01-01): 32-bit f2f16 / f2f32 of a float16 with IEEE edges around the A8's float16 pack / unpack
+    * (pack_half_2x16, its only form): the pack truncates, an overflow to the largest finite half (Vulkan
+    * 16bit_storage uniform_32_to_16 *_rte: 1.3e30 gave 0x7bff, not inf; ties and halves one low, below), the unpack gives +-inf for a NaN
+    * (uniform_16_to_32 / push_constant_float_16_to_32: "expected NaN but returned inf"), and the encoder refused the
+    * round-toward-zero modifier (*_rtz pipelines failed). Rounding as below; a NaN gives the quiet NaN 0x7e00, the
+    * sign is x's. Checked against exact rounding on the CPU with a truncating and a round-to-nearest pack model.
+    * G4P_NOF16RTZ=1: the encoder's forms.
+    */
+   if ((alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne || alu->op == nir_op_f2f16_rtz) &&
+       nir_src_bit_size(alu->src[0].src) == 32 && !g4p_opt(NOF16RTZ)) {
+      b->cursor = nir_before_instr(&alu->instr);
+      /* per component: pack_half_2x16 / unpack_half_2x16 take one scalar (a vector's components 1+ were garbage:
+       * 16bit_storage *_vector_float 16 -> 32 on the phone) */
+      nir_def *xv = nir_ssa_for_alu_src(b, alu, 0), *res[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < xv->num_components; c++) {
+      nir_def *x = nir_channel(b, xv, c);
+      nir_def *ax = nir_fabs(b, x);
+      nir_def *bits = nir_pack_half_2x16(b, nir_vec2(b, x, nir_imm_float(b, 0.0f)));
+      nir_def *sign_inf = nir_ior_imm(b, nir_iand_imm(b, nir_ushr_imm(b, x, 16), 0x8000), 0x7c00);
+      /*
+       * 2027-01-01, the phone: the pack truncates (every round-to-nearest compute / tessellation case was one half low,
+       * 0x38811000 -> 0x407 for 0x408; its overflow saturating to 0x7bff is truncation's too). Toward zero: the pack,
+       * stepped down where it rounded up in magnitude (either behaviour), +-inf kept. To nearest: that, then the next
+       * half up where it is nearer, a tie to the even one (the differences are exact in 32 bits: Sterbenz), +-inf from
+       * 65520. Unspecified: the pack as it is (either rounding passes).
+       */
+      if (alu->op != nir_op_f2f16) {
+         nir_def *back = nir_channel(b, nir_unpack_half_2x16(b, bits), 0);
+         bits = nir_bcsel(b, nir_flt(b, ax, nir_fabs(b, back)), nir_iadd_imm(b, bits, -1), bits);
+      }
+      if (alu->op == nir_op_f2f16_rtz) {
+         bits = nir_bcsel(b, nir_feq_imm(b, ax, INFINITY), sign_inf, bits);
+      } else if (alu->op == nir_op_f2f16_rtne) {
+         nir_def *up_bits = nir_iadd_imm(b, bits, 1);
+         nir_def *flo = nir_fabs(b, nir_channel(b, nir_unpack_half_2x16(b, bits), 0));
+         nir_def *fhi = nir_fabs(b, nir_channel(b, nir_unpack_half_2x16(b, up_bits), 0));
+         nir_def *dlo = nir_fsub(b, ax, flo), *dhi = nir_fsub(b, fhi, ax);
+         nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, bits, 1), 0);
+         nir_def *up = nir_ior(b, nir_flt(b, dhi, dlo), nir_iand(b, nir_feq(b, dhi, dlo), odd));
+         bits = nir_bcsel(b, up, up_bits, bits);
+         bits = nir_bcsel(b, nir_fge_imm(b, ax, 65520.0), sign_inf, bits);
+      }
+      /* the sign from x (the pack gave +0 for a negative underflow: 64_to_16 *_rtz) and a NaN by its bits (x != x
+       * folds to false without NaN preservation: 0x7c00 came back for NaN) */
+      bits = nir_ior(b, nir_iand_imm(b, bits, 0x7fff), nir_iand_imm(b, nir_ushr_imm(b, x, 16), 0x8000));
+      bits = nir_bcsel(b, nir_ult(b, nir_imm_int(b, 0x7f800000), nir_iand_imm(b, x, 0x7fffffff)),
+                       nir_imm_int(b, 0x7e00), bits);
+      res[c] = nir_u2u16(b, bits);
+      }
+      nir_def_replace(&alu->def, nir_vec(b, res, xv->num_components));
+      return true;
+   }
+   if (alu->op == nir_op_f2f32 && nir_src_bit_size(alu->src[0].src) == 16 && !g4p_opt(NOF16RTZ)) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *hv = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0)), *res[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < hv->num_components; c++) {
+         nir_def *h = nir_channel(b, hv, c);
+         nir_def *f = nir_channel(b, nir_unpack_half_2x16(b, h), 0);
+         nir_def *is_nan = nir_ult(b, nir_imm_int(b, 0x7c00), nir_iand_imm(b, h, 0x7fff));
+         /* the sign from h (-inf came back as +inf) */
+         f = nir_ior(b, nir_iand_imm(b, f, 0x7fffffff), nir_ishl_imm(b, nir_iand_imm(b, h, 0x8000), 16));
+         res[c] = nir_bcsel(b, is_nan, nir_imm_int(b, 0x7fc00000), f);
+      }
+      nir_def_replace(&alu->def, nir_vec(b, res, hv->num_components));
+      return true;
+   }
    const nir_op_info *info = &nir_op_infos[alu->op];
    if (!info->is_conversion || info->num_inputs != 1)
       return false;
@@ -5868,6 +5935,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
     */
    /* apple-g4p (2026-12-06): doubles the last rounds made (fsqrt -> frsq of a lowered double), then their int64 */
    if (pco_lower_fp64_hook && pco_lower_fp64_hook(nir)) {
+      NIR_PASS(_, nir, nir_shader_alu_pass, apple_lower_f16_conv, nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_lower_int64);
       NIR_PASS(_, nir, nir_lower_pack);
       NIR_PASS(_, nir, nir_opt_constant_folding);
