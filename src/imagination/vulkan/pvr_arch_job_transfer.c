@@ -7354,43 +7354,6 @@ static bool apple_cpu_transfer_staged(struct pvr_device *device, const struct pv
                   }
                   continue;
                }
-#if defined(__aarch64__)
-               /*
-                * 2027-01-01: 4-byte texels, the four channels in one vector: the same fused multiply-adds in the same
-                * order as the scalar loop below (which the compiler contracts to fmadd), so the same bytes; glperf's
-                * 1024 -> 512 blit with the 2x path off ran 70 blits/s through the scalar loop. G4P_NOBLITNEON=1: off.
-                */
-               if (dbpp == 4 && sbpp == 4 && !g4p_opt(NOBLITNEON)) {
-                  const float32x4_t half = vdupq_n_f32(0.5f), zero = vdupq_n_f32(0.0f), top = vdupq_n_f32(255.0f);
-                  for (int32_t dx = dx0; dx < dx1; dx++) {
-                     const unsigned c = dx - dx0;
-                     const float wx = cw[c];
-                     const float w0 = (1.0f - wx) * (1.0f - wy), w1 = wx * (1.0f - wy), w2 = (1.0f - wx) * wy,
-                                 w3 = wx * wy;
-                     uint32_t q[4];
-                     memcpy(&q[0], r0 + col[2 * c], 4);
-                     memcpy(&q[1], r0 + col[2 * c + 1], 4);
-                     memcpy(&q[2], r1 + col[2 * c], 4);
-                     memcpy(&q[3], r1 + col[2 * c + 1], 4);
-                     const uint8x16_t bytes = vreinterpretq_u8_u32(vld1q_u32(q));
-                     const uint16x8_t lo = vmovl_u8(vget_low_u8(bytes)), hi = vmovl_u8(vget_high_u8(bytes));
-                     const float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo)));
-                     const float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo)));
-                     const float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi)));
-                     const float32x4_t f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi)));
-                     float32x4_t b = vfmaq_n_f32(zero, f0, w0);
-                     b = vfmaq_n_f32(b, f1, w1);
-                     b = vfmaq_n_f32(b, f2, w2);
-                     b = vfmaq_n_f32(b, f3, w3);
-                     b = vminq_f32(vmaxq_f32(vaddq_f32(b, half), zero), top);
-                     const uint16x4_t n16 = vmovn_u32(vcvtq_u32_f32(b));
-                     const uint8x8_t n8 = vmovn_u16(vcombine_u16(n16, n16));
-                     const uint32_t r = vget_lane_u32(vreinterpret_u32_u8(n8), 0);
-                     memcpy(dst + (drow + apple_addr_col(&bda, dx)) * dbpp, &r, 4);
-                  }
-                  continue;
-               }
-#endif
                for (int32_t dx = dx0; dx < dx1; dx++) {
                   const unsigned c = dx - dx0;
                   const float wx = cw[c];

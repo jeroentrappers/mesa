@@ -91,7 +91,6 @@
    X(NOCSSKIP, OFF, "compute if / else bodies without the skip when no lane takes them")                             \
    X(NOBLITFAST, OFF, "CPU transfers: 8-bit filtered blits address every tap (old)")                                         \
    X(NOBLITHALF, OFF, "exact 2x 8-bit linear blits through the float filter (not the integer (a+b+c+d+2)>>2)")               \
-   X(NOBLITNEON, OFF, "8-bit linear CPU blits of 4-byte texels through the scalar float filter (not NEON)")              \
    X(NODIRECTXFER, OFF, "CPU transfers: stage 1:1 twiddle-block copies in cached memory (old)")                              \
    X(NOHIC, OFF, "VK_EXT_host_image_copy not advertised (Zink uploads through staging buffers; old)")                        \
    X(FSSTGUARD, EXP, "the fragment store guard variant (default 5, 0: none)")                                        \
