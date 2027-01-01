@@ -278,6 +278,8 @@ typedef struct _pco_push_const_data {
    pco_range range; /** Push constant range. */
 
    unsigned used;
+   /* apple-g4p (2027-01-01): the end of the constant-offset reads, kept when a dynamic one makes used ~0 */
+   unsigned apple_const_end;
 } pco_push_const_data;
 
 /** PCO common data. */

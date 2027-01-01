@@ -432,6 +432,9 @@ static void gather_common_store_data(nir_intrinsic_instr *intr,
       return;
    }
 
+   if (nir_src_is_const(*offset_src))
+      common->push_consts.apple_const_end =
+         MAX2(common->push_consts.apple_const_end, nir_src_as_uint(*offset_src) + num_components);
    if (nir_src_is_const(*offset_src) && common->push_consts.used != ~0U) {
       unsigned offset = nir_src_as_uint(*offset_src);
       common->push_consts.used =

@@ -4843,6 +4843,12 @@ static pco_instr *trans_instr(trans_ctx *tctx, nir_instr *ninstr)
       break;
    }
 
+   /* apple-g4p (2027-01-01): which one */
+   fprintf(stderr, "pco: untranslated instruction (type %u): ", ninstr->type);
+   nir_print_instr(ninstr, stderr);
+   fprintf(stderr, "\n");
+   if (g4p_opt(PACKDBG))
+      nir_print_shader(nir_cf_node_get_function(&ninstr->block->cf_node)->function->shader, stderr);
    UNREACHABLE("");
 }
 

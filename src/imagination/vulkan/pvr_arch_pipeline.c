@@ -3680,6 +3680,12 @@ static void pvr_setup_descriptors(pco_data *data,
              */
             count = PVR_APPLE_NUM_WGS_OFFSET / 4 + pvr_apple_wg_dwords(data, stage);
          }
+         /*
+          * 2027-01-01: and whatever constant-offset reads lie past the API's ranges (the driver's own blocks after
+          * them: poly's tessellation compute with a dynamically indexed API push constant read past its 35 words;
+          * trans_load_common_store asserted)
+          */
+         count = MAX2(count, data->common.push_consts.apple_const_end);
       }
       if (pvr_apple_wg_dwords(data, stage) &&
           count == PVR_APPLE_NUM_WGS_OFFSET / 4 + pvr_apple_wg_dwords(data, stage) &&

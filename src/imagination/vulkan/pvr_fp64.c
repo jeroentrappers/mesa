@@ -125,6 +125,29 @@ static bool pvr_fp64_mul2(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/*
+ * apple-g4p (2027-01-01): conversions between 16-bit floats and doubles through 32 bits: the library's converters take
+ * and give 32-bit floats (a float16_t argument was bound through a pointer cast, left as a variable, and its deref
+ * reached pco; 16bit_storage uniform_float_16_to_64 / _64_to_16). 64 -> 16 rounds twice.
+ */
+static bool pvr_fp64_conv16(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   const unsigned sb = nir_src_bit_size(alu->src[0].src);
+   if (alu->op == nir_op_f2f64 && sb == 16) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def_replace(&alu->def, nir_f2f64(b, nir_f2f32(b, nir_ssa_for_alu_src(b, alu, 0))));
+      return true;
+   }
+   if ((alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne || alu->op == nir_op_f2f16_rtz) && sb == 64) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *f = alu->op == nir_op_f2f16_rtz ? nir_build_alu1(b, nir_op_f2f32, nir_ssa_for_alu_src(b, alu, 0))
+                                                : nir_f2f32(b, nir_ssa_for_alu_src(b, alu, 0));
+      nir_def_replace(&alu->def, nir_build_alu1(b, alu->op, f));
+      return true;
+   }
+   return false;
+}
+
 bool pvr_lower_fp64(nir_shader *nir)
 {
    pco_lower_fp64_hook = pvr_lower_fp64;
@@ -134,6 +157,7 @@ bool pvr_lower_fp64(nir_shader *nir)
    nir_shader *lib = pvr_fp64_library(nir->options);
    if (!lib)
       return false;
+   NIR_PASS(_, nir, nir_shader_alu_pass, pvr_fp64_conv16, nir_metadata_control_flow, NULL);
    /* nir_lower_doubles takes scalar 64-bit ALU (as anv's, which scalarises first) */
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, pvr_fp64_alu_filter, NULL);
    /*
@@ -150,5 +174,12 @@ bool pvr_lower_fp64(nir_shader *nir)
       NIR_PASS(_, nir, nir_opt_algebraic);
       NIR_PASS(_, nir, nir_lower_doubles, lib, PVR_FP64_OPTIONS);
    }
+   /*
+    * apple-g4p (2027-01-01): the inlined library functions' parameters are function-temp variables: to SSA here, the
+    * late call of this hook (pco_nir.c, after the optimisation loop) has no pass for them (a float16_t parameter's
+    * deref_var reached trans_instr: 16bit_storage uniform_float_16_to_64)
+    */
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
    return true;
 }
