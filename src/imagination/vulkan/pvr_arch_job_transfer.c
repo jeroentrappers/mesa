@@ -6532,7 +6532,7 @@ static bool apple_copy_tw_blocks(uint8_t *dst, const struct pvr_transfer_cmd_sur
    (tiles && ((x) & ~(T - 1)) >= tx0 && ((y) & ~(T - 1)) >= ty0 && ((x) & ~(T - 1)) + T <= tx1 &&                  \
     ((y) & ~(T - 1)) + T <= ty1)
    if (tiles) {
-      static __thread uint8_t tile[16384];
+      static __thread uint8_t tile[16384] __attribute__((aligned(64))); /* 2027-01-01: as the half blit, a cache-line start whatever else the TLS block holds */
       uint8_t row[64 * 16];
       uint32_t col[64];
       for (int32_t i = 0; i < T; i++)
@@ -6727,9 +6727,10 @@ static bool apple_cpu_transfer_direct(struct pvr_device *device, const struct pv
  * 2026-12-20: a linear 8-bit UNORM blit of a whole square power-of-two twiddled surface to its half size (glperf's
  * 1024 -> 512, a mipmap level from the one above). Texel (2x + i, 2y + j) is at 4 * twiddle(x, y) + twiddle(i, j), so
  * destination texel k is the average of source texels 4k .. 4k + 3: one sequential pass, (a + b + c + d + 2) >> 2 per
- * byte, which is what the float filter gives at weight 0.5. Straight between the mappings in 16 KiB pieces through a
- * cached buffer (the staged path read the source back in twiddled order from a 4 MiB copy: ~10 ms per 1024 -> 512).
- * G4P_NOBLITHALF=1: off.
+ * byte, which is what the float filter gives at weight 0.5. Straight from the source mapping to the destination
+ * mapping in one pass (the staged path read the source back in twiddled order from a 4 MiB copy: ~10 ms per 1024 ->
+ * 512; 2027-01-01: through a 16 KiB thread buffer each way it was 632 blits/s in glperf, one pass 968, and the thread
+ * buffers' alignment moved with unrelated thread-local data: 650 -> 578 on 12-27). G4P_NOBLITHALF=1: off.
  */
 static void apple_half4(uint8_t *d, const uint8_t *s, size_t dtexels)
 {
@@ -6797,14 +6798,7 @@ static bool apple_blit_half_direct(struct pvr_device *device, const struct pvr_t
    const uint8_t *sp = dst ? apple_surface_ptr(device->ws, ss, &sbpp) : NULL;
    if (!dst || !sp || dbpp != 4 || sbpp != 4)
       return false;
-   static __thread uint8_t in[16384], out[4096];
-   const size_t total = (size_t)ds->width * ds->height; /* destination texels */
-   for (size_t k = 0; k < total; k += 1024) {
-      const size_t n = MIN2(total - k, (size_t)1024);
-      memcpy(in, sp + k * 16, n * 16);
-      apple_half4(out, in, n);
-      memcpy(dst + k * 4, out, n * 4);
-   }
+   apple_half4(dst, sp, (size_t)ds->width * ds->height);
    return true;
 }
 
