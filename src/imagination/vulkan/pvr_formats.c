@@ -367,9 +367,8 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
          flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
                   VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
-         /* apple-g4p (2027-01-01): blit sources, decoded on the CPU (pvr_arch_job_transfer.c apple_decode_compressed) */
-         if (pdevice->ws->features.apple_usc && !g4p_opt(NOBLITDECODE))
-            flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
+         /* apple-g4p (2027-01-01): not blit sources (the CPU decode of linear compressed sources failed 11 of 11 on the
+          * A8: the row pitch of a linear compressed image is not known to be the one apple_decode_compressed uses) */
       } else if (vk_tiling == VK_IMAGE_TILING_OPTIMAL) {
          flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
                   VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
