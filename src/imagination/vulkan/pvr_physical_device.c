@@ -1198,6 +1198,9 @@ static bool pvr_physical_device_get_properties(
 
    /* apple-g4p (2027-01-01): nested command buffers (the winsys flattens 8 call levels: the primary's call and 6 nested, one to spare) */
    properties->maxCommandBufferNestingLevel = 6;
+   /* VK_KHR_maintenance9 */
+   properties->image2DViewOf3DSparse = false;
+   properties->defaultVertexAttributeValue = VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR;
 
    /* apple-g4p (2026-12-02): the Vulkan minimum limits of geometry shaders and tessellation */
    if (pvr_apple_polygs() || pvr_apple_polytess()) {
@@ -1518,6 +1521,13 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_features.nestedCommandBuffer = !g4p_opt(NONESTED);
       supported_features.nestedCommandBufferRendering = !g4p_opt(NONESTED);
       supported_features.nestedCommandBufferSimultaneousUse = false;
+      /*
+       * 2027-01-01: VK_KHR_maintenance9: unbound vertex inputs read (0, 0, 0, 0) (pco_nir_pvfio.c lower_pvi), query
+       * pools created reset, asymmetric events (the set takes only source stages anyway), no queue family ownership
+       * transfers (one queue family), 64-bit bit-field operations lowered in NIR. G4P_NOMAINT9=1: off.
+       */
+      supported_extensions.KHR_maintenance9 = !g4p_opt(NOMAINT9);
+      supported_features.maintenance9 = !g4p_opt(NOMAINT9);
       /* primitives generated queries: counted on the CPU from the draw parameters (pvr_arch_cmd_buffer.c, 9.69) */
       supported_extensions.EXT_primitives_generated_query = true;
       supported_features.primitivesGeneratedQuery = true;
@@ -1670,6 +1680,12 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
             pvr_queue_global_family_properties->priorities[priority_index++] =
                VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
             pvr_queue_global_family_properties->priorityCount = priority_index;
+            break;
+         }
+         case VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR: {
+            /* apple-g4p (2027-01-01, maintenance9): one memory, one image layout for every family */
+            ((VkQueueFamilyOwnershipTransferPropertiesKHR *)ext)->optimalImageTransferToQueueFamilies =
+               BITFIELD_MASK(families);
             break;
          }
          default:

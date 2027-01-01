@@ -1303,9 +1303,17 @@ static bool lower_pvi(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    assert(nir_src_as_uint(*offset) == 0);
 
    nir_def *attrib = state->attribs[location - VERT_ATTRIB_GENERIC0];
-   assert(attrib);
 
    b->cursor = nir_before_instr(&intr->instr);
+   /*
+    * apple-g4p (2027-01-01): an input with no attribute in the pipeline reads (0, 0, 0, 0)
+    * (VK_KHR_maintenance9 defaultVertexAttributeValue; was an assert / a NULL use)
+    */
+   if (!attrib) {
+      nir_def_rewrite_uses(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
    attrib = nir_channels(b, attrib, BITFIELD_RANGE(start_comp, num_comps));
    nir_def_rewrite_uses(&intr->def, attrib);
    nir_instr_remove(&intr->instr);

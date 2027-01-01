@@ -219,6 +219,10 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    if (result != VK_SUCCESS)
       goto err_query_pool_cleanup;
 
+   /* apple-g4p (2027-01-01): VK_KHR_maintenance9, created reset (as vkResetQueryPool) */
+   if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR)
+      memset(pvr_bo_suballoc_get_map_addr(pool->availability_buffer), 0, query_size);
+
    *pQueryPool = pvr_query_pool_to_handle(pool);
 
    return VK_SUCCESS;
