@@ -4141,6 +4141,19 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
 
       /* TODO: support non-32 bit vars. */
       dest = pco_ref_bits(dest, 32);
+      /*
+       * apple-g4p (2027-01-01): as pack_half_2x16 (a pair, repeat 2: what GLES packHalf2x16 passes with) of the value
+       * and 0: the single form gave wrong halves (Vulkan 16bit_storage uniform_float_32_to_16 0 / 15).
+       * G4P_NOF16PAIR=1: the single form.
+       */
+      if (!g4p_opt(NOF16PAIR)) {
+         pco_ref z = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, z, pco_ref_imm32(0));
+         pco_ref comps[2] = { src, z };
+         pco_ref v = pco_ref_new_ssa(tctx->func, 32, 2);
+         pco_vec(&tctx->b, v, 2, comps);
+         return pco_pck(&tctx->b, dest, v, .rpt = 2, .pck_fmt = pck_fmt, .roundzero = roundzero);
+      }
       break;
 
    case nir_op_f2f32:
@@ -4152,6 +4165,12 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
 
       /* TODO: support non-32 bit vars. */
       src = pco_ref_bits(src, 32);
+      /* 2027-01-01: as unpack_half_2x16 (repeat 2), its first half (G4P_NOF16PAIR=1: the single form) */
+      if (!g4p_opt(NOF16PAIR)) {
+         pco_ref v = pco_ref_new_ssa(tctx->func, 32, 2);
+         pco_unpck(&tctx->b, v, pco_ref_elem(src, 0), .rpt = 2, .pck_fmt = pck_fmt);
+         return pco_comp(&tctx->b, dest, v, pco_ref_val16(0));
+      }
       break;
 
    /* apple-g4p (2027-01-01): to 8 / 16 bits as to 32 (the register's upper bits are free: apple_small_int_ext) */
