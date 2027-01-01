@@ -188,7 +188,7 @@
    X(DBIASINT, EXP, "D16 renders: ISP_CTL bit 20 (Rogue dbias_is_int) and the integer bias factor (being measured)") \
    X(NOROBUST2, OFF, "robustBufferAccess2 / robustImageAccess2 not offered (default on since 2026-12-31)")            \
    X(REMATCUT0, OFF, "the descriptor-word retry starts from the full temporary budget even after a large spill")      \
-   X(NOASTC, OFF, "ASTC LDR textures not offered (default on since 2027-01-01)")                                  \
+   X(ASTC, EXP, "offer ASTC LDR (mipmapped non-4x4 ASTC arrays read wrong levels under GLES: being measured)")   \
    X(ZINKASTC, EXP, "ASTC offered to Zink too (it decodes ASTC itself otherwise)")                               \
    X(NOBLITDECODE, OFF, "compressed formats are not blit sources (no CPU decode in the transfer path)")           \
    X(TESSHEAPMB, TUNE, "the tessellation heap size in MB")                                                           \
