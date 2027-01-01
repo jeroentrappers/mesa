@@ -289,7 +289,7 @@ static void pvr_physical_device_get_supported_features(
       .multiViewport = true,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
-      .textureCompressionASTC_LDR = g4p_opt(ASTC) != NULL,
+      .textureCompressionASTC_LDR = !g4p_opt(NOASTC),
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
@@ -1476,12 +1476,12 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
     * Zink keeps it: its fast shader keys need it, and GLES 2 does not forbid the filtering.
     */
    /*
-    * apple-g4p (2027-01-01): ASTC offered with G4P_ASTC=1 only (below), and not to Zink, which then decodes ASTC itself (as before): with the native
+    * apple-g4p (2027-01-01): ASTC not offered to Zink, which then decodes ASTC itself (as before): with the native
     * formats it made ASTC 3D (sliced), cube and array textures and copies the driver does not handle yet (GLES31
     * copy_image viewclass_astc / viewclass_128_bits_mixed: 125 Fail, 45 Crash, 90 GPU recoveries; with Zink's
-    * decoding they pass). G4P_ZINKASTC=1: offered to Zink too (with G4P_ASTC=1).
+    * decoding they pass). G4P_ZINKASTC=1: offered to Zink too (3D ASTC sources then fail: no 3D compressed images). G4P_NOASTC=1: to nobody.
     */
-   pdevice->apple_no_astc = !g4p_opt(ASTC) ||
+   pdevice->apple_no_astc = g4p_opt(NOASTC) ||
                             (instance->vk.app_info.engine_name &&
                              !strcmp(instance->vk.app_info.engine_name, "mesa zink") && !g4p_opt(ZINKASTC));
    if (pdevice->apple_no_astc)

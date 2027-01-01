@@ -175,10 +175,28 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
        * magenta error colour); for 4 x 4 blocks the two agree */
       const uint32_t pw = image->vk.extent.width, ph = image->vk.extent.height;
       const uint32_t chain = util_logbase2(MAX2(pw, ph)) + 1;
+      /*
+       * 2027-01-01: level l's grid is level 0's padded grid halved, max(1, pow2(ceil(w / bw)) >> l), as the A8 reads it
+       * (tools/gl/g4pglastc: ASTC 5x4 130 x 132, level 0 grid 32 x 64, level 3 16 x 16 texels is 4 x 8 blocks, not
+       * pow2(4) x pow2(4); with 4 x 4 level 3 the A8 read magenta from level 4 down). G4P_ASTCLVLPOW2=1: per level.
+       */
+      const bool per_level = g4p_opt(ASTCLVLPOW2);
+      const uint32_t gw = util_next_power_of_two(DIV_ROUND_UP(pw, bw)), gh = util_next_power_of_two(DIV_ROUND_UP(ph, bh));
+      /*
+       * 2027-01-01: cube-compatible images: a native cube state (pvr_arch_tex_state.c apple_native_cube) steps levels
+       * and faces by a square grid, max(gw, gh) >> l blocks a side, while it addresses within a level by the rectangular
+       * one (tools/gl/g4pglastc ASTC_CUBE=1, ASTC 10x5 150 x 150: grid 16 x 32; level 1 read at block 1024 = 32 x 32,
+       * level 2 at 1280, level 3 at 1344, face 1 at 1536 = the 1367-block chain page-aligned). Only rectangular blocks
+       * (5x4 .. 12x10) differ. A 2D-array view of such an image steps by the rectangular chain: not matched.
+       * G4P_ASTCCUBERECT=1: rectangular.
+       */
+      const bool cube_square = (image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && bw != bh && !per_level &&
+                               !g4p_opt(ASTCCUBERECT);
       for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
-         const uint32_t ew = util_next_power_of_two(DIV_ROUND_UP(u_minify(pw, l), bw));
-         const uint32_t eh = util_next_power_of_two(DIV_ROUND_UP(u_minify(ph, l), bh));
-         const VkDeviceSize level_size = (VkDeviceSize)image->vk.samples * cpp * ew * eh;
+         const uint32_t ew = per_level ? util_next_power_of_two(DIV_ROUND_UP(u_minify(pw, l), bw)) : MAX2(gw >> l, 1u);
+         const uint32_t eh = per_level ? util_next_power_of_two(DIV_ROUND_UP(u_minify(ph, l), bh)) : MAX2(gh >> l, 1u);
+         const uint32_t es = MAX2(ew, eh);
+         const VkDeviceSize level_size = (VkDeviceSize)image->vk.samples * cpp * (cube_square ? es * es : ew * eh);
          if (l < image->vk.mip_levels) {
             struct pvr_mip_level *mip_level = &plane->mip_levels[l];
             mip_level->pitch = cpp * ew;
