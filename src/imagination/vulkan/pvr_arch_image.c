@@ -123,7 +123,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.flags = 0;
    info.sample_count = image->vk.samples;
    /* a view of one plane of a multi-planar image starts at that plane (offset 0 for every other view) */
-   info.addr = PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->offset);
+   info.addr = PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->addr_offset);
 
    info.format = pCreateInfo->format;
    info.layer_size = plane->layer_size;
@@ -241,7 +241,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
          pinfo.extent.height = DIV_ROUND_UP(info.extent.height, fp->denominator_scales[1]);
          pinfo.stride = ip->physical_extent.width;
          pinfo.layer_size = ip->layer_size;
-         pinfo.offset = ip->offset + iview->vk.base_array_layer * ip->layer_size;
+         pinfo.offset = ip->addr_offset + iview->vk.base_array_layer * ip->layer_size;
          memcpy(pinfo.swizzle, pvr_get_format_swizzle(pinfo.format), sizeof(pinfo.swizzle));
          result = pvr_arch_pack_tex_state(device, &pinfo, &iview->apple_plane_state[p]);
          if (result != VK_SUCCESS)
@@ -276,13 +276,13 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
       pvr_csb_pack (&iview->sampler_words[0], TEXSTATE_SAMPLER_WORD0, cfg) {
          cfg.texaddr_plane2_lo =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
+            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].addr_offset);
       }
       pvr_csb_pack (&iview->sampler_words[1], TEXSTATE_SAMPLER_WORD1, cfg) {
          cfg.texaddr_plane2_hi =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
+            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].addr_offset);
          cfg.texaddr_plane3 =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[2].offset);
+            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[2].addr_offset);
       }
    } else {
       vk_component_mapping_to_pipe_swizzle(iview->vk.swizzle, input_swizzle);

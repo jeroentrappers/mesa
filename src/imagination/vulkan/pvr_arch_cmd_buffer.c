@@ -1315,7 +1315,7 @@ static void pvr_setup_pbe_state(
       /* + plane->offset (apple-g4p 2026-12-06): a single-plane view of a multi-planar image (0 otherwise) */
       surface_params.addr = PVR_DEV_ADDR_OFFSET(
          image->vma->dev_addr,
-         plane->offset + pvr_image_subresource_offset(image, plane, iview->vk.base_mip_level, index));
+         plane->addr_offset + pvr_image_subresource_offset(image, plane, iview->vk.base_mip_level, index));
    } else {
       /*
        * apple-g4p (G4P_LAYERREPLAY=1): a layer of a 3D image's 2D-array view is a z slice (the PBE's slice below),
@@ -1328,7 +1328,7 @@ static void pvr_setup_pbe_state(
        */
       surface_params.addr = PVR_DEV_ADDR_OFFSET(
          image->vma->dev_addr,
-         plane->offset + (apple_slice ? 0 : plane->layer_size * view_index) +
+         plane->addr_offset + (apple_slice ? 0 : plane->layer_size * view_index) +
             plane->mip_levels[iview->vk.base_mip_level].offset);
       if (!iview->vk.storage.z_slice_offset) {
          surface_params.addr =
@@ -1807,7 +1807,7 @@ pvr_setup_emit_state(struct pvr_cmd_buffer *cmd_buffer,
             const struct pvr_image *img = pvr_image_view_get_image(iview);
             const struct pvr_image_plane *pl = &img->planes[0];
             const struct pvr_mip_level *ml = &pl->mip_levels[iview->vk.base_mip_level];
-            const uint64_t a = img->dev_addr.addr + pl->offset +
+            const uint64_t a = img->dev_addr.addr + pl->addr_offset +
                                pvr_image_subresource_offset(img, pl, iview->vk.base_mip_level,
                                                             iview->vk.base_array_layer);
             if (mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY &&

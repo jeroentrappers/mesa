@@ -267,6 +267,7 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
 
       offset = align(offset, image->alignment);
       image->planes[plane].offset = offset;
+      image->planes[plane].addr_offset = offset;
       offset += image->planes[plane].size;
    }
 
@@ -390,6 +391,7 @@ void pvr_image_init(struct pvr_device *device,
       pbe_stride_align = MAX2(pbe_stride_align, 16);
 
    image->plane_count = vk_format_get_plane_count(image->vk.format);
+   image->disjoint = (pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT) && image->plane_count > 1;
    image->alignment = device->pdevice->ws->page_size;
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
@@ -441,8 +443,49 @@ void pvr_image_init(struct pvr_device *device,
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
+   if (image->disjoint) {
+      for (unsigned p = 0; p < image->plane_count; p++) {
+         if (image->plane_vma[p])
+            pvr_unbind_memory(device, image->plane_vma[p]);
+         image->plane_vma[p] = NULL;
+      }
+      image->vma = NULL;
+      return;
+   }
    if (image->vma)
       pvr_unbind_memory(device, image->vma);
+   image->vma = NULL;
+}
+
+/*
+ * apple-g4p (2027-01-02): a disjoint image's plane (VkBindImagePlaneMemoryInfo): a mapping of its own; the planes'
+ * addr_offset then reach each one's memory from plane 0's address (the image's dev_addr)
+ */
+static VkResult pvr_bind_image_plane(struct pvr_device *device,
+                                     struct pvr_image *image,
+                                     struct pvr_device_memory *mem,
+                                     VkDeviceSize offset,
+                                     VkImageAspectFlags aspect)
+{
+   const struct pvr_image_plane *plane = pvr_plane_from_aspect_const(image, aspect);
+   const unsigned p = plane - image->planes;
+   if (image->plane_vma[p]) {
+      pvr_unbind_memory(device, image->plane_vma[p]);
+      image->plane_vma[p] = NULL;
+   }
+   VkResult result = pvr_bind_memory(device, mem, offset, align64(plane->size, image->alignment), image->alignment,
+                                     &image->plane_vma[p], &image->plane_addr[p]);
+   if (result != VK_SUCCESS)
+      return result;
+   if (p == 0) {
+      image->vma = image->plane_vma[0];
+      image->dev_addr = image->plane_addr[0];
+   }
+   for (unsigned q = 0; q < image->plane_count; q++) {
+      if (image->plane_vma[q] && image->plane_vma[0])
+         image->planes[q].addr_offset = image->plane_addr[q].addr - image->dev_addr.addr;
+   }
+   return VK_SUCCESS;
 }
 
 /* clang-format off */
@@ -507,13 +550,18 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       }
 #endif
 
-      result = pvr_bind_memory(device,
-                               mem,
-                               offset,
-                               image->total_size,
-                               image->alignment,
-                               &image->vma,
-                               &image->dev_addr);
+      const VkBindImagePlaneMemoryInfo *plane_info =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
+      if (image->disjoint && plane_info)
+         result = pvr_bind_image_plane(device, image, mem, offset, plane_info->planeAspect);
+      else
+         result = pvr_bind_memory(device,
+                                  mem,
+                                  offset,
+                                  image->total_size,
+                                  image->alignment,
+                                  &image->vma,
+                                  &image->dev_addr);
       /* VK_KHR_maintenance6: each bind's own result; the others stay bound */
       const VkBindMemoryStatus *status = vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
       if (status) {
@@ -526,7 +574,7 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
          while (i--) {
             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
 
-            pvr_unbind_memory(device, image->vma);
+            pvr_image_fini(device, image);
          }
 
          return result;
@@ -545,7 +593,8 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
    const struct pvr_mip_level *mip_level =
       &plane->mip_levels[subresource->mipLevel];
 
-   layout->offset = plane->offset +
+   /* the address offset: the transfers add it to dev_addr (pvr_GetImageSubresourceLayout2 gives the API's) */
+   layout->offset = plane->addr_offset +
                     pvr_image_layer_offset(plane, subresource->mipLevel, subresource->arrayLayer);
    layout->rowPitch = mip_level->pitch;
    layout->depthPitch = mip_level->pitch * mip_level->height_pitch;
@@ -563,6 +612,10 @@ void pvr_GetImageSubresourceLayout2(VkDevice device,
    pvr_get_image_subresource_layout(image,
                                     &pSubresource->imageSubresource,
                                     &pLayout->subresourceLayout);
+   /* a disjoint image's plane from its own memory's start, the others' from the image's */
+   const struct pvr_image_plane *plane =
+      pvr_plane_from_aspect_const(image, pSubresource->imageSubresource.aspectMask);
+   pLayout->subresourceLayout.offset += (image->disjoint ? 0 : plane->offset) - plane->addr_offset;
 
    /* apple-g4p (2026-12-20): VK_HOST_IMAGE_COPY_MEMCPY copies a subresource as stored */
    VkSubresourceHostMemcpySize *memcpy_size = vk_find_struct(pLayout, SUBRESOURCE_HOST_MEMCPY_SIZE);

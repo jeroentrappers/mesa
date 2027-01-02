@@ -284,7 +284,7 @@ static const char *g4p_meta_dst_rect_refusal(const struct pvr_image *dst, uint32
 {
    const struct pvr_image_plane *plane = &dst->planes[0];
    const uint32_t w = u_minify(dst->vk.extent.width, level), h = u_minify(dst->vk.extent.height, level);
-   const uint64_t addr = dst->dev_addr.addr + plane->offset + pvr_image_subresource_offset(dst, plane, level, layer);
+   const uint64_t addr = dst->dev_addr.addr + plane->addr_offset + pvr_image_subresource_offset(dst, plane, level, layer);
 
    if (addr % 64)
       return "destination subresource not 64-byte aligned";

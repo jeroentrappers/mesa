@@ -47,6 +47,12 @@ struct pvr_image_plane {
    VkDeviceSize layer_size;
    VkDeviceSize size;
    VkDeviceSize offset;
+   /*
+    * apple-g4p (2027-01-02): the plane's start from the image's dev_addr: offset, or for a disjoint image's plane
+    * bound on its own (pvr_BindImageMemory2) the distance to its memory (modulo 2^64). Addresses use it, the
+    * subresource layouts of the API offset.
+    */
+   VkDeviceSize addr_offset;
 
    struct pvr_mip_level mip_levels[14];
 };
@@ -74,6 +80,11 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* apple-g4p (2027-01-02): VK_IMAGE_CREATE_DISJOINT_BIT: each plane bound on its own (vma is plane 0's) */
+   bool disjoint;
+   struct pvr_winsys_vma *plane_vma[PVR_MAX_PLANE_COUNT];
+   pvr_dev_addr_t plane_addr[PVR_MAX_PLANE_COUNT];
 };
 
 /*

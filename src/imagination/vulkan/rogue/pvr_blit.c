@@ -984,7 +984,7 @@ static bool apple_img_span(const struct pvr_image *img,
     */
    const uint32_t ns = MAX2(img->vk.samples, 1);
    out->addr = PVR_DEV_ADDR_OFFSET(img->dev_addr,
-                                   plane->offset +
+                                   plane->addr_offset +
                                       pvr_image_subresource_offset(img, plane, sub->mipLevel,
                                                                    is3d ? (uint32_t)off.z : sub->baseArrayLayer) +
                                       ((uint64_t)off.y * mip->pitch + (uint64_t)off.x * bpp) * ns);
@@ -1715,7 +1715,7 @@ static bool apple_clear_color_range(struct pvr_cmd_buffer *cmd_buffer,
       for (uint32_t a = 0; a < layers && *result == VK_SUCCESS; a++) {
          const pvr_dev_addr_t base =
             PVR_DEV_ADDR_OFFSET(img->dev_addr,
-                                plane->offset + pvr_image_layer_offset(plane, range->baseMipLevel + l,
+                                plane->addr_offset + pvr_image_layer_offset(plane, range->baseMipLevel + l,
                                                                        range->baseArrayLayer + a));
          if ((base.addr | mip->pitch) & 3)
             return a == 0 && l == 0 ? false : (*result = VK_ERROR_FORMAT_NOT_SUPPORTED, true);

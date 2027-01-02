@@ -1187,8 +1187,13 @@ void pvr_GetDeviceImageMemoryRequirements(
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
    pvr_image_init(device, pInfo->pCreateInfo, &image);
 
+   const VkImagePlaneMemoryRequirementsInfo plane_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO,
+      .planeAspect = pInfo->planeAspect,
+   };
    VkImageMemoryRequirementsInfo2 image_info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+      .pNext = image.disjoint ? &plane_info : NULL,
       .image = pvr_image_to_handle(&image),
    };
 
@@ -1241,6 +1246,12 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
    pMemoryRequirements->memoryRequirements.alignment = image->alignment;
    pMemoryRequirements->memoryRequirements.size =
       align64(image->total_size, image->alignment);
+   /* apple-g4p (2027-01-02): a disjoint image's plane (pvr_image.c pvr_bind_image_plane) */
+   const VkImagePlaneMemoryRequirementsInfo *plane_info =
+      vk_find_struct_const(pInfo->pNext, IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO);
+   if (image->disjoint && plane_info)
+      pMemoryRequirements->memoryRequirements.size =
+         align64(pvr_plane_from_aspect_const(image, plane_info->planeAspect)->size, image->alignment);
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
 
    vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {

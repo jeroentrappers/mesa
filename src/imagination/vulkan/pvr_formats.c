@@ -453,7 +453,9 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
             /* apple-g4p (2026-12-23): planes sampled as textures of their own (pvr_nir_lower_ycbcr.c) */
             if (pdevice->ws->features.apple_usc)
                flags |= VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
-                        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+                        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+                        /* 2027-01-02: planes bound on their own (pvr_image.c pvr_bind_image_plane) */
+                        (ycbcr_info->n_planes > 1 ? VK_FORMAT_FEATURE_2_DISJOINT_BIT : 0);
          } else {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
@@ -473,7 +475,9 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
             /* apple-g4p (2026-12-23): planes sampled as textures of their own (pvr_nir_lower_ycbcr.c) */
             if (pdevice->ws->features.apple_usc)
                flags |= VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
-                        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+                        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+                        /* 2027-01-02: planes bound on their own (pvr_image.c pvr_bind_image_plane) */
+                        (ycbcr_info->n_planes > 1 ? VK_FORMAT_FEATURE_2_DISJOINT_BIT : 0);
          } else {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
