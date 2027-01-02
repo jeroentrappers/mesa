@@ -100,9 +100,24 @@ static void pvr_image_plane_init_physical_extent(
       assert(image->memlayout == PVR_MEMLAYOUT_LINEAR);
       plane->physical_extent = image->vk.extent;
 
-      /* Align the image for being rendered to (written by the PBE). */
-      plane->physical_extent.width =
-         align(plane->physical_extent.width, pbe_stride_align);
+      /*
+       * apple-g4p (2027-01-02): a plane of a multi-planar image is laid out as a single-plane image of its extent
+       * would be (its pitch aligned after the subsampling): an image created with VK_IMAGE_CREATE_ALIAS_BIT aliases
+       * it (ycbcr.plane_view.memory_alias), and a plane view reads it with the plane's extent
+       */
+      if (ycbcr_info && image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+          vk_to_pvr_device(image->vk.base.device)->ws->features.apple_usc) {
+         plane->physical_extent.width =
+            align(DIV_ROUND_UP(image->vk.extent.width, ycbcr_info->planes[i].denominator_scales[0]),
+                  pbe_stride_align);
+         plane->physical_extent.height =
+            DIV_ROUND_UP(image->vk.extent.height, ycbcr_info->planes[i].denominator_scales[1]);
+         ycbcr_info = NULL;
+      } else {
+         /* Align the image for being rendered to (written by the PBE). */
+         plane->physical_extent.width =
+            align(plane->physical_extent.width, pbe_stride_align);
+      }
 
       if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
          const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
@@ -420,7 +435,9 @@ void pvr_image_init(struct pvr_device *device,
    const bool apple_twiddle = ((image->memlayout == PVR_MEMLAYOUT_TWIDDLED && image->vk.image_type == VK_IMAGE_TYPE_2D) ||
                                (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)) &&
                               image->vk.samples == 1 &&
-                              !(image->vk.usage & twiddle_refuse);
+                              !(image->vk.usage & twiddle_refuse) &&
+                              /* 2027-01-02: aliases of a (linear) multi-planar image's plane stay linear */
+                              !(pCreateInfo->flags & VK_IMAGE_CREATE_ALIAS_BIT);
    if (device->ws->features.apple_usc && !vk_format_is_compressed(image->vk.format) && !apple_twiddle)
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
    if (apple_twiddle && g4p_opt(WSIDBG))
