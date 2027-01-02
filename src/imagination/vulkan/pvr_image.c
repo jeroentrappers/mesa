@@ -295,9 +295,12 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
     * GPU in long runs (GLES3.1 copy_image ..._to_texture3d, "render did not finish (2)"; alone the next page was
     * mapped). The memory runs on for 32 rows of the widest level and 32 pixels. brkosebay's A8 driver pads
     * single-level 2D images the same way (pvr_g5p_image_a8_tile_pad_image(), MIT; Apple sizes an 800x600 texture to
-    * 608 rows). Imported memory keeps its size (the exporter sized it).
+    * 608 rows). Imported memory keeps its size (the exporter sized it). 2027-01-02: so does an image created with
+    * VK_IMAGE_CREATE_ALIAS_BIT, which is bound over a plane of the size of its data (ycbcr.plane_view.memory_alias:
+    * the pad ran past the multi-planar image's memory, VK_ERROR_MEMORY_MAP_FAILED).
     */
    if (pvr_apple_f16_outputs && image->memlayout == PVR_MEMLAYOUT_LINEAR && image->plane_count == 1 &&
+       !(image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
        vk_format_is_color(image->vk.format) && !vk_format_is_compressed(image->vk.format) &&
        !image->vk.external_handle_types && image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const struct pvr_mip_level *ml = &image->planes[0].mip_levels[0];
