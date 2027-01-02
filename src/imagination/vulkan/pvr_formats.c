@@ -355,6 +355,13 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
               VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
       if (!vk_format_is_int(vk_format))
          flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+      /*
+       * 2027-01-02: the 4-channel 10 / 12-bit packs need a YCbCr conversion (no VK_EXT_rgba10x6_formats), which allows
+       * no blits (api.info.format_properties.r10x6g10x6b10x6a10x6_unorm_4pack16)
+       */
+      if (vk_format == VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16 ||
+          vk_format == VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16)
+         flags &= ~(VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
    }
    /*
     * apple-g4p (2026-12-20): host image copies (VK_EXT_host_image_copy, pvr_arch_job_transfer.c) of uncompressed
