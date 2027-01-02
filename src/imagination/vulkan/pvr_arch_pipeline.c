@@ -5571,6 +5571,188 @@ static VkPipelineCreateFlags2KHR pvr_gpl_stage_flags(const struct pvr_graphics_p
    return f;
 }
 
+/*
+ * apple-g4p (2027-01-02): a stage's translation, processing and encoding, with the A8 encoder's retries (fewer
+ * temporaries, the control-flow pair borrowed, vertex inputs high, descriptor words at each use, vectors first, one
+ * spill a round); *pco is the last attempt (apple_stub if still refused). Shared by the pipeline compile and its
+ * draw-time fragment variants.
+ */
+static VkResult pvr_apple_trans_stage(struct pvr_device *device, pco_ctx *pco_ctx, nir_shader *nir, pco_data *data,
+                                      mesa_shader_stage stage, void *shader_mem_ctx, pco_shader **pco)
+{
+   *pco = pco_trans_nir(pco_ctx,
+                        nir,
+                        data,
+                        shader_mem_ctx);
+   if (!*pco) {
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   pco_apple_ra_work = 0;
+   pco_process_ir(pco_ctx, *pco);
+   pco_encode_ir(pco_ctx, *pco);
+   /*
+    * apple-g4p: a shader the A8 encoder refused (mostly short of scratch registers below r32) is compiled again with
+    * fewer temporaries for the allocator: more homes, more scratch. G4P_NORETRY=1: off.
+    */
+   /* the third retry (12 fewer) fixed none of 545 shaders in the census */
+   /*
+    * 2026-12-07: 4, 6, 8 fewer (G4P_RETRYSTEP4=1: 4, 8): a fragment program 2 registers short of the control-flow
+    * compare pair kept its allocation at 4 fewer (the cut only lowers a ceiling growth had not reached) and failed
+    * allocation at 8 (Vulkan pipeline_library independent_sets_random *_frag: "fragment control-flow scratch")
+    */
+   /*
+    * 2026-12-09: a program refused for the control-flow compare pair is retried however long it spilled: the
+    * round limit protects compile time on compute programs that spill more on each retry, and these fragment ones
+    * encode at 6 fewer (soft-fp64 float_controls fp64 rounding_rte_add / sub _frag, 103 rounds, +0.1 s on the
+    * laptop)
+    */
+   /* any attempt refused for the control-flow compare pair (a later cut may fail allocation instead) */
+   bool apple_cf_seen = pco_shader_data(*pco)->common.apple_cf_scratch_refusal;
+   for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+                          (pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() ||
+                           pco_shader_data(*pco)->common.apple_cf_scratch_refusal) &&
+                          cut <= 8u && pvr_apple_retry_ok();
+        cut += g4p_opt(RETRYSTEP4) ? 4 : 2) {
+      pco_apple_temp_cut = cut;
+      ralloc_free(*pco);
+      *pco = pco_trans_nir(pco_ctx, nir, data, shader_mem_ctx);
+      if (*pco) {
+         pco_process_ir(pco_ctx, *pco);
+         pco_encode_ir(pco_ctx, *pco);
+      }
+      pco_apple_temp_cut = 0;
+      if (!*pco) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+      apple_cf_seen |= pco_shader_data(*pco)->common.apple_cf_scratch_refusal;
+      mesa_loge("g4p: stage %d compiled again with %u fewer temporaries: %s", stage, cut,
+                pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+   }
+   /*
+    * apple-g4p (2026-12-20): a fragment program still short of the control-flow compare pair below r32 borrows one
+    * (pco_apple_cf.c: saved above the homes around the compare). Verified on the A8 with graphicsfuzz
+    * cov-loop-struct-array-field-set-value-self-dependency (Pass).
+    */
+   if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+       apple_cf_seen && stage == MESA_SHADER_FRAGMENT &&
+       pvr_apple_retry_ok()) {
+      pco_apple_cf_borrow = true;
+      ralloc_free(*pco);
+      *pco = pco_trans_nir(pco_ctx, nir, data, shader_mem_ctx);
+      if (*pco) {
+         pco_process_ir(pco_ctx, *pco);
+         pco_encode_ir(pco_ctx, *pco);
+      }
+      pco_apple_cf_borrow = false;
+      if (!*pco) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+      mesa_loge("g4p: stage %d compiled again with the control-flow pair borrowed: %s", stage,
+                pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+   }
+   /*
+    * apple-g4p (2026-12-22): a vertex program short of low registers for its control flow: every vertex input moved
+    * above r31 at the start (else only those past the twelfth), first with the whole temporary budget. GLES31
+    * opaque_type_indexing.sampler.dynamically_uniform.vertex.* (9 inputs + 26 temporaries).
+    */
+   for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+                          apple_cf_seen && stage == MESA_SHADER_VERTEX && cut <= 8u && pvr_apple_retry_ok();
+        cut += 4) {
+      pco_apple_temp_cut = cut;
+      const unsigned vin_keep = pco_apple_vin_keep;
+      pco_apple_vin_keep = 0;
+      ralloc_free(*pco);
+      *pco = pco_trans_nir(pco_ctx, nir, data, shader_mem_ctx);
+      if (*pco) {
+         pco_process_ir(pco_ctx, *pco);
+         pco_encode_ir(pco_ctx, *pco);
+      }
+      pco_apple_vin_keep = vin_keep;
+      pco_apple_temp_cut = 0;
+      if (!*pco) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+      mesa_loge("g4p: stage %d compiled again with the vertex inputs above r31, %u fewer temporaries: %s", stage, cut,
+                pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+   }
+   /* apple-g4p (2026-12-23): still refused: the descriptor words moved again at each use (pco_nir_apple_remat_desc),
+    * the temporary budgets from the start. */
+   if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub && pvr_apple_retry_ok() &&
+       (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) &&
+       pco_nir_apple_remat_desc(nir)) {
+      /*
+       * 2026-12-31: moving the descriptor words frees a handful of values; a program refused with several times
+       * the 96 homes spilled gets the same allocation from the full budget again (robustness2 rgba32f.unroll
+       * .storage_image.null_descriptor.3d.frag: 1556 spilled both times, 3 of its 13 s), so it starts 4 below
+       * (G4P_REMATCUT0=1: from the full budget always)
+       */
+      const unsigned first_cut =
+         pco_shader_data(*pco)->common.spilled_temps > 4u * 96u && !g4p_opt(REMATCUT0) ? 4u : 0u;
+      for (unsigned cut = first_cut; cut <= 8u && pco_shader_data(*pco)->common.apple_stub; cut += 4) {
+         pco_apple_temp_cut = cut;
+         ralloc_free(*pco);
+         *pco = pco_trans_nir(pco_ctx, nir, data, shader_mem_ctx);
+         if (*pco) {
+            pco_process_ir(pco_ctx, *pco);
+            pco_encode_ir(pco_ctx, *pco);
+         }
+         pco_apple_temp_cut = 0;
+         if (!*pco) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         mesa_loge("g4p: stage %d compiled again with descriptor words at each use, %u fewer temporaries: %s", stage,
+                   cut, pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+      }
+   }
+   /* apple-g4p (2026-12-27): still refused: vectors spilled before scalars (pco_ra.c). */
+   for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+                          (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) && cut <= 8u &&
+                          pvr_apple_retry_ok();
+        cut += 4) {
+      pco_apple_temp_cut = cut;
+      pco_apple_vec_first = true;
+      ralloc_free(*pco);
+      *pco = pco_trans_nir(pco_ctx, nir, data, shader_mem_ctx);
+      if (*pco) {
+         pco_process_ir(pco_ctx, *pco);
+         pco_encode_ir(pco_ctx, *pco);
+      }
+      pco_apple_vec_first = false;
+      pco_apple_temp_cut = 0;
+      if (!*pco) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+      mesa_loge("g4p: stage %d compiled again with vectors spilled first, %u fewer temporaries: %s", stage, cut,
+                pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+   }
+   /*
+    * apple-g4p (2026-12-27): still refused: one spill a round (pco_ra.c), giving up one register at a time, as more
+    * registers for scratch are more homes.
+    */
+   for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
+                          (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) && cut <= 3u &&
+                          pvr_apple_retry_ok();
+        cut++) {
+      pco_apple_temp_cut = cut;
+      pco_apple_spill_one = true;
+      ralloc_free(*pco);
+      *pco = pco_trans_nir(pco_ctx, nir, data, shader_mem_ctx);
+      if (*pco) {
+         pco_process_ir(pco_ctx, *pco);
+         pco_encode_ir(pco_ctx, *pco);
+      }
+      pco_apple_spill_one = false;
+      pco_apple_temp_cut = 0;
+      if (!*pco) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+      mesa_loge("g4p: stage %d compiled again with one spill a round, %u fewer temporaries: %s", stage, cut,
+                pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_graphics_pipeline_compile(struct pvr_device *const device,
                               struct vk_pipeline_cache *cache,
@@ -5872,183 +6054,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (!nir_shaders[stage])
          continue;
 
-      *pco = pco_trans_nir(pco_ctx,
-                           nir_shaders[stage],
-                           &shader_data[stage],
-                           shader_mem_ctx);
-      if (!*pco) {
-         result = VK_ERROR_INITIALIZATION_FAILED;
+      result =
+         pvr_apple_trans_stage(device, pco_ctx, nir_shaders[stage], &shader_data[stage], stage, shader_mem_ctx, pco);
+      if (result != VK_SUCCESS)
          goto err_free_build_context;
-      }
-
-      pco_apple_ra_work = 0;
-      pco_process_ir(pco_ctx, *pco);
-      pco_encode_ir(pco_ctx, *pco);
-      /*
-       * apple-g4p: a shader the A8 encoder refused (mostly short of scratch registers below r32) is compiled again with
-       * fewer temporaries for the allocator: more homes, more scratch. G4P_NORETRY=1: off.
-       */
-      /* the third retry (12 fewer) fixed none of 545 shaders in the census */
-      /*
-       * 2026-12-07: 4, 6, 8 fewer (G4P_RETRYSTEP4=1: 4, 8): a fragment program 2 registers short of the control-flow
-       * compare pair kept its allocation at 4 fewer (the cut only lowers a ceiling growth had not reached) and failed
-       * allocation at 8 (Vulkan pipeline_library independent_sets_random *_frag: "fragment control-flow scratch")
-       */
-      /*
-       * 2026-12-09: a program refused for the control-flow compare pair is retried however long it spilled: the
-       * round limit protects compile time on compute programs that spill more on each retry, and these fragment ones
-       * encode at 6 fewer (soft-fp64 float_controls fp64 rounding_rte_add / sub _frag, 103 rounds, +0.1 s on the
-       * laptop)
-       */
-      /* any attempt refused for the control-flow compare pair (a later cut may fail allocation instead) */
-      bool apple_cf_seen = pco_shader_data(*pco)->common.apple_cf_scratch_refusal;
-      for (unsigned cut = 4; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
-                             (pco_shader_data(*pco)->common.apple_spill_rounds <= pvr_apple_retry_rounds() ||
-                              pco_shader_data(*pco)->common.apple_cf_scratch_refusal) &&
-                             cut <= 8u && pvr_apple_retry_ok();
-           cut += g4p_opt(RETRYSTEP4) ? 4 : 2) {
-         pco_apple_temp_cut = cut;
-         ralloc_free(*pco);
-         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
-         if (*pco) {
-            pco_process_ir(pco_ctx, *pco);
-            pco_encode_ir(pco_ctx, *pco);
-         }
-         pco_apple_temp_cut = 0;
-         if (!*pco) {
-            result = VK_ERROR_INITIALIZATION_FAILED;
-            goto err_free_build_context;
-         }
-         apple_cf_seen |= pco_shader_data(*pco)->common.apple_cf_scratch_refusal;
-         mesa_loge("g4p: stage %d compiled again with %u fewer temporaries: %s", stage, cut,
-                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
-      }
-      /*
-       * apple-g4p (2026-12-20): a fragment program still short of the control-flow compare pair below r32 borrows one
-       * (pco_apple_cf.c: saved above the homes around the compare). Verified on the A8 with graphicsfuzz
-       * cov-loop-struct-array-field-set-value-self-dependency (Pass).
-       */
-      if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
-          apple_cf_seen && stage == MESA_SHADER_FRAGMENT &&
-          pvr_apple_retry_ok()) {
-         pco_apple_cf_borrow = true;
-         ralloc_free(*pco);
-         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
-         if (*pco) {
-            pco_process_ir(pco_ctx, *pco);
-            pco_encode_ir(pco_ctx, *pco);
-         }
-         pco_apple_cf_borrow = false;
-         if (!*pco) {
-            result = VK_ERROR_INITIALIZATION_FAILED;
-            goto err_free_build_context;
-         }
-         mesa_loge("g4p: stage %d compiled again with the control-flow pair borrowed: %s", stage,
-                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
-      }
-      /*
-       * apple-g4p (2026-12-22): a vertex program short of low registers for its control flow: every vertex input moved
-       * above r31 at the start (else only those past the twelfth), first with the whole temporary budget. GLES31
-       * opaque_type_indexing.sampler.dynamically_uniform.vertex.* (9 inputs + 26 temporaries).
-       */
-      for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
-                             apple_cf_seen && stage == MESA_SHADER_VERTEX && cut <= 8u && pvr_apple_retry_ok();
-           cut += 4) {
-         pco_apple_temp_cut = cut;
-         const unsigned vin_keep = pco_apple_vin_keep;
-         pco_apple_vin_keep = 0;
-         ralloc_free(*pco);
-         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
-         if (*pco) {
-            pco_process_ir(pco_ctx, *pco);
-            pco_encode_ir(pco_ctx, *pco);
-         }
-         pco_apple_vin_keep = vin_keep;
-         pco_apple_temp_cut = 0;
-         if (!*pco) {
-            result = VK_ERROR_INITIALIZATION_FAILED;
-            goto err_free_build_context;
-         }
-         mesa_loge("g4p: stage %d compiled again with the vertex inputs above r31, %u fewer temporaries: %s", stage, cut,
-                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
-      }
-      /* apple-g4p (2026-12-23): still refused: the descriptor words moved again at each use (pco_nir_apple_remat_desc),
-       * the temporary budgets from the start. */
-      if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub && pvr_apple_retry_ok() &&
-          (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) &&
-          pco_nir_apple_remat_desc(nir_shaders[stage])) {
-         /*
-          * 2026-12-31: moving the descriptor words frees a handful of values; a program refused with several times
-          * the 96 homes spilled gets the same allocation from the full budget again (robustness2 rgba32f.unroll
-          * .storage_image.null_descriptor.3d.frag: 1556 spilled both times, 3 of its 13 s), so it starts 4 below
-          * (G4P_REMATCUT0=1: from the full budget always)
-          */
-         const unsigned first_cut =
-            pco_shader_data(*pco)->common.spilled_temps > 4u * 96u && !g4p_opt(REMATCUT0) ? 4u : 0u;
-         for (unsigned cut = first_cut; cut <= 8u && pco_shader_data(*pco)->common.apple_stub; cut += 4) {
-            pco_apple_temp_cut = cut;
-            ralloc_free(*pco);
-            *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
-            if (*pco) {
-               pco_process_ir(pco_ctx, *pco);
-               pco_encode_ir(pco_ctx, *pco);
-            }
-            pco_apple_temp_cut = 0;
-            if (!*pco) {
-               result = VK_ERROR_INITIALIZATION_FAILED;
-               goto err_free_build_context;
-            }
-            mesa_loge("g4p: stage %d compiled again with descriptor words at each use, %u fewer temporaries: %s", stage,
-                      cut, pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
-         }
-      }
-      /* apple-g4p (2026-12-27): still refused: vectors spilled before scalars (pco_ra.c). */
-      for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
-                             (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) && cut <= 8u &&
-                             pvr_apple_retry_ok();
-           cut += 4) {
-         pco_apple_temp_cut = cut;
-         pco_apple_vec_first = true;
-         ralloc_free(*pco);
-         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
-         if (*pco) {
-            pco_process_ir(pco_ctx, *pco);
-            pco_encode_ir(pco_ctx, *pco);
-         }
-         pco_apple_vec_first = false;
-         pco_apple_temp_cut = 0;
-         if (!*pco) {
-            result = VK_ERROR_INITIALIZATION_FAILED;
-            goto err_free_build_context;
-         }
-         mesa_loge("g4p: stage %d compiled again with vectors spilled first, %u fewer temporaries: %s", stage, cut,
-                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
-      }
-      /*
-       * apple-g4p (2026-12-27): still refused: one spill a round (pco_ra.c), giving up one register at a time, as more
-       * registers for scratch are more homes.
-       */
-      for (unsigned cut = 0; device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
-                             (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) && cut <= 3u &&
-                             pvr_apple_retry_ok();
-           cut++) {
-         pco_apple_temp_cut = cut;
-         pco_apple_spill_one = true;
-         ralloc_free(*pco);
-         *pco = pco_trans_nir(pco_ctx, nir_shaders[stage], &shader_data[stage], shader_mem_ctx);
-         if (*pco) {
-            pco_process_ir(pco_ctx, *pco);
-            pco_encode_ir(pco_ctx, *pco);
-         }
-         pco_apple_spill_one = false;
-         pco_apple_temp_cut = 0;
-         if (!*pco) {
-            result = VK_ERROR_INITIALIZATION_FAILED;
-            goto err_free_build_context;
-         }
-         mesa_loge("g4p: stage %d compiled again with one spill a round, %u fewer temporaries: %s", stage, cut,
-                   pco_shader_data(*pco)->common.apple_stub ? "still refused" : "encoded");
-      }
       /* apple-g4p: refused with emulations it can go without: the caller compiles the pipeline again without one */
       if (device->ws->features.apple_usc && pco_shader_data(*pco)->common.apple_stub &&
           (pco_apple_extras_used & ~pco_apple_extras_off)) {
