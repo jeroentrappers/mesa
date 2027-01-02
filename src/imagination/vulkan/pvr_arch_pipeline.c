@@ -2140,13 +2140,11 @@ static void pvr_vertex_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
    vertex_state->stage_state.pds_temps_count = ~0;
 }
 
-static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
+static void pvr_fragment_state_save(pco_data *fs_data_out,
+                                    struct pvr_fragment_shader_state *fragment_state,
                                     const pco_data *shader_data)
 {
-   struct pvr_fragment_shader_state *fragment_state =
-      &gfx_pipeline->shader_state.fragment;
-
-   memcpy(&gfx_pipeline->fs_data, shader_data, sizeof(*shader_data));
+   memcpy(fs_data_out, shader_data, sizeof(*shader_data));
 
    if (shader_data->fs.uses.depth_feedback)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
@@ -2285,11 +2283,11 @@ static void pvr_graphics_pipeline_setup_vertex_dma(
 }
 
 static void pvr_graphics_pipeline_setup_fragment_coeff_program(
-   struct pvr_graphics_pipeline *gfx_pipeline,
+   pco_vs_data *vs_data,
+   pco_fs_data *fs_data,
+   struct pvr_fragment_shader_state *fragment_state,
    const struct pvr_fs_inputs *fs_inputs)
 {
-   struct pvr_fragment_shader_state *fragment_state =
-      &gfx_pipeline->shader_state.fragment;
    struct pvr_pds_coeff_loading_program *frag_coeff_program =
       &fragment_state->pds_coeff_program;
 
@@ -2297,9 +2295,6 @@ static void pvr_graphics_pipeline_setup_fragment_coeff_program(
                             BITFIELD64_RANGE(VARYING_SLOT_VAR0, MAX_VARYING);
    if (g4p_opt(WSIDBG))
       mesa_loge("g4p: FS inputs_read %#" PRIx64 ", varyings used %#" PRIx64, (uint64_t)fs_inputs->inputs_read, varyings_used);
-   pco_vs_data *vs_data = &gfx_pipeline->vs_data.vs;
-   pco_fs_data *fs_data = &gfx_pipeline->fs_data.fs;
-
    unsigned fpu = 0;
    unsigned dest = 0;
 
@@ -5411,6 +5406,75 @@ pvr_graphics_pipeline_debug_info(struct pvr_device *const device,
 }
 
 /* the finished programs to the GPU, and the PDS programs that start them: all that is left with cached code */
+/*
+ * apple-g4p (2027-01-02): a fragment program's uploaded state: its pco_data (copied to fs_data_out), the USC code,
+ * the PDS coefficient, fragment and descriptor programs. The pipeline's, and its draw-time variants'.
+ */
+static VkResult pvr_fs_state_upload(struct pvr_device *const device,
+                                    const VkAllocationCallbacks *const allocator,
+                                    struct vk_pipeline_layout *layout,
+                                    pco_data *vs_data,
+                                    pco_data *fs_data_out,
+                                    struct pvr_fragment_shader_state *fragment_state,
+                                    const struct pvr_code *fs,
+                                    const struct pvr_fs_inputs *fs_inputs,
+                                    bool is_passthrough)
+{
+   const uint32_t cache_line_size = pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   VkResult result;
+
+   pvr_fragment_state_save(fs_data_out, fragment_state, fs->data);
+   fragment_state->is_passthrough = is_passthrough;
+
+   pvr_graphics_pipeline_setup_fragment_coeff_program(&vs_data->vs, &fs_data_out->fs, fragment_state, fs_inputs);
+
+   result = pvr_gpu_upload_usc(device, fs->bin, fs->bin_size, cache_line_size, &fragment_state->shader_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_pds_coeff_program_create_and_upload(device, allocator, fragment_state);
+   if (result != VK_SUCCESS)
+      goto err_free_fragment_bo;
+
+   result = pvr_pds_fragment_program_create(device, allocator, fs->data, fragment_state);
+   if (result != VK_SUCCESS)
+      goto err_free_coeff_program;
+
+   result = pvr_pds_descriptor_program_create_and_upload(device,
+                                                         allocator,
+                                                         layout,
+                                                         MESA_SHADER_FRAGMENT,
+                                                         fs_data_out,
+                                                         &fragment_state->descriptor_state,
+                                                         fragment_state->shader_bo);
+   if (result != VK_SUCCESS)
+      goto err_free_frag_program;
+
+   /* If not, we need to MAX2() and set
+    * `fragment_state->stage_state.pds_temps_count` appropriately.
+    */
+   assert(fragment_state->descriptor_state.pds_info.temps_required == 0);
+   return VK_SUCCESS;
+
+err_free_frag_program:
+   vk_free2(&device->vk.alloc, allocator, fragment_state->pds_fragment_program_buffer);
+err_free_coeff_program:
+   vk_free2(&device->vk.alloc, allocator, fragment_state->pds_coeff_program_buffer);
+err_free_fragment_bo:
+   pvr_bo_suballoc_free(fragment_state->shader_bo);
+   return result;
+}
+
+static void pvr_fs_state_destroy(struct pvr_device *const device,
+                                 const VkAllocationCallbacks *const allocator,
+                                 struct pvr_fragment_shader_state *fragment_state)
+{
+   pvr_pds_descriptor_program_destroy(device, allocator, &fragment_state->descriptor_state);
+   vk_free2(&device->vk.alloc, allocator, fragment_state->pds_fragment_program_buffer);
+   vk_free2(&device->vk.alloc, allocator, fragment_state->pds_coeff_program_buffer);
+   pvr_bo_suballoc_free(fragment_state->shader_bo);
+}
+
 static VkResult
 pvr_graphics_pipeline_upload(struct pvr_device *const device,
                              const VkGraphicsPipelineCreateInfo *pCreateInfo,
@@ -5454,49 +5518,10 @@ pvr_graphics_pipeline_upload(struct pvr_device *const device,
       goto err_free_vertex_bo;
 
    if (fs) {
-      pvr_fragment_state_save(gfx_pipeline, fs->data);
-      fragment_state->is_passthrough = is_passthrough;
-
-      pvr_graphics_pipeline_setup_fragment_coeff_program(
-         gfx_pipeline,
-         fs_inputs);
-
-      result = pvr_gpu_upload_usc(device,
-                                  fs->bin,
-                                  fs->bin_size,
-                                  cache_line_size,
-                                  &fragment_state->shader_bo);
+      result = pvr_fs_state_upload(device, allocator, layout, &gfx_pipeline->vs_data, &gfx_pipeline->fs_data,
+                                   fragment_state, fs, fs_inputs, is_passthrough);
       if (result != VK_SUCCESS)
          goto err_free_pipeline_xfb_state;
-
-      result = pvr_pds_coeff_program_create_and_upload(device,
-                                                       allocator,
-                                                       fragment_state);
-      if (result != VK_SUCCESS)
-         goto err_free_fragment_bo;
-
-      result = pvr_pds_fragment_program_create(device,
-                                               allocator,
-                                               fs->data,
-                                               fragment_state);
-      if (result != VK_SUCCESS)
-         goto err_free_coeff_program;
-
-      result = pvr_pds_descriptor_program_create_and_upload(
-         device,
-         allocator,
-         layout,
-         MESA_SHADER_FRAGMENT,
-         &gfx_pipeline->fs_data,
-         &fragment_state->descriptor_state,
-         fragment_state->shader_bo);
-      if (result != VK_SUCCESS)
-         goto err_free_frag_program;
-
-      /* If not, we need to MAX2() and set
-       * `fragment_state->stage_state.pds_temps_count` appropriately.
-       */
-      assert(fragment_state->descriptor_state.pds_info.temps_required == 0);
    }
 
    result = pvr_pds_vertex_attrib_programs_create_and_upload(
@@ -5539,19 +5564,8 @@ err_free_vertex_attrib_program:
       pvr_pds_vertex_attrib_program_destroy(device, allocator, attrib_program);
    }
 err_free_frag_descriptor_program:
-   pvr_pds_descriptor_program_destroy(device,
-                                      allocator,
-                                      &fragment_state->descriptor_state);
-err_free_frag_program:
-   vk_free2(&device->vk.alloc,
-            allocator,
-            fragment_state->pds_fragment_program_buffer);
-err_free_coeff_program:
-   vk_free2(&device->vk.alloc,
-            allocator,
-            fragment_state->pds_coeff_program_buffer);
-err_free_fragment_bo:
-   pvr_bo_suballoc_free(fragment_state->shader_bo);
+   if (fs)
+      pvr_fs_state_destroy(device, allocator, fragment_state);
 err_free_pipeline_xfb_state:
    pvr_pipeline_xfb_shader_state_fini(device, gfx_pipeline, allocator);
 err_free_vertex_bo:
