@@ -221,14 +221,28 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
          const struct vk_format_ycbcr_plane *fp = &ycbcr_iview->planes[p];
          const struct pvr_image_plane *ip = &image->planes[p];
          struct pvr_texture_state_info pinfo = info;
-         pinfo.format = fp->format;
+         /* 2027-01-02: the 10 / 12-bit planes (no texture format of their own) as 16-bit UNORM: the value's top bits,
+          * v / 1023 read as (v << 6) / 65535, within a 10-bit step */
+         switch (fp->format) {
+         case VK_FORMAT_R10X6_UNORM_PACK16:
+         case VK_FORMAT_R12X4_UNORM_PACK16:
+            pinfo.format = VK_FORMAT_R16_UNORM;
+            break;
+         case VK_FORMAT_R10X6G10X6_UNORM_2PACK16:
+         case VK_FORMAT_R12X4G12X4_UNORM_2PACK16:
+            pinfo.format = VK_FORMAT_R16G16_UNORM;
+            break;
+         default:
+            pinfo.format = fp->format;
+            break;
+         }
          pinfo.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
          pinfo.extent.width = DIV_ROUND_UP(info.extent.width, fp->denominator_scales[0]);
          pinfo.extent.height = DIV_ROUND_UP(info.extent.height, fp->denominator_scales[1]);
          pinfo.stride = ip->physical_extent.width;
          pinfo.layer_size = ip->layer_size;
          pinfo.offset = ip->offset + iview->vk.base_array_layer * ip->layer_size;
-         memcpy(pinfo.swizzle, pvr_get_format_swizzle(fp->format), sizeof(pinfo.swizzle));
+         memcpy(pinfo.swizzle, pvr_get_format_swizzle(pinfo.format), sizeof(pinfo.swizzle));
          result = pvr_arch_pack_tex_state(device, &pinfo, &iview->apple_plane_state[p]);
          if (result != VK_SUCCESS)
             goto err_vk_image_view_destroy;
