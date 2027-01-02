@@ -138,6 +138,12 @@ static const struct pvr_format pvr_format_table[] = {
    FORMAT(R16G16_SNORM,        S16S16,       VTRI),
    FORMAT(R16G16_UINT,         U16U16,       VTRI),
    FORMAT(R16G16_SINT,         S16S16,       VTRI),
+   /* apple-g4p (2027-01-02): the padded 10 / 12-bit packs sampled as R16 / R16G16 (pvr_arch_tex_state.c); textures
+    * only, not offered on Rogue (pvr_formats.c) */
+   FORMAT(X6R10_UNORM,         U16,          _T__),
+   FORMAT(X6R10X6G10_UNORM,    U16U16,       _T__),
+   FORMAT(X4R12_UNORM,         U16,          _T__),
+   FORMAT(X4R12X4G12_UNORM,    U16U16,       _T__),
    FORMAT(R16G16_FLOAT,        F16F16,       VTRI),
    FORMAT(R16G16B16_SNORM,     S16S16S16,    VTR_),
    FORMAT(R16G16B16_UINT,      U16U16U16,    VTR_),

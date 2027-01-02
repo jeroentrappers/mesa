@@ -349,9 +349,12 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                                VkImageTiling vk_tiling)
 {
    VkFormatFeatureFlags2 flags = pvr_get_image_format_features2_hw(pdevice, vk_format, vk_tiling);
-   if (!flags && pvr_apple_xfer_only_format(pdevice, vk_format)) {
+   /* 2027-01-02: the padded 10 / 12-bit 1 / 2-channel packs are sampled too (pvr_arch_formats.c) and keep these */
+   const bool pad16 = vk_format == VK_FORMAT_R10X6_UNORM_PACK16 || vk_format == VK_FORMAT_R12X4_UNORM_PACK16 ||
+                      vk_format == VK_FORMAT_R10X6G10X6_UNORM_2PACK16 || vk_format == VK_FORMAT_R12X4G12X4_UNORM_2PACK16;
+   if ((!flags || pad16) && pvr_apple_xfer_only_format(pdevice, vk_format)) {
       /* transfer-only (above): the CPU path filters linearly what is not integer */
-      flags = VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+      flags |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
               VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
       if (!vk_format_is_int(vk_format))
          flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -385,6 +388,11 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
 
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
    if (!pvr_format)
+      return 0;
+   /* 2027-01-02: the padded 10 / 12-bit packs' texture entries are the A8's (pvr_arch_formats.c) */
+   if (!pdevice->ws->features.apple_usc &&
+       (vk_format == VK_FORMAT_R10X6_UNORM_PACK16 || vk_format == VK_FORMAT_R12X4_UNORM_PACK16 ||
+        vk_format == VK_FORMAT_R10X6G10X6_UNORM_2PACK16 || vk_format == VK_FORMAT_R12X4G12X4_UNORM_2PACK16))
       return 0;
 
    /*

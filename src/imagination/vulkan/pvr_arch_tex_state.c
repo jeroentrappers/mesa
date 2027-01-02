@@ -149,6 +149,11 @@ static VkFormat pvr_apple_int_as_unorm(VkFormat f, uint32_t *kind)
    case VK_FORMAT_R16G16_UINT: *kind = 5; return VK_FORMAT_R32_UINT; *kind = 3; return VK_FORMAT_R16G16_UNORM;
    case VK_FORMAT_R16G16_SINT: *kind = 6; return VK_FORMAT_R32_UINT; *kind = 4; return VK_FORMAT_R16G16_UNORM;
    case VK_FORMAT_A2B10G10R10_UINT_PACK32: *kind = 7; return VK_FORMAT_R32_UINT; *kind = 0; return f;
+   /* 2027-01-02: the padded 10 / 12-bit packs: the value's top bits as 16-bit UNORM (pvr_arch_image.c planes too) */
+   case VK_FORMAT_R10X6_UNORM_PACK16:
+   case VK_FORMAT_R12X4_UNORM_PACK16: *kind = 0; return VK_FORMAT_R16_UNORM;
+   case VK_FORMAT_R10X6G10X6_UNORM_2PACK16:
+   case VK_FORMAT_R12X4G12X4_UNORM_2PACK16: *kind = 0; return VK_FORMAT_R16G16_UNORM;
    default: *kind = 0; return f;
    }
 }
