@@ -1737,6 +1737,9 @@ static pco_shader *pvr_uscgen_loadop_build(pco_ctx *ctx, struct pvr_load_op *loa
             switch (lf) {
             case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT: bits = 8; break;
             case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT: bits = 8; sgn = true; break;
+            /* 2027-01-02: the A8B8G8R8 integer packs are the same bytes (renderpasses formats.a8b8g8r8_*int_pack32) */
+            case VK_FORMAT_A8B8G8R8_UINT_PACK32: bits = 8; break;
+            case VK_FORMAT_A8B8G8R8_SINT_PACK32: bits = 8; sgn = true; break;
             case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16B16A16_UINT: bits = 16; break;
             case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16B16A16_SINT: bits = 16; sgn = true; break;
             default: break;
