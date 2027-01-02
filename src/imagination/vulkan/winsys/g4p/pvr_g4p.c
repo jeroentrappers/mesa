@@ -1049,8 +1049,19 @@ struct g4p_target_fmt {
 #define G4P_SLOT_RGBA 0x68800000u
 #define G4P_SLOT_BGRA 0x60a00000u
 
+/* 2027-01-02: the A8B8G8R8 integer *_PACK32 formats are the R8G8B8A8 ones' bytes (little endian) */
+static VkFormat g4p_norm_fmt(VkFormat f)
+{
+   switch (f) {
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32: return VK_FORMAT_R8G8B8A8_UINT;
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32: return VK_FORMAT_R8G8B8A8_SINT;
+   default: return f;
+   }
+}
+
 static struct g4p_target_fmt g4p_target_format(VkFormat f)
 {
+   f = g4p_norm_fmt(f);
    /* the default: 8-bit RGBA / BGRA / sRGB, f16 pairs in two registers, normalised */
    struct g4p_target_fmt t = { .word = 2, .regs = 2 };
    switch (f) {
@@ -1719,7 +1730,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
 
       bool rgba8 = false;
       /* 9.67: the target's format (Mesa's stream tail flags bits 8..31) and its output registers */
-      const VkFormat fmt0 = (VkFormat)(pbe_flags >> 8);
+      const VkFormat fmt0 = g4p_norm_fmt((VkFormat)(pbe_flags >> 8));
       /*
        * 9.67: the end of tile's format word (PBE state +0x50, after the target address) is Rogue's PBE pack mode
        * << 16 | the conversion (2 normalised, 0 float), as brkosebay's A8 path writes it from the iPod captures
@@ -1747,7 +1758,7 @@ static VkResult g4p_render_submit(const struct pvr_winsys_render_ctx *ctx,
       bool mrtn = nextra || mrt1;
       unsigned mt_regs = 0;
       for (unsigned k = 0; mrtn && k < nt; k++) {
-         mt[k].fmt = k ? (VkFormat)(pbe_flagsn[k - 1] >> 8) : fmt0;
+         mt[k].fmt = k ? g4p_norm_fmt((VkFormat)(pbe_flagsn[k - 1] >> 8)) : fmt0;
          mt[k].swap = k ? pbe_flagsn[k - 1] & 1 : pbe_flags & 1;
          mt[k].addr = k ? ((uint64_t)(pbe_staten[k - 1][1] & 0x3f) << 32 | pbe_staten[k - 1][0]) << 2 : addr;
          mrtn = g4p_mrt_format(&mt[k]);

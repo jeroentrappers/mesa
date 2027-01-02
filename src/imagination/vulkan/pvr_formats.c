@@ -582,6 +582,8 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
                                 vk_format == VK_FORMAT_R8G8_UINT || vk_format == VK_FORMAT_R8G8_SINT ||
                                 vk_format == VK_FORMAT_R16_UINT || vk_format == VK_FORMAT_R16_SINT)) ||
                               vk_format == VK_FORMAT_R8G8B8A8_UINT || vk_format == VK_FORMAT_R8G8B8A8_SINT ||
+                              /* 2027-01-02: the same bytes (pvr_g4p.c g4p_norm_fmt) */
+                              vk_format == VK_FORMAT_A8B8G8R8_UINT_PACK32 || vk_format == VK_FORMAT_A8B8G8R8_SINT_PACK32 ||
                               vk_format == VK_FORMAT_R16G16_UINT || vk_format == VK_FORMAT_R16G16_SINT ||
                               vk_format == VK_FORMAT_R16G16B16A16_UINT || vk_format == VK_FORMAT_R16G16B16A16_SINT ||
                               /* 9.69: the shader's packed word stored as R32 raw (winsys g4p_target_format) */
