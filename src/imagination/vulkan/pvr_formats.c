@@ -236,6 +236,31 @@ static inline const struct pvr_format *
 pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
 {
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
+   /*
+    * apple-g4p (2027-01-02): the 10 / 12-bit YCbCr formats without a pipe format (3-plane, and 2-plane 12-bit 4:2:2):
+    * sampled plane by plane (pvr_arch_image.c), the entry of the 16-bit format of the same plane layout stands in
+    */
+   if (format == PIPE_FORMAT_NONE && pdevice->ws->features.apple_usc) {
+      switch (vk_format) {
+      case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
+      case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
+         format = PIPE_FORMAT_Y16_U16_V16_420_UNORM;
+         break;
+      case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
+      case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
+         format = PIPE_FORMAT_Y16_U16_V16_422_UNORM;
+         break;
+      case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
+      case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
+         format = PIPE_FORMAT_Y16_U16_V16_444_UNORM;
+         break;
+      case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
+         format = PIPE_FORMAT_Y16_U16V16_422_UNORM;
+         break;
+      default:
+         break;
+      }
+   }
    if (format < pdevice->formats.count &&
        pdevice->formats.formats[format].bind != 0 &&
        (util_format_description(format)->layout != UTIL_FORMAT_LAYOUT_ASTC || !pdevice->apple_no_astc)) {
@@ -384,8 +409,10 @@ pvr_get_image_format_features2_hw(struct pvr_physical_device *pdevice,
       return 0;
 
    if (pvr_format->bind & PVR_BIND_SAMPLER_VIEW) {
+      /* a YCbCr format's first plane (some have no pipe format, pvr_get_format) */
       const uint32_t first_component_size =
-         vk_format_get_component_bits(vk_format, UTIL_FORMAT_COLORSPACE_RGB, 0);
+         vk_format_get_component_bits(ycbcr_info ? ycbcr_info->planes[0].format : vk_format, UTIL_FORMAT_COLORSPACE_RGB,
+                                      0);
 
       if (vk_tiling == VK_IMAGE_TILING_LINEAR &&
           vk_format_is_block_compressed(vk_format)) {
