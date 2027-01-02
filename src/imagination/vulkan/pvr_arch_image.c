@@ -111,6 +111,16 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.base_level = iview->vk.base_mip_level;
    info.mip_levels = iview->vk.level_count;
    info.extent = image->vk.extent;
+   /*
+    * 2027-01-02: a view of one plane (a plain format) has the plane's extent: a subsampled 4:2:0 / 4:2:2 chroma plane
+    * read with the image's extent sampled twice its rows' pitch, the bottom half past the plane (ycbcr.plane_view
+    * *_plane_1 / _plane_2: 0 in the lower half)
+    */
+   if (ycbcr_image && !ycbcr_iview) {
+      const struct vk_format_ycbcr_plane *yp = &ycbcr_image->planes[plane - image->planes];
+      info.extent.width = DIV_ROUND_UP(info.extent.width, yp->denominator_scales[0]);
+      info.extent.height = DIV_ROUND_UP(info.extent.height, yp->denominator_scales[1]);
+   }
    info.aspect_mask = iview->vk.aspects;
    info.is_cube = (info.type == VK_IMAGE_VIEW_TYPE_CUBE ||
                    info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
@@ -304,6 +314,25 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
          pipe_format = PIPE_FORMAT_R32_FLOAT;
          break;
 
+      default:
+         break;
+      }
+   }
+   /*
+    * 2027-01-02: the padded 10 / 12-bit packs are sampled as 16-bit UNORM on the A8 (pvr_arch_tex_state.c
+    * pvr_apple_int_as_unorm): that format's channel order; X6R10's own swizzle names the 16-bit word's second channel
+    * (red read a constant: ycbcr.plane_view *_compatible_format_r12x4_unorm_pack16)
+    */
+   if (device->ws->features.apple_usc) {
+      switch (pipe_format) {
+      case PIPE_FORMAT_X6R10_UNORM:
+      case PIPE_FORMAT_X4R12_UNORM:
+         pipe_format = PIPE_FORMAT_R16_UNORM;
+         break;
+      case PIPE_FORMAT_X6R10X6G10_UNORM:
+      case PIPE_FORMAT_X4R12X4G12_UNORM:
+         pipe_format = PIPE_FORMAT_R16G16_UNORM;
+         break;
       default:
          break;
       }
