@@ -95,6 +95,17 @@
 #include "pdsc/programs/pdsc_compute.h"
 #include "common/pvr_apple_options.h"
 
+/* apple-g4p (2027-01-02): the draw's fragment state and data: the current variant's, else the bound pipeline's */
+static inline const struct pvr_fragment_shader_state *pvr_gfx_fs_state(const struct pvr_cmd_buffer_state *state)
+{
+   return state->apple_fs_variant ? &state->apple_fs_variant->state : &state->gfx_pipeline->shader_state.fragment;
+}
+
+static inline const pco_data *pvr_gfx_fs_data(const struct pvr_cmd_buffer_state *state)
+{
+   return state->apple_fs_variant ? &state->apple_fs_variant->fs_data : &state->gfx_pipeline->fs_data;
+}
+
 /* Structure used to pass data into pvr_compute_generate_control_stream()
  * function.
  */
@@ -6577,7 +6588,7 @@ static VkResult pvr_setup_descriptor_mappings(
 
    case PVR_STAGE_ALLOCATION_FRAGMENT:
       desc_state = &cmd_buffer->state.gfx_desc_state;
-      data = &cmd_buffer->state.gfx_pipeline->fs_data;
+      data = pvr_gfx_fs_data(&cmd_buffer->state);
       break;
 
    case PVR_STAGE_ALLOCATION_COMPUTE:
@@ -6936,9 +6947,7 @@ static VkResult pvr_setup_descriptor_mappings(
          }
 
          case PVR_BUFFER_TYPE_TILE_BUFFERS: {
-            const struct pvr_graphics_pipeline *const gfx_pipeline =
-               cmd_buffer->state.gfx_pipeline;
-            const pco_data *const fs_data = &gfx_pipeline->fs_data;
+            const pco_data *const fs_data = pvr_gfx_fs_data(&cmd_buffer->state);
 
             unsigned num_tile_buffers =
                fs_data->fs.tile_buffers.count / fs_data->fs.tile_buffers.stride;
@@ -8473,12 +8482,13 @@ pvr_update_draw_state(struct pvr_cmd_buffer_state *const state,
 }
 
 static uint32_t pvr_calc_shared_regs_count(
-   const struct pvr_graphics_pipeline *const gfx_pipeline)
+   const struct pvr_cmd_buffer_state *const state)
 {
+   const struct pvr_graphics_pipeline *const gfx_pipeline = state->gfx_pipeline;
    uint32_t shared_regs = gfx_pipeline->vs_data.common.shareds;
 
-   if (gfx_pipeline->shader_state.fragment.shader_bo) {
-      uint32_t fragment_regs = gfx_pipeline->fs_data.common.shareds;
+   if (pvr_gfx_fs_state(state)->shader_bo) {
+      uint32_t fragment_regs = pvr_gfx_fs_data(state)->common.shareds;
       shared_regs = MAX2(shared_regs, fragment_regs);
    }
 
@@ -8539,7 +8549,7 @@ static void pvr_setup_output_select(struct pvr_cmd_buffer *const cmd_buffer)
    struct ROGUE_TA_STATE_HEADER *const header = &cmd_buffer->state.emit_header;
    struct pvr_ppp_state *const ppp_state = &cmd_buffer->state.ppp_state;
    const pco_data *const vs_data = &gfx_pipeline->vs_data;
-   const pco_data *const fs_data = &gfx_pipeline->fs_data;
+   const pco_data *const fs_data = pvr_gfx_fs_data(&cmd_buffer->state);
    uint32_t output_selects;
    uint32_t varying[2];
 
@@ -8632,7 +8642,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct ROGUE_TA_STATE_HEADER *const header = &cmd_buffer->state.emit_header;
    const struct pvr_fragment_shader_state *const fragment_shader_state =
-      &cmd_buffer->state.gfx_pipeline->shader_state.fragment;
+      pvr_gfx_fs_state(&cmd_buffer->state);
    const struct pvr_render_pass_info *const pass_info =
       &cmd_buffer->state.render_pass_info;
    struct vk_dynamic_graphics_state *dynamic_state =
@@ -9244,14 +9254,11 @@ pvr_setup_triangle_merging_flag(struct pvr_cmd_buffer *const cmd_buffer,
 static bool
 pvr_has_active_fragment_stage(const struct pvr_cmd_buffer *const cmd_buffer)
 {
-   const struct pvr_graphics_pipeline *const pipeline =
-      cmd_buffer->state.gfx_pipeline;
-
    /* TODO: Return false when rasterizer discard enabled; regresses CTS
     * tests. Callers assume "has fragment shader" not "will rasterise".
     */
 
-   return pipeline->shader_state.fragment.shader_bo != NULL;
+   return pvr_gfx_fs_state(&cmd_buffer->state)->shader_bo != NULL;
 }
 
 static void pvr_setup_stream_out(struct pvr_cmd_buffer *const cmd_buffer,
@@ -9318,7 +9325,7 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const struct pvr_fragment_shader_state *const fragment_shader_state =
-      &state->gfx_pipeline->shader_state.fragment;
+      pvr_gfx_fs_state(state);
    const struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
    const struct pvr_pds_kickusc_program *program =
@@ -9349,7 +9356,7 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
     */
    if (cmd_buffer->device->ws->features.apple_usc &&
        dynamic_state->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT &&
-       state->gfx_pipeline->fs_data.fs.uses.apple_persample)
+       pvr_gfx_fs_data(state)->fs.uses.apple_persample)
       doutu_src.sample_rate = ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL;
 
    ROGUE_PDSINST_DOUTU_SRC0_pack(
@@ -9398,7 +9405,7 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const struct pvr_fragment_shader_state *const fragment_shader_state =
-      &state->gfx_pipeline->shader_state.fragment;
+      pvr_gfx_fs_state(state);
    const struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
    const VkProvokingVertexModeEXT provoking_vertex =
@@ -9435,7 +9442,7 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
        * bit flat 5.0 read 10.52).
        */
       if (cmd_buffer->device->ws->features.apple_usc &&
-          !state->gfx_pipeline->fs_data.fs.apple_ones_loc) /* the 1.0 W source: exact without the bit */
+          !pvr_gfx_fs_data(state)->fs.apple_ones_loc) /* the 1.0 W source: exact without the bit */
          douti_src.perspective = true;
 
       ROGUE_PDSINST_DOUT_FIELDS_DOUTI_SRC_pack(&pds_coeff_program_buffer[off],
@@ -9473,10 +9480,10 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
                                   struct pvr_sub_cmd_gfx *const sub_cmd)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
-   const pco_data *const fs_data = &state->gfx_pipeline->fs_data;
+   const pco_data *const fs_data = pvr_gfx_fs_data(state);
 
    const struct pvr_fragment_shader_state *const fragment_shader_state =
-      &state->gfx_pipeline->shader_state.fragment;
+      pvr_gfx_fs_state(state);
    const struct pvr_stage_allocation_descriptor_state *descriptor_shader_state =
       &fragment_shader_state->descriptor_state;
    const struct pvr_pipeline_stage_state *fragment_state =
@@ -10187,7 +10194,7 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
    const struct pvr_fragment_shader_state *fragment_state =
-      &state->gfx_pipeline->shader_state.fragment;
+      pvr_gfx_fs_state(state);
    VkResult result;
 
    /* TODO: The emit_header will be dirty only if
@@ -10216,8 +10223,8 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
                   !pvr_needs_fs_passthrough(dynamic_state);
    if (!dynamic_state->rs.rasterizer_discard_enable &&
        state->dirty.fragment_descriptors &&
-       state->gfx_pipeline->shader_state.fragment.shader_bo &&
-       !state->gfx_pipeline->fs_data.common.uses.empty && !skip_fs) {
+       pvr_gfx_fs_state(state)->shader_bo &&
+       !pvr_gfx_fs_data(state)->common.uses.empty && !skip_fs) {
       result = pvr_setup_fragment_state_pointers(cmd_buffer, sub_cmd);
       if (result != VK_SUCCESS)
          return result;
@@ -10419,7 +10426,7 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
        * always emitted to the UVB.
        */
       if (state->xfb_state.is_active &&
-          !state->gfx_pipeline->shader_state.fragment.shader_bo) {
+          !pvr_gfx_fs_state(state)->shader_bo) {
          state0.uvs_scratch_size_select =
             ROGUE_VDMCTRL_UVS_SCRATCH_SIZE_SELECT_ONE;
       } else {
@@ -10489,7 +10496,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       &cmd_buffer->vk.dynamic_graphics_state;
    const struct pvr_graphics_pipeline *const gfx_pipeline = state->gfx_pipeline;
    const pco_data *const vs_data = &gfx_pipeline->vs_data;
-   const pco_data *const fs_data = &gfx_pipeline->fs_data;
+   const pco_data *const fs_data = pvr_gfx_fs_data(state);
    struct pvr_sub_cmd_gfx *sub_cmd;
    bool fstencil_writemask_zero;
    bool bstencil_writemask_zero;
@@ -10595,7 +10602,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       state->pds_shader.code_offset = program->program.code_offset;
 
       state->max_shared_regs =
-         MAX2(state->max_shared_regs, pvr_calc_shared_regs_count(gfx_pipeline));
+         MAX2(state->max_shared_regs, pvr_calc_shared_regs_count(state));
 
       pvr_setup_vertex_buffers(cmd_buffer, gfx_pipeline);
    }
@@ -10638,8 +10645,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       state->dirty.fragment_descriptors = true;
    }
 
-   const struct pvr_fragment_shader_state *const fragment_shader_state =
-      &gfx_pipeline->shader_state.fragment;
+   const struct pvr_fragment_shader_state *const fragment_shader_state = pvr_gfx_fs_state(state);
    bool skip_fs = fragment_shader_state->is_passthrough &&
                   !pvr_needs_fs_passthrough(dynamic_state);
 
@@ -10651,7 +10657,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       result = pvr_setup_descriptor_mappings(
          cmd_buffer,
          PVR_STAGE_ALLOCATION_FRAGMENT,
-         &state->gfx_pipeline->shader_state.fragment.descriptor_state,
+         &pvr_gfx_fs_state(state)->descriptor_state,
          NULL,
          &state->pds_fragment_descriptor_data_offset);
       if (result != VK_SUCCESS) {

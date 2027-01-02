@@ -174,6 +174,15 @@ struct pvr_apple_poly_pipeline {
    uint64_t tes_outputs;
 };
 
+/*
+ * apple-g4p (2027-01-02): a draw-time fragment variant of a graphics pipeline (re/SHADER-OBJECT-PLAN.md step 1): the
+ * pipeline's fragment program compiled for dynamic state its own compile did not know (blend, logic op, write masks)
+ */
+struct pvr_fs_variant {
+   pco_data fs_data;
+   struct pvr_fragment_shader_state state;
+};
+
 struct pvr_graphics_pipeline {
    struct pvr_pipeline base;
 

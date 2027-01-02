@@ -813,6 +813,8 @@ struct pvr_cmd_buffer_state {
 
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
+   /* apple-g4p (2027-01-02): the draw's fragment variant of gfx_pipeline, NULL for the pipeline's own program */
+   const struct pvr_fs_variant *apple_fs_variant;
 
    const struct pvr_compute_pipeline *compute_pipeline;
    bool apple_cs_part; /* apple-g4p: dispatching the parts of a cut shader (pvr_apple_next_part) */
