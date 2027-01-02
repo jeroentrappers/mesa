@@ -41,6 +41,7 @@
 #include "pvr_types.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
+#include "util/hash_table.h"
 #include "util/list.h"
 #include "util/rb_tree.h"
 #include "util/u_dynarray.h"
@@ -108,6 +109,14 @@ struct g4p_winsys {
    struct pvr_winsys base;
    /* 9.23: GPU VA -> buffer, to read Mesa's PDS data (the pixel-event emit words) on the CPU */
    pthread_mutex_t maps_lock;
+   /*
+    * 2027-01-02: GEM handle -> number of g4p_bos holding it. PRIME returns the handle a file already has for a
+    * dma-buf (an exportable allocation imported back, drm_format_modifiers.export_import*): closing it with the first
+    * buffer left the other's VM_BIND unmaps failing and its mappings in the kernel, whose addresses Mesa handed out
+    * again (VM_BIND -EBUSY, VK_ERROR_MEMORY_MAP_FAILED).
+    */
+   pthread_mutex_t handle_lock;
+   struct hash_table_u64 *handle_refs;
    struct rb_tree maps; /* struct g4p_vma by address; every mapping, without a limit (g4p_maps_add) */
    struct pvr_device_info dev_info;
    struct pvr_winsys_heap general_heap, pds_heap, usc_heap, transfer_frag_heap, vis_test_heap;
@@ -252,6 +261,28 @@ static void g4p_gem_close(struct g4p_winsys *ws, uint32_t handle)
    ioctl(ws->base.render_fd, DRM_IOCTL_GEM_CLOSE, &c);
 }
 
+static void g4p_handle_ref(struct g4p_winsys *ws, uint32_t handle)
+{
+   pthread_mutex_lock(&ws->handle_lock);
+   const uintptr_t n = (uintptr_t)_mesa_hash_table_u64_search(ws->handle_refs, handle);
+   _mesa_hash_table_u64_insert(ws->handle_refs, handle, (void *)(n + 1));
+   pthread_mutex_unlock(&ws->handle_lock);
+}
+
+/* closes the handle when its last buffer lets it go */
+static void g4p_handle_unref(struct g4p_winsys *ws, uint32_t handle)
+{
+   pthread_mutex_lock(&ws->handle_lock);
+   const uintptr_t n = (uintptr_t)_mesa_hash_table_u64_search(ws->handle_refs, handle);
+   if (n > 1) {
+      _mesa_hash_table_u64_insert(ws->handle_refs, handle, (void *)(n - 1));
+   } else {
+      _mesa_hash_table_u64_remove(ws->handle_refs, handle);
+      g4p_gem_close(ws, handle);
+   }
+   pthread_mutex_unlock(&ws->handle_lock);
+}
+
 static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t alignment,
                                   enum pvr_winsys_bo_type type, uint32_t flags,
                                   struct pvr_winsys_bo **const bo_out)
@@ -328,6 +359,7 @@ static VkResult g4p_buffer_create(struct pvr_winsys *ws, uint64_t size, uint64_t
          goto err_free;
    }
 created:
+   g4p_handle_ref(g, bo->handle);
    bo->base.ws = ws;
    bo->base.size = size;
    if (g4p_opt(WSIDBG))
@@ -363,6 +395,7 @@ static VkResult g4p_buffer_create_from_fd(struct pvr_winsys *ws, int fd, struct 
    bo->base.size = size;
    bo->base.is_imported = true;
    bo->handle = im.handle;
+   g4p_handle_ref(to_g4p_ws(ws), im.handle);
    bo->dmabuf_fd = os_dupfd_cloexec(fd);
    *bo_out = &bo->base;
    return VK_SUCCESS;
@@ -438,7 +471,7 @@ static void g4p_buffer_destroy(struct pvr_winsys_bo *pbo)
    }
    pthread_mutex_unlock(&g->maps_lock);
 
-   g4p_gem_close(to_g4p_ws(pbo->ws), bo->handle);
+   g4p_handle_unref(to_g4p_ws(pbo->ws), bo->handle);
    if (bo->dmabuf_fd >= 0)
       close(bo->dmabuf_fd);
    if (bo->display_handle) {
@@ -2723,6 +2756,7 @@ static void g4p_destroy(struct pvr_winsys *ws)
    pvr_winsys_helper_winsys_heap_finish(&g->usc_heap);
    pvr_winsys_helper_winsys_heap_finish(&g->transfer_frag_heap);
    pvr_winsys_helper_winsys_heap_finish(&g->vis_test_heap);
+   _mesa_hash_table_u64_destroy(g->handle_refs);
    vk_free(ws->alloc, g);
 }
 
@@ -2858,6 +2892,8 @@ VkResult pvr_g4p_winsys_create(int render_fd, int display_fd, const VkAllocation
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
    g->base.ops = &g4p_winsys_ops;
    pthread_mutex_init(&g->maps_lock, NULL);
+   pthread_mutex_init(&g->handle_lock, NULL);
+   g->handle_refs = _mesa_hash_table_u64_create(NULL);
    rb_tree_init(&g->maps);
    pthread_mutex_init(&g->scr_lock, NULL);
    pthread_mutex_init(&g->rlock, NULL);
